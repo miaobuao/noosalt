@@ -148,6 +148,68 @@ pub struct NodeStatus {
     pub addrs: Vec<String>,
 }
 
+/// Category tag for an individual large file entry in the local storage overview.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageItemCategory {
+    File,
+    ChatMedia,
+}
+
+/// Metadata-only descriptor for one of the largest items stored locally.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LargeFileInfo {
+    pub space_hex: String,
+    pub space_name: String,
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub category: StorageItemCategory,
+}
+
+/// Per-Space local storage usage summary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceStorageInfo {
+    pub space_hex: String,
+    pub name: String,
+    pub is_personal: bool,
+    pub can_remove: bool,
+    pub icon_data_url: Option<String>,
+    pub total_bytes: u64,
+    pub files_bytes: u64,
+    pub chat_media_bytes: u64,
+    pub other_bytes: u64,
+    pub largest_files: Vec<LargeFileInfo>,
+}
+
+/// Complete local device storage overview aggregated across Spaces and substrate accounting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageOverview {
+    pub total_used_bytes: u64,
+    pub physical_blob_bytes: u64,
+    pub quota_bytes: Option<u64>,
+    pub available_disk_bytes: Option<u64>,
+    pub files_bytes: u64,
+    pub chat_media_bytes: u64,
+    pub history_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub other_bytes: u64,
+    pub reclaimable_chunk_count: u64,
+    pub reclaim_blocked_pending_sync: bool,
+    pub truncated: bool,
+    pub large_file_threshold_bytes: u64,
+    pub spaces: Vec<SpaceStorageInfo>,
+    pub largest_files: Vec<LargeFileInfo>,
+}
+
+/// Summary returned after an explicit local cache reclamation sweep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageReclaimResult {
+    pub freed_bytes: u64,
+    pub freed_chunks: u64,
+    pub remaining_physical_bytes: u64,
+    pub aborted_pending_deps: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpaceInfo {
     pub space_hex: String,
@@ -913,48 +975,42 @@ pub const MIN_UI_SCALE_PCT: u16 = 75;
 pub const MAX_UI_SCALE_PCT: u16 = 160;
 pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
 
-pub const MIN_DOCK_OPACITY_PCT: u8 = 0;
-pub const MAX_DOCK_OPACITY_PCT: u8 = 100;
-pub const DEFAULT_DOCK_OPACITY_PCT: u8 = 84;
+pub const MAX_SURFACE_PREF_ENTRIES: usize = 32;
+pub const MAX_SURFACE_PREF_KEY_BYTES: usize = 64;
+pub const MAX_SURFACE_PREF_VALUE_BYTES: usize = 128;
 
-pub const MAX_DOCK_BLUR_PX: u8 = 40;
-pub const DEFAULT_DOCK_BLUR_PX: u8 = 20;
+pub fn is_valid_surface_pref_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SURFACE_PREF_KEY_BYTES
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
-pub const MIN_WINDOW_OPACITY_PCT: u8 = 20;
-pub const MAX_WINDOW_OPACITY_PCT: u8 = 100;
-pub const DEFAULT_WINDOW_OPACITY_PCT: u8 = 100;
-
-pub const MAX_WINDOW_BLUR_PX: u8 = 40;
-pub const DEFAULT_WINDOW_BLUR_PX: u8 = 20;
-
-pub const MAX_WALLPAPER_DIM_PCT: u8 = 60;
-pub const DEFAULT_WALLPAPER_DIM_PCT: u8 = 0;
-
-/// Inclusive range-checked `u8` value (`MIN <= value <= MAX`), making out-of-range preference
-/// values unrepresentable across CBOR decoding, runtime updates, and IPC conversion.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct BoundedU8<const MIN: u8, const MAX: u8>(u8);
-
-impl<const MIN: u8, const MAX: u8> BoundedU8<MIN, MAX> {
-    pub const fn new_const(value: u8) -> Self {
-        assert!(MIN <= MAX, "BoundedU8 requires MIN <= MAX");
-        assert!(value >= MIN && value <= MAX, "BoundedU8 value out of range");
-        Self(value)
-    }
-
-    pub fn try_new(value: u8, field_name: &str) -> Result<Self, ClientError> {
-        if (MIN..=MAX).contains(&value) {
-            Ok(Self(value))
-        } else {
-            Err(ClientError::invalid_input(format!(
-                "{field_name} must be between {MIN} and {MAX}"
-            )))
+pub fn validate_surface_prefs<I>(entries: I) -> Result<BTreeMap<String, String>, ClientError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut out = BTreeMap::new();
+    for (key, value) in entries {
+        if !is_valid_surface_pref_key(&key) {
+            return Err(ClientError::invalid_input(format!(
+                "invalid surface_prefs key '{key}'"
+            )));
+        }
+        if value.len() > MAX_SURFACE_PREF_VALUE_BYTES {
+            return Err(ClientError::invalid_input(format!(
+                "surface_prefs value for '{key}' exceeds {MAX_SURFACE_PREF_VALUE_BYTES} bytes"
+            )));
+        }
+        out.insert(key, value);
+        if out.len() > MAX_SURFACE_PREF_ENTRIES {
+            return Err(ClientError::invalid_input(format!(
+                "surface_prefs exceeds maximum of {MAX_SURFACE_PREF_ENTRIES} entries"
+            )));
         }
     }
-
-    pub const fn get(self) -> u8 {
-        self.0
-    }
+    Ok(out)
 }
 
 /// Inclusive range-checked `u16` value (`MIN <= value <= MAX`).
@@ -987,25 +1043,12 @@ impl<const MIN: u16, const MAX: u16> BoundedU16<MIN, MAX> {
 }
 
 pub type UiScalePct = BoundedU16<MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT>;
-pub type DockOpacityPct = BoundedU8<MIN_DOCK_OPACITY_PCT, MAX_DOCK_OPACITY_PCT>;
-pub type DockBlurPx = BoundedU8<0, MAX_DOCK_BLUR_PX>;
-pub type WindowOpacityPct = BoundedU8<MIN_WINDOW_OPACITY_PCT, MAX_WINDOW_OPACITY_PCT>;
-pub type WindowBlurPx = BoundedU8<0, MAX_WINDOW_BLUR_PX>;
-pub type WallpaperDimPct = BoundedU8<0, MAX_WALLPAPER_DIM_PCT>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClientUiScaleMode {
     #[default]
     Auto,
     Manual,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WallpaperFit {
-    #[default]
-    Cover,
-    Contain,
-    Center,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1034,18 +1077,13 @@ pub struct HostAssetInfo {
     pub size_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientPreferences {
     pub theme_mode: ClientThemeMode,
     pub locale: ClientLocale,
     pub ui_scale_mode: ClientUiScaleMode,
     pub ui_scale_pct: UiScalePct,
-    pub dock_opacity_pct: DockOpacityPct,
-    pub dock_blur_px: DockBlurPx,
-    pub window_opacity_pct: WindowOpacityPct,
-    pub window_blur_px: WindowBlurPx,
-    pub wallpaper_fit: WallpaperFit,
-    pub wallpaper_dim_pct: WallpaperDimPct,
+    pub surface_prefs: BTreeMap<String, String>,
 }
 
 impl Default for ClientPreferences {
@@ -1055,12 +1093,7 @@ impl Default for ClientPreferences {
             locale: ClientLocale::default(),
             ui_scale_mode: ClientUiScaleMode::Auto,
             ui_scale_pct: UiScalePct::new_const(DEFAULT_UI_SCALE_PCT),
-            dock_opacity_pct: DockOpacityPct::new_const(DEFAULT_DOCK_OPACITY_PCT),
-            dock_blur_px: DockBlurPx::new_const(DEFAULT_DOCK_BLUR_PX),
-            window_opacity_pct: WindowOpacityPct::new_const(DEFAULT_WINDOW_OPACITY_PCT),
-            window_blur_px: WindowBlurPx::new_const(DEFAULT_WINDOW_BLUR_PX),
-            wallpaper_fit: WallpaperFit::default(),
-            wallpaper_dim_pct: WallpaperDimPct::new_const(DEFAULT_WALLPAPER_DIM_PCT),
+            surface_prefs: BTreeMap::new(),
         }
     }
 }

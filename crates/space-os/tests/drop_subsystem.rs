@@ -19,10 +19,10 @@ use peer_fabric::{
     select_drop_custodians,
 };
 use space_os::{
-    AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
-    DomainControlOp, DomainGenesisSpec, NodeFlags, ObjectFlags, ObjectGenesisV1, SpaceOs, TypeId,
+    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlOp, DomainGenesisSpec,
+    ObjectFlags, ObjectGenesisV1, SpaceOs, TypeId,
 };
-use space_vfs::{VfsCapability, VfsPath};
+use space_vfs::VfsPath;
 
 struct DropTestNode {
     user: UserIdentity,
@@ -41,18 +41,6 @@ impl Drop for DropTestNode {
             h.abort();
         }
     }
-}
-
-fn all_vfs_caps() -> BTreeSet<VfsCapability> {
-    [
-        VfsCapability::Read,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-        VfsCapability::List,
-    ]
-    .into_iter()
-    .collect()
 }
 
 async fn boot_drop_node(
@@ -302,13 +290,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         )
         .await
         .expect("create private child");
-    let ns_alice = alice.os.open_process_namespace(all_vfs_caps());
+    let ns_alice = alice.os.namespace();
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/secret/plan.txt").expect("path"),
             b"top-secret offline payload",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("write secret file");
@@ -452,14 +438,17 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     .await;
 
     // Carol can now mount & read Alice's private secret file even though Alice is OFFLINE!
-    carol.os.mount_space(
-        child_domain,
-        child_handle.root_dir,
-        VfsPath::parse("/secret").expect("mp"),
-    );
-    let ns_carol = carol.os.open_process_namespace(all_vfs_caps());
+    carol
+        .os
+        .mount_space(
+            child_domain,
+            child_handle.root_dir,
+            VfsPath::parse("/secret").expect("mp"),
+        )
+        .expect("mount");
+    let ns_carol = carol.os.namespace();
     let content = ns_carol
-        .read_file(&VfsPath::parse("/secret/plan.txt").expect("p"))
+        .read(&VfsPath::parse("/secret/plan.txt").expect("p"))
         .await
         .expect("carol read secret");
     assert_eq!(content, b"top-secret offline payload");
@@ -483,11 +472,9 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     hub.set_partition(alice.endpoint, custodian.endpoint, false);
     let before_ids: BTreeSet<_> = child_records.iter().map(|r| r.record_id()).collect();
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/secret/plan.txt").expect("path"),
             b"live zero-polling push update",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("write v2");
@@ -591,7 +578,7 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     })
     .await;
     let updated = ns_carol
-        .read_file(&VfsPath::parse("/secret/plan.txt").expect("p"))
+        .read(&VfsPath::parse("/secret/plan.txt").expect("p"))
         .await
         .expect("read v2");
     assert_eq!(updated, b"live zero-polling push update");
@@ -779,13 +766,11 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     hub.set_partition(bob.endpoint, carol.endpoint, true);
 
-    let ns_alice = alice.os.open_process_namespace(all_vfs_caps());
+    let ns_alice = alice.os.namespace();
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/grp/msg.txt").expect("p"),
             b"for offline carol",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("write");

@@ -17,9 +17,9 @@ pub mod namespace;
 pub mod path;
 
 pub use backend::{
-    ScopedFuture, VfsBackend, VfsCapability, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
-    VfsLogEvent, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
-    VfsLogReadPage, VfsNodeKind, VfsReadChunk, VfsStat, VfsWritePolicy,
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
+    VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage,
+    VfsNodeKind, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
 pub use backends::{DevBackend, MemoryBackend, StaticTreeBackend};
 pub use layers::{ReadOnlyBackend, SingleFileBackend, SubtreeBackend};

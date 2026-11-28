@@ -17,8 +17,8 @@ use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::manifest::{
-    DomainReadScope, GrantedCapability, SRV_DOMAINS, SRV_PUBSUB, VfsMountPartition, VfsMountScope,
-    topic_pattern_matches, validate_event_topic,
+    DomainReadScope, GrantedCapability, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
+    validate_event_topic,
 };
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
@@ -815,10 +815,7 @@ fn resolve_domains_parent(
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
-    let cross_space_allowed = proc_ref.has_domain_read_scope(DomainReadScope::AllSpaces)
-        || (proc_ref.has_vfs_mount(VfsMountScope::AllSpaces, VfsMountPartition::OwnData, false)
-            && proc_ref.has_domain_mount(target_domain, false));
-    if !cross_space_allowed {
+    if !proc_ref.has_domain_read_scope(DomainReadScope::AllSpaces) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
             "spaceHex is outside process domain scope",
@@ -1200,18 +1197,14 @@ async fn validate_authorized_domain(
             "local user is not an active member of this domain",
         ));
     }
-    let is_cross_space =
-        proc_ref.has_vfs_mount(VfsMountScope::AllSpaces, VfsMountPartition::OwnData, false);
     if domain != own_domain {
-        let mounted_root = is_cross_space
-            && info.parent_domain.is_none()
-            && proc_ref.has_domain_mount(domain, require_writable);
+        let mounted_root =
+            info.parent_domain.is_none() && proc_ref.has_domain_mount(domain, require_writable);
         if !mounted_root {
             let allowed_parent = info.parent_domain == Some(own_domain)
-                || (is_cross_space
-                    && info
-                        .parent_domain
-                        .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
+                || info
+                    .parent_domain
+                    .is_some_and(|parent| proc_ref.has_domain_mount(parent, false));
             if !allowed_parent {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionDenied,

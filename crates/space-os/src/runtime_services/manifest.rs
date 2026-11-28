@@ -15,22 +15,11 @@ use crate::vfs::SchemaVersionV1;
 pub const PACKAGE_MANIFEST_FILE: &str = "package.json";
 
 pub const PKG_WORKBENCH: &str = "sys.workbench";
-pub const PKG_FILES: &str = "sys.files";
-pub const PKG_MARKDOWN: &str = "sys.markdown";
-pub const PKG_TEXT_EDITOR: &str = "sys.text-editor";
-pub const PKG_MEDIA_VIEWER: &str = "sys.media-viewer";
-pub const PKG_MEMBERS: &str = "sys.members";
-pub const PKG_APP_STORE: &str = "sys.app-store";
-pub const PKG_TERMINAL: &str = "sys.terminal";
-pub const PKG_CHAT: &str = "sys.chat";
-pub const PKG_SETTINGS: &str = "sys.settings";
 
 pub const CONTRACT_SURFACE_WM: &str = "sys.surface.wm@1";
 pub const CONTRACT_SURFACE_FILES: &str = "sys.surface.files@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "sys.builder.tsx@1";
-
-pub const SLOT_WORKBENCH_BACKDROP: &str = "workbench.backdrop";
 
 // Orthogonal parameterized capability identifiers:
 pub const CAP_VFS_MOUNT: &str = "vfs:mount";
@@ -601,6 +590,7 @@ pub enum HostCapabilityScope {
     AssetRead,
     AssetWrite,
     NodeRead,
+    StorageManage,
 }
 
 impl HostCapabilityScope {
@@ -611,6 +601,7 @@ impl HostCapabilityScope {
             "asset_read" => Some(Self::AssetRead),
             "asset_write" => Some(Self::AssetWrite),
             "node_read" => Some(Self::NodeRead),
+            "storage_manage" => Some(Self::StorageManage),
             _ => None,
         }
     }
@@ -622,6 +613,7 @@ impl HostCapabilityScope {
             Self::AssetRead => "asset_read",
             Self::AssetWrite => "asset_write",
             Self::NodeRead => "node_read",
+            Self::StorageManage => "storage_manage",
         }
     }
 }
@@ -1357,18 +1349,17 @@ impl CapabilityGrantSpec {
             CAP_INTENT_SAVE_AS => Ok(vec![GrantedCapability::IntentSaveAs]),
             CAP_INTENT_SET_HOST_ASSET => {
                 if self.slots.is_empty() {
-                    Ok(vec![GrantedCapability::IntentSetHostAsset(
-                        SLOT_WORKBENCH_BACKDROP.to_owned(),
-                    )])
-                } else {
-                    let mut out = Vec::with_capacity(self.slots.len());
-                    for s in &self.slots {
-                        out.push(GrantedCapability::IntentSetHostAsset(
-                            validate_host_asset_slot(s)?,
-                        ));
-                    }
-                    Ok(out)
+                    return Err(VfsError::InvalidInput(
+                        "intent:set_host_asset requires a non-empty slots list".into(),
+                    ));
                 }
+                let mut out = Vec::with_capacity(self.slots.len());
+                for s in &self.slots {
+                    out.push(GrantedCapability::IntentSetHostAsset(
+                        validate_host_asset_slot(s)?,
+                    ));
+                }
+                Ok(out)
             }
             CAP_INTENT_SECURITY => {
                 if self.actions.is_empty() {
@@ -2019,14 +2010,15 @@ fn validate_and_normalize_capability(
                 },
             )?;
             if cap.slots.is_empty() {
-                cap.slots = vec![SLOT_WORKBENCH_BACKDROP.to_owned()];
-            } else {
-                let mut norm = BTreeSet::new();
-                for s in &cap.slots {
-                    norm.insert(validate_host_asset_slot(s)?);
-                }
-                cap.slots = norm.into_iter().collect();
+                return Err(VfsError::InvalidInput(format!(
+                    "unit '{unit_id}' capability '{CAP_INTENT_SET_HOST_ASSET}' requires a non-empty slots array"
+                )));
             }
+            let mut norm = BTreeSet::new();
+            for s in &cap.slots {
+                norm.insert(validate_host_asset_slot(s)?);
+            }
+            cap.slots = norm.into_iter().collect();
         }
         CAP_INTENT_SECURITY => {
             reject_unexpected_fields(

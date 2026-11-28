@@ -16,9 +16,7 @@ use tokio::sync::Mutex;
 
 use super::content_type::{has_known_extension, sniff_content_type};
 use super::error::{ClientError, ClientErrorCode};
-use super::manifest::{
-    GrantedCapability, HostCapabilityScope, SLOT_WORKBENCH_BACKDROP, validate_host_asset_slot,
-};
+use super::manifest::{GrantedCapability, HostCapabilityScope, validate_host_asset_slot};
 use super::model::{HostAssetInfo, HostAssetMediaKind, HostAssetSourceInfo, VfsReadChunkInfo};
 use super::process::ProcessManager;
 use super::streaming::STREAMING_MAX_CHUNK_BYTES;
@@ -40,10 +38,6 @@ impl HostAssetSlot {
         let normalized = validate_host_asset_slot(raw)
             .map_err(|e| ClientError::from_vfs("host asset slot", &e))?;
         Ok(Self(normalized))
-    }
-
-    pub fn workbench_backdrop() -> Self {
-        Self(SLOT_WORKBENCH_BACKDROP.to_owned())
     }
 
     pub fn as_str(&self) -> &str {
@@ -774,7 +768,7 @@ mod tests {
 
     #[test]
     fn source_pin_changes_when_any_component_differs() {
-        let slot = HostAssetSlot::workbench_backdrop();
+        let slot = HostAssetSlot::parse("test.backdrop").unwrap();
         let path = VfsPath::parse("/space/bg.png").unwrap();
         let p1 = compute_source_pin(1, &slot, &path, 128, "ver:aa");
         let p2 = compute_source_pin(2, &slot, &path, 128, "ver:aa");

@@ -117,9 +117,13 @@ pub async fn shell_exec(
             let shell_arc = match existing_shell {
                 Some(arc) => arc,
                 None => {
-                    let shell_ns = proc_ref
-                        .fork_shell_namespace()
-                        .map_err(|e| ClientError::from_vfs("shell fork namespace", &e))?;
+                    if proc_ref.namespace.is_invalidated() {
+                        return Err(ClientError::from_vfs(
+                            "shell namespace",
+                            &space_vfs::VfsError::SessionInvalidated,
+                        ));
+                    }
+                    let shell_ns = Arc::clone(&proc_ref.namespace);
                     let mut guard = shell_state.shells.lock().await;
                     Arc::clone(guard.entry(pid).or_insert_with(|| {
                         Arc::new(tokio::sync::Mutex::new(ShellSession::new(shell_ns)))
@@ -196,9 +200,13 @@ pub async fn shell_pty_open(
         #[cfg(not(target_arch = "wasm32"))]
         {
             let shell_state = get_node_shell_state(node_id)?;
-            let shell_ns = proc_ref
-                .fork_shell_namespace()
-                .map_err(|e| ClientError::from_vfs("shell pty fork namespace", &e))?;
+            if proc_ref.namespace.is_invalidated() {
+                return Err(ClientError::from_vfs(
+                    "shell pty namespace",
+                    &space_vfs::VfsError::SessionInvalidated,
+                ));
+            }
+            let shell_ns = Arc::clone(&proc_ref.namespace);
             let cwd_path = match initial_cwd {
                 Some(raw_cwd) => {
                     let p = VfsPath::parse(&raw_cwd)

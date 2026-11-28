@@ -46,7 +46,7 @@ use super::package::{
     PackageAvailabilityScope, PackageInstallStatus, PackageSummary, UpdateIfNotExpandedOutcome,
 };
 use super::process::{
-    AppProcess, CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
+    CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
     OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager, TargetKind,
 };
 use super::service_bus::ServiceBusState;
@@ -69,6 +69,7 @@ pub use super::shell::{
     shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
     shell_pty_write, shell_reset,
 };
+pub use super::storage::{reclaim_storage, set_storage_quota, storage_overview};
 
 type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);
 type NodeStreamingTuple = (
@@ -142,7 +143,7 @@ pub(crate) fn run_on_runtime<'a, T: 'a>(
     Box::pin(fut)
 }
 
-fn get_node(node_id: u64) -> Result<Arc<dyn FabricFacade>, ClientError> {
+pub(super) fn get_node(node_id: u64) -> Result<Arc<dyn FabricFacade>, ClientError> {
     let guard = nodes_map()
         .lock()
         .map_err(|_| ClientError::internal("node registry poisoned"))?;
@@ -152,7 +153,7 @@ fn get_node(node_id: u64) -> Result<Arc<dyn FabricFacade>, ClientError> {
     Ok(Arc::clone(&entry.fabric))
 }
 
-fn get_node_with_icon_cache(
+pub(super) fn get_node_with_icon_cache(
     node_id: u64,
 ) -> Result<(Arc<dyn FabricFacade>, Arc<SpaceIconCache>), ClientError> {
     let guard = nodes_map()
@@ -1967,7 +1968,7 @@ pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), C
 
 // ==================== Spaces & Members ====================
 
-async fn build_space_info(
+pub(super) async fn build_space_info(
     fabric: &Arc<dyn FabricFacade>,
     icon_cache: &Arc<SpaceIconCache>,
     local_user: Option<UserId>,
@@ -2635,47 +2636,6 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
         VfsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
         other => ClientError::from_vfs("read sys asset", &other),
     })
-}
-
-pub async fn proc_spawn_app(
-    node_id: u64,
-    desktop_pid: u64,
-    app_id: String,
-    source_space_hex: Option<String>,
-) -> Result<LaunchedProcessInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let launched = pm
-            .spawn_app_from(desktop_pid, source_space_hex.as_deref(), &app_id)
-            .await
-            .map_err(|e| ClientError::from_vfs("spawn app", &e))?;
-        Ok(map_launched_process(launched))
-    })
-    .await
-}
-
-pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let list = pm
-            .list_processes_for_pid(pid)
-            .map_err(|e| ClientError::from_vfs("list processes", &e))?;
-        Ok(list
-            .into_iter()
-            .map(|p| ProcessSummaryInfo {
-                pid: p.pid,
-                ppid: p.ppid,
-                kind: map_process_kind(p.kind),
-                app_id: p.app_id,
-                source_space_hex: p.source_space_hex,
-                name: p.name,
-                space_hex: p.space_hex,
-                built_in: p.built_in,
-                active_target: p.active_target.map(map_open_target),
-            })
-            .collect())
-    })
-    .await
 }
 
 pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> {
@@ -3695,34 +3655,16 @@ pub async fn proc_list_installed_in_domain(
 
 // ==================== VFS Operations (File, Dir, AppendLog, Streaming) ====================
 
-fn resolve_proc_namespace(
-    proc_ref: &AppProcess,
-    shell_scoped: bool,
-) -> Result<Arc<space_vfs::Namespace>, ClientError> {
-    if shell_scoped {
-        proc_ref
-            .fork_shell_namespace()
-            .map_err(|e| ClientError::from_vfs("shell fork namespace", &e))
-    } else {
-        Ok(Arc::clone(&proc_ref.namespace))
-    }
-}
-
-pub async fn vfs_stat_scoped(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: bool,
-) -> Result<VfsStatInfo, ClientError> {
+pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs stat pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs stat path", &e))?;
-        let st = ns
+        let st = proc_ref
+            .namespace
             .stat(&vfs_path)
             .await
             .map_err(|e| ClientError::from_vfs("vfs stat", &e))?;
@@ -3741,21 +3683,20 @@ pub async fn vfs_stat_scoped(
     .await
 }
 
-pub async fn vfs_readdir_scoped(
+pub async fn vfs_readdir(
     node_id: u64,
     pid: u64,
     path: String,
-    shell_scoped: bool,
 ) -> Result<Vec<VfsDirEntryInfo>, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs readdir pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs readdir path", &e))?;
-        let items = ns
+        let items = proc_ref
+            .namespace
             .readdir(&vfs_path)
             .await
             .map_err(|e| ClientError::from_vfs("vfs readdir", &e))?;
@@ -3776,66 +3717,61 @@ pub async fn vfs_readdir_scoped(
     .await
 }
 
-pub async fn vfs_read_scoped(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: bool,
-) -> Result<Vec<u8>, ClientError> {
+pub async fn vfs_read(node_id: u64, pid: u64, path: String) -> Result<Vec<u8>, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs read pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs read path", &e))?;
-        ns.read(&vfs_path)
+        proc_ref
+            .namespace
+            .read(&vfs_path)
             .await
             .map_err(|e| ClientError::from_vfs("vfs read", &e))
     })
     .await
 }
 
-pub async fn vfs_write_scoped(
+pub async fn vfs_write(
     node_id: u64,
     pid: u64,
     path: String,
     data: Vec<u8>,
-    shell_scoped: bool,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs write pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs write path", &e))?;
-        ns.write(&vfs_path, &data)
+        proc_ref
+            .namespace
+            .write(&vfs_path, &data)
             .await
             .map_err(|e| ClientError::from_vfs("vfs write", &e))
     })
     .await
 }
 
-pub async fn vfs_write_with_policy_scoped(
+pub async fn vfs_write_with_policy(
     node_id: u64,
     pid: u64,
     path: String,
     data: Vec<u8>,
     write_policy: VfsWritePolicy,
-    shell_scoped: bool,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs write_with_policy pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path = VfsPath::parse(&path)
             .map_err(|e| ClientError::from_vfs("vfs write_with_policy path", &e))?;
-        let _ = ns
+        let _ = proc_ref
+            .namespace
             .write_with_policy(&vfs_path, &data, from_model_write_policy(write_policy))
             .await
             .map_err(|e| ClientError::from_vfs("vfs write_with_policy", &e))?;
@@ -3844,27 +3780,27 @@ pub async fn vfs_write_with_policy_scoped(
     .await
 }
 
-pub async fn vfs_mkdir_scoped(
+pub async fn vfs_mkdir(
     node_id: u64,
     pid: u64,
     path: String,
     write_policy: Option<VfsWritePolicy>,
-    shell_scoped: bool,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs mkdir pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs mkdir path", &e))?;
         match write_policy {
-            Some(policy) => ns
+            Some(policy) => proc_ref
+                .namespace
                 .mkdir_with_policy(&vfs_path, from_model_write_policy(policy))
                 .await
                 .map_err(|e| ClientError::from_vfs("vfs mkdir", &e)),
-            None => ns
+            None => proc_ref
+                .namespace
                 .mkdir(&vfs_path)
                 .await
                 .map_err(|e| ClientError::from_vfs("vfs mkdir", &e)),
@@ -3873,45 +3809,41 @@ pub async fn vfs_mkdir_scoped(
     .await
 }
 
-pub async fn vfs_remove_scoped(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: bool,
-) -> Result<(), ClientError> {
+pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs remove pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let vfs_path =
             VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs remove path", &e))?;
-        ns.remove(&vfs_path)
+        proc_ref
+            .namespace
+            .remove(&vfs_path)
             .await
             .map_err(|e| ClientError::from_vfs("vfs remove", &e))
     })
     .await
 }
 
-pub async fn vfs_rename_scoped(
+pub async fn vfs_rename(
     node_id: u64,
     pid: u64,
     from: String,
     to: String,
-    shell_scoped: bool,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("vfs rename pid", &e))?;
-        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
         let from_path =
             VfsPath::parse(&from).map_err(|e| ClientError::from_vfs("vfs rename from", &e))?;
         let to_path =
             VfsPath::parse(&to).map_err(|e| ClientError::from_vfs("vfs rename to", &e))?;
-        ns.rename(&from_path, &to_path)
+        proc_ref
+            .namespace
+            .rename(&from_path, &to_path)
             .await
             .map_err(|e| ClientError::from_vfs("vfs rename", &e))
     })

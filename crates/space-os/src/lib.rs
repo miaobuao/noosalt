@@ -37,4 +37,4 @@ pub use projectors::{
     project_log,
 };
 pub use runtime_services::{SpaceHandle, SpaceOs, SpaceOsError};
-pub use vfs::{MountSpec, ProcessNamespace, SchemaVersionV1, SpaceVfs, VfsNodeStat};
+pub use vfs::SchemaVersionV1;

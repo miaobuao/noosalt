@@ -29,9 +29,9 @@ use space_os::runtime_services::manifest::{
     CAP_INTENT_SECURITY, CAP_INTENT_SET_HOST_ASSET, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_PUBSUB_WATCH,
     CAP_SYS_HOST, CAP_SYS_PKG, CAP_SYS_SERVICE, CAP_SYS_SPACES, CAP_SYS_WM, CAP_VFS_MOUNT,
     CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, DomainKind, DomainManageScope, DomainReadScope,
-    GrantedCapability, HostCapabilityScope, PKG_APP_STORE, PKG_WORKBENCH, PkgScope,
-    SLOT_WORKBENCH_BACKDROP, SecurityActionGroup, VfsMountGrant, VfsMountMode, VfsMountPartition,
-    VfsMountScope, validate_capability_mutual_exclusion,
+    GrantedCapability, HostCapabilityScope, PKG_WORKBENCH, PkgScope, SecurityActionGroup,
+    VfsMountGrant, VfsMountMode, VfsMountPartition, VfsMountScope,
+    validate_capability_mutual_exclusion,
 };
 use space_os::runtime_services::model::HostAssetMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -52,6 +52,7 @@ struct Harness {
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+const SLOT_WORKBENCH_BACKDROP: &str = "workbench.backdrop";
 const TEST_ICON_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
 
 async fn make_desktop_sys_tree() -> Arc<SysTree> {
@@ -1273,9 +1274,7 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
         SubkeyClaimV1, TipsQuery, TypeId, WritePolicy,
     };
     use space_os::projectors::TYPE_CORE_FILE;
-    use space_os::vfs::{MountSpec, SpaceVfs};
-    use space_vfs::VfsCapability;
-    use std::collections::BTreeSet;
+    use space_vfs::Namespace;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(41, 1_760_000_000_000));
@@ -1353,47 +1352,41 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
         .await
         .expect("append cross-domain link");
 
-    // Mount Space A on SpaceVfs with READ-ONLY mount capabilities (Read + List only)
-    let vfs = SpaceVfs::new(Arc::clone(&h.facade));
-    vfs.mount(MountSpec {
-        mount_path: VfsPath::parse("/space").expect("p"),
-        domain: dom_a,
-        root_dir: root_a,
-        capabilities: BTreeSet::from([VfsCapability::Read, VfsCapability::List]),
-    });
+    // Mount Space A on a Namespace with READ-ONLY access (writable = false)
+    let ns = Namespace::new();
+    ns.bind(
+        VfsPath::parse("/space").expect("p"),
+        Arc::new(SpaceVfsBackend::new(Arc::clone(&h.facade), dom_a, root_a)),
+        false,
+        "space-ro",
+    )
+    .expect("bind");
 
-    // Open a ProcessNamespace with ALL capabilities (even Write/Create/Delete)
-    let ns = vfs.open_process_namespace(BTreeSet::from([
-        VfsCapability::Read,
-        VfsCapability::List,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-    ]));
-
-    // 1. MountSpec.capabilities must reject Write/Create even when ProcessNamespace allows them!
+    // 1. Read-only mount must reject mkdir and write!
     let mkdir_err = ns
-        .mkdir(&VfsPath::parse("/space/sub").expect("p"), NodeFlags::NONE)
+        .mkdir(&VfsPath::parse("/space/sub").expect("p"))
         .await
-        .expect_err("read-only MountSpec must reject mkdir");
-    assert_eq!(mkdir_err, VfsError::PermissionDenied);
+        .expect_err("read-only mount must reject mkdir");
+    assert_eq!(mkdir_err, VfsError::ReadOnly);
     let write_err = ns
-        .write_file(
-            &VfsPath::parse("/space/new.txt").expect("p"),
-            b"nope",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .write(&VfsPath::parse("/space/new.txt").expect("p"), b"nope")
         .await
-        .expect_err("read-only MountSpec must reject write_file");
-    assert_eq!(write_err, VfsError::PermissionDenied);
+        .expect_err("read-only mount must reject write");
+    assert_eq!(write_err, VfsError::ReadOnly);
 
     // 2. Walking into a cross-domain DirEntry MUST fail with PermissionDenied!
     let escape_err = ns
-        .read_file(&VfsPath::parse("/space/escape").expect("p"))
+        .read(&VfsPath::parse("/space/escape").expect("p"))
         .await
         .expect_err("cross-domain DirOp target must be rejected");
     assert_eq!(escape_err, VfsError::PermissionDenied);
+
+    // 3. Invalidating the Namespace MUST reject every subsequent operation!
+    ns.invalidate();
+    assert_eq!(
+        ns.stat(&VfsPath::parse("/space").expect("p")).await,
+        Err(VfsError::SessionInvalidated)
+    );
 
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
@@ -1625,8 +1618,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
 
 #[tokio::test]
 async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
-    use space_os::vfs::{MountSpec, SpaceResourceBackend, SpaceVfs};
-    use space_vfs::VfsCapability;
+    use space_os::vfs::SpaceResourceBackend;
 
     // 1. Conflicting mount_point subpaths across units MUST be rejected by manifest validation
     let conflicting_manifest = serde_json::json!({
@@ -1761,27 +1753,82 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     assert_eq!(pid1, pid2, "running Oneshot unit must be deduplicated");
 
     // 4. SpaceResourceBackend::merge_write honors NodeFlags::NO_COMPRESS & commit_streaming_write rejects duplicate new file
-    let vfs = SpaceVfs::new(Arc::clone(&h.facade));
-    vfs.mount(MountSpec {
-        mount_path: VfsPath::parse("/space").expect("p"),
-        domain: space.default_domain(),
-        root_dir,
-        capabilities: BTreeSet::from([
-            VfsCapability::Read,
-            VfsCapability::List,
-            VfsCapability::Write,
-            VfsCapability::Create,
-        ]),
-    });
-    let (_, v1_rid) = vfs
-        .write_file(
-            &VfsPath::parse("/space/secret.bin").expect("p"),
-            &vec![b'A'; 65_536],
-            BlobCompressionPolicy::Off,
-            NodeFlags::NO_COMPRESS,
+    let dom = space.default_domain();
+    let sid = h
+        .facade
+        .begin_blob_write(dom, BlobCompressionPolicy::Off)
+        .await
+        .expect("begin blob");
+    h.facade
+        .write_blob_chunk(sid, vec![b'A'; 65_536].into())
+        .await
+        .expect("write blob chunk");
+    let blob_ref = h.facade.commit_blob_write(sid).await.expect("commit blob");
+    let secret_payload = RecordPayloadV1::External(blob_ref.clone());
+    let (secret_obj, v1_rid) = h
+        .facade
+        .create_object(
+            dom,
+            peer_fabric::ObjectGenesisV1 {
+                type_id: peer_fabric::TypeId::new(space_os::projectors::TYPE_CORE_FILE).expect("t"),
+                write_policy: peer_fabric::WritePolicy::Direct(
+                    peer_fabric::BaseWritePolicy::DomainEditors,
+                ),
+                dag_policy: peer_fabric::DagPolicy::mergeable(peer_fabric::MAX_MERGEABLE_PARENTS)
+                    .expect("dp"),
+                flags: NodeFlags::NO_COMPRESS.to_object_flags(),
+                creator_user: h.user.user_id(),
+                creation_nonce: [0x5A; 32],
+                initial_content_root: Some(secret_payload.content_root()),
+            },
+            Some(secret_payload),
+            BoundedCanonicalSet::singleton(peer_fabric::RetentionRef::Blob(blob_ref))
+                .expect("blob ref"),
         )
         .await
         .expect("create NO_COMPRESS file");
+    let dir_tips = h
+        .facade
+        .read_tips(peer_fabric::TipsQuery {
+            domain: dom,
+            object: root_dir,
+            cursor: None,
+            limit: TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("dir tips");
+    let entry_subkey = peer_fabric::SubkeyClaimV1 {
+        owner_user: h.user.user_id(),
+        nonce: [0x5B; 32],
+    };
+    let link_op = DirOpV1::CreateEntry {
+        entry_subkey,
+        name: DirEntryName::parse("secret.bin").expect("name"),
+        target_domain: dom,
+        target_object: secret_obj,
+        kind: NodeKind::File,
+        flags: NodeFlags::NO_COMPRESS,
+    };
+    h.facade
+        .append_record(peer_fabric::AppendRecordRequest {
+            domain: dom,
+            object: root_dir,
+            parents: BoundedCanonicalSet::try_new(
+                dir_tips.items().iter().map(|s| s.record_id).collect(),
+            )
+            .expect("parents"),
+            subkey: Some(entry_subkey),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(link_op.to_canonical_bytes()).expect("inline"),
+            ),
+            retained_refs: BoundedCanonicalSet::singleton(peer_fabric::RetentionRef::Object {
+                domain: dom,
+                object: secret_obj,
+            })
+            .expect("obj ref"),
+        })
+        .await
+        .expect("link NO_COMPRESS file");
     let v1 = hex::encode(v1_rid.as_bytes());
 
     let dup_target = backend
@@ -3790,7 +3837,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
     // 3. Explicitly allowed combinations:
     //    (a) `sys.app-store` pattern: `(current_space, own_data, rw) + (all_spaces, apps, rw)`
     let app_store_manifest = serde_json::json!({
-        "name": PKG_APP_STORE,
+        "name": "sys.app-store",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
@@ -3808,7 +3855,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
     });
     AppManifest::parse_validated(
         app_store_manifest.to_string().as_bytes(),
-        PKG_APP_STORE,
+        "sys.app-store",
         true,
     )
     .expect("sys.app-store (current_space, own_data) + (all_spaces, apps) MUST be allowed");
@@ -5162,6 +5209,157 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     assert_eq!(
         space_img.creator_user_hex.as_deref(),
         Some(hex::encode(alice.user.user_id().as_bytes()).as_str())
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn shell_shares_process_namespace_and_honors_invalidation() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(43, 1_700_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xD1, 0xD2, 0xD3).await;
+    let personal = SpaceId::personal(alice.user.user_id());
+    alice
+        .os
+        .create_space(
+            personal.default_domain(),
+            "Personal",
+            "/home",
+            BTreeMap::new(),
+            [0xD6; 32],
+        )
+        .await
+        .expect("create personal space");
+
+    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    write_space_app(
+        &personal_backend,
+        "org.test.scratchagent",
+        &serde_json::json!({
+            "name": "org.test.scratchagent",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "home",
+                "displayName": { "en": "ScratchAgent" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "scope": "current_space",
+                        "partition": "own_data",
+                        "mode": "rw"
+                    },
+                    {
+                        "id": "io:http",
+                        "hosts": ["*"],
+                        "reason": { "en": "Call APIs" }
+                    },
+                    {
+                        "id": "io:shell",
+                        "reason": { "en": "Run sandboxed shell" }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>agent</html>")],
+    )
+    .await;
+
+    let own_data_rw = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::CurrentSpace,
+        partition: VfsMountPartition::OwnData,
+        mode: VfsMountMode::Rw,
+    })
+    .to_key();
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(personal),
+            "org.test.scratchagent",
+            vec![],
+            vec![
+                own_data_rw,
+                GrantedCapability::IoHttp.to_key(),
+                GrantedCapability::IoShell.to_key(),
+            ],
+            PackageAvailabilityScope::Global,
+            1_200,
+        )
+        .await
+        .expect("install scratch agent app");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            None,
+            None,
+            "org.test.scratchagent",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn scratch agent");
+    let pid = launched.expect("launched").pid;
+    let proc_ref = alice.pm.process(pid).expect("process handle");
+
+    // Shell shares the process namespace (including `/data` and `/var`) seamlessly.
+    let shell_ns = Arc::clone(&proc_ref.namespace);
+    let mut shell = space_shell::ShellSession::new(Arc::clone(&shell_ns));
+    shell_ns
+        .mkdir(&VfsPath::parse("/data/scratch").unwrap())
+        .await
+        .expect("mkdir /data/scratch");
+    shell_ns
+        .mkdir(&VfsPath::parse("/data/scratch/thr_demo").unwrap())
+        .await
+        .expect("mkdir /data/scratch/thr_demo");
+    let out = shell
+        .execute_with_policy(
+            Some(&VfsPath::parse("/data/scratch/thr_demo").unwrap()),
+            "printf 'hello scratch' > note.md && printf 'hello var' > /var/local.txt",
+            space_shell::ShellFsPolicy::ReadWrite,
+        )
+        .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+    assert_eq!(
+        proc_ref
+            .namespace
+            .read(&VfsPath::parse("/data/scratch/thr_demo/note.md").unwrap())
+            .await
+            .expect("read via process /data/scratch"),
+        b"hello scratch"
+    );
+    assert_eq!(
+        proc_ref
+            .namespace
+            .read(&VfsPath::parse("/var/local.txt").unwrap())
+            .await
+            .expect("read via process /var"),
+        b"hello var"
+    );
+
+    // Killing/invalidating the process immediately invalidates the shared shell namespace.
+    proc_ref.namespace.invalidate();
+    assert_eq!(
+        shell
+            .namespace()
+            .read(&VfsPath::parse("/data/scratch/thr_demo/note.md").unwrap())
+            .await
+            .unwrap_err(),
+        VfsError::SessionInvalidated
     );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);

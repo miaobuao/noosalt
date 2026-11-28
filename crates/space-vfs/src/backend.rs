@@ -119,15 +119,6 @@ pub struct VfsLogReadPage {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum VfsCapability {
-    Read,
-    Write,
-    Create,
-    Delete,
-    List,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum VfsWritePolicy {
     ManagersOnly,

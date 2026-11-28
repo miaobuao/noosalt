@@ -23,8 +23,9 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode, ClientUiScaleMode, DockBlurPx, DockOpacityPct, UiScalePct,
-    WallpaperDimPct, WallpaperFit, WindowBlurPx, WindowOpacityPct,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_SURFACE_PREF_ENTRIES,
+    MAX_SURFACE_PREF_KEY_BYTES, MAX_SURFACE_PREF_VALUE_BYTES, UiScalePct,
+    is_valid_surface_pref_key,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -149,7 +150,7 @@ impl AccountRegistryV1 {
     }
 
     fn preferences(&self) -> ClientPreferences {
-        self.preferences
+        self.preferences.clone()
     }
 
     fn set_preferences(&mut self, preferences: ClientPreferences) -> bool {
@@ -358,43 +359,23 @@ impl WireValue for ClientUiScaleMode {
     }
 }
 
-impl WireValue for WallpaperFit {
-    fn encode(&self, encoder: &mut Encoder) {
-        let code = match self {
-            Self::Cover => 0_u64,
-            Self::Contain => 1_u64,
-            Self::Center => 2_u64,
-        };
-        encoder.unsigned(code);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        match decoder.unsigned()? {
-            0 => Ok(Self::Cover),
-            1 => Ok(Self::Contain),
-            2 => Ok(Self::Center),
-            _ => Err(DecodeError::InvalidValue),
-        }
-    }
-}
-
 impl WireValue for ClientPreferences {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(10);
+        encoder.array(5);
         self.theme_mode.encode(encoder);
         self.locale.encode(encoder);
         self.ui_scale_mode.encode(encoder);
         encoder.unsigned(u64::from(self.ui_scale_pct.get()));
-        encoder.unsigned(u64::from(self.dock_opacity_pct.get()));
-        encoder.unsigned(u64::from(self.dock_blur_px.get()));
-        encoder.unsigned(u64::from(self.window_opacity_pct.get()));
-        encoder.unsigned(u64::from(self.window_blur_px.get()));
-        self.wallpaper_fit.encode(encoder);
-        encoder.unsigned(u64::from(self.wallpaper_dim_pct.get()));
+        encoder.array(self.surface_prefs.len() as u64);
+        for (k, v) in &self.surface_prefs {
+            encoder.array(2);
+            encoder.text(k);
+            encoder.text(v);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(10)?;
+        decoder.array(5)?;
         let theme_mode = ClientThemeMode::decode(decoder)?;
         let locale = ClientLocale::decode(decoder)?;
         let ui_scale_mode = ClientUiScaleMode::decode(decoder)?;
@@ -402,38 +383,30 @@ impl WireValue for ClientPreferences {
             .ok()
             .and_then(|v| UiScalePct::try_new(v, "ui_scale_pct").ok())
             .ok_or(DecodeError::InvalidValue)?;
-        let dock_opacity_pct = u8::try_from(decoder.unsigned()?)
-            .ok()
-            .and_then(|v| DockOpacityPct::try_new(v, "dock_opacity_pct").ok())
-            .ok_or(DecodeError::InvalidValue)?;
-        let dock_blur_px = u8::try_from(decoder.unsigned()?)
-            .ok()
-            .and_then(|v| DockBlurPx::try_new(v, "dock_blur_px").ok())
-            .ok_or(DecodeError::InvalidValue)?;
-        let window_opacity_pct = u8::try_from(decoder.unsigned()?)
-            .ok()
-            .and_then(|v| WindowOpacityPct::try_new(v, "window_opacity_pct").ok())
-            .ok_or(DecodeError::InvalidValue)?;
-        let window_blur_px = u8::try_from(decoder.unsigned()?)
-            .ok()
-            .and_then(|v| WindowBlurPx::try_new(v, "window_blur_px").ok())
-            .ok_or(DecodeError::InvalidValue)?;
-        let wallpaper_fit = WallpaperFit::decode(decoder)?;
-        let wallpaper_dim_pct = u8::try_from(decoder.unsigned()?)
-            .ok()
-            .and_then(|v| WallpaperDimPct::try_new(v, "wallpaper_dim_pct").ok())
-            .ok_or(DecodeError::InvalidValue)?;
+        let pref_len = decoder.bounded_array_len_max(MAX_SURFACE_PREF_ENTRIES)?;
+        let mut surface_prefs = BTreeMap::new();
+        let mut prev_key: Option<String> = None;
+        for _ in 0..pref_len {
+            decoder.array(2)?;
+            let k = decoder.text(MAX_SURFACE_PREF_KEY_BYTES)?;
+            let v = decoder.text(MAX_SURFACE_PREF_VALUE_BYTES)?;
+            if !is_valid_surface_pref_key(&k) {
+                return Err(DecodeError::InvalidValue);
+            }
+            if let Some(prev) = &prev_key
+                && k <= *prev
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            prev_key = Some(k.clone());
+            surface_prefs.insert(k, v);
+        }
         Ok(Self {
             theme_mode,
             locale,
             ui_scale_mode,
             ui_scale_pct,
-            dock_opacity_pct,
-            dock_blur_px,
-            window_opacity_pct,
-            window_blur_px,
-            wallpaper_fit,
-            wallpaper_dim_pct,
+            surface_prefs,
         })
     }
 }
@@ -1418,7 +1391,7 @@ pub async fn update_client_preferences(
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-                if !reg.set_preferences(preferences) {
+                if !reg.set_preferences(preferences.clone()) {
                     return Ok((None, preferences));
                 }
                 Ok((Some(reg), preferences))
@@ -1562,12 +1535,10 @@ mod tests {
                 locale: ClientLocale::ZhCn,
                 ui_scale_mode: ClientUiScaleMode::Manual,
                 ui_scale_pct: UiScalePct::new_const(125),
-                dock_opacity_pct: DockOpacityPct::new_const(72),
-                dock_blur_px: DockBlurPx::new_const(24),
-                window_opacity_pct: WindowOpacityPct::new_const(85),
-                window_blur_px: WindowBlurPx::new_const(18),
-                wallpaper_fit: WallpaperFit::Contain,
-                wallpaper_dim_pct: WallpaperDimPct::new_const(15),
+                surface_prefs: BTreeMap::from([
+                    ("dockOpacityPct".to_owned(), "72".to_owned()),
+                    ("wallpaperFit".to_owned(), "contain".to_owned()),
+                ]),
             },
         )
         .expect("valid registry");

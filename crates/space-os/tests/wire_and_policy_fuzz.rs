@@ -2,7 +2,7 @@
 //! policy fuzz regression suite for `space-os`.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use peer_fabric::WireValue;
 use proptest::prelude::*;
@@ -13,8 +13,7 @@ use space_os::runtime_services::manifest::{
     validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use space_os::runtime_services::model::{
-    ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, DockBlurPx,
-    DockOpacityPct, UiScalePct, WallpaperDimPct, WallpaperFit, WindowBlurPx, WindowOpacityPct,
+    ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, UiScalePct,
 };
 use space_os::runtime_services::process::is_loopback_or_private_literal;
 use space_os::runtime_services::space_meta::{
@@ -188,12 +187,10 @@ fn projector_and_preferences_wire_malleability_fuzz() {
         locale: ClientLocale::ZhCn,
         ui_scale_mode: ClientUiScaleMode::Manual,
         ui_scale_pct: UiScalePct::new_const(125),
-        dock_opacity_pct: DockOpacityPct::new_const(80),
-        dock_blur_px: DockBlurPx::new_const(24),
-        window_opacity_pct: WindowOpacityPct::new_const(90),
-        window_blur_px: WindowBlurPx::new_const(16),
-        wallpaper_fit: WallpaperFit::Cover,
-        wallpaper_dim_pct: WallpaperDimPct::new_const(20),
+        surface_prefs: BTreeMap::from([
+            ("dockOpacityPct".to_owned(), "80".to_owned()),
+            ("wallpaperFit".to_owned(), "cover".to_owned()),
+        ]),
     };
     mutate_and_check_canonical(&prefs, &mut rng);
 }

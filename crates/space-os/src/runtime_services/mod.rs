@@ -20,10 +20,11 @@ pub mod process;
 pub mod service_bus;
 pub mod shell;
 pub mod space_meta;
+pub mod storage;
 pub mod streaming;
 pub mod sys_tree;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -33,11 +34,11 @@ use peer_fabric::{
     FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
     ObjectGenesisV1, ObjectId, RecordPayloadV1, Role, TypeId, UserId, WireValue, WritePolicy,
 };
-use space_vfs::{VfsCapability, VfsError, VfsPath};
+use space_vfs::{Namespace, VfsError, VfsPath};
 use tokio::sync::broadcast;
 
 use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
-use crate::vfs::{MountSpec, ProcessNamespace, SpaceVfs, ensure_domain_five_partitions};
+use crate::vfs::{SpaceVfsBackend, ensure_domain_five_partitions};
 
 pub use driver::{
     OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, platform_driver,
@@ -82,21 +83,19 @@ pub struct SpaceHandle {
 
 pub struct SpaceOs {
     fabric: Arc<dyn FabricFacade>,
-    vfs: Arc<SpaceVfs>,
+    namespace: Arc<Namespace>,
 }
 
 impl SpaceOs {
     pub fn new(fabric: Arc<dyn FabricFacade>) -> Arc<Self> {
-        let vfs = SpaceVfs::new(Arc::clone(&fabric));
-        Arc::new(Self { fabric, vfs })
+        Arc::new(Self {
+            fabric,
+            namespace: Arc::new(Namespace::new()),
+        })
     }
 
-    pub fn vfs(&self) -> &Arc<SpaceVfs> {
-        &self.vfs
-    }
-
-    pub fn open_process_namespace(&self, caps: BTreeSet<VfsCapability>) -> ProcessNamespace {
-        self.vfs.open_process_namespace(caps)
+    pub fn namespace(&self) -> &Arc<Namespace> {
+        &self.namespace
     }
 
     /// Creates a new root Space (`AccessDomain` + root `core.dir@1`) and mounts it in VFS.
@@ -128,7 +127,7 @@ impl SpaceOs {
             Some(creation_nonce),
         )
         .await?;
-        self.mount_space(domain, parts.files_dir, mount_path.clone());
+        self.mount_space(domain, parts.files_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain,
             root_dir: parts.domain_root,
@@ -168,7 +167,7 @@ impl SpaceOs {
         let root_dir = self
             .init_root_dir(child_domain, parsed_name, creation_nonce)
             .await?;
-        self.mount_space(child_domain, root_dir, mount_path.clone());
+        self.mount_space(child_domain, root_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain: child_domain,
             root_dir,
@@ -217,22 +216,19 @@ impl SpaceOs {
         Ok(root_dir)
     }
 
-    pub fn mount_space(&self, domain: AccessDomainId, root_dir: ObjectId, mount_path: VfsPath) {
-        let caps = [
-            VfsCapability::Read,
-            VfsCapability::Write,
-            VfsCapability::Create,
-            VfsCapability::Delete,
-            VfsCapability::List,
-        ]
-        .into_iter()
-        .collect();
-        self.vfs.mount(MountSpec {
-            mount_path,
+    pub fn mount_space(
+        &self,
+        domain: AccessDomainId,
+        root_dir: ObjectId,
+        mount_path: VfsPath,
+    ) -> Result<(), VfsError> {
+        let backend = Arc::new(SpaceVfsBackend::new(
+            Arc::clone(&self.fabric),
             domain,
             root_dir,
-            capabilities: caps,
-        });
+        ));
+        let label = format!("space:{}", hex::encode(&domain.as_bytes()[..4]));
+        self.namespace.bind(mount_path, backend, true, label)
     }
 
     pub async fn list_domains(&self) -> Result<Vec<AccessDomainId>, SpaceOsError> {
