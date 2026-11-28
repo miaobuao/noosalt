@@ -7,7 +7,7 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
 
 class FileVersionDto {
   final String versionHex;
@@ -42,6 +42,92 @@ class FileVersionDto {
           authorDeviceHex == other.authorDeviceHex &&
           totalLength == other.totalLength &&
           parentCount == other.parentCount;
+}
+
+class SafeImageBoundsDto {
+  final BigInt maxBytes;
+  final int maxWidth;
+  final int maxHeight;
+  final int maxFrames;
+  final BigInt maxTotalPixels;
+
+  const SafeImageBoundsDto({
+    required this.maxBytes,
+    required this.maxWidth,
+    required this.maxHeight,
+    required this.maxFrames,
+    required this.maxTotalPixels,
+  });
+
+  @override
+  int get hashCode =>
+      maxBytes.hashCode ^
+      maxWidth.hashCode ^
+      maxHeight.hashCode ^
+      maxFrames.hashCode ^
+      maxTotalPixels.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SafeImageBoundsDto &&
+          runtimeType == other.runtimeType &&
+          maxBytes == other.maxBytes &&
+          maxWidth == other.maxWidth &&
+          maxHeight == other.maxHeight &&
+          maxFrames == other.maxFrames &&
+          maxTotalPixels == other.maxTotalPixels;
+}
+
+class SafeRasterImageDto {
+  final Uint8List bytes;
+  final String mime;
+  final String digest;
+  final int width;
+  final int height;
+  final BigInt sizeBytes;
+  final int frames;
+  final bool animated;
+  final String? creatorUserHex;
+
+  const SafeRasterImageDto({
+    required this.bytes,
+    required this.mime,
+    required this.digest,
+    required this.width,
+    required this.height,
+    required this.sizeBytes,
+    required this.frames,
+    required this.animated,
+    this.creatorUserHex,
+  });
+
+  @override
+  int get hashCode =>
+      bytes.hashCode ^
+      mime.hashCode ^
+      digest.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      sizeBytes.hashCode ^
+      frames.hashCode ^
+      animated.hashCode ^
+      creatorUserHex.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SafeRasterImageDto &&
+          runtimeType == other.runtimeType &&
+          bytes == other.bytes &&
+          mime == other.mime &&
+          digest == other.digest &&
+          width == other.width &&
+          height == other.height &&
+          sizeBytes == other.sizeBytes &&
+          frames == other.frames &&
+          animated == other.animated &&
+          creatorUserHex == other.creatorUserHex;
 }
 
 class SaveAsStreamSessionDto {
@@ -140,6 +226,7 @@ class VfsLogEventDto {
   final String subkeyIdHex;
   final String authorUserHex;
   final BigInt storageEpoch;
+  final BigInt latestCausalHeight;
   final String latestRecordHex;
   final List<String> activeRecordHexes;
   final Uint8List? body;
@@ -152,6 +239,7 @@ class VfsLogEventDto {
     required this.subkeyIdHex,
     required this.authorUserHex,
     required this.storageEpoch,
+    required this.latestCausalHeight,
     required this.latestRecordHex,
     required this.activeRecordHexes,
     this.body,
@@ -166,6 +254,7 @@ class VfsLogEventDto {
       subkeyIdHex.hashCode ^
       authorUserHex.hashCode ^
       storageEpoch.hashCode ^
+      latestCausalHeight.hashCode ^
       latestRecordHex.hashCode ^
       activeRecordHexes.hashCode ^
       body.hashCode ^
@@ -182,6 +271,7 @@ class VfsLogEventDto {
           subkeyIdHex == other.subkeyIdHex &&
           authorUserHex == other.authorUserHex &&
           storageEpoch == other.storageEpoch &&
+          latestCausalHeight == other.latestCausalHeight &&
           latestRecordHex == other.latestRecordHex &&
           activeRecordHexes == other.activeRecordHexes &&
           body == other.body &&

@@ -14,7 +14,10 @@ import 'package:gui/src/runtime/host_http_proxy.dart';
 import 'package:gui/src/runtime/local_origin_server_io.dart';
 
 class _FakeStageBackend implements CompositorStageBackend {
-  final List<({String surfaceId, int pid, bool isWorkbench})> mounted = [];
+  final List<
+    ({String surfaceId, int pid, bool isWorkbench, HostLaunchedProcess process})
+  >
+  mounted = [];
   final List<({String surfaceId, int pid})> unmounted = [];
   final List<
     ({
@@ -41,6 +44,7 @@ class _FakeStageBackend implements CompositorStageBackend {
       surfaceId: surfaceId,
       pid: process.pid,
       isWorkbench: isWorkbench,
+      process: process,
     ));
   }
 
@@ -114,11 +118,16 @@ class _FakeHostGateway implements TrustedHostGateway {
   final List<String> listInstalledInDomainCalls = [];
   final List<String> kernelRpcMethods = [];
   List<String> workbenchCapabilities = const [
-    'sys.wm@1',
-    'sys.compositor@1',
-    'sys.spaces@1:read',
+    'sys:wm',
+    'sys:spaces:read',
+    'sys:host:asset_read',
   ];
   List<String> childCapabilities = const [];
+  Map<String, Object?> envData = const {
+    'locale': 'en',
+    'isDark': false,
+    'workbenchBackdrop': {'slot': 'workbench.backdrop', 'revision': 1},
+  };
 
   final StreamController<Map<String, Object?>> _hostUpdates =
       StreamController<Map<String, Object?>>.broadcast();
@@ -138,7 +147,7 @@ class _FakeHostGateway implements TrustedHostGateway {
   @override
   Map<String, String> get currentTokens => const {'--ui-bg': '#ffffff'};
   @override
-  Map<String, Object?> get currentEnv => const {'locale': 'en', 'isDark': false};
+  Map<String, Object?> get currentEnv => envData;
   @override
   bool get isDark => false;
 
@@ -674,38 +683,20 @@ void main() {
     );
 
     test(
-      'CompositorController enforces explicit capabilities on active workbench for compositor.*, wm.*, cross-space pkg.listInstalled, and spaces-changed broadcasts',
+      'CompositorController enforces explicit capabilities on active workbench for compositor.*, wm.*, cross-space pkg.listInstalled, spaces-changed, and host asset env isolation',
       () async {
-        // 1. Active workbench lacking compositor@1 and spaces@1:read (holding only wm@1)
+        // 1. Active workbench holding sys:wm (without sys:spaces:read or sys:host:asset_read),
+        //    and a child holding sys:spaces:read (without sys:host:asset_read).
         final gw1 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['sys.wm@1']
-          ..childCapabilities = const ['sys.spaces@1:read'];
+          ..workbenchCapabilities = const ['sys:wm']
+          ..childCapabilities = const ['sys:spaces:read'];
         final backend1 = _FakeStageBackend();
         final ctrl1 = CompositorController(gateway: gw1, backend: backend1);
         try {
           await ctrl1.start();
           final wbPid = ctrl1.workbenchPid!;
 
-          for (final method in const [
-            'compositor.getViewport',
-            'compositor.commitFrame',
-            'compositor.registerGlobalShortcuts',
-            'compositor.setCanHandleBack',
-          ]) {
-            await expectLater(
-              ctrl1.dispatchRpc(wbPid, method, const <String, dynamic>{}),
-              throwsA(
-                isA<CompositorRpcError>().having(
-                  (e) => e.code,
-                  'code',
-                  'PermissionDenied',
-                ),
-              ),
-              reason: '$method must require sys.compositor@1',
-            );
-          }
-
-          // Launch a child holding spaces@1:read via wm.launch (allowed by wm@1)
+          // Launch a child holding sys:spaces:read via wm.launch (allowed by sys:wm)
           await ctrl1.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
             'appId': 'org.example.reader',
             'domainHex': '11' * 32,
@@ -714,8 +705,8 @@ void main() {
               .firstWhere((m) => m.surfaceId != CompositorStateMachine.seatWm)
               .pid;
 
-          // Emit spaces update: ONLY the child with spaces@1:read receives spaces-changed,
-          // NEVER the active workbench lacking spaces@1:read.
+          // Emit spaces update: ONLY the child with sys:spaces:read receives spaces-changed,
+          // NEVER the active workbench lacking sys:spaces:read.
           gw1.emitSpaces([
             HostSpaceSummary(
               spaceHex: '22' * 32,
@@ -741,32 +732,54 @@ void main() {
             ),
             isTrue,
           );
+
+          // Host asset isolation: surfaces lacking sys:host:asset_read/write MUST NOT receive workbenchBackdrop in env.
+          final wbProc = backend1.mounted
+              .firstWhere((m) => m.pid == wbPid)
+              .process;
+          final childProc = backend1.mounted
+              .firstWhere((m) => m.pid == childPid)
+              .process;
+          final wbMeta = ctrl1.buildSessionMeta(wbProc);
+          final childMeta = ctrl1.buildSessionMeta(childProc);
+          expect(
+            (wbMeta['env'] as Map<String, Object?>).containsKey('workbenchBackdrop'),
+            isFalse,
+          );
+          expect(
+            (childMeta['env'] as Map<String, Object?>).containsKey('workbenchBackdrop'),
+            isFalse,
+          );
         } finally {
           await ctrl1.dispose();
           await gw1.dispose();
         }
 
-        // 2. Active workbench lacking wm@1 (holding only compositor@1)
+        // 2. Active workbench lacking sys:wm (holding only sys:host:asset_read)
         final gw2 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['sys.compositor@1'];
+          ..workbenchCapabilities = const ['sys:host:asset_read'];
         final backend2 = _FakeStageBackend();
         final ctrl2 = CompositorController(gateway: gw2, backend: backend2);
         try {
           await ctrl2.start();
           final wbPid = ctrl2.workbenchPid!;
 
-          // compositor.getViewport succeeds with compositor@1
+          // workbenchBackdrop IS visible when process holds sys:host:asset_read.
+          final wbProc = backend2.mounted
+              .firstWhere((m) => m.pid == wbPid)
+              .process;
+          final wbMeta = ctrl2.buildSessionMeta(wbProc);
           expect(
-            await ctrl2.dispatchRpc(
-              wbPid,
-              'compositor.getViewport',
-              const <String, dynamic>{},
-            ),
-            isA<Map<String, Object?>>(),
+            (wbMeta['env'] as Map<String, Object?>)['workbenchBackdrop'],
+            isNotNull,
           );
 
-          // wm.* RPCs MUST fail without wm@1
+          // Both compositor.* and wm.* RPCs MUST fail without sys:wm
           for (final method in const [
+            'compositor.getViewport',
+            'compositor.commitFrame',
+            'compositor.registerGlobalShortcuts',
+            'compositor.setCanHandleBack',
             'wm.snapshot',
             'wm.launch',
             'wm.close',
@@ -784,11 +797,11 @@ void main() {
                   'PermissionDenied',
                 ),
               ),
-              reason: '$method must require sys.wm@1',
+              reason: '$method must require sys:wm',
             );
           }
 
-          // Cross-space pkg.listInstalled MUST NOT route to listInstalledInDomain without wm@1
+          // Cross-space pkg.listInstalled MUST NOT route to listInstalledInDomain without sys:wm
           await ctrl2.dispatchRpc(wbPid, 'pkg.listInstalled', <String, dynamic>{
             'spaceHex': '11' * 32,
           });
@@ -880,9 +893,15 @@ void main() {
             'sys.pickFiles',
             'sys.saveAs',
             'sys.open',
+            'sys.setHostAsset',
             'pkg.installFromSource',
             'sys.requestMount',
             'host.openSecurityAction',
+            'members.createInvite',
+            'members.revokeGrant',
+            'members.setRole',
+            'members.removeMember',
+            'members.transferOwnership',
           ]) {
             await expectLater(
               ctrl.dispatchRpc(p2, method, const <String, dynamic>{

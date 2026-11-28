@@ -614,7 +614,7 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
   }
 }
 
-String _formatWallpaperBytes(BigInt bytes) {
+String _formatHostAssetBytes(BigInt bytes) {
   final n = bytes.toInt();
   if (n < 1024) return '$n B';
   if (n < 1024 * 1024) return '${(n / 1024).toStringAsFixed(1)} KB';
@@ -624,10 +624,10 @@ String _formatWallpaperBytes(BigInt bytes) {
   return '${(n / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
-Future<bool> showSetWallpaperConfirmModal(
+Future<bool> showSetHostAssetConfirmModal(
   BuildContext context, {
   required String appName,
-  required WallpaperSourceInfoDto source,
+  required HostAssetSourceInfoDto source,
 }) async {
   final confirmed = await showDialog<bool>(
     context: context,
@@ -635,37 +635,54 @@ Future<bool> showSetWallpaperConfirmModal(
     builder: (ctx) {
       final cs = Theme.of(ctx).colorScheme;
       final l10n = AppLocalizations.of(ctx)!;
-      final isVideo = source.kind == WallpaperMediaKindDto.video;
+      final isVideo = source.kind == HostAssetMediaKindDto.video;
+      final isBackdrop = source.slot == 'workbench.backdrop';
       final kindLabel = isVideo
           ? l10n.setWallpaperKindVideo
           : l10n.setWallpaperKindImage;
-      final sizeLabel = _formatWallpaperBytes(source.sizeBytes);
+      final sizeLabel = _formatHostAssetBytes(source.sizeBytes);
       return AlertDialog(
-        key: const ValueKey('set_wallpaper_confirm_dialog'),
+        key: const ValueKey('set_host_asset_confirm_dialog'),
         icon: Icon(
           isVideo ? Icons.movie_outlined : Icons.wallpaper_rounded,
           color: cs.primary,
           size: 28,
         ),
-        title: Text(l10n.setWallpaperConfirmTitle),
+        title: Text(
+          isBackdrop
+              ? l10n.setWallpaperConfirmTitle
+              : l10n.setHostAssetConfirmTitle,
+        ),
         content: Text(
-          l10n.setWallpaperConfirmBody(
-            appName,
-            source.fileName,
-            kindLabel,
-            sizeLabel,
-          ),
+          isBackdrop
+              ? l10n.setWallpaperConfirmBody(
+                  appName,
+                  source.fileName,
+                  kindLabel,
+                  sizeLabel,
+                )
+              : l10n.setHostAssetConfirmBody(
+                  appName,
+                  source.fileName,
+                  kindLabel,
+                  sizeLabel,
+                  source.slot,
+                ),
         ),
         actions: [
           TextButton(
-            key: const ValueKey('set_wallpaper_cancel_btn'),
+            key: const ValueKey('set_host_asset_cancel_btn'),
             onPressed: () => Navigator.of(ctx).pop(false),
             child: Text(l10n.cancel),
           ),
           FilledButton(
-            key: const ValueKey('set_wallpaper_confirm_btn'),
+            key: const ValueKey('set_host_asset_confirm_btn'),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(l10n.setWallpaperConfirmAction),
+            child: Text(
+              isBackdrop
+                  ? l10n.setWallpaperConfirmAction
+                  : l10n.setHostAssetConfirmAction,
+            ),
           ),
         ],
       );

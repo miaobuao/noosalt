@@ -11,24 +11,40 @@ import '../ui/screens/file_import.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 
-const String capWm = 'sys.wm@1';
-const String capCompositor = 'sys.compositor@1';
-const String capPkgRead = 'sys.pkg@1:read';
-const String capPkgManage = 'sys.pkg@1:manage';
-const String capBindingsManage = 'sys.bindings@1';
-const String capIntentOpen = 'sys.intent@1:open';
-const String capIntentSaveAs = 'sys.intent@1:save_as';
-const String capIntentPickFiles = 'sys.intent@1:pick_files';
-const String capIntentSetWallpaper = 'sys.intent@1:set_wallpaper';
-const String capShellExec = 'sys.shell@1';
-const String capMembersRead = 'sys.members@1:read';
-const String capMembersManage = 'sys.members@1:manage';
-const String capSpacesRead = 'sys.spaces@1:read';
-const String capNetHttp = 'sys.net@1:http';
-const String capHostPreferencesRead = 'sys.host.preferences@1:read';
-const String capHostPreferencesWrite = 'sys.host.preferences@1:write';
-const String capHostNodeRead = 'sys.host.node@1:read';
-const String capHostSecurityAction = 'sys.host.security@1:invoke';
+const String capWm = 'sys:wm';
+const String capPkgRead = 'sys:pkg:read';
+const String capPkgManage = 'sys:pkg:manage';
+const String capIntentOpen = 'intent:open';
+const String capIntentSaveAs = 'intent:save_as';
+const String capIntentPickFiles = 'intent:pick_files';
+const String capIntentSetHostAssetPrefix = 'intent:set_host_asset:';
+const String capIntentSecuritySpaceLifecycle =
+    'intent:security:space_lifecycle';
+const String capIntentSecurityAccountAndDevice =
+    'intent:security:account_and_device';
+const String capShellExec = 'io:shell';
+const String capNetHttp = 'io:http';
+const String capSpacesRead = 'sys:spaces:read';
+const String capHostPreferencesRead = 'sys:host:prefs_read';
+const String capHostPreferencesWrite = 'sys:host:prefs_write';
+const String capHostAssetRead = 'sys:host:asset_read';
+const String capHostAssetWrite = 'sys:host:asset_write';
+const String capHostNodeRead = 'sys:host:node_read';
+const String capDomainReadAppChildren = 'domain:read:app_children';
+const String capDomainReadCurrentSpace = 'domain:read:current_space';
+const String capDomainReadAllSpaces = 'domain:read:all_spaces';
+const String capDomainManageAppChildren = 'domain:manage:app_children';
+const String capDomainManageSpaceGovernance = 'domain:manage:space_governance';
+const String capVfsMountHomeEtcMembersRo = 'vfs:mount:home_space:etc_members:ro';
+const String capVfsMountHomeEtcMembersRw = 'vfs:mount:home_space:etc_members:rw';
+const String capVfsMountCurrentEtcMembersRo =
+    'vfs:mount:current_space:etc_members:ro';
+const String capVfsMountAllEtcMembersRo = 'vfs:mount:all_spaces:etc_members:ro';
+const String capVfsMountAllEtcMembersRw = 'vfs:mount:all_spaces:etc_members:rw';
+const String capVfsMountHomeAliasesRo =
+    'vfs:mount:home_space:etc_member_aliases:ro';
+const String capVfsMountHomeAliasesRw =
+    'vfs:mount:home_space:etc_member_aliases:rw';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -168,9 +184,30 @@ abstract interface class HostUiDelegate {
     required int port,
   });
 
-  Future<bool> showSetWallpaperConfirm({
+  Future<bool> showSetHostAssetConfirm({
     required String appName,
-    required WallpaperSourceInfoDto source,
+    required HostAssetSourceInfoDto source,
+  });
+
+  Future<bool> confirmRevokeGrant({
+    required String spaceName,
+    required String grantIdHex,
+  });
+
+  Future<bool> confirmSetMemberRole({
+    required String spaceName,
+    required String memberLabel,
+    required GrantableRoleDto role,
+  });
+
+  Future<bool> confirmRemoveMember({
+    required String spaceName,
+    required String memberLabel,
+  });
+
+  Future<bool> confirmTransferOwnership({
+    required String spaceName,
+    required String memberLabel,
   });
 
   Future<void> openSecurityAction(String action, {String? spaceHex});
@@ -879,6 +916,7 @@ class HostRpcDispatcher {
     'subkeyIdHex': ev.subkeyIdHex,
     'authorUserHex': ev.authorUserHex,
     'storageEpoch': ev.storageEpoch.toInt(),
+    'latestCausalHeight': ev.latestCausalHeight.toInt(),
     'latestRecordHex': ev.latestRecordHex,
     'activeRecordHexes': ev.activeRecordHexes,
     if (ev.redacted)
@@ -889,6 +927,178 @@ class HostRpcDispatcher {
     },
     'hasConflict': ev.hasConflict,
   };
+
+  Map<String, Object?>? _memberAvatarToMap(MemberAvatarDto? avatar) {
+    if (avatar == null) return null;
+    return <String, Object?>{
+      'digest': avatar.digest,
+      'fileName': avatar.fileName,
+      'mime': avatar.mime,
+      'width': avatar.width,
+      'height': avatar.height,
+      'sizeBytes': avatar.sizeBytes.toInt(),
+      'animated': avatar.animated,
+    };
+  }
+
+  Map<String, Object?> _selfProfileToMap(SelfProfileDto profile) =>
+      <String, Object?>{
+        'defaultDisplayName': profile.defaultDisplayName,
+        'defaultAvatar': _memberAvatarToMap(profile.defaultAvatar),
+        'spaceDisplayName': profile.spaceDisplayName,
+        'spaceAvatar': _memberAvatarToMap(profile.spaceAvatar),
+        'hasSpaceNameOverride': profile.hasSpaceNameOverride,
+        'hasSpaceAvatarOverride': profile.hasSpaceAvatarOverride,
+      };
+
+  Map<String, Object?> _safeRasterToMap(SafeRasterImageDto img) =>
+      <String, Object?>{
+        'bytes': img.bytes,
+        'mime': img.mime,
+        'digest': img.digest,
+        'width': img.width,
+        'height': img.height,
+        'sizeBytes': img.sizeBytes.toInt(),
+        'frames': img.frames,
+        'animated': img.animated,
+        'creatorUserHex': img.creatorUserHex,
+      };
+
+  SafeImageBoundsDto? _parseOptionalImageBounds(Object? raw) {
+    if (raw == null) return null;
+    if (raw is! Map) {
+      throw ArgumentError('bounds must be an object');
+    }
+    final maxBytes =
+        _parseOptionalNonNegativeBigInt(raw['maxBytes'], 'maxBytes') ??
+        BigInt.from(512 * 1024);
+    final maxWidth = _parseOptionalPositiveInt(raw['maxWidth'], 'maxWidth') ??
+        512;
+    final maxHeight =
+        _parseOptionalPositiveInt(raw['maxHeight'], 'maxHeight') ?? 512;
+    final maxFrames =
+        _parseOptionalPositiveInt(raw['maxFrames'], 'maxFrames') ?? 120;
+    final maxTotalPixels =
+        _parseOptionalNonNegativeBigInt(
+          raw['maxTotalPixels'],
+          'maxTotalPixels',
+        ) ??
+        BigInt.from(32 * 1024 * 1024);
+    return SafeImageBoundsDto(
+      maxBytes: maxBytes,
+      maxWidth: maxWidth,
+      maxHeight: maxHeight,
+      maxFrames: maxFrames,
+      maxTotalPixels: maxTotalPixels,
+    );
+  }
+
+  ProfileTextUpdateDto _parseProfileTextUpdate(Map<String, dynamic> params) {
+    if (params['clearDisplayName'] == true) {
+      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
+    }
+    if (!params.containsKey('displayName')) {
+      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.keep);
+    }
+    final raw = params['displayName'];
+    if (raw == null) {
+      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
+    }
+    final text = raw.toString().trim();
+    if (text.isEmpty) {
+      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
+    }
+    return ProfileTextUpdateDto(
+      kind: ProfileTextUpdateKindDto.set_,
+      value: text,
+    );
+  }
+
+  ProfileAvatarUpdateDto _parseProfileAvatarUpdate(
+    Map<String, dynamic> params,
+  ) {
+    if (params['clearAvatar'] == true) {
+      return const ProfileAvatarUpdateDto(
+        kind: ProfileAvatarUpdateKindDto.clear,
+      );
+    }
+    final hasRawBytes =
+        params.containsKey('bytes') || params.containsKey('avatarBytes');
+    if (!hasRawBytes) {
+      return const ProfileAvatarUpdateDto(
+        kind: ProfileAvatarUpdateKindDto.keep,
+      );
+    }
+    final raw = params['bytes'] ?? params['avatarBytes'];
+    if (raw == null) {
+      return const ProfileAvatarUpdateDto(
+        kind: ProfileAvatarUpdateKindDto.clear,
+      );
+    }
+    final bytes = _extractBytesParam(
+      params,
+      primaryKey: params.containsKey('bytes') ? 'bytes' : 'avatarBytes',
+    );
+    if (bytes.isEmpty) {
+      return const ProfileAvatarUpdateDto(
+        kind: ProfileAvatarUpdateKindDto.clear,
+      );
+    }
+    return ProfileAvatarUpdateDto(
+      kind: ProfileAvatarUpdateKindDto.setBytes,
+      bytes: bytes,
+    );
+  }
+
+  SpaceSummaryDto _resolveGovernableSpace(
+    BigInt pid,
+    LaunchedProcessDto targetApp,
+    String? requestedSpaceHex,
+  ) {
+    if (requestedSpaceHex == null && targetApp.scope != DomainKindDto.space) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'home-scoped process must specify a collaborative target spaceHex',
+      );
+    }
+    if (requestedSpaceHex != null &&
+        !targetApp.capabilities.contains(capSpacesRead) &&
+        !targetApp.capabilities.contains(capDomainReadAllSpaces)) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: $capSpacesRead required for explicit spaceHex',
+      );
+    }
+    SpaceSummaryDto? space = requestedSpaceHex == null ? _space : null;
+    final boundHex =
+        requestedSpaceHex ??
+        _children[pid]?.domainHex ??
+        targetApp.sourceSpaceHex;
+    if (boundHex != null && boundHex.isNotEmpty) {
+      final lowerBound = boundHex.toLowerCase();
+      for (final s in controller.spaces) {
+        if (s.spaceHex.toLowerCase() == lowerBound) {
+          space = s;
+          break;
+        }
+      }
+    }
+    if (requestedSpaceHex == null) {
+      space ??=
+          controller.selectedSpace ??
+          (controller.spaces.length == 1 ? controller.spaces.first : null);
+    }
+    if (space == null) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'unknown target space for governance action',
+      );
+    }
+    return space;
+  }
+
+  String _hostAssetMediaUrl(HostAssetInfoDto asset) =>
+      '/_spacekernel/host-asset/${Uri.encodeComponent(asset.slot)}/${asset.revision.toInt()}';
 
   void _requireCapability(LaunchedProcessDto proc, String capability) {
     if (!proc.capabilities.contains(capability)) {
@@ -1510,7 +1720,11 @@ class HostRpcDispatcher {
         };
 
       case 'bindings.list':
-        _requireAnyCapability(targetApp, const [capBindingsManage, capWm]);
+        _requireAnyCapability(targetApp, const [
+          capPkgRead,
+          capPkgManage,
+          capWm,
+        ]);
         final bindings = await controller.bindingsList(pid, nodeId: nodeId);
         return bindings
             .map(
@@ -1526,7 +1740,7 @@ class HostRpcDispatcher {
             .toList();
 
       case 'bindings.set':
-        _requireCapability(targetApp, capBindingsManage);
+        _requireCapability(targetApp, capPkgManage);
         await controller.bindingsSet(
           pid: pid,
           scope: _parseBindingScope(params['scope']?.toString() ?? ''),
@@ -1544,7 +1758,7 @@ class HostRpcDispatcher {
         return null;
 
       case 'bindings.clear':
-        _requireCapability(targetApp, capBindingsManage);
+        _requireCapability(targetApp, capPkgManage);
         await controller.bindingsClear(
           pid: pid,
           scope: _parseBindingScope(params['scope']?.toString() ?? ''),
@@ -1746,41 +1960,66 @@ class HostRpcDispatcher {
         );
         return null;
 
-      case 'sys.setWallpaper':
-        if (!targetApp.capabilities.contains(capIntentSetWallpaper) &&
-            !targetApp.capabilities.contains(capHostPreferencesWrite)) {
-          throw const HostRpcException(
+      case 'sys.setHostAsset':
+        final assetSlot = _requireNonEmptyString(params, 'slot');
+        final requiredSlotCap = '$capIntentSetHostAssetPrefix$assetSlot';
+        if (!targetApp.capabilities.contains(requiredSlotCap) &&
+            !targetApp.capabilities.contains(capHostAssetWrite)) {
+          throw HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capIntentSetWallpaper required',
+            'permission denied: $requiredSlotCap required',
           );
         }
         _assertCanOpenHostModal(
           pid,
           desk.pid,
-          actionDescription: 'trigger wallpaper portal',
+          actionDescription: 'trigger host asset portal',
         );
-        final wpPath = _requireNonEmptyString(params, 'path');
-        final wpSource = await controller.sysInspectWallpaperSource(
+        final assetPath = _requireNonEmptyString(params, 'path');
+        final assetSource = await controller.sysInspectHostAssetSource(
           callerPid: pid,
-          path: wpPath,
+          slot: assetSlot,
+          path: assetPath,
           nodeId: nodeId,
         );
-        final confirmed = await uiDelegate.showSetWallpaperConfirm(
+        final confirmed = await uiDelegate.showSetHostAssetConfirm(
           appName: _resolveAppLabel(targetApp.name, targetApp.appId),
-          source: wpSource,
+          source: assetSource,
         );
         if (!confirmed) {
           return const <String, Object?>{'status': 'cancelled'};
         }
-        final applied = await controller.sysCommitWallpaperFromVfs(
+        final applied = await controller.sysCommitHostAssetFromVfs(
           callerPid: pid,
-          path: wpPath,
+          slot: assetSlot,
+          path: assetPath,
+          expectedSourcePin: assetSource.sourcePin,
           nodeId: nodeId,
         );
         return <String, Object?>{
           'status': 'applied',
-          'wallpaper': wallpaperInfoToWireMap(applied),
+          'asset': hostAssetInfoToWireMap(applied),
         };
+
+      case 'media.sanitizeRaster':
+        final rawImgBytes = _extractBytesParam(params);
+        final bounds = _parseOptionalImageBounds(params['bounds']);
+        final sanitized = await controller.mediaSanitizeRaster(
+          bytes: rawImgBytes,
+          bounds: bounds,
+        );
+        return _safeRasterToMap(sanitized);
+
+      case 'media.readSafeImage':
+        final imgPath = _requirePathParam(params);
+        final imgBounds = _parseOptionalImageBounds(params['bounds']);
+        final safeImg = await controller.mediaReadSafeImage(
+          callerPid: pid,
+          path: imgPath,
+          bounds: imgBounds,
+          nodeId: nodeId,
+        );
+        return _safeRasterToMap(safeImg);
 
       case 'sys.requestMount':
         _assertCanOpenHostModal(
@@ -2535,15 +2774,20 @@ class HostRpcDispatcher {
         return null;
 
       case 'members.list':
-        if (!(targetApp.capabilities.contains(capMembersRead) ||
-            targetApp.capabilities.contains(capMembersManage))) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capMembersRead required',
-          );
-        }
+        _requireAnyCapability(targetApp, const [
+          capVfsMountCurrentEtcMembersRo,
+          capVfsMountHomeEtcMembersRo,
+          capVfsMountHomeEtcMembersRw,
+          capVfsMountAllEtcMembersRo,
+          capVfsMountAllEtcMembersRw,
+          capDomainReadAppChildren,
+          capDomainReadCurrentSpace,
+          capDomainReadAllSpaces,
+          capDomainManageSpaceGovernance,
+        ]);
         final rawListSpaceHex = params['spaceHex']?.toString().trim();
-        final listSpaceHex = (rawListSpaceHex != null && rawListSpaceHex.isNotEmpty)
+        final listSpaceHex =
+            (rawListSpaceHex != null && rawListSpaceHex.isNotEmpty)
             ? rawListSpaceHex
             : null;
         final list = await controller.membersList(
@@ -2559,19 +2803,21 @@ class HostRpcDispatcher {
                 if (m.displayName != null) 'displayName': m.displayName,
                 if (m.profileName != null) 'profileName': m.profileName,
                 if (m.localAlias != null) 'localAlias': m.localAlias,
-                'hasSpaceOverride': m.hasSpaceOverride,
+                if (m.avatar != null) 'avatar': _memberAvatarToMap(m.avatar),
+                'hasSpaceNameOverride': m.hasSpaceNameOverride,
+                'hasSpaceAvatarOverride': m.hasSpaceAvatarOverride,
               },
             )
             .toList();
 
       case 'members.getSelfProfile':
-        if (!(targetApp.capabilities.contains(capMembersRead) ||
-            targetApp.capabilities.contains(capMembersManage))) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capMembersRead required',
-          );
-        }
+        _requireAnyCapability(targetApp, const [
+          capVfsMountCurrentEtcMembersRo,
+          capVfsMountHomeEtcMembersRo,
+          capVfsMountHomeEtcMembersRw,
+          capVfsMountAllEtcMembersRo,
+          capVfsMountAllEtcMembersRw,
+        ]);
         final rawSelfSpaceHex = params['spaceHex']?.toString().trim();
         final selfSpaceHex =
             (rawSelfSpaceHex != null && rawSelfSpaceHex.isNotEmpty)
@@ -2582,54 +2828,48 @@ class HostRpcDispatcher {
           spaceHex: selfSpaceHex,
           nodeId: nodeId,
         );
-        return <String, Object?>{
-          'defaultDisplayName': profile.defaultDisplayName,
-          'spaceDisplayName': profile.spaceDisplayName,
-          'hasSpaceOverride': profile.hasSpaceOverride,
-        };
+        return _selfProfileToMap(profile);
 
       case 'members.setSelfProfile':
-        _requireCapability(targetApp, capMembersManage);
+        _requireAnyCapability(targetApp, const [
+          capVfsMountHomeEtcMembersRw,
+          capVfsMountAllEtcMembersRw,
+        ]);
         if (targetApp.scope != DomainKindDto.home) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
             'only home-scoped apps may modify the default personal profile',
           );
         }
-        final nextDefaultName = params['displayName']?.toString();
         final updatedDefault = await controller.membersSetSelfProfile(
           pid,
-          displayName: nextDefaultName,
+          nameUpdate: _parseProfileTextUpdate(params),
+          avatarUpdate: _parseProfileAvatarUpdate(params),
           nodeId: nodeId,
         );
-        return <String, Object?>{
-          'defaultDisplayName': updatedDefault.defaultDisplayName,
-          'spaceDisplayName': updatedDefault.spaceDisplayName,
-          'hasSpaceOverride': updatedDefault.hasSpaceOverride,
-        };
+        return _selfProfileToMap(updatedDefault);
 
       case 'members.setSpaceProfile':
-        _requireCapability(targetApp, capMembersManage);
+        _requireAnyCapability(targetApp, const [
+          capVfsMountHomeEtcMembersRw,
+          capVfsMountAllEtcMembersRw,
+        ]);
         final rawSetSpaceHex = params['spaceHex']?.toString().trim();
         final setSpaceHex =
             (rawSetSpaceHex != null && rawSetSpaceHex.isNotEmpty)
             ? rawSetSpaceHex
             : null;
-        final nextSpaceName = params['displayName']?.toString();
         final updatedSpace = await controller.membersSetSpaceProfile(
           pid,
           spaceHex: setSpaceHex,
-          displayName: nextSpaceName,
+          nameUpdate: _parseProfileTextUpdate(params),
+          avatarUpdate: _parseProfileAvatarUpdate(params),
           nodeId: nodeId,
         );
-        return <String, Object?>{
-          'defaultDisplayName': updatedSpace.defaultDisplayName,
-          'spaceDisplayName': updatedSpace.spaceDisplayName,
-          'hasSpaceOverride': updatedSpace.hasSpaceOverride,
-        };
+        return _selfProfileToMap(updatedSpace);
 
       case 'members.setAlias':
-        _requireCapability(targetApp, capMembersManage);
+        _requireCapability(targetApp, capVfsMountHomeAliasesRw);
         if (targetApp.scope != DomainKindDto.home) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
@@ -2650,7 +2890,7 @@ class HostRpcDispatcher {
         return <String, Object?>{'alias': savedAlias};
 
       case 'members.createInvite':
-        _requireCapability(targetApp, capMembersManage);
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
         _assertCanOpenHostModal(
           pid,
           desk.pid,
@@ -2661,44 +2901,11 @@ class HostRpcDispatcher {
             (rawInviteSpaceHex != null && rawInviteSpaceHex.isNotEmpty)
             ? rawInviteSpaceHex
             : null;
-        if (requestedSpaceHex == null && targetApp.scope != DomainKindDto.space) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'personal or standalone process cannot invite external members without a collaborative target space',
-          );
-        }
-        if (requestedSpaceHex != null &&
-            !targetApp.capabilities.contains(capSpacesRead)) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capSpacesRead required for explicit spaceHex',
-          );
-        }
-        SpaceSummaryDto? space = requestedSpaceHex == null ? _space : null;
-        final boundHex =
-            requestedSpaceHex ??
-            _children[pid]?.domainHex ??
-            targetApp.sourceSpaceHex;
-        if (boundHex != null && boundHex.isNotEmpty) {
-          final lowerBound = boundHex.toLowerCase();
-          for (final s in controller.spaces) {
-            if (s.spaceHex.toLowerCase() == lowerBound) {
-              space = s;
-              break;
-            }
-          }
-        }
-        if (requestedSpaceHex == null) {
-          space ??=
-              controller.selectedSpace ??
-              (controller.spaces.length == 1 ? controller.spaces.first : null);
-        }
-        if (space == null) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'unknown target space for member invitation',
-          );
-        }
+        final space = _resolveGovernableSpace(
+          pid,
+          targetApp,
+          requestedSpaceHex,
+        );
         final requestedRole = _parseInviteRole(
           params['role']?.toString() ?? 'Editor',
         );
@@ -2744,7 +2951,7 @@ class HostRpcDispatcher {
         };
 
       case 'members.listGrants':
-        _requireCapability(targetApp, capMembersManage);
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
         final rawGrantsSpaceHex = params['spaceHex']?.toString().trim();
         final grantsSpaceHex =
             (rawGrantsSpaceHex != null && rawGrantsSpaceHex.isNotEmpty)
@@ -2782,7 +2989,12 @@ class HostRpcDispatcher {
             .toList();
 
       case 'members.revokeGrant':
-        _requireCapability(targetApp, capMembersManage);
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open grant revocation confirmation dialog',
+        );
         final grantIdHex = params['grantIdHex']?.toString().trim() ?? '';
         if (grantIdHex.isEmpty) {
           throw ArgumentError('grantIdHex is required');
@@ -2792,6 +3004,18 @@ class HostRpcDispatcher {
             (rawRevokeSpaceHex != null && rawRevokeSpaceHex.isNotEmpty)
             ? rawRevokeSpaceHex
             : null;
+        final revokeSpace = _resolveGovernableSpace(
+          pid,
+          targetApp,
+          revokeSpaceHex,
+        );
+        final revokeConfirmed = await uiDelegate.confirmRevokeGrant(
+          spaceName: revokeSpace.name,
+          grantIdHex: grantIdHex,
+        );
+        if (!revokeConfirmed) {
+          return const <String, Object?>{'status': 'cancelled'};
+        }
         final actionRes = await controller.membersRevokeGrant(
           pid,
           grantIdHex,
@@ -2799,16 +3023,120 @@ class HostRpcDispatcher {
           nodeId: nodeId,
         );
         return <String, Object?>{
+          'status': 'revoked',
           'controlHex': actionRes.controlHex,
+        };
+
+      case 'members.setRole':
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open member role change confirmation dialog',
+        );
+        final roleUserHex = _requireNonEmptyString(params, 'userHex');
+        final nextRole = _parseInviteRole(params['role']?.toString() ?? '');
+        final rawRoleSpaceHex = params['spaceHex']?.toString().trim();
+        final roleSpaceHex =
+            (rawRoleSpaceHex != null && rawRoleSpaceHex.isNotEmpty)
+            ? rawRoleSpaceHex
+            : null;
+        final roleSpace = _resolveGovernableSpace(pid, targetApp, roleSpaceHex);
+        final roleConfirmed = await uiDelegate.confirmSetMemberRole(
+          spaceName: roleSpace.name,
+          memberLabel: shortHex(roleUserHex),
+          role: nextRole,
+        );
+        if (!roleConfirmed) {
+          return const <String, Object?>{'status': 'cancelled'};
+        }
+        final roleRes = await controller.membersSetRole(
+          pid,
+          userHex: roleUserHex,
+          role: nextRole,
+          spaceHex: roleSpaceHex,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'status': 'updated',
+          'controlHex': roleRes.controlHex,
+        };
+
+      case 'members.removeMember':
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open member removal confirmation dialog',
+        );
+        final removeUserHex = _requireNonEmptyString(params, 'userHex');
+        final rawRemoveSpaceHex = params['spaceHex']?.toString().trim();
+        final removeSpaceHex =
+            (rawRemoveSpaceHex != null && rawRemoveSpaceHex.isNotEmpty)
+            ? rawRemoveSpaceHex
+            : null;
+        final removeSpace = _resolveGovernableSpace(
+          pid,
+          targetApp,
+          removeSpaceHex,
+        );
+        final removeConfirmed = await uiDelegate.confirmRemoveMember(
+          spaceName: removeSpace.name,
+          memberLabel: shortHex(removeUserHex),
+        );
+        if (!removeConfirmed) {
+          return const <String, Object?>{'status': 'cancelled'};
+        }
+        final removeRes = await controller.membersRemoveMember(
+          pid,
+          userHex: removeUserHex,
+          spaceHex: removeSpaceHex,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'status': 'removed',
+          'controlHex': removeRes.controlHex,
+        };
+
+      case 'members.transferOwnership':
+        _requireCapability(targetApp, capDomainManageSpaceGovernance);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open ownership transfer confirmation dialog',
+        );
+        final newOwnerHex = _requireNonEmptyString(params, 'newOwnerHex');
+        final rawTransferSpaceHex = params['spaceHex']?.toString().trim();
+        final transferSpaceHex =
+            (rawTransferSpaceHex != null && rawTransferSpaceHex.isNotEmpty)
+            ? rawTransferSpaceHex
+            : null;
+        final transferSpace = _resolveGovernableSpace(
+          pid,
+          targetApp,
+          transferSpaceHex,
+        );
+        final transferConfirmed = await uiDelegate.confirmTransferOwnership(
+          spaceName: transferSpace.name,
+          memberLabel: shortHex(newOwnerHex),
+        );
+        if (!transferConfirmed) {
+          return const <String, Object?>{'status': 'cancelled'};
+        }
+        final transferRes = await controller.membersTransferOwnership(
+          pid,
+          newOwnerHex: newOwnerHex,
+          spaceHex: transferSpaceHex,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'status': 'transferred',
+          'controlHex': transferRes.controlHex,
         };
 
       case 'host.getPreferences':
         _requireCapability(targetApp, capHostPreferencesRead);
         final prefs = controller.preferences;
-        final wallpaper = await controller.hostGetWallpaperInfo(
-          callerPid: pid,
-          nodeId: nodeId,
-        );
         final themeWire = switch (prefs.themeMode) {
           ClientThemeModeDto.system => 'system',
           ClientThemeModeDto.light => 'light',
@@ -2855,7 +3183,6 @@ class HostRpcDispatcher {
             0,
             kMaxWallpaperDimPct,
           ),
-          'wallpaper': wallpaperInfoToWireMap(wallpaper),
           'viewportWidth': viewportWidth,
           'viewportHeight': viewportHeight,
         };
@@ -3043,94 +3370,112 @@ class HostRpcDispatcher {
           ),
         };
 
-      case 'host.getWallpaper':
-        if (!targetApp.capabilities.contains(capHostPreferencesRead) &&
-            !targetApp.capabilities.contains(capCompositor)) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capHostPreferencesRead or $capCompositor required',
-          );
-        }
-        final wpInfo = await controller.hostGetWallpaperInfo(
+      case 'host.getAssetMeta':
+        _requireAnyCapability(targetApp, const [
+          capHostAssetRead,
+          capHostAssetWrite,
+        ]);
+        final metaSlot = _requireNonEmptyString(params, 'slot');
+        final assetInfo = await controller.hostGetAssetMeta(
           callerPid: pid,
+          slot: metaSlot,
           nodeId: nodeId,
         );
         return <String, Object?>{
-          'wallpaper': wallpaperInfoToWireMap(wpInfo),
-          'mediaUrl': (!useWebShell && wpInfo != null)
-              ? '/_spacekernel/wallpaper/${wpInfo.revision.toInt()}'
+          'asset': hostAssetInfoToWireMap(assetInfo),
+          'mediaUrl': (!useWebShell && assetInfo != null)
+              ? _hostAssetMediaUrl(assetInfo)
               : null,
         };
 
-      case 'host.readWallpaperRange':
-        if (!targetApp.capabilities.contains(capHostPreferencesRead) &&
-            !targetApp.capabilities.contains(capCompositor)) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capHostPreferencesRead or $capCompositor required',
-          );
-        }
-        final wpOffset =
+      case 'host.readAssetRange':
+        _requireAnyCapability(targetApp, const [
+          capHostAssetRead,
+          capHostAssetWrite,
+        ]);
+        final rangeSlot = _requireNonEmptyString(params, 'slot');
+        final assetOffset =
             _parseOptionalNonNegativeBigInt(params['offset'], 'offset') ??
             BigInt.zero;
-        final wpLen =
+        final assetLen =
             _parseOptionalNonNegativeBigInt(params['len'], 'len') ??
             BigInt.from(1024 * 1024);
-        final wpChunk = await controller.hostReadWallpaperRange(
+        final assetChunk = await controller.hostReadAssetRange(
           callerPid: pid,
-          offset: wpOffset,
-          len: wpLen,
+          slot: rangeSlot,
+          offset: assetOffset,
+          len: assetLen,
           nodeId: nodeId,
         );
         return <String, Object?>{
-          'data': wpChunk.data,
-          'totalSize': wpChunk.totalSize.toInt(),
-          'eof': wpChunk.eof,
+          'data': assetChunk.data,
+          'totalSize': assetChunk.totalSize.toInt(),
+          'eof': assetChunk.eof,
         };
 
-      case 'host.setWallpaperBytes':
-        _requireCapability(targetApp, capHostPreferencesWrite);
-        final wpFileName = _requireNonEmptyString(params, 'fileName');
-        final wpBytes = _extractBytesParam(params);
-        final savedWp = await controller.hostSetWallpaperBytes(
+      case 'host.setAssetBytes':
+        _requireCapability(targetApp, capHostAssetWrite);
+        final setSlot = _requireNonEmptyString(params, 'slot');
+        final assetFileName = _requireNonEmptyString(params, 'fileName');
+        final assetBytes = _extractBytesParam(params);
+        final savedAsset = await controller.hostSetAssetBytes(
           callerPid: pid,
-          fileName: wpFileName,
-          bytes: wpBytes,
+          slot: setSlot,
+          fileName: assetFileName,
+          bytes: assetBytes,
           nodeId: nodeId,
         );
         return <String, Object?>{
-          'wallpaper': wallpaperInfoToWireMap(savedWp),
-          'mediaUrl': !useWebShell
-              ? '/_spacekernel/wallpaper/${savedWp.revision.toInt()}'
-              : null,
+          'asset': hostAssetInfoToWireMap(savedAsset),
+          'mediaUrl': !useWebShell ? _hostAssetMediaUrl(savedAsset) : null,
         };
 
-      case 'host.clearWallpaper':
-        _requireCapability(targetApp, capHostPreferencesWrite);
-        await controller.hostClearWallpaper(callerPid: pid, nodeId: nodeId);
+      case 'host.clearAsset':
+        _requireCapability(targetApp, capHostAssetWrite);
+        final clearSlot = _requireNonEmptyString(params, 'slot');
+        await controller.hostClearAsset(
+          callerPid: pid,
+          slot: clearSlot,
+          nodeId: nodeId,
+        );
         return null;
 
       case 'host.openSecurityAction':
-        _requireCapability(targetApp, capHostSecurityAction);
-        _assertCanOpenHostModal(
-          pid,
-          desk.pid,
-          actionDescription: 'trigger host security action',
-        );
         final secAction = params['action']?.toString().trim() ?? '';
-        const allowedActions = <String>{
+        const spaceLifecycleActions = <String>{
           'create_space',
           'join_space',
           'remove_space',
+        };
+        const accountAndDeviceActions = <String>{
           'accounts',
           'devices_pairing',
           'rename_account',
           'remove_account',
           'lock',
         };
-        if (!allowedActions.contains(secAction)) {
+        final SecurityActionGroupDto secGroup;
+        final String requiredSecCap;
+        if (spaceLifecycleActions.contains(secAction)) {
+          secGroup = SecurityActionGroupDto.spaceLifecycle;
+          requiredSecCap = capIntentSecuritySpaceLifecycle;
+        } else if (accountAndDeviceActions.contains(secAction)) {
+          secGroup = SecurityActionGroupDto.accountAndDevice;
+          requiredSecCap = capIntentSecurityAccountAndDevice;
+        } else {
           throw ArgumentError('unsupported security action: $secAction');
         }
+        _requireCapability(targetApp, requiredSecCap);
+        await controller.procCheckSecurityAction(
+          pid: pid,
+          group: secGroup,
+          nodeId: nodeId,
+        );
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'trigger host security action',
+        );
         final spaceHex = params['spaceHex']?.toString().trim().toLowerCase();
         if (secAction == 'remove_space' &&
             (spaceHex == null || spaceHex.isEmpty)) {

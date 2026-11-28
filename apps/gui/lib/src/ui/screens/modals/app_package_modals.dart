@@ -40,30 +40,55 @@ final class PackageUseBuiltInFallback extends PackageApprovalResult {
 }
 
 String localizeAppCapability(AppLocalizations l10n, String capability) {
+  if (capability.startsWith('intent:set_host_asset:')) {
+    return l10n.capSysSetHostAsset;
+  }
   return switch (capability) {
-    'sys.wm@1' => l10n.capProcManage,
-    'sys.pkg@1:read' => l10n.capPkgRead,
-    'sys.pkg@1:manage' => l10n.capPkgManage,
-    'sys.intent@1:open' => l10n.capSysOpen,
-    'sys.intent@1:save_as' => l10n.capSysSaveAs,
-    'sys.intent@1:pick_files' => l10n.capHostPickFiles,
-    'sys.intent@1:set_wallpaper' => l10n.capSysSetWallpaper,
-    'sys.bindings@1' => l10n.capBindingsManage,
-    'sys.shell@1' => l10n.capShellExec,
-    'sys.service@1:background' => l10n.capServiceBackground,
-    'sys.members@1:read' => l10n.capMembersRead,
-    'sys.members@1:manage' => l10n.capMembersManage,
-    'sys.domains@1:read' => l10n.capDomainsRead,
-    'sys.domains@1:manage' => l10n.capDomainsManage,
-    'sys.pubsub@1:watch' => l10n.capPubsubWatch,
-    'sys.pubsub@1:ephemeral' => l10n.capPubsubEphemeral,
-    'sys.net@1:http' => l10n.capNetHttp,
-    'sys.host.preferences@1:read' => l10n.capHostPreferencesRead,
-    'sys.host.preferences@1:write' => l10n.capHostPreferencesWrite,
-    'sys.host.node@1:read' => l10n.capHostNodeRead,
-    'sys.host.security@1:invoke' => l10n.capHostSecurityAction,
-    'sys.spaces@1:mount_own_data' => l10n.capSpacesMountOwnData,
-    'sys.media@1:microphone' => l10n.capMediaMicrophone,
+    'sys:wm' => l10n.capProcManage,
+    'sys:pkg:read' => l10n.capPkgRead,
+    'sys:pkg:manage' => l10n.capPkgManage,
+    'sys:spaces:read' => l10n.capSpacesRead,
+    'sys:service:background' => l10n.capServiceBackground,
+    'sys:host:prefs_read' => l10n.capHostPreferencesRead,
+    'sys:host:prefs_write' => l10n.capHostPreferencesWrite,
+    'sys:host:asset_read' => l10n.capHostAssetRead,
+    'sys:host:asset_write' => l10n.capHostAssetWrite,
+    'sys:host:node_read' => l10n.capHostNodeRead,
+    'actions:invoke' => l10n.capActionsInvoke,
+    'intent:open' => l10n.capSysOpen,
+    'intent:save_as' => l10n.capSysSaveAs,
+    'intent:pick_files' => l10n.capHostPickFiles,
+    'intent:security:space_lifecycle' => l10n.capHostSecuritySpaceLifecycle,
+    'intent:security:account_and_device' =>
+      l10n.capHostSecurityAccountAndDevice,
+    'io:shell' => l10n.capShellExec,
+    'io:http' => l10n.capNetHttp,
+    'io:media:microphone' => l10n.capMediaMicrophone,
+    'domain:read:app_children' || 'domain:read:current_space' =>
+      l10n.capDomainsRead,
+    'domain:read:all_spaces' => l10n.capDomainsReadAll,
+    'domain:manage:app_children' => l10n.capDomainsManage,
+    'domain:manage:space_governance' => l10n.capDomainsManageGovernance,
+    'pubsub:watch' => l10n.capPubsubWatch,
+    'pubsub:ephemeral' => l10n.capPubsubEphemeral,
+    'vfs:mount:current_space:own_data:ro' ||
+    'vfs:mount:current_space:own_data:rw' => l10n.capVfsMountOwnDataCurrent,
+    'vfs:mount:all_spaces:own_data:ro' || 'vfs:mount:all_spaces:own_data:rw' =>
+      l10n.capVfsMountOwnDataAll,
+    'vfs:mount:current_space:files:ro' || 'vfs:mount:current_space:files:rw' =>
+      l10n.capVfsMountFilesCurrent,
+    'vfs:mount:all_spaces:files:ro' || 'vfs:mount:all_spaces:files:rw' =>
+      l10n.capVfsMountFilesAll,
+    'vfs:mount:all_spaces:apps:ro' || 'vfs:mount:all_spaces:apps:rw' =>
+      l10n.capVfsMountAppsAll,
+    'vfs:mount:current_space:etc_members:ro' ||
+    'vfs:mount:home_space:etc_members:ro' ||
+    'vfs:mount:all_spaces:etc_members:ro' => l10n.capVfsMountMembersRead,
+    'vfs:mount:home_space:etc_members:rw' ||
+    'vfs:mount:all_spaces:etc_members:rw' => l10n.capVfsMountMembersWrite,
+    'vfs:mount:home_space:etc_member_aliases:ro' => l10n.capVfsMountAliasesRead,
+    'vfs:mount:home_space:etc_member_aliases:rw' =>
+      l10n.capVfsMountAliasesWrite,
     _ => capability,
   };
 }

@@ -1,23 +1,30 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
-  CAP_MEMBERS_MANAGE,
+  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
+  CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW,
+  CAP_VFS_MOUNT_HOME_ALIASES_RW,
+  createAvatarLoader,
   localizeError,
+  memberAvatarPath,
   spacekernel,
   type GrantAudienceInput,
   type GrantableRole,
   type MemberInfo,
   type MemberRole,
+  type SelfProfileInfo,
   type SpaceGrantInfo,
   type SpaceStatusSummary,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import {
+  AvatarEditor,
   EmptyState,
   NsButton,
   NsDialog,
   NsIconButton,
   RefreshCwIcon,
+  type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import {
   InviteCard,
@@ -117,6 +124,7 @@ export function App() {
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [selectedSpaceHex, setSelectedSpaceHex] = createSignal<string | null>(null);
   const [members, setMembers] = createSignal<MemberInfo[]>([]);
+  const [selfProfile, setSelfProfile] = createSignal<SelfProfileInfo | null>(null);
   const [grants, setGrants] = createSignal<SpaceGrantInfo[]>([]);
   const [selectedRole, setSelectedRole] = createSignal<GrantableRole>("Editor");
   const [audienceDraft, setAudienceDraft] = createSignal<InviteAudienceDraft>({
@@ -127,18 +135,22 @@ export function App() {
     kind: "never",
   });
   const [revokingId, setRevokingId] = createSignal<string | null>(null);
+  const [governanceBusyUser, setGovernanceBusyUser] = createSignal<string | null>(null);
   const [searchQuery, setSearchQuery] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [lastInviteShortId, setLastInviteShortId] = createSignal<string | null>(null);
   const [copiedUserHex, setCopiedUserHex] = createSignal<string | null>(null);
   const [listOffsetTop, setListOffsetTop] = createSignal(0);
+  const [avatarUrlMap, setAvatarUrlMap] = createSignal<Record<string, string>>({});
   const [editModal, setEditModal] = createSignal<
     | { kind: "none" }
     | {
-        kind: "spaceNickname";
+        kind: "spaceProfile";
+        userHex: string;
         draft: string;
-        hasOverride: boolean;
+        hasNameOverride: boolean;
+        hasAvatarOverride: boolean;
         saving: boolean;
       }
     | {
@@ -150,6 +162,9 @@ export function App() {
       }
   >({ kind: "none" });
 
+  const avatarLoader = createAvatarLoader(spacekernel);
+  const lifecycleAbort = new AbortController();
+  let disposed = false;
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollBodyEl: HTMLDivElement | undefined;
   let membersListEl: HTMLDivElement | undefined;
@@ -167,16 +182,101 @@ export function App() {
     }
     return list[0] ?? null;
   });
-  const allowedRoles = createMemo(() =>
-    invitableRoles(activeSpace()?.role ?? meta().env.spaceRole),
+  const callerRole = createMemo<MemberRole | undefined>(
+    () => activeSpace()?.role ?? meta().env.spaceRole,
   );
-  const canManage = createMemo(() =>
-    meta().capabilities.includes(CAP_MEMBERS_MANAGE),
+  const allowedRoles = createMemo(() => invitableRoles(callerRole()));
+  const canGovern = createMemo(() =>
+    meta().capabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE),
+  );
+  const canEditSpaceProfile = createMemo(() =>
+    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW),
+  );
+  const canEditAliases = createMemo(() =>
+    meta().capabilities.includes(CAP_VFS_MOUNT_HOME_ALIASES_RW),
   );
   const canInvite = createMemo(
-    () => activeSpace() !== null && allowedRoles().length > 0 && canManage(),
+    () => activeSpace() !== null && allowedRoles().length > 0 && canGovern(),
   );
   const selfHex = createMemo(() => String(meta().env.userHex || "").toLowerCase());
+
+  const spaceAvatarEditorLabels = createMemo<AvatarEditorLabels>(() => {
+    const d = dict();
+    return {
+      change: d.avatarChangeAction,
+      remove: d.resetAvatarToDefault,
+      cropTitle: d.avatarCropTitle,
+      cropHint: d.avatarCropHint,
+      zoom: d.avatarCropZoom,
+      apply: d.avatarCropApply,
+      cancel: d.cancel,
+      saving: d.avatarSaving,
+      errorUnsupported: d.avatarErrorUnsupported,
+      errorTooLarge: d.avatarErrorTooLarge,
+      errorGeneric: d.avatarErrorGeneric,
+    };
+  });
+
+  function memberAvatarUrl(userHex: string): string | null {
+    const sp = activeSpace()?.spaceHex.trim().toLowerCase();
+    const uid = String(userHex || "").trim().toLowerCase();
+    if (!sp || !uid) return null;
+    return avatarUrlMap()[`${sp}:${uid}`] ?? null;
+  }
+
+  function hydrateMemberAvatars(spaceHex: string, memberList: MemberInfo[]) {
+    const spHex = spaceHex.trim().toLowerCase();
+    if (!spHex) return;
+    const immediate: Record<string, string> = {};
+    const cleared: string[] = [];
+    for (const m of memberList) {
+      const uid = String(m.userHex || "").trim().toLowerCase();
+      if (!uid) continue;
+      const key = `${spHex}:${uid}`;
+      if (!m.avatar) {
+        cleared.push(key);
+        continue;
+      }
+      const path = memberAvatarPath(spHex, m.avatar.fileName);
+      const cached = avatarLoader.peek(path, m.avatar.digest);
+      if (cached) {
+        immediate[key] = cached;
+        continue;
+      }
+      void avatarLoader
+        .load({
+          path,
+          avatar: m.avatar,
+          expectedUserHex: m.userHex,
+          signal: lifecycleAbort.signal,
+        })
+        .then((url) => {
+          if (disposed || !url) return;
+          setAvatarUrlMap((prev) =>
+            prev[key] === url ? prev : { ...prev, [key]: url },
+          );
+        });
+    }
+    if (Object.keys(immediate).length > 0 || cleared.length > 0) {
+      setAvatarUrlMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of cleared) {
+          if (k in next) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        for (const [k, v] of Object.entries(immediate)) {
+          if (next[k] !== v) {
+            next[k] = v;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }
 
   createEffect(() => {
     const roles = allowedRoles();
@@ -228,6 +328,7 @@ export function App() {
     },
     getScrollElement: () => scrollBodyEl ?? null,
     estimateSize: () => MEMBER_ROW_STRIDE,
+    measureElement: (el) => el.getBoundingClientRect().height,
     overscan: VIRTUAL_OVERSCAN,
     get scrollMargin() {
       return listOffsetTop();
@@ -252,15 +353,24 @@ export function App() {
     const spHex = (targetSpaceHex ?? activeSpace()?.spaceHex ?? "").trim();
     if (!spHex) {
       setMembers([]);
+      setSelfProfile(null);
       setGrants([]);
       setErrorMsg(null);
       return;
     }
     try {
-      const list = await spacekernel.members.list({ spaceHex: spHex });
+      const [list, profile] = await Promise.all([
+        spacekernel.members.list({ spaceHex: spHex }),
+        spacekernel.members
+          .getSelfProfile({ spaceHex: spHex })
+          .catch(() => null as SelfProfileInfo | null),
+      ]);
       if (seq !== refreshSeq) return;
-      setMembers(Array.isArray(list) ? list : []);
-      if (canManage()) {
+      const safeList = Array.isArray(list) ? list : [];
+      setMembers(safeList);
+      setSelfProfile(profile);
+      hydrateMemberAvatars(spHex, safeList);
+      if (canGovern()) {
         const g = await spacekernel.members.listGrants({ spaceHex: spHex });
         if (seq !== refreshSeq) return;
         setGrants(Array.isArray(g) ? g : []);
@@ -352,8 +462,12 @@ export function App() {
     setRevokingId(grantIdHex);
     setErrorMsg(null);
     try {
-      await spacekernel.members.revokeGrant(grantIdHex, { spaceHex: spHex });
-      await refreshMembers(spHex);
+      const res = await spacekernel.members.revokeGrant(grantIdHex, {
+        spaceHex: spHex,
+      });
+      if (res.status === "revoked") {
+        await refreshMembers(spHex);
+      }
     } catch (err) {
       setErrorMsg(localizeError(err, locale(), dict().revokeFailed));
     } finally {
@@ -361,21 +475,107 @@ export function App() {
     }
   }
 
+  async function handleSetMemberRole(member: MemberInfo, nextRole: GrantableRole) {
+    const spHex = activeSpace()?.spaceHex;
+    if (!spHex || governanceBusyUser() !== null) return;
+    setGovernanceBusyUser(member.userHex);
+    setErrorMsg(null);
+    try {
+      const res = await spacekernel.members.setRole(member.userHex, nextRole, {
+        spaceHex: spHex,
+      });
+      if (res.status === "updated") {
+        await refreshMembers(spHex);
+      }
+    } catch (err) {
+      setErrorMsg(localizeError(err, locale(), dict().roleUpdateFailed));
+    } finally {
+      setGovernanceBusyUser(null);
+    }
+  }
+
+  async function handleRemoveMember(member: MemberInfo) {
+    const spHex = activeSpace()?.spaceHex;
+    if (!spHex || governanceBusyUser() !== null) return;
+    setGovernanceBusyUser(member.userHex);
+    setErrorMsg(null);
+    try {
+      const res = await spacekernel.members.removeMember(member.userHex, {
+        spaceHex: spHex,
+      });
+      if (res.status === "removed") {
+        await refreshMembers(spHex);
+      }
+    } catch (err) {
+      setErrorMsg(localizeError(err, locale(), dict().removeMemberFailed));
+    } finally {
+      setGovernanceBusyUser(null);
+    }
+  }
+
+  async function handleTransferOwnership(member: MemberInfo) {
+    const spHex = activeSpace()?.spaceHex;
+    if (!spHex || governanceBusyUser() !== null) return;
+    setGovernanceBusyUser(member.userHex);
+    setErrorMsg(null);
+    try {
+      const res = await spacekernel.members.transferOwnership(member.userHex, {
+        spaceHex: spHex,
+      });
+      if (res.status === "transferred") {
+        const nextSpaces = await spacekernel.spaces
+          .list()
+          .catch(() => spaces());
+        setSpaces(nextSpaces);
+        await refreshMembers(spHex);
+      }
+    } catch (err) {
+      setErrorMsg(localizeError(err, locale(), dict().transferOwnershipFailed));
+    } finally {
+      setGovernanceBusyUser(null);
+    }
+  }
+
   async function saveSpaceNickname(value: string | null) {
     const spHex = activeSpace()?.spaceHex;
     const cur = editModal();
-    if (!spHex || cur.kind !== "spaceNickname" || cur.saving) return;
+    if (!spHex || cur.kind !== "spaceProfile" || cur.saving) return;
     setEditModal({ ...cur, saving: true });
     setErrorMsg(null);
     try {
       const trimmed = value === null ? null : value.trim() || null;
-      await spacekernel.members.setSpaceProfile(trimmed, { spaceHex: spHex });
+      const updated = await spacekernel.members.setSpaceProfile(
+        { displayName: trimmed },
+        { spaceHex: spHex },
+      );
+      setSelfProfile(updated);
       setEditModal({ kind: "none" });
       await refreshMembers(spHex);
     } catch (err) {
       setEditModal({ ...cur, saving: false });
       setErrorMsg(localizeError(err, locale(), dict().saveFailed));
     }
+  }
+
+  async function commitSpaceAvatar(bytes: Uint8Array | null) {
+    const spHex = activeSpace()?.spaceHex;
+    if (!spHex) return;
+    setErrorMsg(null);
+    const updated = await spacekernel.members.setSpaceProfile(
+      { avatarBytes: bytes },
+      { spaceHex: spHex },
+    );
+    setSelfProfile(updated);
+    setEditModal((cur) =>
+      cur.kind === "spaceProfile"
+        ? {
+            ...cur,
+            hasNameOverride: updated.hasSpaceNameOverride,
+            hasAvatarOverride: updated.hasSpaceAvatarOverride,
+          }
+        : cur,
+    );
+    await refreshMembers(spHex);
   }
 
   async function saveMemberAlias(value: string | null) {
@@ -411,7 +611,7 @@ export function App() {
 
   createEffect(() => {
     canInvite();
-    canManage();
+    canGovern();
     grants().length;
     errorMsg();
     filteredMembers().length;
@@ -422,11 +622,17 @@ export function App() {
     syncListOffset();
     let resizeObs: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined" && scrollBodyEl) {
-      resizeObs = new ResizeObserver(() => syncListOffset());
+      resizeObs = new ResizeObserver(() => {
+        syncListOffset();
+        memberVirtualizer.measure();
+      });
       resizeObs.observe(scrollBodyEl);
       if (membersListEl) resizeObs.observe(membersListEl);
     }
-    const onResize = () => syncListOffset();
+    const onResize = () => {
+      syncListOffset();
+      memberVirtualizer.measure();
+    };
     window.addEventListener("resize", onResize);
 
     const offSpace = spacekernel.onSpaceChange(() => {
@@ -436,6 +642,9 @@ export function App() {
       applySpaceList(nextSpaces);
     });
     onCleanup(() => {
+      disposed = true;
+      lifecycleAbort.abort();
+      avatarLoader.dispose();
       if (copyTimer) clearTimeout(copyTimer);
       resizeObs?.disconnect();
       window.removeEventListener("resize", onResize);
@@ -486,43 +695,46 @@ export function App() {
       </Show>
 
       <main class="members-main">
-        <div class="ns-bar">
-          <span
-            class="min-w-0 truncate text-[0.9375rem] font-bold text-ui-ink"
-            id="membersTitle"
-          >
-            {activeSpace()?.name || dict().title}
-          </span>
-          <Show when={activeSpace()}>
-            {(sp) => (
-              <span class="ns-pill shrink-0">
-                {dict().roles[sp().role] || sp().role}
-              </span>
-            )}
-          </Show>
-          <span class="ns-pill" id="memberCountPill">
-            {String(members().length)}
-          </span>
-          <span class="min-w-2 flex-1" />
-          <input
-            type="search"
-            class="ns-input min-h-8 w-[clamp(108px,32vw,190px)] min-w-0 px-3 py-1 text-[0.7813rem]"
-            id="searchInput"
-            placeholder={dict().searchPlaceholder}
-            value={searchQuery()}
-            onInput={(e) => setSearchQuery(e.currentTarget.value)}
-          />
-          <NsIconButton
-            id="refreshBtn"
-            size="sm"
-            title={dict().refresh}
-            aria-label={dict().refresh}
-            onClick={() => {
-              refreshMembers().catch(() => {});
-            }}
-          >
-            <RefreshCwIcon size={16} strokeWidth={2} />
-          </NsIconButton>
+        <div class="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-2 border-b border-ui-border bg-ui-surface px-4 py-2.5 max-[540px]:px-3">
+          <div class="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              class="min-w-0 truncate text-[0.9375rem] font-bold text-ui-ink"
+              id="membersTitle"
+            >
+              {activeSpace()?.name || dict().title}
+            </span>
+            <Show when={activeSpace()}>
+              {(sp) => (
+                <span class="ns-pill shrink-0">
+                  {dict().roles[sp().role] || sp().role}
+                </span>
+              )}
+            </Show>
+            <span class="ns-pill shrink-0" id="memberCountPill">
+              {String(members().length)}
+            </span>
+          </div>
+          <div class="flex items-center gap-2 max-[540px]:w-full">
+            <input
+              type="search"
+              class="ns-input min-h-8 w-[clamp(140px,24vw,210px)] min-w-0 px-3 py-1 text-[0.7813rem] max-[540px]:w-full max-[540px]:flex-1"
+              id="searchInput"
+              placeholder={dict().searchPlaceholder}
+              value={searchQuery()}
+              onInput={(e) => setSearchQuery(e.currentTarget.value)}
+            />
+            <NsIconButton
+              id="refreshBtn"
+              size="sm"
+              title={dict().refresh}
+              aria-label={dict().refresh}
+              onClick={() => {
+                refreshMembers().catch(() => {});
+              }}
+            >
+              <RefreshCwIcon size={16} strokeWidth={2} />
+            </NsIconButton>
+          </div>
         </div>
 
         <div
@@ -562,7 +774,7 @@ export function App() {
           }}
         />
 
-        <Show when={canManage()}>
+        <Show when={canGovern()}>
           <section class="flex flex-col gap-2.5">
             <div
               class="text-[0.75rem] font-bold tracking-[0.03em] text-ui-muted uppercase"
@@ -661,34 +873,53 @@ export function App() {
                       <Show when={m()}>
                         {(member) => (
                           <div
-                            class="box-border h-[72px] pb-2"
+                            ref={(el) => {
+                              memberVirtualizer.measureElement(el);
+                            }}
+                            class="box-border pb-2"
                             data-index={virtualRow.index}
                             style={{
                               position: "absolute",
                               top: "0",
                               left: "0",
                               width: "100%",
-                              height: `${virtualRow.size}px`,
                               transform: `translateY(${virtualRow.start - memberVirtualizer.options.scrollMargin}px)`,
                             }}
                           >
                             <MemberRow
                               member={member()}
+                              avatarUrl={memberAvatarUrl(member().userHex)}
                               isSelf={
                                 !!selfHex() &&
                                 String(member().userHex || "").toLowerCase() === selfHex()
                               }
-                              canEditIdentity={canManage()}
+                              canEditSpaceProfile={canEditSpaceProfile()}
+                              canEditAlias={canEditAliases()}
+                              canGovern={canGovern()}
+                              callerRole={callerRole()}
+                              governanceBusy={governanceBusyUser() !== null}
                               copied={copiedUserHex() === member().userHex}
                               dict={dict()}
                               onCopy={(id) => {
                                 copyPublicId(id).catch(() => {});
                               }}
-                              onEditSpaceNickname={(m) => {
+                              onEditSpaceProfile={(m) => {
+                                const prof = selfProfile();
                                 setEditModal({
-                                  kind: "spaceNickname",
-                                  draft: m.profileName || m.displayName || "",
-                                  hasOverride: Boolean(m.hasSpaceOverride),
+                                  kind: "spaceProfile",
+                                  userHex: m.userHex,
+                                  draft:
+                                    prof?.spaceDisplayName ??
+                                    m.profileName ??
+                                    m.displayName ??
+                                    "",
+                                  hasNameOverride: Boolean(
+                                    prof?.hasSpaceNameOverride ?? m.hasSpaceNameOverride,
+                                  ),
+                                  hasAvatarOverride: Boolean(
+                                    prof?.hasSpaceAvatarOverride ??
+                                      m.hasSpaceAvatarOverride,
+                                  ),
                                   saving: false,
                                 });
                               }}
@@ -700,6 +931,15 @@ export function App() {
                                   hasExistingAlias: Boolean(m.localAlias),
                                   saving: false,
                                 });
+                              }}
+                              onSetRole={(target, role) => {
+                                handleSetMemberRole(target, role).catch(() => {});
+                              }}
+                              onRemoveMember={(target) => {
+                                handleRemoveMember(target).catch(() => {});
+                              }}
+                              onTransferOwnership={(target) => {
+                                handleTransferOwnership(target).catch(() => {});
                               }}
                             />
                           </div>
@@ -724,12 +964,12 @@ export function App() {
         }}
         size="sm"
         title={
-          editModal().kind === "spaceNickname"
+          editModal().kind === "spaceProfile"
             ? dict().editSpaceNickname
             : dict().editAlias
         }
         description={
-          editModal().kind === "spaceNickname"
+          editModal().kind === "spaceProfile"
             ? dict().editSpaceNicknameDesc
             : dict().editAliasDesc
         }
@@ -738,14 +978,15 @@ export function App() {
             <div>
               <Show
                 when={
-                  editModal().kind === "spaceNickname" &&
-                  (editModal() as { hasOverride?: boolean }).hasOverride
+                  editModal().kind === "spaceProfile" &&
+                  (editModal() as { hasNameOverride?: boolean }).hasNameOverride
                 }
               >
                 <NsButton
                   variant="text"
+                  data-testid="reset-space-name-btn"
                   disabled={
-                    editModal().kind === "spaceNickname" &&
+                    editModal().kind === "spaceProfile" &&
                     (editModal() as { saving: boolean }).saving
                   }
                   onClick={() => {
@@ -790,7 +1031,7 @@ export function App() {
                 }
                 onClick={() => {
                   const cur = editModal();
-                  if (cur.kind === "spaceNickname") {
+                  if (cur.kind === "spaceProfile") {
                     saveSpaceNickname(cur.draft).catch(() => {});
                   } else if (cur.kind === "alias") {
                     saveMemberAlias(cur.draft).catch(() => {});
@@ -803,38 +1044,94 @@ export function App() {
           </div>
         }
       >
-        <input
-          type="text"
-          class="ns-input w-full"
-          maxLength={64}
-          placeholder={
-            editModal().kind === "spaceNickname"
-              ? dict().spaceNicknamePlaceholder
-              : dict().aliasPlaceholder
+        <Show
+          when={editModal().kind === "spaceProfile" ? editModal() : null}
+          fallback={
+            <input
+              type="text"
+              class="ns-input w-full"
+              maxLength={64}
+              placeholder={dict().aliasPlaceholder}
+              value={
+                editModal().kind === "alias"
+                  ? (editModal() as { draft: string }).draft
+                  : ""
+              }
+              onInput={(e) => {
+                const val = e.currentTarget.value;
+                setEditModal((cur) =>
+                  cur.kind === "alias" ? { ...cur, draft: val } : cur,
+                );
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const cur = editModal();
+                  if (cur.kind === "alias") {
+                    saveMemberAlias(cur.draft).catch(() => {});
+                  }
+                }
+              }}
+            />
           }
-          value={
-            editModal().kind !== "none"
-              ? (editModal() as { draft: string }).draft
-              : ""
-          }
-          onInput={(e) => {
-            const val = e.currentTarget.value;
-            setEditModal((cur) =>
-              cur.kind === "none" ? cur : { ...cur, draft: val },
+        >
+          {(spModal) => {
+            const modal = () =>
+              spModal() as Extract<ReturnType<typeof editModal>, { kind: "spaceProfile" }>;
+            return (
+              <div class="flex flex-col gap-4">
+                <div class="space-y-2">
+                  <div class="text-[0.75rem] font-semibold text-ui-muted">
+                    {dict().spaceAvatarLabel}
+                  </div>
+                  <AvatarEditor
+                    testId="members-space-avatar-editor"
+                    userHex={modal().userHex}
+                    name={modal().draft || selfProfile()?.defaultDisplayName}
+                    src={memberAvatarUrl(modal().userHex)}
+                    hasAvatar={modal().hasAvatarOverride}
+                    size={56}
+                    labels={spaceAvatarEditorLabels()}
+                    onPickFiles={() => spacekernel.sys.pickFiles()}
+                    onSanitizeRaster={(bytes, bounds) =>
+                      spacekernel.media.sanitizeRaster(bytes, bounds)
+                    }
+                    onCommit={(bytes) => commitSpaceAvatar(bytes)}
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <label
+                    for="spaceNicknameInput"
+                    class="text-[0.75rem] font-semibold text-ui-muted"
+                  >
+                    {dict().spaceNicknameLabel}
+                  </label>
+                  <input
+                    id="spaceNicknameInput"
+                    data-testid="space-nickname-input"
+                    type="text"
+                    class="ns-input w-full"
+                    maxLength={64}
+                    placeholder={dict().spaceNicknamePlaceholder}
+                    value={modal().draft}
+                    onInput={(e) => {
+                      const val = e.currentTarget.value;
+                      setEditModal((cur) =>
+                        cur.kind === "spaceProfile" ? { ...cur, draft: val } : cur,
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        saveSpaceNickname(modal().draft).catch(() => {});
+                      }
+                    }}
+                  />
+                </div>
+              </div>
             );
           }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              const cur = editModal();
-              if (cur.kind === "spaceNickname") {
-                saveSpaceNickname(cur.draft).catch(() => {});
-              } else if (cur.kind === "alias") {
-                saveMemberAlias(cur.draft).catch(() => {});
-              }
-            }
-          }}
-        />
+        </Show>
       </NsDialog>
     </div>
   );

@@ -109,6 +109,9 @@ class _RecordingClientGateway implements ClientGateway {
   >
   inviteCalls = [];
   final List<String> revokedGrantIds = [];
+  final List<({String userHex, GrantableRoleDto role})> setRoleCalls = [];
+  final List<String> removedMemberHexes = [];
+  final List<String> transferredOwnerHexes = [];
   final List<
     ({BigInt pid, String mountPoint, String spaceSubpath, bool writable})
   >
@@ -316,6 +319,51 @@ class _RecordingClientGateway implements ClientGateway {
   }
 
   @override
+  Future<ManagementActionResultDto> membersSetRole({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    required GrantableRoleDto role,
+    String? spaceHex,
+  }) async {
+    setRoleCalls.add((userHex: userHex, role: role));
+    return const ManagementActionResultDto(controlHex: 'ctrl_role_1');
+  }
+
+  @override
+  Future<ManagementActionResultDto> membersRemoveMember({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    String? spaceHex,
+  }) async {
+    removedMemberHexes.add(userHex);
+    return const ManagementActionResultDto(controlHex: 'ctrl_remove_1');
+  }
+
+  @override
+  Future<ManagementActionResultDto> membersTransferOwnership({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String newOwnerHex,
+    String? spaceHex,
+  }) async {
+    transferredOwnerHexes.add(newOwnerHex);
+    return const ManagementActionResultDto(controlHex: 'ctrl_transfer_1');
+  }
+
+  @override
+  Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
+      null;
+
+  @override
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String slot,
+  }) async => null;
+
+  @override
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
   }) async => const [];
@@ -358,12 +406,10 @@ class _RecordingClientGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const [
-        'sys.wm@1',
-        'sys.compositor@1',
-        'sys.spaces@1:read',
-        'sys.pkg@1:read',
-        'sys.intent@1:open',
-        'sys.bindings@1',
+        'sys:wm',
+        'sys:spaces:read',
+        'sys:pkg:read',
+        'intent:open',
       ],
       httpHosts: const [],
     );
@@ -407,10 +453,14 @@ class _RecordingClientGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: appId == 'sys.members'
-          ? const ['sys.members@1:read', 'sys.members@1:manage']
+          ? const [
+              'domain:read:current_space',
+              'domain:manage:space_governance',
+              'vfs:mount:current_space:etc_members:ro',
+            ]
           : const [
-              'sys.intent@1:pick_files',
-              'sys.intent@1:open',
+              'intent:pick_files',
+              'intent:open',
             ],
       httpHosts: const [],
     );
@@ -462,14 +512,16 @@ class _RecordingClientGateway implements ClientGateway {
       role: MemberRoleDto.owner,
       displayName: 'Alice Owner',
       profileName: 'Alice Owner',
-      hasSpaceOverride: false,
+      hasSpaceNameOverride: false,
+      hasSpaceAvatarOverride: false,
     ),
     MemberDto(
       userHex: _editorHex,
       role: MemberRoleDto.editor,
       displayName: 'Bob Editor',
       profileName: 'Bob Editor',
-      hasSpaceOverride: false,
+      hasSpaceNameOverride: false,
+      hasSpaceAvatarOverride: false,
     ),
   ];
 
@@ -742,11 +794,42 @@ void main() {
       await tester.pumpAndSettle();
       await inviteFuture;
 
-      final revokeRes = (await dispatcher.dispatch(
+      // Focus Members window before subsequent foreground governance modals.
+      dispatcher.syncFocusedPid(membersPid);
+
+      // Cancelling revoke confirmation modal leaves grant untouched.
+      final revokeCancelFuture = dispatcher.dispatch(
         membersPid,
         'members.revokeGrant',
         {'grantIdHex': 'deadbeef11223344deadbeef11223344'},
-      ))! as Map<String, Object?>;
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('confirm_revoke_grant_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('confirm_revoke_grant_cancel')));
+      await tester.pumpAndSettle();
+      final revokeCancelRes = (await revokeCancelFuture)! as Map<String, Object?>;
+      expect(revokeCancelRes['status'], 'cancelled');
+      expect(gateway.revokedGrantIds, isEmpty);
+
+      // Confirming revoke confirmation modal executes revocation.
+      dispatcher.syncFocusedPid(membersPid);
+      final revokeConfirmFuture = dispatcher.dispatch(
+        membersPid,
+        'members.revokeGrant',
+        {'grantIdHex': 'deadbeef11223344deadbeef11223344'},
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('confirm_revoke_grant_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('confirm_revoke_grant_confirm')));
+      await tester.pumpAndSettle();
+      final revokeRes = (await revokeConfirmFuture)! as Map<String, Object?>;
+      expect(revokeRes['status'], 'revoked');
       expect(revokeRes['controlHex'], 'ctrl_revoke_1');
       expect(gateway.revokedGrantIds, ['deadbeef11223344deadbeef11223344']);
 
@@ -754,6 +837,72 @@ void main() {
           (await dispatcher.dispatch(membersPid, 'members.listGrants', {}))!
               as List;
       expect((updatedGrants.single as Map)['lifecycle'], 'revoked');
+
+      // Root Space governance host confirmation modals: setRole, removeMember, transferOwnership.
+      dispatcher.syncFocusedPid(membersPid);
+      final setRoleFuture = dispatcher.dispatch(membersPid, 'members.setRole', {
+        'userHex': _RecordingClientGateway._editorHex,
+        'role': 'Manager',
+      });
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('confirm_set_member_role_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_set_member_role_confirm')),
+      );
+      await tester.pumpAndSettle();
+      final setRoleRes = (await setRoleFuture)! as Map<String, Object?>;
+      expect(setRoleRes['status'], 'updated');
+      expect(setRoleRes['controlHex'], 'ctrl_role_1');
+      expect(gateway.setRoleCalls.single.role, GrantableRoleDto.manager);
+
+      dispatcher.syncFocusedPid(membersPid);
+      final removeCancelFuture = dispatcher.dispatch(
+        membersPid,
+        'members.removeMember',
+        {'userHex': _RecordingClientGateway._editorHex},
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_remove_member_cancel')),
+      );
+      await tester.pumpAndSettle();
+      expect(((await removeCancelFuture)! as Map)['status'], 'cancelled');
+      expect(gateway.removedMemberHexes, isEmpty);
+
+      dispatcher.syncFocusedPid(membersPid);
+      final removeConfirmFuture = dispatcher.dispatch(
+        membersPid,
+        'members.removeMember',
+        {'userHex': _RecordingClientGateway._editorHex},
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_remove_member_confirm')),
+      );
+      await tester.pumpAndSettle();
+      expect(((await removeConfirmFuture)! as Map)['status'], 'removed');
+      expect(gateway.removedMemberHexes, [_RecordingClientGateway._editorHex]);
+
+      dispatcher.syncFocusedPid(membersPid);
+      final transferFuture = dispatcher.dispatch(
+        membersPid,
+        'members.transferOwnership',
+        {'newOwnerHex': _RecordingClientGateway._editorHex},
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('confirm_transfer_ownership_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_transfer_ownership_confirm')),
+      );
+      await tester.pumpAndSettle();
+      expect(((await transferFuture)! as Map)['status'], 'transferred');
+      expect(gateway.transferredOwnerHexes, [_RecordingClientGateway._editorHex]);
 
       final mountFuture = dispatcher.dispatch(workbenchPid, 'wm.grantMount', {
         'targetPid': membersPid.toInt(),

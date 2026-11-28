@@ -27,8 +27,10 @@ import type {
   PackagesChangeEvent,
   PartialSessionMeta,
   PickedFilePayload,
+  ProfilePatch,
   PubsubServiceConnection,
   PubsubWatchEvent,
+  SafeRasterImage,
   SaveAsStreamSession,
   ServiceEvent,
   SessionMeta,
@@ -449,6 +451,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       subkeyIdHex: String(raw.subkeyIdHex ?? ""),
       authorUserHex: String(raw.authorUserHex ?? ""),
       storageEpoch: Number(raw.storageEpoch ?? 0),
+      latestCausalHeight: Number(raw.latestCausalHeight ?? 0),
       latestRecordHex: String(raw.latestRecordHex ?? ""),
       activeRecordHexes: Array.isArray(raw.activeRecordHexes)
         ? raw.activeRecordHexes.map((x) => String(x))
@@ -463,6 +466,44 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       redacted: false,
       body: toUint8Array(raw.body),
     };
+  }
+
+  function normalizeSafeRasterImage(raw: Record<string, unknown>): SafeRasterImage {
+    const bytes = toUint8Array(raw.bytes);
+    const creator =
+      typeof raw.creatorUserHex === "string" && raw.creatorUserHex.trim().length > 0
+        ? raw.creatorUserHex.trim()
+        : null;
+    return {
+      bytes,
+      mime: String(raw.mime ?? ""),
+      digest: String(raw.digest ?? ""),
+      width: Number(raw.width ?? 0),
+      height: Number(raw.height ?? 0),
+      sizeBytes: Number(raw.sizeBytes ?? bytes.byteLength),
+      frames: Number(raw.frames ?? 1),
+      animated: Boolean(raw.animated),
+      creatorUserHex: creator,
+    };
+  }
+
+  function buildProfilePatchParams(patch: ProfilePatch): Record<string, unknown> {
+    const params: Record<string, unknown> = {};
+    if (patch.displayName !== undefined) {
+      if (patch.displayName === null) {
+        params.clearDisplayName = true;
+      } else {
+        params.displayName = patch.displayName;
+      }
+    }
+    if (patch.avatarBytes !== undefined) {
+      if (patch.avatarBytes === null) {
+        params.clearAvatar = true;
+      } else {
+        params.bytes = toUint8Array(patch.avatarBytes).slice();
+      }
+    }
+    return params;
   }
 
   function stripCallOptions<T extends Record<string, unknown>>(
@@ -1819,8 +1860,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           bytes: toUint8Array((f as unknown as { bytes?: unknown }).bytes),
         }));
       },
-      setWallpaper: (path, opts) =>
-        call("sys.setWallpaper", { path }, undefined, opts),
+      setHostAsset: (slot, path, opts) =>
+        call("sys.setHostAsset", { slot, path }, undefined, opts),
       launchTarget: () => sessionMeta.launchTarget,
     },
     pkg: {
@@ -2041,11 +2082,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           undefined,
           opts,
         ),
-      getWallpaper: (opts) => call("host.getWallpaper", {}, undefined, opts),
-      readWallpaperRange: async (offset, len, opts) => {
+      getAssetMeta: (slot, opts) =>
+        call("host.getAssetMeta", { slot }, undefined, opts),
+      readAssetRange: async (slot, offset, len, opts) => {
         const res = await call<Record<string, unknown>>(
-          "host.readWallpaperRange",
-          { offset, len },
+          "host.readAssetRange",
+          { slot, offset, len },
           undefined,
           opts,
         );
@@ -2055,14 +2097,15 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           eof: Boolean(res.eof),
         };
       },
-      setWallpaperBytes: (fileName, bytes, opts) =>
+      setAssetBytes: (slot, fileName, bytes, opts) =>
         call(
-          "host.setWallpaperBytes",
-          { fileName, bytes: toUint8Array(bytes).slice() },
+          "host.setAssetBytes",
+          { slot, fileName, bytes: toUint8Array(bytes).slice() },
           undefined,
           opts,
         ),
-      clearWallpaper: (opts) => call<void>("host.clearWallpaper", {}, undefined, opts),
+      clearAsset: (slot, opts) =>
+        call<void>("host.clearAsset", { slot }, undefined, opts),
     },
     shell: {
       exec: (cwd, command, opts) =>
@@ -2163,6 +2206,34 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         mediaCaptureLevelListeners.add(fn);
         return () => mediaCaptureLevelListeners.delete(fn);
       },
+      sanitizeRaster: async (bytes, bounds, opts) => {
+        const params: Record<string, unknown> = {
+          bytes: toUint8Array(bytes).slice(),
+        };
+        if (bounds !== undefined) {
+          params.bounds = bounds;
+        }
+        const res = await call<Record<string, unknown>>(
+          "media.sanitizeRaster",
+          params,
+          undefined,
+          opts,
+        );
+        return normalizeSafeRasterImage(res);
+      },
+      readSafeImage: async (path, bounds, opts) => {
+        const params: Record<string, unknown> = { path };
+        if (bounds !== undefined) {
+          params.bounds = bounds;
+        }
+        const res = await call<Record<string, unknown>>(
+          "media.readSafeImage",
+          params,
+          undefined,
+          opts,
+        );
+        return normalizeSafeRasterImage(res);
+      },
     },
     members: {
       list: (opts) => {
@@ -2177,15 +2248,15 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         );
         return call("members.getSelfProfile", rest, undefined, callOpts);
       },
-      setSelfProfile: (displayName, opts) =>
-        call("members.setSelfProfile", { displayName }, undefined, opts),
-      setSpaceProfile: (displayName, opts) => {
+      setSelfProfile: (patch, opts) =>
+        call("members.setSelfProfile", buildProfilePatchParams(patch), undefined, opts),
+      setSpaceProfile: (patch, opts) => {
         const { rest, callOpts } = stripCallOptions(
           (opts ?? {}) as Record<string, unknown>,
         );
         return call(
           "members.setSpaceProfile",
-          { displayName, ...rest },
+          { ...rest, ...buildProfilePatchParams(patch) },
           undefined,
           callOpts,
         );
@@ -2209,6 +2280,29 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           (opts ?? {}) as Record<string, unknown>,
         );
         return call("members.revokeGrant", { grantIdHex, ...rest }, undefined, callOpts);
+      },
+      setRole: (userHex, role, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.setRole", { userHex, role, ...rest }, undefined, callOpts);
+      },
+      removeMember: (userHex, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call("members.removeMember", { userHex, ...rest }, undefined, callOpts);
+      },
+      transferOwnership: (newOwnerHex, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          (opts ?? {}) as Record<string, unknown>,
+        );
+        return call(
+          "members.transferOwnership",
+          { newOwnerHex, ...rest },
+          undefined,
+          callOpts,
+        );
       },
     },
   };

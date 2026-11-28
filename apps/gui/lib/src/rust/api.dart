@@ -448,64 +448,98 @@ Future<void> sysAbortSaveAs({
   sessionId: sessionId,
 );
 
-Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
   required BigInt nodeId,
   required BigInt callerPid,
+  required String slot,
   required String path,
-}) => GuiBridgeLib.instance.api.crateApiSysInspectWallpaperSource(
+}) => GuiBridgeLib.instance.api.crateApiSysInspectHostAssetSource(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
   path: path,
 );
 
-Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
   required BigInt nodeId,
   required BigInt callerPid,
+  required String slot,
   required String path,
-}) => GuiBridgeLib.instance.api.crateApiSysCommitWallpaperFromVfs(
+  required String expectedSourcePin,
+}) => GuiBridgeLib.instance.api.crateApiSysCommitHostAssetFromVfs(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
   path: path,
+  expectedSourcePin: expectedSourcePin,
 );
 
-Future<WallpaperInfoDto> hostSetWallpaperBytes({
+Future<HostAssetInfoDto> hostSetAssetBytes({
   required BigInt nodeId,
   required BigInt callerPid,
+  required String slot,
   required String fileName,
   required List<int> bytes,
-}) => GuiBridgeLib.instance.api.crateApiHostSetWallpaperBytes(
+}) => GuiBridgeLib.instance.api.crateApiHostSetAssetBytes(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
   fileName: fileName,
   bytes: bytes,
 );
 
-Future<void> hostClearWallpaper({
+Future<void> hostClearAsset({
   required BigInt nodeId,
   required BigInt callerPid,
-}) => GuiBridgeLib.instance.api.crateApiHostClearWallpaper(
+  required String slot,
+}) => GuiBridgeLib.instance.api.crateApiHostClearAsset(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
 );
 
-Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+Future<HostAssetInfoDto?> hostGetAssetMeta({
   required BigInt nodeId,
   required BigInt callerPid,
-}) => GuiBridgeLib.instance.api.crateApiHostGetWallpaperInfo(
+  required String slot,
+}) => GuiBridgeLib.instance.api.crateApiHostGetAssetMeta(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
 );
 
-Future<VfsReadChunkDto> hostReadWallpaperRange({
+Future<VfsReadChunkDto> hostReadAssetRange({
   required BigInt nodeId,
   required BigInt callerPid,
+  required String slot,
   required BigInt offset,
   required BigInt len,
-}) => GuiBridgeLib.instance.api.crateApiHostReadWallpaperRange(
+}) => GuiBridgeLib.instance.api.crateApiHostReadAssetRange(
   nodeId: nodeId,
   callerPid: callerPid,
+  slot: slot,
   offset: offset,
   len: len,
+);
+
+Future<SafeRasterImageDto> mediaSanitizeRaster({
+  required List<int> bytes,
+  SafeImageBoundsDto? bounds,
+}) => GuiBridgeLib.instance.api.crateApiMediaSanitizeRaster(
+  bytes: bytes,
+  bounds: bounds,
+);
+
+Future<SafeRasterImageDto> mediaReadSafeImage({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String path,
+  SafeImageBoundsDto? bounds,
+}) => GuiBridgeLib.instance.api.crateApiMediaReadSafeImage(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  path: path,
+  bounds: bounds,
 );
 
 Future<List<BindingEntryDto>> bindingsList({
@@ -985,12 +1019,17 @@ Future<SelfProfileDto> getSelfProfile({
   spaceHex: spaceHex,
 );
 
+Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) =>
+    GuiBridgeLib.instance.api.crateApiGetSelfAvatarBytes(nodeId: nodeId);
+
 Future<SelfProfileDto> setSelfProfile({
   required BigInt nodeId,
-  String? displayName,
+  required ProfileTextUpdateDto nameUpdate,
+  required ProfileAvatarUpdateDto avatarUpdate,
 }) => GuiBridgeLib.instance.api.crateApiSetSelfProfile(
   nodeId: nodeId,
-  displayName: displayName,
+  nameUpdate: nameUpdate,
+  avatarUpdate: avatarUpdate,
 );
 
 Future<SelfProfileDto> membersGetSelfProfile({
@@ -1006,23 +1045,27 @@ Future<SelfProfileDto> membersGetSelfProfile({
 Future<SelfProfileDto> membersSetSelfProfile({
   required BigInt nodeId,
   required BigInt pid,
-  String? displayName,
+  required ProfileTextUpdateDto nameUpdate,
+  required ProfileAvatarUpdateDto avatarUpdate,
 }) => GuiBridgeLib.instance.api.crateApiMembersSetSelfProfile(
   nodeId: nodeId,
   pid: pid,
-  displayName: displayName,
+  nameUpdate: nameUpdate,
+  avatarUpdate: avatarUpdate,
 );
 
 Future<SelfProfileDto> membersSetSpaceProfile({
   required BigInt nodeId,
   required BigInt pid,
   String? spaceHex,
-  String? displayName,
+  required ProfileTextUpdateDto nameUpdate,
+  required ProfileAvatarUpdateDto avatarUpdate,
 }) => GuiBridgeLib.instance.api.crateApiMembersSetSpaceProfile(
   nodeId: nodeId,
   pid: pid,
   spaceHex: spaceHex,
-  displayName: displayName,
+  nameUpdate: nameUpdate,
+  avatarUpdate: avatarUpdate,
 );
 
 Future<String?> membersSetAlias({
@@ -1073,6 +1116,54 @@ Future<ManagementActionResultDto> membersRevokeGrant({
   pid: pid,
   grantIdHex: grantIdHex,
   spaceHex: spaceHex,
+);
+
+Future<ManagementActionResultDto> membersSetRole({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String userHex,
+  required GrantableRoleDto role,
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersSetRole(
+  nodeId: nodeId,
+  pid: pid,
+  userHex: userHex,
+  role: role,
+  spaceHex: spaceHex,
+);
+
+Future<ManagementActionResultDto> membersRemoveMember({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String userHex,
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersRemoveMember(
+  nodeId: nodeId,
+  pid: pid,
+  userHex: userHex,
+  spaceHex: spaceHex,
+);
+
+Future<ManagementActionResultDto> membersTransferOwnership({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String newOwnerHex,
+  String? spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersTransferOwnership(
+  nodeId: nodeId,
+  pid: pid,
+  newOwnerHex: newOwnerHex,
+  spaceHex: spaceHex,
+);
+
+Future<void> procCheckSecurityAction({
+  required BigInt nodeId,
+  required BigInt pid,
+  required SecurityActionGroupDto group,
+}) => GuiBridgeLib.instance.api.crateApiProcCheckSecurityAction(
+  nodeId: nodeId,
+  pid: pid,
+  group: group,
 );
 
 Future<AccountsWorkspaceDto> openAccountsWorkspace({

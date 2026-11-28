@@ -415,7 +415,7 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
   assert.ok(bad.some((e) => e.includes("child-src 'none'")));
 });
 
-test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exclusion, deleted legacy symbols, and kernel-only personal invite guard', () => {
+test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress matrix, coarse etc ban, deleted legacy symbols, and kernel-only personal invite guard', () => {
   assert.deepEqual(
     checkCapabilityAndBoundaryInvariants({
       manifests: [
@@ -423,7 +423,14 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
           relPath: 'apps/sys.files/package.json',
           text: JSON.stringify({
             spaceApp: {
-              units: [{ capabilities: [{ id: 'sys.spaces@1:mount_files' }] }],
+              units: [
+                {
+                  capabilities: [
+                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'files', mode: 'rw' },
+                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'etc_members', mode: 'ro' },
+                  ],
+                },
+              ],
             },
           }),
         },
@@ -431,7 +438,15 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
           relPath: 'apps/sys.app-store/package.json',
           text: JSON.stringify({
             spaceApp: {
-              units: [{ capabilities: [{ id: 'sys.spaces@1:mount_apps' }] }],
+              units: [
+                {
+                  capabilities: [
+                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'apps', mode: 'rw' },
+                    { id: 'vfs:mount', scope: 'current_space', partition: 'own_data', mode: 'rw' },
+                    { id: 'io:http', hosts: ['*'] },
+                  ],
+                },
+              ],
             },
           }),
         },
@@ -450,8 +465,22 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
         text: JSON.stringify({
           spaceApp: {
             units: [
-              { id: 'main', capabilities: [{ id: 'sys.spaces@1:mount_files' }] },
-              { id: 'bg', capabilities: [{ id: 'sys.net@1:http' }, { id: 'sys.spaces@1:mount_apps' }] },
+              {
+                id: 'main',
+                capabilities: [
+                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'files', mode: 'ro' },
+                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'etc', mode: 'ro' },
+                  { id: 'domain:read', scope: 'all_spaces' },
+                ],
+              },
+              {
+                id: 'bg',
+                capabilities: [
+                  { id: 'io:http', hosts: ['*'] },
+                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'apps', mode: 'ro' },
+                  { id: 'vfs:mount', scope: 'home_space', partition: 'etc_member_aliases', mode: 'ro' },
+                ],
+              },
             ],
           },
         }),
@@ -460,26 +489,34 @@ test('checkCapabilityAndBoundaryInvariants enforces cross-space mount mutual exc
     rustFiles: [
       {
         relPath: 'crates/space-os/src/runtime_services/host.rs',
-        text: 'pub fn sync_personal_state() {} struct CatalogSourceCache; fn list_catalog_packages() {}',
+        text: 'pub fn sync_personal_state() {} struct CatalogSourceCache; fn list_catalog_packages() {} const CAP_INTENT_SET_WALLPAPER: &str = ""; struct SelfProfileFile;',
       },
     ],
     dartFiles: [
       {
         relPath: 'apps/gui/lib/src/runtime/host_rpc_dispatcher.dart',
-        text: 'void createInvite(space) { if (space.isPersonal) { throw StateError("no"); } }\nvoid old() { syncPersonalState(); }',
+        text: 'void createInvite(space) { if (space.isPersonal) { throw StateError("no"); } }\nvoid old() { syncPersonalState(); hostGetWallpaperInfo(); }',
       },
     ],
-    forbiddenExistingPaths: ['crates/space-os/src/runtime_services/personal.rs'],
+    forbiddenExistingPaths: [
+      'crates/space-os/src/runtime_services/personal.rs',
+      'crates/space-os/src/runtime_services/wallpaper.rs',
+    ],
   });
 
-  assert.ok(errs.some((e) => e.includes('Forbidden legacy file')));
+  assert.ok(errs.some((e) => e.includes('Forbidden legacy file') && e.includes('wallpaper.rs')));
   assert.ok(errs.some((e) => e.includes('sync_personal_state')));
   assert.ok(errs.some((e) => e.includes('CatalogSourceCache')));
-  assert.ok(errs.some((e) => e.includes('list_catalog_packages')));
-  assert.ok(errs.some((e) => e.includes('sys.net@1:http')));
-  assert.ok(errs.some((e) => e.includes('sys.spaces@1:mount_apps')));
+  assert.ok(errs.some((e) => e.includes('CAP_INTENT_SET_WALLPAPER')));
+  assert.ok(errs.some((e) => e.includes('SelfProfileFile')));
+  assert.ok(errs.some((e) => e.includes("partition 'etc' is forbidden")));
+  assert.ok(errs.some((e) => e.includes('vfs:mount(all_spaces, files)') && e.includes('io:http')));
+  assert.ok(errs.some((e) => e.includes('domain:read(all_spaces)') && e.includes('io:http')));
+  assert.ok(errs.some((e) => e.includes('etc_member_aliases') && e.includes('io:http')));
+  assert.ok(errs.some((e) => e.includes('vfs:mount(all_spaces, apps)')));
   assert.ok(errs.some((e) => e.includes('personal-space invite/permission guards')));
   assert.ok(errs.some((e) => e.includes('syncPersonalState')));
+  assert.ok(errs.some((e) => e.includes('hostGetWallpaperInfo')));
 });
 
 test('checkBrandDecoupling allows generated BrandConfig and catches commercial brand leaks in production code', () => {

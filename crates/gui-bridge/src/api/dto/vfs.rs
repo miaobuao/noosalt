@@ -312,6 +312,7 @@ pub struct VfsLogEventDto {
     pub subkey_id_hex: String,
     pub author_user_hex: String,
     pub storage_epoch: u64,
+    pub latest_causal_height: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
     pub body: Option<Vec<u8>>,
@@ -332,6 +333,7 @@ impl From<model::VfsLogEventInfo> for VfsLogEventDto {
             subkey_id_hex: v.subkey_id_hex,
             author_user_hex: v.author_user_hex,
             storage_epoch: v.storage_epoch,
+            latest_causal_height: v.latest_causal_height,
             latest_record_hex: v.latest_record_hex,
             active_record_hexes: v.active_record_hexes,
             body,
@@ -352,6 +354,56 @@ impl From<model::VfsLogReadPageInfo> for VfsLogReadPageDto {
         Self {
             events: v.events.into_iter().map(Into::into).collect(),
             next_cursor: v.next_cursor,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SafeImageBoundsDto {
+    pub max_bytes: u64,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_frames: u32,
+    pub max_total_pixels: u64,
+}
+
+impl From<SafeImageBoundsDto> for model::SafeImageBoundsInfo {
+    fn from(v: SafeImageBoundsDto) -> Self {
+        Self {
+            max_bytes: v.max_bytes,
+            max_width: v.max_width,
+            max_height: v.max_height,
+            max_frames: v.max_frames,
+            max_total_pixels: v.max_total_pixels,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SafeRasterImageDto {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub digest: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub frames: u32,
+    pub animated: bool,
+    pub creator_user_hex: Option<String>,
+}
+
+impl From<model::SafeRasterImageInfo> for SafeRasterImageDto {
+    fn from(v: model::SafeRasterImageInfo) -> Self {
+        Self {
+            bytes: v.bytes,
+            mime: v.mime,
+            digest: v.digest,
+            width: v.width,
+            height: v.height,
+            size_bytes: v.size_bytes,
+            frames: v.frames,
+            animated: v.animated,
+            creator_user_hex: v.creator_user_hex,
         }
     }
 }

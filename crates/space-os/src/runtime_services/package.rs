@@ -982,12 +982,9 @@ pub(crate) async fn install_from_source(
             .filter(|c| declared_caps.contains(c)),
     )
     .map_err(|_| VfsError::PermissionDenied)?;
-    validate_capability_mutual_exclusion(&granted_cap_set)
+    validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
         .map_err(|_| VfsError::PermissionDenied)?;
-    let granted_caps: Vec<String> = granted_cap_set
-        .into_iter()
-        .map(|c| c.as_str().to_owned())
-        .collect();
+    let granted_caps: Vec<String> = granted_cap_set.into_iter().map(|c| c.to_key()).collect();
 
     let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
     let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
@@ -1030,7 +1027,7 @@ pub(crate) async fn install_from_source(
     if manifest
         .units
         .iter()
-        .any(|u| u.storage.domain_data.is_some())
+        .any(|u| u.has_own_data_mount().is_some())
     {
         let pkg_ref = PackageRef::domain(source_space.default_domain(), &app_id);
         let data_key = pkg_ref.domain_local_key();
@@ -1132,21 +1129,24 @@ pub(crate) async fn update_if_not_expanded(
 
     let (out_mem, _) = build_app_sandboxed(src_mem, &VfsPath::root(), &manifest).await?;
 
-    let declared_caps: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
-    let granted_cap_set = super::manifest::parse_capability_set(
-        existing
-            .approved_capabilities
-            .iter()
-            .map(String::as_str)
-            .filter(|c| declared_caps.contains(c)),
+    let existing_approved_set = super::manifest::parse_capability_set(
+        existing.approved_capabilities.iter().map(String::as_str),
     )
     .map_err(|_| VfsError::PermissionDenied)?;
-    validate_capability_mutual_exclusion(&granted_cap_set)
-        .map_err(|_| VfsError::PermissionDenied)?;
-    let granted_caps: Vec<String> = granted_cap_set
+    let incoming_declared_set =
+        super::manifest::parse_capability_set(manifest.capabilities.iter().map(String::as_str))
+            .map_err(|_| VfsError::PermissionDenied)?;
+    let granted_cap_set: BTreeSet<super::manifest::GrantedCapability> = incoming_declared_set
         .into_iter()
-        .map(|c| c.as_str().to_owned())
+        .filter(|inc| {
+            existing_approved_set
+                .iter()
+                .any(|old| inc.is_covered_by(old))
+        })
         .collect();
+    validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
+        .map_err(|_| VfsError::PermissionDenied)?;
+    let granted_caps: Vec<String> = granted_cap_set.into_iter().map(|c| c.to_key()).collect();
     let clamped_source_mounts =
         validate_and_clamp_approved_mounts(&manifest.requested_mounts, existing.approved_mounts)?;
     let mut clamped_space_mounts = BTreeMap::new();

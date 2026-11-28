@@ -550,63 +550,95 @@ pub async fn sys_abort_save_as(
         .map_err(Into::into)
 }
 
-pub async fn sys_inspect_wallpaper_source(
+pub async fn sys_inspect_host_asset_source(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     path: String,
-) -> Result<WallpaperSourceInfoDto, ClientErrorDto> {
-    host::sys_inspect_wallpaper_source(node_id, caller_pid, path)
+) -> Result<HostAssetSourceInfoDto, ClientErrorDto> {
+    host::sys_inspect_host_asset_source(node_id, caller_pid, slot, path)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub async fn sys_commit_wallpaper_from_vfs(
+pub async fn sys_commit_host_asset_from_vfs(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     path: String,
-) -> Result<WallpaperInfoDto, ClientErrorDto> {
-    host::sys_commit_wallpaper_from_vfs(node_id, caller_pid, path)
+    expected_source_pin: String,
+) -> Result<HostAssetInfoDto, ClientErrorDto> {
+    host::sys_commit_host_asset_from_vfs(node_id, caller_pid, slot, path, expected_source_pin)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub async fn host_set_wallpaper_bytes(
+pub async fn host_set_asset_bytes(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     file_name: String,
     bytes: Vec<u8>,
-) -> Result<WallpaperInfoDto, ClientErrorDto> {
-    host::host_set_wallpaper_bytes(node_id, caller_pid, file_name, bytes)
+) -> Result<HostAssetInfoDto, ClientErrorDto> {
+    host::host_set_asset_bytes(node_id, caller_pid, slot, file_name, bytes)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub async fn host_clear_wallpaper(node_id: u64, caller_pid: u64) -> Result<(), ClientErrorDto> {
-    host::host_clear_wallpaper(node_id, caller_pid)
+pub async fn host_clear_asset(
+    node_id: u64,
+    caller_pid: u64,
+    slot: String,
+) -> Result<(), ClientErrorDto> {
+    host::host_clear_asset(node_id, caller_pid, slot)
         .await
         .map_err(Into::into)
 }
 
-pub async fn host_get_wallpaper_info(
+pub async fn host_get_asset_meta(
     node_id: u64,
     caller_pid: u64,
-) -> Result<Option<WallpaperInfoDto>, ClientErrorDto> {
-    host::host_get_wallpaper_info(node_id, caller_pid)
+    slot: String,
+) -> Result<Option<HostAssetInfoDto>, ClientErrorDto> {
+    host::host_get_asset_meta(node_id, caller_pid, slot)
         .await
         .map(|opt| opt.map(Into::into))
         .map_err(Into::into)
 }
 
-pub async fn host_read_wallpaper_range(
+pub async fn host_read_asset_range(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     offset: u64,
     len: u64,
 ) -> Result<VfsReadChunkDto, ClientErrorDto> {
-    host::host_read_wallpaper_range(node_id, caller_pid, offset, len)
+    host::host_read_asset_range(node_id, caller_pid, slot, offset, len)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn media_sanitize_raster(
+    bytes: Vec<u8>,
+    bounds: Option<SafeImageBoundsDto>,
+) -> Result<SafeRasterImageDto, ClientErrorDto> {
+    host::media_sanitize_raster(bytes, bounds.map(Into::into))
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn media_read_safe_image(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+    bounds: Option<SafeImageBoundsDto>,
+) -> Result<SafeRasterImageDto, ClientErrorDto> {
+    host::media_read_safe_image(node_id, caller_pid, path, bounds.map(Into::into))
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1096,11 +1128,23 @@ pub async fn get_self_profile(
         .map_err(Into::into)
 }
 
+pub async fn get_self_avatar_bytes(
+    node_id: u64,
+) -> Result<Option<SafeRasterImageDto>, ClientErrorDto> {
+    host::get_self_avatar_bytes(node_id)
+        .await
+        .map(|opt| opt.map(Into::into))
+        .map_err(Into::into)
+}
+
 pub async fn set_self_profile(
     node_id: u64,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdateDto,
+    avatar_update: ProfileAvatarUpdateDto,
 ) -> Result<SelfProfileDto, ClientErrorDto> {
-    host::set_self_profile(node_id, display_name)
+    let name_upd = name_update.try_into()?;
+    let avatar_upd = avatar_update.try_into()?;
+    host::set_self_profile(node_id, name_upd, avatar_upd)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1120,9 +1164,12 @@ pub async fn members_get_self_profile(
 pub async fn members_set_self_profile(
     node_id: u64,
     pid: u64,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdateDto,
+    avatar_update: ProfileAvatarUpdateDto,
 ) -> Result<SelfProfileDto, ClientErrorDto> {
-    host::members_set_self_profile(node_id, pid, display_name)
+    let name_upd = name_update.try_into()?;
+    let avatar_upd = avatar_update.try_into()?;
+    host::members_set_self_profile(node_id, pid, name_upd, avatar_upd)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1132,9 +1179,12 @@ pub async fn members_set_space_profile(
     node_id: u64,
     pid: u64,
     space_hex: Option<String>,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdateDto,
+    avatar_update: ProfileAvatarUpdateDto,
 ) -> Result<SelfProfileDto, ClientErrorDto> {
-    host::members_set_space_profile(node_id, pid, space_hex, display_name)
+    let name_upd = name_update.try_into()?;
+    let avatar_upd = avatar_update.try_into()?;
+    host::members_set_space_profile(node_id, pid, space_hex, name_upd, avatar_upd)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1202,6 +1252,53 @@ pub async fn members_revoke_grant(
     host::members_revoke_grant(node_id, pid, grant_id_hex, space_hex)
         .await
         .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_set_role(
+    node_id: u64,
+    pid: u64,
+    user_hex: String,
+    role: GrantableRoleDto,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResultDto, ClientErrorDto> {
+    host::members_set_role(node_id, pid, user_hex, role.into(), space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_remove_member(
+    node_id: u64,
+    pid: u64,
+    user_hex: String,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResultDto, ClientErrorDto> {
+    host::members_remove_member(node_id, pid, user_hex, space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn members_transfer_ownership(
+    node_id: u64,
+    pid: u64,
+    new_owner_hex: String,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResultDto, ClientErrorDto> {
+    host::members_transfer_ownership(node_id, pid, new_owner_hex, space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn proc_check_security_action(
+    node_id: u64,
+    pid: u64,
+    group: SecurityActionGroupDto,
+) -> Result<(), ClientErrorDto> {
+    host::proc_check_security_action(node_id, pid, group.into())
+        .await
         .map_err(Into::into)
 }
 

@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -259,6 +260,8 @@ class IdentityAvatar extends StatelessWidget {
   final double size;
   final String? seedHex;
   final String? label;
+  final Uint8List? avatarBytes;
+  final bool animated;
   final bool showPresence;
   final bool online;
   final bool syncing;
@@ -269,6 +272,8 @@ class IdentityAvatar extends StatelessWidget {
     this.size = 32,
     this.seedHex,
     this.label,
+    this.avatarBytes,
+    this.animated = false,
     this.showPresence = false,
     this.online = false,
     this.syncing = false,
@@ -287,7 +292,7 @@ class IdentityAvatar extends StatelessWidget {
             ? hexClean.substring(0, 2).toUpperCase()
             : null);
     final bool isTwoHex = trimmedLabel.isEmpty && initial != null;
-    final circle = Container(
+    final fallbackCircle = Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
@@ -318,6 +323,21 @@ class IdentityAvatar extends StatelessWidget {
               color: palette.$3,
             ),
     );
+    final bytes = avatarBytes;
+    final Widget circle = (bytes != null && bytes.isNotEmpty)
+        ? ClipOval(
+            child: SizedBox(
+              width: size,
+              height: size,
+              child: _IdentityAvatarImage(
+                bytes: bytes,
+                size: size,
+                animated: animated,
+                fallback: fallbackCircle,
+              ),
+            ),
+          )
+        : fallbackCircle;
     if (!showPresence) {
       return ExcludeSemantics(child: circle);
     }
@@ -370,6 +390,123 @@ class IdentityAvatar extends StatelessWidget {
           cs.onSurface,
         ),
     };
+  }
+}
+
+class _IdentityAvatarImage extends StatefulWidget {
+  final Uint8List bytes;
+  final double size;
+  final bool animated;
+  final Widget fallback;
+
+  const _IdentityAvatarImage({
+    required this.bytes,
+    required this.size,
+    required this.animated,
+    required this.fallback,
+  });
+
+  @override
+  State<_IdentityAvatarImage> createState() => _IdentityAvatarImageState();
+}
+
+class _IdentityAvatarImageState extends State<_IdentityAvatarImage> {
+  ui.Image? _frozenFrame;
+  int _decodeGen = 0;
+  bool _lastFrozen = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncFreezeMode();
+  }
+
+  @override
+  void didUpdateWidget(covariant _IdentityAvatarImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.bytes, widget.bytes) ||
+        oldWidget.animated != widget.animated) {
+      _disposeFrozenFrame();
+      _syncFreezeMode(forceDecode: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _decodeGen++;
+    _disposeFrozenFrame();
+    super.dispose();
+  }
+
+  void _disposeFrozenFrame() {
+    _frozenFrame?.dispose();
+    _frozenFrame = null;
+  }
+
+  void _syncFreezeMode({bool forceDecode = false}) {
+    final shouldFreeze =
+        widget.animated && MediaQuery.disableAnimationsOf(context);
+    if (!shouldFreeze) {
+      if (_lastFrozen || _frozenFrame != null) {
+        _lastFrozen = false;
+        _decodeGen++;
+        _disposeFrozenFrame();
+      }
+      return;
+    }
+    if (!forceDecode && _lastFrozen && _frozenFrame != null) {
+      return;
+    }
+    _lastFrozen = true;
+    final gen = ++_decodeGen;
+    unawaited(_decodeFirstFrame(widget.bytes, gen));
+  }
+
+  Future<void> _decodeFirstFrame(Uint8List bytes, int gen) async {
+    ui.Codec? codec;
+    try {
+      codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      if (!mounted || gen != _decodeGen) {
+        frame.image.dispose();
+        return;
+      }
+      final prev = _frozenFrame;
+      setState(() {
+        _frozenFrame = frame.image;
+      });
+      prev?.dispose();
+    } catch (_) {
+      // Fall back silently to gradient initials.
+    } finally {
+      codec?.dispose();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shouldFreeze =
+        widget.animated && MediaQuery.disableAnimationsOf(context);
+    if (shouldFreeze) {
+      final img = _frozenFrame;
+      if (img == null) {
+        return widget.fallback;
+      }
+      return RawImage(
+        image: img,
+        width: widget.size,
+        height: widget.size,
+        fit: BoxFit.cover,
+      );
+    }
+    return Image.memory(
+      widget.bytes,
+      width: widget.size,
+      height: widget.size,
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => widget.fallback,
+    );
   }
 }
 

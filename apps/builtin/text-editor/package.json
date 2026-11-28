@@ -25,7 +25,10 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "sys.intent@1:save_as"
+            "id": "intent:open"
+          },
+          {
+            "id": "intent:save_as"
           }
         ],
         "triggers": [

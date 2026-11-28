@@ -8,8 +8,10 @@ pub mod content_type;
 pub mod driver;
 pub mod error;
 pub mod host;
+pub mod host_assets;
 pub mod instances;
 pub mod manifest;
+pub mod media;
 pub mod member_profiles;
 pub mod model;
 pub mod open;
@@ -20,7 +22,6 @@ pub mod shell;
 pub mod space_meta;
 pub mod streaming;
 pub mod sys_tree;
-pub mod wallpaper;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

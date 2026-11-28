@@ -79,6 +79,7 @@ export interface MessageThreadProps {
     fingerprint: string;
     fullLabel: string;
   };
+  memberAvatarUrl: (userHex: string) => string | null;
   deliveryLabel: (status: EffectiveMessageDeliveryStatus) => string;
   createBoardAdapter: (board: BoardMessageContent) => BoardSyncAdapter;
   onLoadOlder: () => void;
@@ -564,6 +565,7 @@ export function MessageThread(props: MessageThreadProps) {
                 <MemberAvatar
                   userHex={msg().authorUserHex}
                   name={memberParts().name}
+                  src={props.memberAvatarUrl(msg().authorUserHex)}
                   size={28}
                   title={memberParts().fullLabel}
                 />

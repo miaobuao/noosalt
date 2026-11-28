@@ -1118,19 +1118,58 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capNetHttp => '通过宿主代理发起外部 HTTP 请求';
 
   @override
-  String get capHostPreferencesRead => '读取客户端外观、语言与壁纸偏好';
+  String get capHostPreferencesRead => '读取客户端外观与语言偏好';
 
   @override
-  String get capHostPreferencesWrite => '修改客户端外观、语言与壁纸偏好';
+  String get capHostPreferencesWrite => '修改客户端外观与语言偏好';
+
+  @override
+  String get capHostAssetRead => '读取本机宿主媒体资源（如桌面背景）';
+
+  @override
+  String get capHostAssetWrite => '更新或清除本机宿主媒体资源';
 
   @override
   String get capHostNodeRead => '读取本地账号概览、已配对设备与节点信息';
 
   @override
-  String get capHostSecurityAction => '唤起空间、设备与账号的受信任宿主弹窗';
+  String get capHostSecuritySpaceLifecycle => '唤起创建、加入或移除空间的受信任宿主弹窗';
 
   @override
-  String get capSpacesMountOwnData => '跨空间访问该应用自身的加密数据（禁止联网）';
+  String get capHostSecurityAccountAndDevice => '唤起账号、设备配对与锁屏的受信任宿主弹窗';
+
+  @override
+  String get capSpacesRead => '查看你所属的空间列表';
+
+  @override
+  String get capActionsInvoke => '调用其他应用声明的动作接口';
+
+  @override
+  String get capVfsMountOwnDataCurrent => '访问该应用在当前空间中的私有数据';
+
+  @override
+  String get capVfsMountOwnDataAll => '跨空间访问该应用自身的加密数据（禁止联网）';
+
+  @override
+  String get capVfsMountFilesCurrent => '访问当前空间中的文件';
+
+  @override
+  String get capVfsMountFilesAll => '跨空间访问协作文件（禁止联网）';
+
+  @override
+  String get capVfsMountAppsAll => '跨空间访问应用包目录';
+
+  @override
+  String get capVfsMountMembersRead => '查看成员资料与头像';
+
+  @override
+  String get capVfsMountMembersWrite => '修改你的成员资料与头像';
+
+  @override
+  String get capVfsMountAliasesRead => '查看你的私密成员备注';
+
+  @override
+  String get capVfsMountAliasesWrite => '编辑你的私密成员备注';
 
   @override
   String get capMediaMicrophone => '使用麦克风录制语音';
@@ -1179,7 +1218,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capDomainsRead => '读取当前空间下的加密子域';
 
   @override
-  String get capDomainsManage => '创建并管理当前空间下的加密子域';
+  String get capDomainsReadAll => '跨空间读取加密子域（禁止联网）';
+
+  @override
+  String get capDomainsManage => '创建并管理该应用的加密子域';
+
+  @override
+  String get capDomainsManageGovernance => '管理根空间邀请、角色、成员与所有权';
 
   @override
   String get capPubsubWatch => '订阅空间与文件的实时变更通知';
@@ -1200,7 +1245,21 @@ class AppLocalizationsZh extends AppLocalizations {
       '此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。';
 
   @override
-  String get capSysSetWallpaper => '请求将媒体文件设为本机桌面壁纸';
+  String get capSysSetHostAsset => '请求将媒体文件设为本机宿主资源';
+
+  @override
+  String get setHostAssetConfirmTitle => '设为本机媒体资源？';
+
+  @override
+  String setHostAssetConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+    String slot,
+  ) {
+    return '「$app」请求将「$fileName」（$kind，$size）设为当前设备槽位「$slot」的媒体资源。';
+  }
 
   @override
   String get setWallpaperConfirmTitle => '设为桌面壁纸？';
@@ -1223,4 +1282,52 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get setWallpaperConfirmAction => '设为壁纸';
+
+  @override
+  String get setHostAssetConfirmAction => '确认应用';
+
+  @override
+  String get confirmRevokeGrantTitle => '撤销空间邀请？';
+
+  @override
+  String confirmRevokeGrantBody(String grantShort, String spaceName) {
+    return '确定要撤销空间「$spaceName」中的邀请 #$grantShort 吗？撤销后未领取该邀请码的用户将无法加入。';
+  }
+
+  @override
+  String get confirmSetMemberRoleTitle => '变更成员角色？';
+
+  @override
+  String confirmSetMemberRoleBody(
+    String member,
+    String spaceName,
+    String role,
+  ) {
+    return '确定将空间「$spaceName」中的成员 $member 的角色调整为「$role」吗？';
+  }
+
+  @override
+  String get confirmSetMemberRoleAction => '确认调整';
+
+  @override
+  String get confirmRemoveMemberTitle => '移出空间成员？';
+
+  @override
+  String confirmRemoveMemberBody(String member, String spaceName) {
+    return '确定将 $member 移出空间「$spaceName」吗？移出后对方将失去该空间后续加密更新的访问权限。';
+  }
+
+  @override
+  String get confirmRemoveMemberAction => '确认移出';
+
+  @override
+  String get confirmTransferOwnershipTitle => '转让空间所有权？';
+
+  @override
+  String confirmTransferOwnershipBody(String spaceName, String member) {
+    return '确定将空间「$spaceName」的所有权转让给 $member 吗？转让后你将变为管理员，且未经新所有者同意无法撤销。';
+  }
+
+  @override
+  String get confirmTransferOwnershipAction => '确认转让';
 }

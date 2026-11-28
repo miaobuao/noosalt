@@ -434,3 +434,161 @@ class _InviteScopeRow extends StatelessWidget {
     );
   }
 }
+
+Future<bool> showConfirmRevokeGrantModal(
+  BuildContext context, {
+  required String spaceName,
+  required String grantIdHex,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final l10n = AppLocalizations.of(ctx)!;
+      final shortId = grantIdHex.length > 8
+          ? grantIdHex.substring(0, 8)
+          : grantIdHex;
+      return AlertDialog(
+        key: const ValueKey('confirm_revoke_grant_dialog'),
+        icon: Icon(Icons.link_off_rounded, color: cs.error, size: 28),
+        title: Text(l10n.confirmRevokeGrantTitle),
+        content: Text(l10n.confirmRevokeGrantBody(shortId, spaceName)),
+        actions: [
+          TextButton(
+            key: const ValueKey('confirm_revoke_grant_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm_revoke_grant_confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.revokeInviteAction),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
+}
+
+Future<bool> showConfirmSetMemberRoleModal(
+  BuildContext context, {
+  required String spaceName,
+  required String memberLabel,
+  required GrantableRoleDto role,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final l10n = AppLocalizations.of(ctx)!;
+      return AlertDialog(
+        key: const ValueKey('confirm_set_member_role_dialog'),
+        icon: Icon(Icons.manage_accounts_rounded, color: cs.primary, size: 28),
+        title: Text(l10n.confirmSetMemberRoleTitle),
+        content: Text(
+          l10n.confirmSetMemberRoleBody(
+            memberLabel,
+            spaceName,
+            localizeGrantableRole(l10n, role),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('confirm_set_member_role_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm_set_member_role_confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.confirmSetMemberRoleAction),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
+}
+
+Future<bool> showConfirmRemoveMemberModal(
+  BuildContext context, {
+  required String spaceName,
+  required String memberLabel,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final l10n = AppLocalizations.of(ctx)!;
+      return AlertDialog(
+        key: const ValueKey('confirm_remove_member_dialog'),
+        icon: Icon(Icons.person_remove_rounded, color: cs.error, size: 28),
+        title: Text(l10n.confirmRemoveMemberTitle),
+        content: Text(l10n.confirmRemoveMemberBody(memberLabel, spaceName)),
+        actions: [
+          TextButton(
+            key: const ValueKey('confirm_remove_member_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm_remove_member_confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.confirmRemoveMemberAction),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
+}
+
+Future<bool> showConfirmTransferOwnershipModal(
+  BuildContext context, {
+  required String spaceName,
+  required String memberLabel,
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
+      final l10n = AppLocalizations.of(ctx)!;
+      return AlertDialog(
+        key: const ValueKey('confirm_transfer_ownership_dialog'),
+        icon: Icon(Icons.admin_panel_settings_rounded, color: cs.error, size: 28),
+        title: Text(l10n.confirmTransferOwnershipTitle),
+        content: Text(l10n.confirmTransferOwnershipBody(spaceName, memberLabel)),
+        actions: [
+          TextButton(
+            key: const ValueKey('confirm_transfer_ownership_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm_transfer_ownership_confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.confirmTransferOwnershipAction),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed == true;
+}

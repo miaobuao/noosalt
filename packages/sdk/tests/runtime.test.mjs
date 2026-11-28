@@ -9,6 +9,12 @@ import {
 } from "../src/runtime.ts";
 import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
+import {
+  AVATAR_MAX_BYTES,
+  createAvatarLoader,
+  homeAvatarPath,
+  memberAvatarPath,
+} from "../src/avatarLoader.ts";
 
 function createMockRuntimeHarness(extraOpts = {}) {
   const parentWindow = {
@@ -558,7 +564,7 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
       type: "spacekernel:init",
       meta: {
         appId: "sys.agent",
-        capabilities: ["sys.net@1:http"],
+        capabilities: ["io:http"],
       },
     },
     ports: [port],
@@ -1241,35 +1247,365 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
   await api.ready();
 
   const ac = new AbortController();
-  const setSpaceP = api.members.setSpaceProfile("Alice Ops", {
-    spaceHex: "11".repeat(32),
-    signal: ac.signal,
-  });
+  const setSpaceP = api.members.setSpaceProfile(
+    { displayName: "Alice Ops", avatarBytes: new Uint8Array([1, 2, 3]) },
+    {
+      spaceHex: "11".repeat(32),
+      signal: ac.signal,
+    },
+  );
   await Promise.resolve();
   assert.equal(port.sent[0].payload.method, "members.setSpaceProfile");
-  assert.deepEqual(port.sent[0].payload.params, {
-    displayName: "Alice Ops",
-    spaceHex: "11".repeat(32),
-  });
+  assert.equal(port.sent[0].payload.params.displayName, "Alice Ops");
+  assert.equal(port.sent[0].payload.params.spaceHex, "11".repeat(32));
+  assert.deepEqual(Array.from(port.sent[0].payload.params.bytes), [1, 2, 3]);
+  assert.equal("signal" in port.sent[0].payload.params, false);
   port.respond({
     id: port.sent[0].payload.id,
     ok: true,
     result: {
       defaultDisplayName: "Alice",
+      defaultAvatar: null,
       spaceDisplayName: "Alice Ops",
-      hasSpaceOverride: true,
+      spaceAvatar: null,
+      hasSpaceNameOverride: true,
+      hasSpaceAvatarOverride: true,
     },
   });
   const prof = await setSpaceP;
-  assert.equal(prof.hasSpaceOverride, true);
+  assert.equal(prof.hasSpaceNameOverride, true);
+  assert.equal(prof.hasSpaceAvatarOverride, true);
+
+  const clearSelfP = api.members.setSelfProfile({ displayName: null, avatarBytes: null });
+  await Promise.resolve();
+  assert.equal(port.sent[1].payload.method, "members.setSelfProfile");
+  assert.deepEqual(port.sent[1].payload.params, {
+    clearDisplayName: true,
+    clearAvatar: true,
+  });
+  port.respond({
+    id: port.sent[1].payload.id,
+    ok: true,
+    result: {
+      defaultDisplayName: null,
+      defaultAvatar: null,
+      spaceDisplayName: null,
+      spaceAvatar: null,
+      hasSpaceNameOverride: false,
+      hasSpaceAvatarOverride: false,
+    },
+  });
+  await clearSelfP;
 
   const aliasP = api.members.setAlias(bobHex, "Bobby");
   await Promise.resolve();
-  assert.equal(port.sent[1].payload.method, "members.setAlias");
-  assert.deepEqual(port.sent[1].payload.params, {
+  assert.equal(port.sent[2].payload.method, "members.setAlias");
+  assert.deepEqual(port.sent[2].payload.params, {
     targetUserHex: bobHex,
     alias: "Bobby",
   });
-  port.respond({ id: port.sent[1].payload.id, ok: true, result: { alias: "Bobby" } });
+  port.respond({ id: port.sent[2].payload.id, ok: true, result: { alias: "Bobby" } });
   assert.deepEqual(await aliasP, { alias: "Bobby" });
+
+  // Governance + safe media + host asset RPCs
+  const roleP = api.members.setRole(bobHex, "Manager", { spaceHex: "11".repeat(32) });
+  await Promise.resolve();
+  assert.equal(port.sent[3].payload.method, "members.setRole");
+  assert.deepEqual(port.sent[3].payload.params, {
+    userHex: bobHex,
+    role: "Manager",
+    spaceHex: "11".repeat(32),
+  });
+  port.respond({
+    id: port.sent[3].payload.id,
+    ok: true,
+    result: { status: "updated", controlHex: "cc".repeat(32) },
+  });
+  assert.deepEqual(await roleP, { status: "updated", controlHex: "cc".repeat(32) });
+
+  const removeP = api.members.removeMember(bobHex, { spaceHex: "11".repeat(32) });
+  await Promise.resolve();
+  assert.equal(port.sent[4].payload.method, "members.removeMember");
+  port.respond({
+    id: port.sent[4].payload.id,
+    ok: true,
+    result: { status: "cancelled" },
+  });
+  assert.deepEqual(await removeP, { status: "cancelled" });
+
+  const xferP = api.members.transferOwnership(bobHex, { spaceHex: "11".repeat(32) });
+  await Promise.resolve();
+  assert.equal(port.sent[5].payload.method, "members.transferOwnership");
+  assert.deepEqual(port.sent[5].payload.params, {
+    newOwnerHex: bobHex,
+    spaceHex: "11".repeat(32),
+  });
+  port.respond({
+    id: port.sent[5].payload.id,
+    ok: true,
+    result: { status: "transferred", controlHex: "dd".repeat(32) },
+  });
+  assert.deepEqual(await xferP, { status: "transferred", controlHex: "dd".repeat(32) });
+
+  const sanitizeP = api.media.sanitizeRaster(new Uint8Array([137, 80, 78, 71]), {
+    maxBytes: 512 * 1024,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[6].payload.method, "media.sanitizeRaster");
+  assert.deepEqual(Array.from(port.sent[6].payload.params.bytes), [137, 80, 78, 71]);
+  port.respond({
+    id: port.sent[6].payload.id,
+    ok: true,
+    result: {
+      bytes: new Uint8Array([137, 80, 78, 71]),
+      mime: "image/png",
+      digest: `blake3:${"ab".repeat(32)}`,
+      width: 64,
+      height: 64,
+      sizeBytes: 4,
+      frames: 1,
+      animated: false,
+      creatorUserHex: null,
+    },
+  });
+  const sanitized = await sanitizeP;
+  assert.equal(sanitized.mime, "image/png");
+  assert.equal(sanitized.creatorUserHex, null);
+
+  const assetP = api.sys.setHostAsset("workbench.backdrop", "/spaces/11/files/bg.png");
+  await Promise.resolve();
+  assert.equal(port.sent[7].payload.method, "sys.setHostAsset");
+  assert.deepEqual(port.sent[7].payload.params, {
+    slot: "workbench.backdrop",
+    path: "/spaces/11/files/bg.png",
+  });
+  port.respond({
+    id: port.sent[7].payload.id,
+    ok: true,
+    result: { status: "cancelled" },
+  });
+  assert.deepEqual(await assetP, { status: "cancelled" });
+});
+
+test("createAvatarLoader verifies digest, size cap, authoritative MIME, creator binding, reduced motion, and LRU eviction", async () => {
+  const DIGEST_A = `blake3:${"a".repeat(64)}`;
+  const DIGEST_B = `blake3:${"b".repeat(64)}`;
+  const DIGEST_C = `blake3:${"c".repeat(64)}`;
+  const ALICE = "11".repeat(32);
+  const BOB = "22".repeat(32);
+
+  assert.equal(
+    memberAvatarPath("AA".repeat(32), "avatar.webp"),
+    `/spaces/${"aa".repeat(32)}/etc/members/avatars/avatar.webp`,
+  );
+  assert.equal(homeAvatarPath("/avatar.png"), "/home/etc/members/avatars/avatar.png");
+
+  const created = [];
+  const revoked = [];
+  let seq = 1;
+  let nextResp = null;
+
+  const loader = createAvatarLoader(
+    {
+      media: {
+        async readSafeImage() {
+          return nextResp;
+        },
+        async sanitizeRaster() {
+          throw new Error("unused");
+        },
+        async startAudioCapture() {
+          throw new Error("unused");
+        },
+        async stopAudioCapture() {
+          throw new Error("unused");
+        },
+        async cancelAudioCapture() {},
+        onAudioCaptureLevel() {
+          return () => {};
+        },
+      },
+    },
+    {
+      matchReducedMotion: () => false,
+      createObjectURL(blob) {
+        const url = `blob:test/${seq++}`;
+        created.push({ url, type: blob.type, size: blob.size });
+        return url;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+  );
+
+  const path = memberAvatarPath("aa".repeat(32), `${ALICE}-blake3-${"a".repeat(64)}`);
+
+  nextResp = {
+    bytes: new Uint8Array([1, 2, 3, 4]),
+    mime: "image/webp",
+    digest: DIGEST_B,
+    width: 64,
+    height: 64,
+    sizeBytes: 4,
+    frames: 1,
+    animated: false,
+    creatorUserHex: ALICE,
+  };
+  assert.equal(
+    await loader.load({ path, avatar: { digest: DIGEST_A, fileName: "a" }, expectedUserHex: ALICE }),
+    null,
+  );
+
+  nextResp = { ...nextResp, digest: DIGEST_A, creatorUserHex: BOB };
+  assert.equal(
+    await loader.load({ path, avatar: { digest: DIGEST_A, fileName: "a" }, expectedUserHex: ALICE }),
+    null,
+  );
+
+  nextResp = { ...nextResp, mime: "image/svg+xml", creatorUserHex: ALICE };
+  assert.equal(
+    await loader.load({ path, avatar: { digest: DIGEST_A, fileName: "a" }, expectedUserHex: ALICE }),
+    null,
+  );
+
+  nextResp = { ...nextResp, mime: "image/png", sizeBytes: AVATAR_MAX_BYTES + 1 };
+  assert.equal(
+    await loader.load({ path, avatar: { digest: DIGEST_A, fileName: "a" }, expectedUserHex: ALICE }),
+    null,
+  );
+
+  nextResp = {
+    bytes: new Uint8Array([137, 80, 78, 71]),
+    mime: "image/png",
+    digest: DIGEST_A,
+    width: 64,
+    height: 64,
+    sizeBytes: 4,
+    frames: 1,
+    animated: false,
+    creatorUserHex: ALICE.toUpperCase(),
+  };
+  const url = await loader.load({
+    path,
+    avatar: { digest: DIGEST_A, fileName: "a" },
+    expectedUserHex: ALICE,
+  });
+  assert.equal(url, "blob:test/1");
+  assert.equal(created[0].type, "image/png");
+  loader.dispose();
+  assert.deepEqual(revoked, ["blob:test/1"]);
+
+  // Reduced-motion freeze, in-flight deduplication, and LRU eviction
+  const lruRevoked = [];
+  let readCalls = 0;
+  let freezeCalls = 0;
+  let lruSeq = 1;
+  const responses = new Map([
+    [
+      "p1",
+      {
+        bytes: new Uint8Array(10),
+        mime: "image/gif",
+        digest: DIGEST_A,
+        width: 64,
+        height: 64,
+        sizeBytes: 10,
+        frames: 8,
+        animated: true,
+        creatorUserHex: ALICE,
+      },
+    ],
+    [
+      "p2",
+      {
+        bytes: new Uint8Array(10),
+        mime: "image/webp",
+        digest: DIGEST_B,
+        width: 64,
+        height: 64,
+        sizeBytes: 10,
+        frames: 1,
+        animated: false,
+        creatorUserHex: ALICE,
+      },
+    ],
+    [
+      "p3",
+      {
+        bytes: new Uint8Array(10),
+        mime: "image/webp",
+        digest: DIGEST_C,
+        width: 64,
+        height: 64,
+        sizeBytes: 10,
+        frames: 1,
+        animated: false,
+        creatorUserHex: ALICE,
+      },
+    ],
+  ]);
+
+  const lruLoader = createAvatarLoader(
+    {
+      media: {
+        async readSafeImage(p) {
+          readCalls += 1;
+          await new Promise((r) => setTimeout(r, 5));
+          return responses.get(p);
+        },
+        async sanitizeRaster() {
+          throw new Error("unused");
+        },
+        async startAudioCapture() {
+          throw new Error("unused");
+        },
+        async stopAudioCapture() {
+          throw new Error("unused");
+        },
+        async cancelAudioCapture() {},
+        onAudioCaptureLevel() {
+          return () => {};
+        },
+      },
+    },
+    {
+      maxEntries: 2,
+      maxTotalBytes: 1024,
+      matchReducedMotion: () => true,
+      async freezeAnimatedFrame() {
+        freezeCalls += 1;
+        return new Blob([new Uint8Array([1, 2, 3, 4])], { type: "image/png" });
+      },
+      createObjectURL() {
+        return `blob:lru/${lruSeq++}`;
+      },
+      revokeObjectURL(u) {
+        lruRevoked.push(u);
+      },
+    },
+  );
+
+  const [u1a, u1b] = await Promise.all([
+    lruLoader.load({ path: "p1", avatar: { digest: DIGEST_A, fileName: "1" }, expectedUserHex: ALICE }),
+    lruLoader.load({ path: "p1", avatar: { digest: DIGEST_A, fileName: "1" }, expectedUserHex: ALICE }),
+  ]);
+  assert.equal(u1a, "blob:lru/1");
+  assert.equal(u1b, "blob:lru/1");
+  assert.equal(readCalls, 1);
+  assert.equal(freezeCalls, 1);
+
+  assert.equal(
+    await lruLoader.load({ path: "p2", avatar: { digest: DIGEST_B, fileName: "2" }, expectedUserHex: ALICE }),
+    "blob:lru/2",
+  );
+  assert.equal(lruLoader.peek("p1", DIGEST_A, true), "blob:lru/1");
+  assert.equal(
+    await lruLoader.load({ path: "p3", avatar: { digest: DIGEST_C, fileName: "3" }, expectedUserHex: ALICE }),
+    "blob:lru/3",
+  );
+  assert.equal(lruLoader.size, 2);
+  assert.deepEqual(lruRevoked, ["blob:lru/2"]);
+  lruLoader.dispose();
+  assert.deepEqual(lruRevoked, ["blob:lru/2", "blob:lru/1", "blob:lru/3"]);
 });

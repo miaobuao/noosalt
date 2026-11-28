@@ -4,8 +4,8 @@
 //! Strictly isolated in `space-os::vfs`: imports only `peer_fabric`, `space_vfs`,
 //! `crate::projectors`, and sibling `SpaceVfsBackend` helpers.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp, FabricFacade,
@@ -25,7 +25,9 @@ pub const PARTITION_DATA: &str = "data";
 pub const PARTITION_APPS: &str = "apps";
 pub const PARTITION_ETC: &str = "etc";
 pub const PARTITION_SHARE: &str = "share";
-pub const MEMBER_PROFILES_LOG_NAME: &str = "member_profiles";
+pub const ETC_MEMBERS_DIR_NAME: &str = "members";
+pub const MEMBER_PROFILES_LOG_NAME: &str = "profiles";
+pub const MEMBER_AVATARS_DIR_NAME: &str = "avatars";
 
 pub const DOMAIN_PARTITIONS: [(&str, VfsWritePolicy); 5] = [
     (PARTITION_FILES, VfsWritePolicy::DomainEditors),
@@ -151,8 +153,25 @@ async fn ensure_child_dir_object(
     Ok(dir_obj)
 }
 
+fn domain_layout_lock(domain: AccessDomainId) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<BTreeMap<AccessDomainId, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let mut guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(domain)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 /// Initializes a domain's `DomainRoot` (`ManagersOnly`) and its five Plan 9 top-level
-/// partitions (`files/` as `DomainEditors`; `data/`, `apps/`, `etc/`, `share/` as `ManagersOnly`).
+/// partitions (`files/` as `DomainEditors`; `data/`, `apps/`, `etc/`, `share/` as `ManagersOnly`),
+/// plus `etc/members/{profiles, avatars}` BEFORE publishing `SetDomainRoot` so neither local
+/// background mount-refresh tasks nor remote peers can ever observe a half-initialized root or
+/// race to create duplicate system entries.
 ///
 /// Idempotent when `DomainRoot` and partitions already exist.
 pub async fn ensure_domain_five_partitions(
@@ -162,14 +181,17 @@ pub async fn ensure_domain_five_partitions(
     owner: UserId,
     creation_nonce: Option<[u8; 32]>,
 ) -> Result<DomainPartitions, VfsError> {
+    let lock = domain_layout_lock(domain);
+    let _guard = lock.lock().await;
+
     let existing_root = fabric
         .domain_info(domain)
         .await
         .map_err(map_fabric_err)?
         .and_then(|info| info.domain_roots.first().copied());
 
-    let domain_root = match existing_root {
-        Some(root) => root,
+    let (domain_root, needs_publish_root) = match existing_root {
+        Some(root) => (root, false),
         None => {
             let nonce = match creation_nonce {
                 Some(n) => n,
@@ -202,16 +224,7 @@ pub async fn ensure_domain_five_partitions(
                 .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
                 .await
                 .map_err(map_fabric_err)?;
-            fabric
-                .apply_domain_control(
-                    domain,
-                    DomainControlOp::SetDomainRoot {
-                        root_object: root_dir,
-                    },
-                )
-                .await
-                .map_err(map_fabric_err)?;
-            root_dir
+            (root_dir, true)
         }
     };
 
@@ -252,11 +265,29 @@ pub async fn ensure_domain_five_partitions(
         owner,
     )
     .await?;
-    let _ = ensure_child_log_object(
+    let etc_members_dir = ensure_child_dir_object(
         &backend,
         domain,
         etc_dir,
+        ETC_MEMBERS_DIR_NAME,
+        BaseWritePolicy::ManagersOnly,
+        owner,
+    )
+    .await?;
+    let _ = ensure_child_log_object(
+        &backend,
+        domain,
+        etc_members_dir,
         MEMBER_PROFILES_LOG_NAME,
+        BaseWritePolicy::DomainEditors,
+        owner,
+    )
+    .await?;
+    let _ = ensure_child_dir_object(
+        &backend,
+        domain,
+        etc_members_dir,
+        MEMBER_AVATARS_DIR_NAME,
         BaseWritePolicy::DomainEditors,
         owner,
     )
@@ -270,6 +301,18 @@ pub async fn ensure_domain_five_partitions(
         owner,
     )
     .await?;
+
+    if needs_publish_root {
+        fabric
+            .apply_domain_control(
+                domain,
+                DomainControlOp::SetDomainRoot {
+                    root_object: domain_root,
+                },
+            )
+            .await
+            .map_err(map_fabric_err)?;
+    }
 
     Ok(DomainPartitions {
         domain_root,
@@ -350,8 +393,8 @@ async fn ensure_child_log_object(
     Ok(log_obj)
 }
 
-/// Resolves the `etc/member_profiles` `AppendLog` object for `domain` if initialized.
-pub async fn resolve_member_profiles_log(
+/// Resolves the `etc/members/` isolated directory object for `domain` if initialized.
+pub async fn resolve_etc_members_dir(
     fabric: &Arc<dyn FabricFacade>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
@@ -366,17 +409,55 @@ pub async fn resolve_member_profiles_log(
     else {
         return Ok(None);
     };
-    resolve_child_log_id(fabric, domain, etc_dir, MEMBER_PROFILES_LOG_NAME).await
+    resolve_partition_dir_id(fabric, domain, etc_dir, ETC_MEMBERS_DIR_NAME).await
 }
 
-/// Ensures `etc/member_profiles` (`SubkeyAuthorOnly { base: DomainEditors }`) exists inside the
-/// `ManagersOnly` `etc/` partition. Creates it lazily when missing and local user is `Owner | Manager`.
-pub async fn ensure_member_profiles_log(
+/// Resolves the `etc/members/profiles` `AppendLog` object for `domain` if initialized.
+pub async fn resolve_member_profiles_log(
     fabric: &Arc<dyn FabricFacade>,
     domain: AccessDomainId,
-) -> Result<ObjectId, VfsError> {
-    if let Some(existing) = resolve_member_profiles_log(fabric, domain).await? {
-        return Ok(existing);
+) -> Result<Option<ObjectId>, VfsError> {
+    let Some(members_dir) = resolve_etc_members_dir(fabric, domain).await? else {
+        return Ok(None);
+    };
+    resolve_child_log_id(fabric, domain, members_dir, MEMBER_PROFILES_LOG_NAME).await
+}
+
+/// Resolves the `etc/members/avatars` directory object for `domain` if initialized.
+pub async fn resolve_member_avatars_dir(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+) -> Result<Option<ObjectId>, VfsError> {
+    let Some(members_dir) = resolve_etc_members_dir(fabric, domain).await? else {
+        return Ok(None);
+    };
+    resolve_partition_dir_id(fabric, domain, members_dir, MEMBER_AVATARS_DIR_NAME).await
+}
+
+/// Ensures `etc/members/` (`ManagersOnly`), `etc/members/profiles` (`DomainEditors`), and
+/// `etc/members/avatars/` (`DomainEditors`) exist inside `domain`.
+/// Returns `(etc_members_dir, profiles_log, avatars_dir)`.
+pub async fn ensure_etc_members_layout(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+) -> Result<(ObjectId, ObjectId, ObjectId), VfsError> {
+    if let Some(members_dir) = resolve_etc_members_dir(fabric, domain).await?
+        && let Some(profiles_log) =
+            resolve_child_log_id(fabric, domain, members_dir, MEMBER_PROFILES_LOG_NAME).await?
+        && let Some(avatars_dir) =
+            resolve_partition_dir_id(fabric, domain, members_dir, MEMBER_AVATARS_DIR_NAME).await?
+    {
+        return Ok((members_dir, profiles_log, avatars_dir));
+    }
+    let lock = domain_layout_lock(domain);
+    let _guard = lock.lock().await;
+    if let Some(members_dir) = resolve_etc_members_dir(fabric, domain).await?
+        && let Some(profiles_log) =
+            resolve_child_log_id(fabric, domain, members_dir, MEMBER_PROFILES_LOG_NAME).await?
+        && let Some(avatars_dir) =
+            resolve_partition_dir_id(fabric, domain, members_dir, MEMBER_AVATARS_DIR_NAME).await?
+    {
+        return Ok((members_dir, profiles_log, avatars_dir));
     }
     let info = fabric
         .domain_info(domain)
@@ -402,15 +483,44 @@ pub async fn ensure_member_profiles_log(
         local_user,
     )
     .await?;
-    ensure_child_log_object(
+    let members_dir = ensure_child_dir_object(
         &backend,
         domain,
         etc_dir,
+        ETC_MEMBERS_DIR_NAME,
+        BaseWritePolicy::ManagersOnly,
+        local_user,
+    )
+    .await?;
+    let profiles_log = ensure_child_log_object(
+        &backend,
+        domain,
+        members_dir,
         MEMBER_PROFILES_LOG_NAME,
         BaseWritePolicy::DomainEditors,
         local_user,
     )
-    .await
+    .await?;
+    let avatars_dir = ensure_child_dir_object(
+        &backend,
+        domain,
+        members_dir,
+        MEMBER_AVATARS_DIR_NAME,
+        BaseWritePolicy::DomainEditors,
+        local_user,
+    )
+    .await?;
+    Ok((members_dir, profiles_log, avatars_dir))
+}
+
+/// Ensures `etc/members/profiles` (`SubkeyAuthorOnly { base: DomainEditors }`) exists inside
+/// `etc/members/`. Creates it lazily when missing and local user is `Owner | Manager`.
+pub async fn ensure_member_profiles_log(
+    fabric: &Arc<dyn FabricFacade>,
+    domain: AccessDomainId,
+) -> Result<ObjectId, VfsError> {
+    let (_, profiles_log, _) = ensure_etc_members_layout(fabric, domain).await?;
+    Ok(profiles_log)
 }
 
 /// Resolves the `data/` partition directory `ObjectId` for `domain`.

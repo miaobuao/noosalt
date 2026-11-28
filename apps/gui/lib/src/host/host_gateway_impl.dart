@@ -225,8 +225,9 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     );
     _rpcDispatcher.registerDesktop(proc);
     try {
-      await controller.hostGetWallpaperInfo(
+      await controller.hostGetAssetMeta(
         callerPid: proc.pid,
+        slot: kWorkbenchBackdropSlot,
         nodeId: nodeId,
       );
     } catch (_) {}

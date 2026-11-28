@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class AccountIdentityDto {
   final String userHex;
@@ -221,6 +221,86 @@ class DeviceInfoDto {
 
 enum DeviceStatusDto { managementHost, active, retired }
 
+class HostAssetInfoDto {
+  final String slot;
+  final BigInt revision;
+  final String fileName;
+  final String mime;
+  final HostAssetMediaKindDto kind;
+  final BigInt sizeBytes;
+
+  const HostAssetInfoDto({
+    required this.slot,
+    required this.revision,
+    required this.fileName,
+    required this.mime,
+    required this.kind,
+    required this.sizeBytes,
+  });
+
+  @override
+  int get hashCode =>
+      slot.hashCode ^
+      revision.hashCode ^
+      fileName.hashCode ^
+      mime.hashCode ^
+      kind.hashCode ^
+      sizeBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostAssetInfoDto &&
+          runtimeType == other.runtimeType &&
+          slot == other.slot &&
+          revision == other.revision &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          kind == other.kind &&
+          sizeBytes == other.sizeBytes;
+}
+
+enum HostAssetMediaKindDto { image, video }
+
+class HostAssetSourceInfoDto {
+  final String slot;
+  final String fileName;
+  final String mime;
+  final HostAssetMediaKindDto kind;
+  final BigInt sizeBytes;
+  final String sourcePin;
+
+  const HostAssetSourceInfoDto({
+    required this.slot,
+    required this.fileName,
+    required this.mime,
+    required this.kind,
+    required this.sizeBytes,
+    required this.sourcePin,
+  });
+
+  @override
+  int get hashCode =>
+      slot.hashCode ^
+      fileName.hashCode ^
+      mime.hashCode ^
+      kind.hashCode ^
+      sizeBytes.hashCode ^
+      sourcePin.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostAssetSourceInfoDto &&
+          runtimeType == other.runtimeType &&
+          slot == other.slot &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          kind == other.kind &&
+          sizeBytes == other.sizeBytes &&
+          sourcePin == other.sourcePin;
+}
+
 class ManagementActionResultDto {
   final String controlHex;
 
@@ -389,69 +469,4 @@ enum WallpaperFitDto {
 
   static Future<WallpaperFitDto> default_() =>
       GuiBridgeLib.instance.api.crateApiDtoAccountsWallpaperFitDtoDefault();
-}
-
-class WallpaperInfoDto {
-  final BigInt revision;
-  final String fileName;
-  final String mime;
-  final WallpaperMediaKindDto kind;
-  final BigInt sizeBytes;
-
-  const WallpaperInfoDto({
-    required this.revision,
-    required this.fileName,
-    required this.mime,
-    required this.kind,
-    required this.sizeBytes,
-  });
-
-  @override
-  int get hashCode =>
-      revision.hashCode ^
-      fileName.hashCode ^
-      mime.hashCode ^
-      kind.hashCode ^
-      sizeBytes.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is WallpaperInfoDto &&
-          runtimeType == other.runtimeType &&
-          revision == other.revision &&
-          fileName == other.fileName &&
-          mime == other.mime &&
-          kind == other.kind &&
-          sizeBytes == other.sizeBytes;
-}
-
-enum WallpaperMediaKindDto { image, video }
-
-class WallpaperSourceInfoDto {
-  final String fileName;
-  final String mime;
-  final WallpaperMediaKindDto kind;
-  final BigInt sizeBytes;
-
-  const WallpaperSourceInfoDto({
-    required this.fileName,
-    required this.mime,
-    required this.kind,
-    required this.sizeBytes,
-  });
-
-  @override
-  int get hashCode =>
-      fileName.hashCode ^ mime.hashCode ^ kind.hashCode ^ sizeBytes.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is WallpaperSourceInfoDto &&
-          runtimeType == other.runtimeType &&
-          fileName == other.fileName &&
-          mime == other.mime &&
-          kind == other.kind &&
-          sizeBytes == other.sizeBytes;
 }

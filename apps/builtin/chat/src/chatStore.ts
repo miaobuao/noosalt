@@ -315,7 +315,7 @@ export async function listDirectMessageSpaces(params: {
     if (sp.isPersonal || sp.memberCount !== 2) continue;
     const hex = String(sp.spaceHex || "").trim().toLowerCase();
     if (!HEX_64_RE.test(hex)) continue;
-    const channelsRoot = `/spaces/${hex}/channels`;
+    const channelsRoot = `/spaces/${hex}/data/channels`;
     await ensureGeneralChannel(vfs, sp.canWrite, channelsRoot, defaultChannelTitle);
     const rootPath = `${channelsRoot}/general`;
     let createdAtMs = 0;

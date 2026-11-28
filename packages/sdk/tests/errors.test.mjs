@@ -28,7 +28,7 @@ test("localizeSpaceKernelErrorCode translates all kernel error codes to zh and e
 test("localizeError prioritizes SpaceKernelError code over raw English message", () => {
   const err = new SpaceKernelError(
     "PermissionDenied",
-    "permission denied: sys.spaces@1:read required",
+    "permission denied: sys:spaces:read required",
   );
   assert.equal(localizeError(err, "zh-CN", "操作失败"), "没有执行该操作的权限。");
   assert.equal(localizeError(err, "en", "Action failed"), "Permission denied.");

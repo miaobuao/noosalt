@@ -1547,4 +1547,295 @@ export const CODE_SECURITY_MUTATIONS = [
       'project_log_byzantine_impersonation_and_permutation_convergence_fuzz',
     ],
   },
+  {
+    id: 'vfs-container-write-policy-monotonicity-bypass',
+    layer: 'space-os',
+    invariant: 'allows_container_write_policy MUST restrict container write-policy tightening under DomainEditors parents to Owner or Manager',
+    file: 'crates/space-os/src/vfs/backends.rs',
+    before: `    if parent_policy == Some(BaseWritePolicy::DomainEditors)
+        && target_policy != BaseWritePolicy::DomainEditors
+    {
+        return matches!(actor_role, Some(Role::Owner | Role::Manager));
+    }`,
+    after: `    if false
+        && parent_policy == Some(BaseWritePolicy::DomainEditors)
+        && target_policy != BaseWritePolicy::DomainEditors
+    {
+        return matches!(actor_role, Some(Role::Owner | Role::Manager));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'write_policy_and_media_security',
+      'write_side_monotonicity_rejects_editor_tightening_and_allows_manager_even_after_demotion',
+    ],
+  },
+  {
+    id: 'vfs-container-subkey-policy-forgery-bypass',
+    layer: 'space-os',
+    invariant: 'classify_genesis_for_entry MUST reject or quarantine Dir and AppendLog entries whose WritePolicy is not SubkeyAuthorOnly',
+    file: 'crates/space-os/src/vfs/backends.rs',
+    before: `        let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
+        if is_container && !matches!(genesis.write_policy, WritePolicy::SubkeyAuthorOnly { .. }) {
+            return if parent_policy == Some(BaseWritePolicy::DomainEditors) {`,
+    after: `        let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
+        if false
+            && is_container
+            && !matches!(genesis.write_policy, WritePolicy::SubkeyAuthorOnly { .. })
+        {
+            return if parent_policy == Some(BaseWritePolicy::DomainEditors) {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'write_policy_and_media_security',
+      'read_side_quarantines_modified_client_forgeries_and_aligns_already_exists_and_manager_cleanup',
+    ],
+  },
+  {
+    id: 'vfs-partial-replica-missing-genesis-quarantine-bypass',
+    layer: 'space-os',
+    invariant: 'classify_genesis_for_entry MUST fail closed and quarantine entries whose genesis record is absent on a partial replica',
+    file: 'crates/space-os/src/vfs/backends.rs',
+    before: `        let Some((genesis, genesis_phase)) = genesis_opt else {
+            return Ok(EntryVerdict::Quarantined(QuarantineReason::MissingGenesis));
+        };`,
+    after: `        let Some((genesis, genesis_phase)) = genesis_opt else {
+            return Ok(EntryVerdict::Visible);
+        };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'write_policy_and_media_security',
+      'partial_replica_missing_genesis_fails_closed_in_walk_readdir_and_already_exists',
+    ],
+  },
+  {
+    id: 'media-apng-actl-rejection-bypass',
+    layer: 'space-os',
+    invariant: 'parse_png_header MUST unconditionally reject PNG containers carrying an acTL (APNG) chunk',
+    file: 'crates/space-os/src/runtime_services/media.rs',
+    before: `        if &chunk_type == b"acTL" {
+            return Err(MediaError::UnsupportedAnimatedPng);
+        }
+        if &chunk_type == b"IDAT" {`,
+    after: `        if false && &chunk_type == b"acTL" {
+            return Err(MediaError::UnsupportedAnimatedPng);
+        }
+        if &chunk_type == b"IDAT" {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'write_policy_and_media_security',
+      'stateless_media_read_safe_image_and_sanitize_raster_e2e',
+    ],
+  },
+  {
+    id: 'cap-matrix-etc-members-http-exfil-bypass',
+    layer: 'space-os',
+    invariant: 'validate_capability_mutual_exclusion MUST forbid combining vfs:mount(all_spaces, etc_members) with io:http',
+    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    before: `    if has_all_etc_members && has_http {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'vfs:mount(all_spaces, etc_members)' with 'io:http'".into(),
+        ));
+    }`,
+    after: `    if false && has_all_etc_members && has_http {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'vfs:mount(all_spaces, etc_members)' with 'io:http'".into(),
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+    ],
+  },
+  {
+    id: 'cap-matrix-domain-read-all-http-exfil-bypass',
+    layer: 'space-os',
+    invariant: 'validate_capability_mutual_exclusion MUST forbid combining domain:read(all_spaces) with io:http',
+    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    before: `    if has_domain_read_all && has_http {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'domain:read(all_spaces)' with 'io:http'".into(),
+        ));
+    }`,
+    after: `    if false && has_domain_read_all && has_http {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'domain:read(all_spaces)' with 'io:http'".into(),
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+    ],
+  },
+  {
+    id: 'cap-matrix-all-apps-isolation-bypass',
+    layer: 'space-os',
+    invariant: 'validate_capability_mutual_exclusion MUST isolate vfs:mount(all_spaces, apps) from files, all_spaces own_data, etc_members, and aliases',
+    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    before: `    if has_all_apps && (has_any_files || has_all_own_data || has_any_etc_members || has_aliases) {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'vfs:mount(all_spaces, apps)' with files, cross-space own_data, etc_members, or etc_member_aliases mounts".into(),
+        ));
+    }`,
+    after: `    if false && has_all_apps && (has_any_files || has_all_own_data || has_any_etc_members || has_aliases) {
+        return Err(VfsError::InvalidInput(
+            "cannot combine 'vfs:mount(all_spaces, apps)' with files, cross-space own_data, etc_members, or etc_member_aliases mounts".into(),
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+    ],
+  },
+  {
+    id: 'domain-manage-space-governance-scope-bypass',
+    layer: 'space-os',
+    invariant: 'ensure_governable_space MUST reject processes lacking domain:manage(space_governance)',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `        if !proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        if false && !proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'domain_manage_scopes_are_physically_isolated_and_non_expandable',
+    ],
+  },
+  {
+    id: 'domain-manage-app-children-isolation-bypass',
+    layer: 'space-os',
+    invariant: 'ensure_domains_any MUST NOT accept domain:manage(space_governance) for child-domain service access',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `        if !(proc_ref.has_any_domain_read()
+            || proc_ref.has_domain_manage_scope(DomainManageScope::AppChildren))
+        {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        if !(proc_ref.has_any_domain_read()
+            || proc_ref.has_domain_manage_scope(DomainManageScope::AppChildren)
+            || proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance))
+        {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'domain_manage_scopes_are_physically_isolated_and_non_expandable',
+    ],
+  },
+  {
+    id: 'intent-security-action-subset-bypass',
+    layer: 'space-os',
+    invariant: 'ensure_security_action MUST enforce exact SecurityActionGroup grant without cross-group escalation',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `        if !proc_ref.has_security_action(group) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        if false && !proc_ref.has_security_action(group) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'intent_security_enforces_action_subset_isolation_and_update_guard',
+    ],
+  },
+  {
+    id: 'host-assets-source-pin-version-toctou-bypass',
+    layer: 'space-os',
+    invariant: 'commit_host_asset_from_vfs MUST reject versioned VFS sources whose live source_pin disagrees with expected_source_pin',
+    file: 'crates/space-os/src/runtime_services/host_assets.rs',
+    before: `        if live_pin != trimmed_pin {
+            return Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                "host asset source file changed between confirmation and commit",
+            ));
+        }`,
+    after: `        if false && live_pin != trimmed_pin {
+            return Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                "host asset source file changed between confirmation and commit",
+            ));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset',
+    ],
+  },
+  {
+    id: 'host-assets-source-pin-digest-toctou-bypass',
+    layer: 'space-os',
+    invariant: 'commit_host_asset_from_vfs MUST reject unversioned VFS sources whose streamed BLAKE3 pin disagrees with expected_source_pin',
+    file: 'crates/space-os/src/runtime_services/host_assets.rs',
+    before: `            if streamed_pin != trimmed_pin {
+                return Err(ClientError::new(
+                    ClientErrorCode::Conflict,
+                    "host asset source content changed between confirmation and commit",
+                ));
+            }`,
+    after: `            if false && streamed_pin != trimmed_pin {
+                return Err(ClientError::new(
+                    ClientErrorCode::Conflict,
+                    "host asset source content changed between confirmation and commit",
+                ));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset',
+    ],
+  },
 ];

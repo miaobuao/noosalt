@@ -102,13 +102,14 @@ String _wallpaperFitWire(WallpaperFitDto fit) => switch (fit) {
   WallpaperFitDto.center => 'center',
 };
 
-Map<String, Object?>? wallpaperInfoToWireMap(WallpaperInfoDto? info) {
+Map<String, Object?>? hostAssetInfoToWireMap(HostAssetInfoDto? info) {
   if (info == null) return null;
   return <String, Object?>{
+    'slot': info.slot,
     'revision': info.revision.toInt(),
     'fileName': info.fileName,
     'mime': info.mime,
-    'kind': info.kind == WallpaperMediaKindDto.video ? 'video' : 'image',
+    'kind': info.kind == HostAssetMediaKindDto.video ? 'video' : 'image',
     'sizeBytes': info.sizeBytes.toInt(),
   };
 }
@@ -297,7 +298,7 @@ Map<String, Object?> buildStandaloneAppEnv(
   int windowBlurPx = kDefaultWindowBlurPx,
   WallpaperFitDto wallpaperFit = WallpaperFitDto.cover,
   int wallpaperDimPct = kDefaultWallpaperDimPct,
-  WallpaperInfoDto? wallpaper,
+  HostAssetInfoDto? workbenchBackdrop,
 }) {
   final theme = Theme.of(context);
   final locale = Localizations.localeOf(context).languageCode;
@@ -338,7 +339,7 @@ Map<String, Object?> buildStandaloneAppEnv(
     'windowBlurPx': windowBlurPx.clamp(0, kMaxWindowBlurPx),
     'wallpaperFit': _wallpaperFitWire(wallpaperFit),
     'wallpaperDimPct': wallpaperDimPct.clamp(0, kMaxWallpaperDimPct),
-    'wallpaper': wallpaperInfoToWireMap(wallpaper),
+    'workbenchBackdrop': hostAssetInfoToWireMap(workbenchBackdrop),
     'viewportWidth': viewportSize.width.round(),
     'viewportHeight': viewportSize.height.round(),
     'spaceHex': activeSpace?.spaceHex ?? '',

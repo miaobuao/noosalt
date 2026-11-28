@@ -523,11 +523,24 @@
   "standaloneSelectSpaceLabel": "Space",
   "standaloneNoMountableSpaces": "Create or join a collaborative Space first.",
   "capNetHttp": "Send outbound HTTP requests via Host proxy",
-  "capHostPreferencesRead": "Read client appearance, language, and wallpaper preferences",
-  "capHostPreferencesWrite": "Update client appearance, language, and wallpaper preferences",
+  "capHostPreferencesRead": "Read client appearance and language preferences",
+  "capHostPreferencesWrite": "Update client appearance and language preferences",
+  "capHostAssetRead": "Read device-local host media assets (such as backdrop)",
+  "capHostAssetWrite": "Update or clear device-local host media assets",
   "capHostNodeRead": "Read local account summary, paired devices, and node details",
-  "capHostSecurityAction": "Open trusted host dialogs for spaces, devices, and accounts",
-  "capSpacesMountOwnData": "Access this app's own data across your Spaces (offline only)",
+  "capHostSecuritySpaceLifecycle": "Open trusted host dialogs to create, join, or remove Spaces",
+  "capHostSecurityAccountAndDevice": "Open trusted host dialogs for accounts, devices, and locking",
+  "capSpacesRead": "List Spaces you belong to",
+  "capActionsInvoke": "Invoke declared actions in other apps",
+  "capVfsMountOwnDataCurrent": "Access this app's own data in the current Space",
+  "capVfsMountOwnDataAll": "Access this app's own data across your Spaces (offline only)",
+  "capVfsMountFilesCurrent": "Access files in the current Space",
+  "capVfsMountFilesAll": "Access files across your Spaces (offline only)",
+  "capVfsMountAppsAll": "Access app packages across your Spaces",
+  "capVfsMountMembersRead": "View member profiles and avatars",
+  "capVfsMountMembersWrite": "Edit your member profile and avatar",
+  "capVfsMountAliasesRead": "View your private member aliases",
+  "capVfsMountAliasesWrite": "Edit your private member aliases",
   "capMediaMicrophone": "Record audio using your microphone",
   "httpHostApprovalTitle": "Allow network access?",
   "httpHostApprovalSubtitle": "{app} wants to connect to {endpoint}.",
@@ -557,7 +570,9 @@
   "standaloneMountCustomFolder": "Custom folder subpath…",
   "standaloneSpaceCurrentBadge": "Current",
   "capDomainsRead": "Read encrypted sub-domains in this Space",
-  "capDomainsManage": "Create and manage encrypted sub-domains in this Space",
+  "capDomainsReadAll": "Read encrypted sub-domains across your Spaces (offline only)",
+  "capDomainsManage": "Create and manage this app's encrypted sub-domains",
+  "capDomainsManageGovernance": "Manage root Space invitations, roles, members, and ownership",
   "capPubsubWatch": "Watch live Space and file change notifications",
   "capPubsubEphemeral": "Exchange real-time encrypted presence and edit signals",
   "removeSpaceAction": "Remove Space",
@@ -570,7 +585,28 @@
     }
   },
   "removeSpaceConfirmBody": "This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.",
-  "capSysSetWallpaper": "Request setting a media file as your desktop wallpaper",
+  "capSysSetHostAsset": "Request setting a media file as a device-local host asset",
+  "setHostAssetConfirmTitle": "Set device media asset?",
+  "setHostAssetConfirmBody": "{app} wants to set \"{fileName}\" ({kind}, {size}) for slot \"{slot}\" on this device.",
+  "@setHostAssetConfirmBody": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "fileName": {
+        "type": "String"
+      },
+      "kind": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      },
+      "slot": {
+        "type": "String"
+      }
+    }
+  },
   "setWallpaperConfirmTitle": "Set as desktop wallpaper?",
   "setWallpaperConfirmBody": "{app} wants to set \"{fileName}\" ({kind}, {size}) as the desktop wallpaper on this device.",
   "@setWallpaperConfirmBody": {
@@ -591,5 +627,60 @@
   },
   "setWallpaperKindImage": "Image",
   "setWallpaperKindVideo": "Video",
-  "setWallpaperConfirmAction": "Set wallpaper"
+  "setWallpaperConfirmAction": "Set wallpaper",
+  "setHostAssetConfirmAction": "Apply asset",
+  "confirmRevokeGrantTitle": "Revoke invitation?",
+  "confirmRevokeGrantBody": "Revoke invitation #{grantShort} in \"{spaceName}\"? Anyone who has not yet redeemed it will no longer be able to join.",
+  "@confirmRevokeGrantBody": {
+    "placeholders": {
+      "grantShort": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmSetMemberRoleTitle": "Change member role?",
+  "confirmSetMemberRoleBody": "Change {member} in \"{spaceName}\" to {role}?",
+  "@confirmSetMemberRoleBody": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      },
+      "role": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmSetMemberRoleAction": "Update role",
+  "confirmRemoveMemberTitle": "Remove member from Space?",
+  "confirmRemoveMemberBody": "Remove {member} from \"{spaceName}\"? They will lose access to future encrypted updates in this Space.",
+  "@confirmRemoveMemberBody": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmRemoveMemberAction": "Remove member",
+  "confirmTransferOwnershipTitle": "Transfer Space ownership?",
+  "confirmTransferOwnershipBody": "Transfer ownership of \"{spaceName}\" to {member}? You will become a Manager and this action cannot be undone without the new Owner's approval.",
+  "@confirmTransferOwnershipBody": {
+    "placeholders": {
+      "spaceName": {
+        "type": "String"
+      },
+      "member": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmTransferOwnershipAction": "Transfer ownership"
 }

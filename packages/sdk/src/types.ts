@@ -16,6 +16,14 @@ export type PackageInstallStatus =
   | "UpdateAvailable";
 export type VfsNodeKind = "File" | "Directory" | "AppendLog";
 export type VfsLogReadDirection = "Forward" | "Backward";
+export type VfsMountScope = "current_space" | "home_space" | "all_spaces";
+export type VfsMountPartition =
+  | "files"
+  | "own_data"
+  | "apps"
+  | "etc_members"
+  | "etc_member_aliases";
+export type VfsMountMode = "ro" | "rw";
 
 export interface VfsLogEventBase {
   subkeyOwnerHex: string;
@@ -23,6 +31,7 @@ export interface VfsLogEventBase {
   subkeyIdHex: string;
   authorUserHex: string;
   storageEpoch: number;
+  latestCausalHeight: number;
   latestRecordHex: string;
   activeRecordHexes: string[];
   hasConflict: boolean;
@@ -461,24 +470,45 @@ export type HostThemeMode = "system" | "light" | "dark";
 export type HostLocalePref = "system" | "en_US" | "zh_CN";
 export type HostUiScaleMode = "auto" | "manual";
 export type HostWallpaperFit = "cover" | "contain" | "center";
-export type HostWallpaperMediaKind = "image" | "video";
+export type HostAssetMediaKind = "image" | "video";
 
-export interface HostWallpaperInfo {
+export interface HostAssetInfo {
+  slot: string;
   revision: number;
   fileName: string;
   mime: string;
-  kind: HostWallpaperMediaKind;
+  kind: HostAssetMediaKind;
   sizeBytes: number;
 }
 
-export interface HostWallpaperSnapshot {
-  wallpaper: HostWallpaperInfo | null;
+export interface HostAssetSnapshot {
+  asset: HostAssetInfo | null;
   mediaUrl: string | null;
 }
 
-export type SysSetWallpaperResult =
-  | { status: "applied"; wallpaper: HostWallpaperInfo }
+export type SysSetHostAssetResult =
+  | { status: "applied"; asset: HostAssetInfo }
   | { status: "cancelled" };
+
+export interface SafeImageBounds {
+  maxBytes: number;
+  maxWidth: number;
+  maxHeight: number;
+  maxFrames: number;
+  maxTotalPixels: number;
+}
+
+export interface SafeRasterImage {
+  bytes: Uint8Array;
+  mime: string;
+  digest: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  frames: number;
+  animated: boolean;
+  creatorUserHex: string | null;
+}
 
 export interface HostDeviceSummary {
   deviceHex: string;
@@ -498,7 +528,6 @@ export interface HostPreferencesState {
   windowBlurPx: number;
   wallpaperFit: HostWallpaperFit;
   wallpaperDimPct: number;
-  wallpaper: HostWallpaperInfo | null;
   viewportWidth?: number | null;
   viewportHeight?: number | null;
 }
@@ -612,7 +641,7 @@ export interface AppEnv {
   windowBlurPx?: number;
   wallpaperFit?: HostWallpaperFit;
   wallpaperDimPct?: number;
-  wallpaper?: HostWallpaperInfo | null;
+  workbenchBackdrop?: HostAssetInfo | null;
   viewportWidth?: number;
   viewportHeight?: number;
   spaceHex: string;
@@ -885,19 +914,39 @@ export interface BindingEntry {
   targetUnitId?: string | null;
 }
 
+export interface MemberAvatarInfo {
+  digest: string;
+  fileName: string;
+  mime: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  animated: boolean;
+}
+
 export interface MemberInfo {
   userHex: string;
   role: MemberRole;
   displayName?: string | null;
   profileName?: string | null;
   localAlias?: string | null;
-  hasSpaceOverride?: boolean;
+  avatar?: MemberAvatarInfo | null;
+  hasSpaceNameOverride: boolean;
+  hasSpaceAvatarOverride: boolean;
 }
 
 export interface SelfProfileInfo {
   defaultDisplayName: string | null;
+  defaultAvatar: MemberAvatarInfo | null;
   spaceDisplayName: string | null;
-  hasSpaceOverride: boolean;
+  spaceAvatar: MemberAvatarInfo | null;
+  hasSpaceNameOverride: boolean;
+  hasSpaceAvatarOverride: boolean;
+}
+
+export interface ProfilePatch {
+  displayName?: string | null;
+  avatarBytes?: Uint8Array | null;
 }
 
 export interface PickedFilePayload {
@@ -968,9 +1017,21 @@ export interface SpaceGrantInfo {
   lifecycle: GrantLifecycle;
 }
 
-export interface GrantRevokeResult {
-  controlHex: string;
-}
+export type GrantRevokeResult =
+  | { status: "cancelled" }
+  | { status: "revoked"; controlHex: string };
+
+export type MemberRoleUpdateResult =
+  | { status: "cancelled" }
+  | { status: "updated"; controlHex: string };
+
+export type MemberRemoveResult =
+  | { status: "cancelled" }
+  | { status: "removed"; controlHex: string };
+
+export type OwnershipTransferResult =
+  | { status: "cancelled" }
+  | { status: "transferred"; controlHex: string };
 
 export type InviteCreateResult =
   | { status: "cancelled" }
@@ -1346,7 +1407,11 @@ export interface SpaceKernelApi {
     }) => Promise<VfsMountInfo[]>;
     revokeMount: (mountPoint: string, opts?: CallOptions) => Promise<VfsMountInfo[]>;
     pickFiles: (opts?: CallOptions) => Promise<PickedFilePayload[]>;
-    setWallpaper: (path: string, opts?: CallOptions) => Promise<SysSetWallpaperResult>;
+    setHostAsset: (
+      slot: string,
+      path: string,
+      opts?: CallOptions,
+    ) => Promise<SysSetHostAssetResult>;
     launchTarget: () => OpenTarget | null;
   };
   pkg: {
@@ -1460,18 +1525,20 @@ export interface SpaceKernelApi {
       patch: HostPreferencesPatch,
       opts?: CallOptions,
     ) => Promise<HostPreferencesSnapshot>;
-    getWallpaper: (opts?: CallOptions) => Promise<HostWallpaperSnapshot>;
-    readWallpaperRange: (
+    getAssetMeta: (slot: string, opts?: CallOptions) => Promise<HostAssetSnapshot>;
+    readAssetRange: (
+      slot: string,
       offset: number,
       len: number,
       opts?: CallOptions,
     ) => Promise<VfsReadChunk>;
-    setWallpaperBytes: (
+    setAssetBytes: (
+      slot: string,
       fileName: string,
       bytes: Uint8Array,
       opts?: CallOptions,
-    ) => Promise<HostWallpaperSnapshot>;
-    clearWallpaper: (opts?: CallOptions) => Promise<void>;
+    ) => Promise<HostAssetSnapshot>;
+    clearAsset: (slot: string, opts?: CallOptions) => Promise<void>;
   };
   shell: {
     exec: (
@@ -1510,6 +1577,16 @@ export interface SpaceKernelApi {
     stopAudioCapture: (opts?: CallOptions) => Promise<CapturedAudioResult | null>;
     cancelAudioCapture: (opts?: CallOptions) => Promise<void>;
     onAudioCaptureLevel: (fn: (ev: MediaCaptureLevelEvent) => void) => () => void;
+    sanitizeRaster: (
+      bytes: Uint8Array,
+      bounds?: Partial<SafeImageBounds>,
+      opts?: CallOptions,
+    ) => Promise<SafeRasterImage>;
+    readSafeImage: (
+      path: string,
+      bounds?: Partial<SafeImageBounds>,
+      opts?: CallOptions,
+    ) => Promise<SafeRasterImage>;
   };
   members: {
     list: (opts?: CallOptions & { spaceHex?: string }) => Promise<MemberInfo[]>;
@@ -1517,11 +1594,11 @@ export interface SpaceKernelApi {
       opts?: CallOptions & { spaceHex?: string },
     ) => Promise<SelfProfileInfo>;
     setSelfProfile: (
-      displayName: string | null,
+      patch: ProfilePatch,
       opts?: CallOptions,
     ) => Promise<SelfProfileInfo>;
     setSpaceProfile: (
-      displayName: string | null,
+      patch: ProfilePatch,
       opts?: CallOptions & { spaceHex?: string },
     ) => Promise<SelfProfileInfo>;
     setAlias: (
@@ -1541,5 +1618,18 @@ export interface SpaceKernelApi {
       grantIdHex: string,
       opts?: CallOptions & { spaceHex?: string },
     ) => Promise<GrantRevokeResult>;
+    setRole: (
+      userHex: string,
+      role: GrantableRole,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<MemberRoleUpdateResult>;
+    removeMember: (
+      userHex: string,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<MemberRemoveResult>;
+    transferOwnership: (
+      newOwnerHex: string,
+      opts?: CallOptions & { spaceHex?: string },
+    ) => Promise<OwnershipTransferResult>;
   };
 }

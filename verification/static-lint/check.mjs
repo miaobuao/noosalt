@@ -567,6 +567,47 @@ function validateLocalizedTextObj(value, fieldLabel, relPath, errors, requireEnZ
   }
 }
 
+function isTier2ManifestCapability(cap) {
+  if (!cap || typeof cap !== 'object' || typeof cap.id !== 'string') return false;
+  switch (cap.id) {
+    case 'vfs:mount': {
+      const scope = cap.scope ?? 'current_space';
+      const partition = cap.partition;
+      const mode = cap.mode ?? 'ro';
+      if (scope === 'current_space' && partition === 'own_data') return false;
+      if (
+        (scope === 'current_space' || scope === 'home_space' || scope === 'all_spaces') &&
+        partition === 'etc_members' &&
+        mode === 'ro'
+      ) {
+        return false;
+      }
+      if (scope === 'home_space' && partition === 'etc_member_aliases' && mode === 'ro') {
+        return false;
+      }
+      return true;
+    }
+    case 'domain:read':
+      return cap.scope === 'all_spaces';
+    case 'domain:manage':
+      return cap.scope === 'space_governance';
+    case 'sys:pkg':
+      return cap.scope === 'manage';
+    case 'io:http':
+    case 'io:media':
+    case 'io:shell':
+    case 'intent:security':
+    case 'sys:wm':
+    case 'sys:host':
+    case 'sys:spaces':
+    case 'sys:service':
+    case 'actions:invoke':
+      return true;
+    default:
+      return false;
+  }
+}
+
 export function checkSchemaVersion(manifests, rustFiles) {
   const errors = [];
   for (const { relPath, text } of manifests) {
@@ -601,44 +642,19 @@ export function checkSchemaVersion(manifests, rustFiles) {
     if (text.includes('sys.home@1:agent')) {
       errors.push(`${relPath}: deprecated sys.home@1:agent capability is forbidden`);
     }
-    const tier2Caps = new Set([
-      'sys.net@1:http',
-      'sys.wm@1',
-      'sys.pkg@1:manage',
-      'sys.shell@1:exec',
-      'sys.service@1:background',
-      'sys.domains@1:manage',
-      'sys.spaces@1:mount_files',
-      'sys.spaces@1:mount_apps',
-      'sys.spaces@1:mount_own_data',
-      'sys.media@1:microphone',
-    ]);
     const unitList = Array.isArray(spaceApp.units) ? spaceApp.units : [spaceApp];
     for (const u of unitList) {
       if (!u || typeof u !== 'object') continue;
+      if (Object.prototype.hasOwnProperty.call(u, 'storage')) {
+        errors.push(`${relPath}: legacy 'storage' block is forbidden; declare parameterized 'vfs:mount' capabilities instead`);
+      }
       if (Array.isArray(u.capabilities)) {
         for (const cap of u.capabilities) {
           if (!cap || typeof cap !== 'object') continue;
-          if (tier2Caps.has(cap.id)) {
+          if (isTier2ManifestCapability(cap)) {
             validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
           } else if (Object.prototype.hasOwnProperty.call(cap, 'reason')) {
             validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
-          }
-        }
-      }
-      if (u.storage && typeof u.storage === 'object') {
-        for (const k of ['domainData', 'sharedVar']) {
-          if (u.storage[k] && typeof u.storage[k] === 'object' && Object.prototype.hasOwnProperty.call(u.storage[k], 'reason')) {
-            validateLocalizedTextObj(u.storage[k].reason, `storage.${k}.reason`, relPath, errors, isBuiltIn);
-          }
-        }
-        for (const k of ['filesMounts', 'contextMounts']) {
-          if (Array.isArray(u.storage[k])) {
-            for (const m of u.storage[k]) {
-              if (m && typeof m === 'object') {
-                validateLocalizedTextObj(m.reason, `storage.${k}.reason`, relPath, errors, isBuiltIn);
-              }
-            }
           }
         }
       }
@@ -895,7 +911,7 @@ export function checkKaniAuthenticityAndParity(rustFiles, miseTomlText) {
 
 export function checkAuthzNoWildcardAllow(rustFiles) {
   const errors = [];
-  const authzFnRe = /\bfn\s+(evaluate_base_write_policy|check_base_write_policy|can_user_edit_object|has_domain_mount|verify_ephemeral_sig|check_epoch_and_cap)\b/g;
+  const authzFnRe = /\bfn\s+(evaluate_base_write_policy|check_base_write_policy|can_user_edit_object|has_domain_mount|verify_ephemeral_sig|check_epoch_and_cap|ensure_governable_space|ensure_domains_any|ensure_security_action)\b/g;
 
   for (const file of rustFiles) {
     const clean = stripRustTestsAndComments(file.text);
@@ -1036,6 +1052,14 @@ export function checkCapabilityAndBoundaryInvariants({
     'sync_personal_state',
     'CatalogSourceCache',
     'list_catalog_packages',
+    'CAP_INTENT_SET_WALLPAPER',
+    'CAP_SPACES_MOUNT_FILES',
+    'CAP_SPACES_MOUNT_APPS',
+    'CAP_SPACES_MOUNT_OWN_DATA',
+    'CAP_MEMBERS_READ',
+    'CAP_MEMBERS_MANAGE',
+    'SelfProfileFile',
+    'SelfProfileWire',
   ];
   for (const { relPath, text } of rustFiles) {
     const code = stripRustTestsAndComments(text);
@@ -1048,10 +1072,7 @@ export function checkCapabilityAndBoundaryInvariants({
     }
   }
 
-  const CAP_MOUNT_FILES = 'sys.spaces@1:mount_files';
-  const CAP_MOUNT_APPS = 'sys.spaces@1:mount_apps';
-  const CAP_MOUNT_OWN_DATA = 'sys.spaces@1:mount_own_data';
-  const CAP_NET_HTTP = 'sys.net@1:http';
+  const legacyCapRe = /^sys\.[a-z_]+@1(?::|$)/;
   for (const { relPath, text } of manifests) {
     let parsed;
     try {
@@ -1061,46 +1082,103 @@ export function checkCapabilityAndBoundaryInvariants({
     }
     const spaceApp = parsed?.spaceApp;
     if (!spaceApp || typeof spaceApp !== 'object') continue;
-    const capIds = new Set();
-    const collectCaps = (caps) => {
+    let hasHttp = false;
+    let hasDomainReadAll = false;
+    let hasAllFiles = false;
+    let hasAnyFiles = false;
+    let hasAllOwnData = false;
+    let hasAllApps = false;
+    let hasAllEtcMembers = false;
+    let hasAllEtcMembersRw = false;
+    let hasAnyEtcMembers = false;
+    let hasAliases = false;
+
+    const inspectCaps = (caps) => {
       if (!Array.isArray(caps)) return;
       for (const c of caps) {
         if (typeof c === 'string') {
-          capIds.add(c);
-        } else if (c && typeof c === 'object' && typeof c.id === 'string') {
-          capIds.add(c.id);
+          if (legacyCapRe.test(c)) {
+            errors.push(`${relPath}: legacy capability id '${c}' is forbidden; migrate to parameterized capability schema`);
+          }
+          continue;
+        }
+        if (!c || typeof c !== 'object' || typeof c.id !== 'string') continue;
+        if (legacyCapRe.test(c.id)) {
+          errors.push(`${relPath}: legacy capability id '${c.id}' is forbidden; migrate to parameterized capability schema`);
+          continue;
+        }
+        if (c.id === 'io:http') {
+          hasHttp = true;
+        } else if (c.id === 'domain:read' && c.scope === 'all_spaces') {
+          hasDomainReadAll = true;
+        } else if (c.id === 'vfs:mount') {
+          const scope = c.scope ?? 'current_space';
+          const partition = c.partition;
+          const mode = c.mode ?? 'ro';
+          if (partition === 'etc') {
+            errors.push(`${relPath}: coarse vfs:mount partition 'etc' is forbidden; use 'etc_members' or 'etc_member_aliases'`);
+          } else if (partition === 'files') {
+            hasAnyFiles = true;
+            if (scope === 'all_spaces') hasAllFiles = true;
+          } else if (partition === 'own_data') {
+            if (scope === 'all_spaces') hasAllOwnData = true;
+          } else if (partition === 'apps') {
+            if (scope === 'all_spaces') hasAllApps = true;
+          } else if (partition === 'etc_members') {
+            hasAnyEtcMembers = true;
+            if (scope === 'all_spaces') {
+              hasAllEtcMembers = true;
+              if (mode === 'rw') hasAllEtcMembersRw = true;
+            }
+          } else if (partition === 'etc_member_aliases') {
+            if (scope === 'home_space') hasAliases = true;
+          }
         }
       }
     };
-    collectCaps(spaceApp.capabilities);
+    inspectCaps(spaceApp.capabilities);
     if (Array.isArray(spaceApp.units)) {
       for (const unit of spaceApp.units) {
         if (unit && typeof unit === 'object') {
-          collectCaps(unit.capabilities);
+          inspectCaps(unit.capabilities);
         }
       }
     }
-    if (capIds.has(CAP_MOUNT_FILES) && capIds.has(CAP_NET_HTTP)) {
-      errors.push(
-        `${relPath}: '${CAP_MOUNT_FILES}' is strictly mutually exclusive with '${CAP_NET_HTTP}' across all units of a package`,
-      );
+
+    if (hasAllFiles && hasHttp) {
+      errors.push(`${relPath}: 'vfs:mount(all_spaces, files)' is strictly mutually exclusive with 'io:http' across all units of a package`);
     }
-    if (capIds.has(CAP_MOUNT_OWN_DATA) && capIds.has(CAP_NET_HTTP)) {
-      errors.push(
-        `${relPath}: '${CAP_MOUNT_OWN_DATA}' is strictly mutually exclusive with '${CAP_NET_HTTP}' across all units of a package`,
-      );
+    if (hasAllOwnData && hasHttp) {
+      errors.push(`${relPath}: 'vfs:mount(all_spaces, own_data)' is strictly mutually exclusive with 'io:http' across all units of a package`);
     }
-    const mountRoots = [CAP_MOUNT_FILES, CAP_MOUNT_APPS, CAP_MOUNT_OWN_DATA].filter(
-      (cap) => capIds.has(cap),
-    );
-    if (mountRoots.length > 1) {
-      errors.push(
-        `${relPath}: '${mountRoots[0]}' is strictly mutually exclusive with '${mountRoots[1]}' across all units of a package`,
-      );
+    if (hasAllEtcMembers && hasHttp) {
+      errors.push(`${relPath}: 'vfs:mount(all_spaces, etc_members)' is strictly mutually exclusive with 'io:http' across all units of a package`);
+    }
+    if (hasAliases && hasHttp) {
+      errors.push(`${relPath}: 'vfs:mount(home_space, etc_member_aliases)' is strictly mutually exclusive with 'io:http' across all units of a package`);
+    }
+    if (hasDomainReadAll && hasHttp) {
+      errors.push(`${relPath}: 'domain:read(all_spaces)' is strictly mutually exclusive with 'io:http' across all units of a package`);
+    }
+    if (hasAllFiles && hasAllOwnData) {
+      errors.push(`${relPath}: 'vfs:mount(all_spaces, files)' is strictly mutually exclusive with 'vfs:mount(all_spaces, own_data)' across all units of a package`);
+    }
+    if (hasAllEtcMembersRw && (hasAnyFiles || hasAllApps)) {
+      errors.push(`${relPath}: writable 'vfs:mount(all_spaces, etc_members, rw)' is strictly mutually exclusive with files and apps mounts`);
+    }
+    if (hasAllApps && (hasAnyFiles || hasAllOwnData || hasAnyEtcMembers || hasAliases)) {
+      errors.push(`${relPath}: 'vfs:mount(all_spaces, apps)' is strictly mutually exclusive with files, cross-space own_data, etc_members, and etc_member_aliases mounts`);
     }
   }
 
-  const forbiddenDartSymbols = ['syncPersonalState', 'listCatalogPackages'];
+  const forbiddenDartSymbols = [
+    'syncPersonalState',
+    'listCatalogPackages',
+    'hostGetWallpaperInfo',
+    'sysCommitWallpaperFromVfs',
+    'capIntentSetWallpaper',
+    'capCompositor',
+  ];
   for (const { relPath, text } of dartFiles) {
     const code = stripDartComments(text)
       .replace(/'(?:\\.|[^'\\])*'/g, "''")
@@ -1339,6 +1417,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
   const forbiddenLegacyFiles = [
     'crates/space-os/src/runtime_services/personal.rs',
+    'crates/space-os/src/runtime_services/wallpaper.rs',
     'apps/builtin/workbench/src/components/CompanionSlot.tsx',
     'apps/gui/lib/src/ui/screens/settings_screen.dart',
   ].filter((rel) => existsSync(join(repoRoot, rel)));

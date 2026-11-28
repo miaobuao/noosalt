@@ -23,18 +23,15 @@
         "entry": "index.html",
         "uiKit": true,
         "launchType": "singleton",
-        "storage": {
-          "domainData": {
-            "writable": true,
-            "reason": {
-              "en": "Store E2EE sessions, provider settings, skills, and extensions in Personal Home",
-              "zh": "在个人空间中加密保存会话记录、模型配置、技能与扩展"
-            }
-          }
-        },
         "capabilities": [
           {
-            "id": "sys.net@1:http",
+            "id": "vfs:mount",
+            "scope": "current_space",
+            "partition": "own_data",
+            "mode": "rw"
+          },
+          {
+            "id": "io:http",
             "hosts": [
               "*"
             ],
@@ -44,7 +41,7 @@
             }
           },
           {
-            "id": "sys.shell@1",
+            "id": "io:shell",
             "reason": {
               "en": "Run sandboxed shell commands on mounted Space folders",
               "zh": "在已挂载的空间目录中执行沙箱命令"

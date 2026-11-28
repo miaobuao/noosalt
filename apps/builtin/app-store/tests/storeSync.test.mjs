@@ -393,17 +393,17 @@ test("storeSync tie-breaking is strictly commutative across targetUnitId and cla
 
 test("publishPackageBetweenSpaces streams bundle tree across writable Space apps mounts and rejects traversal", async () => {
   const files = new Map([
-    [`/spaces/${SPACE_A}/com.acme.app/package.json`, new TextEncoder().encode('{"name":"com.acme.app"}')],
-    [`/spaces/${SPACE_A}/com.acme.app/assets/icon.svg`, new TextEncoder().encode("<svg/>")],
+    [`/spaces/${SPACE_A}/apps/com.acme.app/package.json`, new TextEncoder().encode('{"name":"com.acme.app"}')],
+    [`/spaces/${SPACE_A}/apps/com.acme.app/assets/icon.svg`, new TextEncoder().encode("<svg/>")],
   ]);
   const dirs = new Map([
-    [`/spaces/${SPACE_B}`, []],
-    [`/spaces/${SPACE_A}/com.acme.app`, [
+    [`/spaces/${SPACE_B}/apps`, []],
+    [`/spaces/${SPACE_A}/apps/com.acme.app`, [
       { name: "package.json", kind: "File", size: 23 },
       { name: "assets", kind: "Directory", size: 0 },
       { name: "events.log", kind: "AppendLog", size: 12 },
     ]],
-    [`/spaces/${SPACE_A}/com.acme.app/assets`, [
+    [`/spaces/${SPACE_A}/apps/com.acme.app/assets`, [
       { name: "icon.svg", kind: "File", size: 6 },
     ]],
   ]);
@@ -466,12 +466,12 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
     sourceDirName: "com.acme.app",
     targetSpaceHex: SPACE_B,
   });
-  assert.equal(result.targetPath, `/spaces/${SPACE_B}/com.acme.app`);
+  assert.equal(result.targetPath, `/spaces/${SPACE_B}/apps/com.acme.app`);
   assert.equal(result.filesCopied, 2);
-  assert.equal(written.get(`/spaces/${SPACE_B}/com.acme.app/package.json`), '{"name":"com.acme.app"}');
-  assert.equal(written.get(`/spaces/${SPACE_B}/com.acme.app/assets/icon.svg`), "<svg/>");
+  assert.equal(written.get(`/spaces/${SPACE_B}/apps/com.acme.app/package.json`), '{"name":"com.acme.app"}');
+  assert.equal(written.get(`/spaces/${SPACE_B}/apps/com.acme.app/assets/icon.svg`), "<svg/>");
   // Non-File entries (AppendLog) must be skipped.
-  assert.equal(written.has(`/spaces/${SPACE_B}/com.acme.app/events.log`), false);
+  assert.equal(written.has(`/spaces/${SPACE_B}/apps/com.acme.app/events.log`), false);
 
   // Enforce maxTotalBytes cap.
   await assert.rejects(
@@ -487,7 +487,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   );
 
   // Rejects overwriting an existing package unless overwrite: true.
-  dirs.set(`/spaces/${SPACE_B}`, [{ name: "com.acme.app", kind: "Directory", size: 0 }]);
+  dirs.set(`/spaces/${SPACE_B}/apps`, [{ name: "com.acme.app", kind: "Directory", size: 0 }]);
   await assert.rejects(
     () =>
       publishPackageBetweenSpaces(vfs, {
@@ -502,7 +502,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   const deniedMkdirVfs = {
     ...vfs,
     async readdir(path) {
-      if (path === `/spaces/${SPACE_B}`) return [];
+      if (path === `/spaces/${SPACE_B}/apps`) return [];
       return dirs.get(path) ?? [];
     },
     async mkdir() {

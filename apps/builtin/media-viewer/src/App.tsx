@@ -1,5 +1,10 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { localizeError, spacekernel, type OpenTarget } from "@spacekernel/sdk";
+import {
+  SLOT_WORKBENCH_BACKDROP,
+  localizeError,
+  spacekernel,
+  type OpenTarget,
+} from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   CheckIcon,
@@ -199,7 +204,10 @@ export function App() {
     if (!t || wallpaperBusy()) return;
     setWallpaperBusy(true);
     try {
-      const res = await spacekernel.sys.setWallpaper(t.path);
+      const res = await spacekernel.sys.setHostAsset(
+        SLOT_WORKBENCH_BACKDROP,
+        t.path,
+      );
       if (res.status === "applied") {
         setWallpaperApplied(true);
         if (wallpaperAppliedTimer !== null) {

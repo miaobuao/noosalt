@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use peer_fabric::{
     AccessDomainId, AppendRecordRequest, BaseWritePolicy, BlobCompressionPolicy, BlobRef,
-    BlobWriteSessionId, BoundedCanonicalSet, DagPolicy, FabricError, FabricFacade, GroupId,
-    InlinePayload, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
-    MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, RecordId, RecordPayloadV1,
-    RetentionRef, Role, SpaceId, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserId,
-    WireValue, WritePolicy,
+    BlobWriteSessionId, BoundedCanonicalSet, DagPolicy, DomainControlId, FabricError, FabricFacade,
+    GroupId, InlinePayload, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, OpenedRecord, RecordId,
+    RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId,
+    UserId, WireValue, WritePolicy,
 };
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
@@ -25,8 +25,9 @@ use crate::projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
     LogEventContent, LogEventView, LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind,
     TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, extract_base_write_policy,
-    extract_object_genesis, extract_record_file_content, file_content_len, project_dir,
-    project_file, project_file_history, project_log, record_content_len,
+    extract_object_genesis, extract_object_genesis_with_phase, extract_record_file_content,
+    file_content_len, project_dir, project_file, project_file_history, project_log,
+    record_content_len,
 };
 
 pub fn map_fabric_err(err: FabricError) -> VfsError {
@@ -118,11 +119,74 @@ fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
 
 const MAX_CACHED_PROJECTIONS: usize = 256;
 
+/// Reason why a directory entry is hidden/quarantined from ordinary `walk` / `readdir` projections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuarantineReason {
+    /// Partial replica lacks the target object's immutable genesis record (fail-closed).
+    MissingGenesis,
+    /// Target object's immutable `TypeId` does not match the directory entry's declared `NodeKind`.
+    TypeMismatch,
+    /// A `Dir` or `AppendLog` entry targets an object whose `WritePolicy` is not `SubkeyAuthorOnly`.
+    InvalidContainerWritePolicy,
+    /// A container under a `DomainEditors` parent tightened its base write policy without
+    /// historical `Owner | Manager` authority at creation/linking time.
+    UnauthorizedPolicyTightening,
+}
+
+/// Governance view of a quarantined directory entry exposed exclusively to `Owner | Manager`
+/// cleanup routines so malicious squatting entries can be inspected and removed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuarantinedDirEntry {
+    pub name: String,
+    pub kind: VfsNodeKind,
+    pub target_object_hex: String,
+    pub entry_subkey_owner_hex: String,
+    pub entry_subkey_nonce_hex: String,
+    pub entry_hex: String,
+    pub reason: QuarantineReason,
+}
+
+/// Enforces directory-tree container write-policy monotonicity: under a `DomainEditors` parent
+/// directory, only `Owner | Manager` may tighten a child container (`Dir` / `AppendLog`) away from
+/// `BaseWritePolicy::DomainEditors`.
+pub(crate) fn allows_container_write_policy(
+    parent_policy: Option<BaseWritePolicy>,
+    target_policy: BaseWritePolicy,
+    actor_role: Option<Role>,
+) -> bool {
+    if parent_policy == Some(BaseWritePolicy::DomainEditors)
+        && target_policy != BaseWritePolicy::DomainEditors
+    {
+        return matches!(actor_role, Some(Role::Owner | Role::Manager));
+    }
+    true
+}
+
+#[derive(Clone, Debug)]
+enum EntryVerdict {
+    Visible,
+    Quarantined(QuarantineReason),
+    Forbidden,
+}
+
 struct CachedProjection<T> {
     tips: Vec<RecordId>,
     proj: Arc<T>,
-    write_policy: Option<VfsWritePolicy>,
-    creator_user_hex: Option<String>,
+    genesis: Option<(ObjectGenesisV1, DomainControlId)>,
+}
+
+impl<T> CachedProjection<T> {
+    fn write_policy(&self) -> Option<VfsWritePolicy> {
+        self.genesis
+            .as_ref()
+            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)))
+    }
+
+    fn creator_user_hex(&self) -> Option<String> {
+        self.genesis
+            .as_ref()
+            .map(|(g, _)| hex::encode(g.creator_user.as_bytes()))
+    }
 }
 
 struct CachedAuthorTip {
@@ -257,7 +321,15 @@ impl SpaceVfsBackend {
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<(Arc<DirProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+    ) -> Result<
+        (
+            Arc<DirProjection>,
+            Option<VfsWritePolicy>,
+            Option<String>,
+            Option<(ObjectGenesisV1, DomainControlId)>,
+        ),
+        VfsError,
+    > {
         let exact_tips = self.fetch_exact_tips(domain, object).await?;
         if let Some(ref tips) = exact_tips
             && let Ok(guard) = self.cache.lock()
@@ -266,8 +338,9 @@ impl SpaceVfsBackend {
         {
             return Ok((
                 Arc::clone(&cached.proj),
-                cached.write_policy,
-                cached.creator_user_hex.clone(),
+                cached.write_policy(),
+                cached.creator_user_hex(),
+                cached.genesis.clone(),
             ));
         }
         let recs = self
@@ -275,13 +348,13 @@ impl SpaceVfsBackend {
             .list_object_records(domain, object)
             .await
             .map_err(map_fabric_err)?;
-        let genesis = extract_object_genesis(&recs);
+        let genesis = extract_object_genesis_with_phase(&recs);
         let write_policy = genesis
             .as_ref()
-            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
         let creator_user_hex = genesis
             .as_ref()
-            .map(|g| hex::encode(g.creator_user.as_bytes()));
+            .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
         let proj = Arc::new(project_dir(domain, object, &recs));
         if let Some(tips) = exact_tips
             && let Ok(mut guard) = self.cache.lock()
@@ -294,19 +367,26 @@ impl SpaceVfsBackend {
                 CachedProjection {
                     tips,
                     proj: Arc::clone(&proj),
-                    write_policy,
-                    creator_user_hex: creator_user_hex.clone(),
+                    genesis: genesis.clone(),
                 },
             );
         }
-        Ok((proj, write_policy, creator_user_hex))
+        Ok((proj, write_policy, creator_user_hex, genesis))
     }
 
     async fn load_file_cached(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<(Arc<FileProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+    ) -> Result<
+        (
+            Arc<FileProjection>,
+            Option<VfsWritePolicy>,
+            Option<String>,
+            Option<(ObjectGenesisV1, DomainControlId)>,
+        ),
+        VfsError,
+    > {
         let exact_tips = self.fetch_exact_tips(domain, object).await?;
         if let Some(ref tips) = exact_tips
             && let Ok(guard) = self.cache.lock()
@@ -315,8 +395,9 @@ impl SpaceVfsBackend {
         {
             return Ok((
                 Arc::clone(&cached.proj),
-                cached.write_policy,
-                cached.creator_user_hex.clone(),
+                cached.write_policy(),
+                cached.creator_user_hex(),
+                cached.genesis.clone(),
             ));
         }
         let recs = self
@@ -324,13 +405,13 @@ impl SpaceVfsBackend {
             .list_object_records(domain, object)
             .await
             .map_err(map_fabric_err)?;
-        let genesis = extract_object_genesis(&recs);
+        let genesis = extract_object_genesis_with_phase(&recs);
         let write_policy = genesis
             .as_ref()
-            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
         let creator_user_hex = genesis
             .as_ref()
-            .map(|g| hex::encode(g.creator_user.as_bytes()));
+            .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
         let proj = Arc::new(project_file(&recs));
         if let Some(tips) = exact_tips
             && let Ok(mut guard) = self.cache.lock()
@@ -343,19 +424,26 @@ impl SpaceVfsBackend {
                 CachedProjection {
                     tips,
                     proj: Arc::clone(&proj),
-                    write_policy,
-                    creator_user_hex: creator_user_hex.clone(),
+                    genesis: genesis.clone(),
                 },
             );
         }
-        Ok((proj, write_policy, creator_user_hex))
+        Ok((proj, write_policy, creator_user_hex, genesis))
     }
 
     async fn load_log_cached(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<(Arc<LogProjection>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+    ) -> Result<
+        (
+            Arc<LogProjection>,
+            Option<VfsWritePolicy>,
+            Option<String>,
+            Option<(ObjectGenesisV1, DomainControlId)>,
+        ),
+        VfsError,
+    > {
         let exact_tips = self.fetch_exact_tips(domain, object).await?;
         if let Some(ref tips) = exact_tips
             && let Ok(guard) = self.cache.lock()
@@ -364,8 +452,9 @@ impl SpaceVfsBackend {
         {
             return Ok((
                 Arc::clone(&cached.proj),
-                cached.write_policy,
-                cached.creator_user_hex.clone(),
+                cached.write_policy(),
+                cached.creator_user_hex(),
+                cached.genesis.clone(),
             ));
         }
         let recs = self
@@ -373,13 +462,13 @@ impl SpaceVfsBackend {
             .list_object_records(domain, object)
             .await
             .map_err(map_fabric_err)?;
-        let genesis = extract_object_genesis(&recs);
+        let genesis = extract_object_genesis_with_phase(&recs);
         let write_policy = genesis
             .as_ref()
-            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
+            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
         let creator_user_hex = genesis
             .as_ref()
-            .map(|g| hex::encode(g.creator_user.as_bytes()));
+            .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
         let proj = Arc::new(project_log(domain, object, &recs));
         if let Some(tips) = exact_tips
             && let Ok(mut guard) = self.cache.lock()
@@ -392,12 +481,11 @@ impl SpaceVfsBackend {
                 CachedProjection {
                     tips,
                     proj: Arc::clone(&proj),
-                    write_policy,
-                    creator_user_hex: creator_user_hex.clone(),
+                    genesis: genesis.clone(),
                 },
             );
         }
-        Ok((proj, write_policy, creator_user_hex))
+        Ok((proj, write_policy, creator_user_hex, genesis))
     }
 
     async fn resolve_root_dir(&self) -> Result<ObjectId, VfsError> {
@@ -427,11 +515,149 @@ impl SpaceVfsBackend {
 
     pub async fn space_name(&self) -> Result<Option<String>, VfsError> {
         let root_dir = self.resolve_root_dir().await?;
-        let (proj, _, _) = self.load_dir_cached(self.domain, root_dir).await?;
+        let (proj, _, _, _) = self.load_dir_cached(self.domain, root_dir).await?;
         Ok(proj
             .space_name
             .as_ref()
             .map(|name| name.as_str().to_owned()))
+    }
+
+    async fn load_object_genesis_for_entry(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        kind: NodeKind,
+    ) -> Result<Option<(ObjectGenesisV1, DomainControlId)>, VfsError> {
+        let res = match kind {
+            NodeKind::Dir => self.load_dir_cached(domain, object).await.map(|t| t.3),
+            NodeKind::File => self.load_file_cached(domain, object).await.map(|t| t.3),
+            NodeKind::AppendLog => self.load_log_cached(domain, object).await.map(|t| t.3),
+        };
+        match res {
+            Ok(genesis) => Ok(genesis),
+            // Partial replica missing the child object or its records MUST fail closed as missing genesis.
+            Err(VfsError::NotFound | VfsError::MissingObject) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn classify_genesis_for_entry(
+        &self,
+        parent_policy: Option<BaseWritePolicy>,
+        entry: &DirEntryView,
+        genesis_opt: Option<&(ObjectGenesisV1, DomainControlId)>,
+    ) -> Result<EntryVerdict, VfsError> {
+        if entry.target_domain != self.domain {
+            return Ok(EntryVerdict::Forbidden);
+        }
+        let Some((genesis, genesis_phase)) = genesis_opt else {
+            return Ok(EntryVerdict::Quarantined(QuarantineReason::MissingGenesis));
+        };
+        let expected_type = match entry.kind {
+            NodeKind::File => TYPE_CORE_FILE,
+            NodeKind::Dir => TYPE_CORE_DIR,
+            NodeKind::AppendLog => TYPE_CORE_LOG,
+        };
+        if genesis.type_id.as_str() != expected_type {
+            return if parent_policy == Some(BaseWritePolicy::DomainEditors) {
+                Ok(EntryVerdict::Quarantined(QuarantineReason::TypeMismatch))
+            } else {
+                Ok(EntryVerdict::Forbidden)
+            };
+        }
+        let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
+        if is_container && !matches!(genesis.write_policy, WritePolicy::SubkeyAuthorOnly { .. }) {
+            return if parent_policy == Some(BaseWritePolicy::DomainEditors) {
+                Ok(EntryVerdict::Quarantined(
+                    QuarantineReason::InvalidContainerWritePolicy,
+                ))
+            } else {
+                Ok(EntryVerdict::Forbidden)
+            };
+        }
+        let target_base = extract_base_write_policy(genesis.write_policy);
+        if parent_policy == Some(BaseWritePolicy::DomainEditors) {
+            if is_container && target_base != BaseWritePolicy::DomainEditors {
+                let creator_role = self
+                    .fabric
+                    .effective_role_at_phase(
+                        entry.target_domain,
+                        genesis.creator_user,
+                        *genesis_phase,
+                    )
+                    .await
+                    .map_err(map_fabric_err)?;
+                let linker_role = self
+                    .fabric
+                    .effective_role_at_phase(
+                        self.domain,
+                        entry.entry_subkey.owner_user,
+                        entry.origin_policy_phase,
+                    )
+                    .await
+                    .map_err(map_fabric_err)?;
+                if !(allows_container_write_policy(parent_policy, target_base, creator_role)
+                    && allows_container_write_policy(parent_policy, target_base, linker_role))
+                {
+                    return Ok(EntryVerdict::Quarantined(
+                        QuarantineReason::UnauthorizedPolicyTightening,
+                    ));
+                }
+            } else if entry.kind == NodeKind::File && target_base == BaseWritePolicy::ManagersOnly {
+                let linker_role = self
+                    .fabric
+                    .effective_role_at_phase(
+                        self.domain,
+                        entry.entry_subkey.owner_user,
+                        entry.origin_policy_phase,
+                    )
+                    .await
+                    .map_err(map_fabric_err)?;
+                if !matches!(linker_role, Some(Role::Owner | Role::Manager)) {
+                    return Ok(EntryVerdict::Forbidden);
+                }
+            }
+        }
+        Ok(EntryVerdict::Visible)
+    }
+
+    async fn classify_dir_entry(
+        &self,
+        parent_policy: Option<BaseWritePolicy>,
+        entry: &DirEntryView,
+    ) -> Result<EntryVerdict, VfsError> {
+        if entry.target_domain != self.domain {
+            return Ok(EntryVerdict::Forbidden);
+        }
+        let genesis = self
+            .load_object_genesis_for_entry(entry.target_domain, entry.target_object, entry.kind)
+            .await?;
+        self.classify_genesis_for_entry(parent_policy, entry, genesis.as_ref())
+            .await
+    }
+
+    async fn has_visible_entry_named(
+        &self,
+        parent_domain: AccessDomainId,
+        parent_obj: ObjectId,
+        parent_recs: &[OpenedRecord],
+        name: &DirEntryName,
+    ) -> Result<bool, VfsError> {
+        let parent_policy =
+            extract_object_genesis(parent_recs).map(|g| extract_base_write_policy(g.write_policy));
+        let parent_proj = project_dir(parent_domain, parent_obj, parent_recs);
+        for entry in &parent_proj.entries {
+            if entry.name != *name {
+                continue;
+            }
+            if matches!(
+                self.classify_dir_entry(parent_policy, entry).await?,
+                EntryVerdict::Visible
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn walk(
@@ -471,7 +697,7 @@ impl SpaceVfsBackend {
         let mut data_partition_root: Option<ObjectId> = None;
         let mut etc_partition_root: Option<ObjectId> = None;
         if let Some(root_id) = primary_domain_root
-            && let Ok((root_proj, _, _)) = self.load_dir_cached(self.domain, root_id).await
+            && let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_id).await
         {
             for e in &root_proj.entries {
                 if matches!(e.name.as_str(), "files" | "data" | "apps" | "etc" | "share") {
@@ -486,7 +712,7 @@ impl SpaceVfsBackend {
         }
         let mut protected_data_pkg_roots: BTreeSet<ObjectId> = BTreeSet::new();
         if let Some(data_id) = data_partition_root
-            && let Ok((data_proj, _, _)) = self.load_dir_cached(self.domain, data_id).await
+            && let Ok((data_proj, _, _, _)) = self.load_dir_cached(self.domain, data_id).await
         {
             for e in &data_proj.entries {
                 protected_data_pkg_roots.insert(e.target_object);
@@ -494,7 +720,7 @@ impl SpaceVfsBackend {
         }
         let mut protected_etc_entries: BTreeSet<ObjectId> = BTreeSet::new();
         if let Some(etc_id) = etc_partition_root
-            && let Ok((etc_proj, _, _)) = self.load_dir_cached(self.domain, etc_id).await
+            && let Ok((etc_proj, _, _, _)) = self.load_dir_cached(self.domain, etc_id).await
         {
             for e in &etc_proj.entries {
                 protected_etc_entries.insert(e.target_object);
@@ -505,59 +731,60 @@ impl SpaceVfsBackend {
             if cur_kind != NodeKind::Dir {
                 return Err(VfsError::NotADirectory);
             }
-            let (proj, cur_policy, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
+            let (proj, cur_policy, _, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
+            let cur_base_policy = cur_policy.map(vfs_policy_to_base);
             let mut matched: Option<&DirEntryView> = None;
             for entry in &proj.entries {
-                if entry.name == seg {
-                    if matched.is_some() {
-                        return Err(VfsError::Conflict);
+                if entry.name != seg {
+                    continue;
+                }
+                // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
+                if entry.target_domain != self.domain {
+                    return Err(VfsError::PermissionDenied);
+                }
+                // Reject directory cycles and links targeting DomainRoot.
+                if visited.contains(&entry.target_object)
+                    || domain_roots.contains(&entry.target_object)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                // Top-level partition roots are reachable ONLY directly from DomainRoot.
+                if protected_partition_roots.contains(&entry.target_object)
+                    && !domain_roots.contains(&cur_obj)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                // App data partition roots (`data/<pkg>`) are reachable ONLY directly from `data/`.
+                if protected_data_pkg_roots.contains(&entry.target_object)
+                    && Some(cur_obj) != data_partition_root
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                // System `/etc/*` entries are reachable ONLY directly from `etc/`.
+                if protected_etc_entries.contains(&entry.target_object)
+                    && Some(cur_obj) != etc_partition_root
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                match self.classify_dir_entry(cur_base_policy, entry).await? {
+                    EntryVerdict::Visible => {
+                        if matched.is_some() {
+                            return Err(VfsError::Conflict);
+                        }
+                        matched = Some(entry);
                     }
-                    matched = Some(entry);
+                    EntryVerdict::Quarantined(_) => {
+                        // Deterministically ignore quarantined squatting/partial entries so they
+                        // cannot lock out or conflict with valid sibling entries.
+                        continue;
+                    }
+                    EntryVerdict::Forbidden => {
+                        return Err(VfsError::PermissionDenied);
+                    }
                 }
             }
             let entry = matched.ok_or(VfsError::NotFound)?.clone();
-            // Never silently hop into a foreign AccessDomain without explicit PID domain mount authorization!
-            if entry.target_domain != self.domain {
-                return Err(VfsError::PermissionDenied);
-            }
-            // Reject directory cycles and links targeting DomainRoot.
-            if !visited.insert(entry.target_object) || domain_roots.contains(&entry.target_object) {
-                return Err(VfsError::PermissionDenied);
-            }
-            // Top-level partition roots are reachable ONLY directly from DomainRoot.
-            if protected_partition_roots.contains(&entry.target_object)
-                && !domain_roots.contains(&cur_obj)
-            {
-                return Err(VfsError::PermissionDenied);
-            }
-            // App data partition roots (`data/<pkg>`) are reachable ONLY directly from `data/`.
-            if protected_data_pkg_roots.contains(&entry.target_object)
-                && Some(cur_obj) != data_partition_root
-            {
-                return Err(VfsError::PermissionDenied);
-            }
-            // System `/etc/*` entries (e.g. `member_profiles`) are reachable ONLY directly from `etc/`.
-            if protected_etc_entries.contains(&entry.target_object)
-                && Some(cur_obj) != etc_partition_root
-            {
-                return Err(VfsError::PermissionDenied);
-            }
-            // Verify target object's immutable genesis type matches `entry.kind` and forbid
-            // crossing from a `DomainEditors` directory into a `ManagersOnly` target object.
-            let (_, _, target_policy, target_type_id) = self
-                .inspect_object_genesis_meta(entry.target_domain, entry.target_object)
-                .await?;
-            let expected_type = match entry.kind {
-                NodeKind::File => TYPE_CORE_FILE,
-                NodeKind::Dir => TYPE_CORE_DIR,
-                NodeKind::AppendLog => TYPE_CORE_LOG,
-            };
-            if target_type_id.as_deref() != Some(expected_type) {
-                return Err(VfsError::PermissionDenied);
-            }
-            if cur_policy == Some(VfsWritePolicy::DomainEditors)
-                && target_policy == Some(VfsWritePolicy::ManagersOnly)
-            {
+            if !visited.insert(entry.target_object) {
                 return Err(VfsError::PermissionDenied);
             }
 
@@ -583,25 +810,98 @@ impl SpaceVfsBackend {
         ))
     }
 
-    async fn inspect_object_genesis_meta(
+    /// Governance inspection for `Owner | Manager`: lists quarantined directory entries under
+    /// `path` (entries hidden from ordinary `walk` / `readdir` due to unauthorized tightening,
+    /// invalid container policy, type mismatch, or missing genesis) for explicit cleanup.
+    pub async fn list_quarantined_entries(
         &self,
-        domain: AccessDomainId,
-        object: ObjectId,
-    ) -> Result<(u64, Option<String>, Option<VfsWritePolicy>, Option<String>), VfsError> {
-        let recs = self
+        path: &VfsPath,
+    ) -> Result<Vec<QuarantinedDirEntry>, VfsError> {
+        let local_role = self
             .fabric
-            .list_object_records(domain, object)
+            .domain_info(self.domain)
+            .await
+            .map_err(map_fabric_err)?
+            .and_then(|i| i.local_role);
+        if !matches!(local_role, Some(Role::Owner | Role::Manager)) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (node, _) = self.walk(path).await?;
+        if node.kind != NodeKind::Dir {
+            return Err(VfsError::NotADirectory);
+        }
+        let (proj, dir_policy, _, _) = self.load_dir_cached(node.domain, node.object).await?;
+        let parent_base = dir_policy.map(vfs_policy_to_base);
+        let mut out = Vec::new();
+        for entry in &proj.entries {
+            if entry.target_domain != self.domain {
+                continue;
+            }
+            if let EntryVerdict::Quarantined(reason) =
+                self.classify_dir_entry(parent_base, entry).await?
+            {
+                out.push(QuarantinedDirEntry {
+                    name: entry.name.as_str().to_owned(),
+                    kind: node_kind_to_vfs(entry.kind),
+                    target_object_hex: hex::encode(entry.target_object.as_bytes()),
+                    entry_subkey_owner_hex: hex::encode(entry.entry_subkey.owner_user.as_bytes()),
+                    entry_subkey_nonce_hex: hex::encode(entry.entry_subkey.nonce),
+                    entry_hex: hex::encode(entry.subkey_id.as_bytes()),
+                    reason,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Governance cleanup for `Owner | Manager`: removes a quarantined directory entry by its
+    /// `entry_hex` (`SubkeyId`) directly from `parent_path`.
+    pub async fn remove_quarantined_entry(
+        &self,
+        parent_path: &VfsPath,
+        entry_hex: &str,
+    ) -> Result<(), VfsError> {
+        let local_role = self
+            .fabric
+            .domain_info(self.domain)
+            .await
+            .map_err(map_fabric_err)?
+            .and_then(|i| i.local_role);
+        if !matches!(local_role, Some(Role::Owner | Role::Manager)) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let target_sid = parse_hex_32(entry_hex)?;
+        let (node, _) = self.walk(parent_path).await?;
+        if node.kind != NodeKind::Dir {
+            return Err(VfsError::NotADirectory);
+        }
+        let (proj, _, _, _) = self.load_dir_cached(node.domain, node.object).await?;
+        let entry = proj
+            .entries
+            .iter()
+            .find(|e| e.subkey_id.as_bytes() == &target_sid)
+            .ok_or(VfsError::NotFound)?;
+        let op = DirOpV1::RemoveEntry {
+            entry_subkey: entry.entry_subkey,
+        };
+        let parents = BoundedCanonicalSet::try_new(entry.active_records.as_slice().to_vec())
+            .map_err(|_| VfsError::InvalidInput("active records exceed parent cap".into()))?;
+        let payload = RecordPayloadV1::Inline(
+            InlinePayload::new(op.to_canonical_bytes())
+                .map_err(|e| VfsError::Backend(format!("{e:?}")))?,
+        );
+        self.fabric
+            .append_record(AppendRecordRequest {
+                domain: node.domain,
+                object: node.object,
+                parents,
+                subkey: Some(entry.entry_subkey),
+                payload,
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
             .await
             .map_err(map_fabric_err)?;
-        let Some(genesis) = extract_object_genesis(&recs) else {
-            return Err(VfsError::NotFound);
-        };
-        let policy = Some(base_policy_to_vfs(extract_base_write_policy(
-            genesis.write_policy,
-        )));
-        let creator = Some(hex::encode(genesis.creator_user.as_bytes()));
-        let type_id = Some(genesis.type_id.as_str().to_owned());
-        Ok((recs.len() as u64, creator, policy, type_id))
+        Ok(())
     }
 
     pub async fn resolve_object_ref(&self, path: &VfsPath) -> Result<ResolvedObjectRef, VfsError> {
@@ -628,21 +928,41 @@ impl SpaceVfsBackend {
         object: ObjectId,
         kind: NodeKind,
     ) -> Result<(u64, Option<String>, Option<VfsWritePolicy>, Option<String>), VfsError> {
+        let (size, version_hex, write_policy, creator_user_hex, _) =
+            self.object_meta_with_genesis(domain, object, kind).await?;
+        Ok((size, version_hex, write_policy, creator_user_hex))
+    }
+
+    async fn object_meta_with_genesis(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        kind: NodeKind,
+    ) -> Result<
+        (
+            u64,
+            Option<String>,
+            Option<VfsWritePolicy>,
+            Option<String>,
+            Option<(ObjectGenesisV1, DomainControlId)>,
+        ),
+        VfsError,
+    > {
         match kind {
             NodeKind::Dir => {
-                let (_, write_policy, creator_user_hex) =
+                let (_, write_policy, creator_user_hex, genesis) =
                     self.load_dir_cached(domain, object).await?;
-                Ok((0, None, write_policy, creator_user_hex))
+                Ok((0, None, write_policy, creator_user_hex, genesis))
             }
             NodeKind::File => {
-                let (proj, write_policy, creator_user_hex) =
+                let (proj, write_policy, creator_user_hex, genesis) =
                     self.load_file_cached(domain, object).await?;
                 let size = file_content_len(proj.content());
                 let version_hex = proj.current_record().map(|r| hex::encode(r.as_bytes()));
-                Ok((size, version_hex, write_policy, creator_user_hex))
+                Ok((size, version_hex, write_policy, creator_user_hex, genesis))
             }
             NodeKind::AppendLog => {
-                let (proj, write_policy, creator_user_hex) =
+                let (proj, write_policy, creator_user_hex, genesis) =
                     self.load_log_cached(domain, object).await?;
                 let version_hex = proj
                     .events
@@ -653,6 +973,7 @@ impl SpaceVfsBackend {
                     version_hex,
                     write_policy,
                     creator_user_hex,
+                    genesis,
                 ))
             }
         }
@@ -972,15 +1293,27 @@ impl SpaceVfsBackend {
             .list_object_records(parent.domain, parent.object)
             .await
             .map_err(map_fabric_err)?;
-        let parent_proj = project_dir(parent.domain, parent.object, &parent_recs);
-        if parent_proj.entries.iter().any(|e| e.name == name) {
+        if self
+            .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
+            .await?
+        {
             return Err(VfsError::AlreadyExists);
         }
-        let parent_policy = extract_object_genesis(&parent_recs)
-            .map(|g| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
-        let effective_policy = requested_policy
-            .or(parent_policy)
-            .unwrap_or(VfsWritePolicy::DomainEditors);
+        let parent_base = extract_object_genesis(&parent_recs)
+            .map(|g| extract_base_write_policy(g.write_policy))
+            .ok_or(VfsError::PermissionDenied)?;
+        let effective_base = requested_policy
+            .map(vfs_policy_to_base)
+            .unwrap_or(parent_base);
+        let local_role = self
+            .fabric
+            .domain_info(parent.domain)
+            .await
+            .map_err(map_fabric_err)?
+            .and_then(|i| i.local_role);
+        if !allows_container_write_policy(Some(parent_base), effective_base, local_role) {
+            return Err(VfsError::PermissionDenied);
+        }
         let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
         let dag_policy = DagPolicy::mergeable(MAX_MERGEABLE_PARENTS)
@@ -988,7 +1321,7 @@ impl SpaceVfsBackend {
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
             write_policy: WritePolicy::SubkeyAuthorOnly {
-                base: vfs_policy_to_base(effective_policy),
+                base: effective_base,
             },
             dag_policy,
             flags: NodeFlags::NONE.to_object_flags(),
@@ -1009,6 +1342,85 @@ impl SpaceVfsBackend {
             dir_obj,
             NodeKind::Dir,
             NodeFlags::NONE,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_log_with_policy(
+        &self,
+        path: &VfsPath,
+        flags: VfsLogFlags,
+        policy: VfsWritePolicy,
+    ) -> Result<(), VfsError> {
+        self.create_log_internal(path, flags, Some(policy)).await
+    }
+
+    async fn create_log_internal(
+        &self,
+        path: &VfsPath,
+        flags: VfsLogFlags,
+        requested_policy: Option<VfsWritePolicy>,
+    ) -> Result<(), VfsError> {
+        if path.is_root() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let (parent, name) = self.resolve_parent(path).await?;
+        let parent_recs = self
+            .fabric
+            .list_object_records(parent.domain, parent.object)
+            .await
+            .map_err(map_fabric_err)?;
+        if self
+            .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
+            .await?
+        {
+            return Err(VfsError::AlreadyExists);
+        }
+        let parent_base = extract_object_genesis(&parent_recs)
+            .map(|g| extract_base_write_policy(g.write_policy))
+            .ok_or(VfsError::PermissionDenied)?;
+        let effective_base = requested_policy
+            .map(vfs_policy_to_base)
+            .unwrap_or(parent_base);
+        let local_role = self
+            .fabric
+            .domain_info(parent.domain)
+            .await
+            .map_err(map_fabric_err)?
+            .and_then(|i| i.local_role);
+        if !allows_container_write_policy(Some(parent_base), effective_base, local_role) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let node_flags = NodeFlags::from_bits(flags.bits()).map_err(|_| VfsError::Unsupported)?;
+        let dag_policy = DagPolicy::author_chained(MAX_LOG_PARENTS)
+            .map_err(|e| VfsError::Backend(e.to_string()))?;
+        let spec = ObjectGenesisV1 {
+            type_id: log_type,
+            write_policy: WritePolicy::SubkeyAuthorOnly {
+                base: effective_base,
+            },
+            dag_policy,
+            flags: node_flags.to_object_flags(),
+            creator_user: user,
+            creation_nonce: self.next_nonce(path.as_str().as_bytes()),
+            initial_content_root: None,
+        };
+        let (log_obj, _) = self
+            .fabric
+            .create_object(parent.domain, spec, None, BoundedCanonicalSet::empty())
+            .await
+            .map_err(map_fabric_err)?;
+        self.link_child_in_dir(
+            parent.domain,
+            parent.object,
+            name,
+            parent.domain,
+            log_obj,
+            NodeKind::AppendLog,
+            node_flags,
         )
         .await?;
         Ok(())
@@ -1173,8 +1585,10 @@ impl SpaceVfsBackend {
                     .list_object_records(parent.domain, parent.object)
                     .await
                     .map_err(map_fabric_err)?;
-                let parent_proj = project_dir(parent.domain, parent.object, &parent_recs);
-                if parent_proj.entries.iter().any(|e| e.name == name) {
+                if self
+                    .has_visible_entry_named(parent.domain, parent.object, &parent_recs, &name)
+                    .await?
+                {
                     return Err(VfsError::AlreadyExists);
                 }
                 let (_, _, parent_policy, _) = self
@@ -1259,7 +1673,9 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::Dir {
                 return Err(VfsError::NotADirectory);
             }
-            let (proj, _, _) = self.load_dir_cached(node.domain, node.object).await?;
+            let (proj, parent_policy, _, _) =
+                self.load_dir_cached(node.domain, node.object).await?;
+            let parent_base_policy = parent_policy.map(vfs_policy_to_base);
             let domain_readonly = self.is_domain_readonly(self.domain).await;
             let mut out = Vec::with_capacity(proj.entries.len());
             for entry in &proj.entries {
@@ -1268,11 +1684,27 @@ impl VfsBackend for SpaceVfsBackend {
                     if entry.target_domain != self.domain {
                         (0, None, None, None, true)
                     } else {
-                        let (sz, vh, wp, cr) = self
-                            .object_meta(entry.target_domain, entry.target_object, entry.kind)
-                            .await
-                            .unwrap_or((0, None, None, None));
-                        (sz, vh, wp, cr, domain_readonly)
+                        let meta_res = self
+                            .object_meta_with_genesis(
+                                entry.target_domain,
+                                entry.target_object,
+                                entry.kind,
+                            )
+                            .await;
+                        let (sz, vh, wp, cr, genesis) = match meta_res {
+                            Ok(meta) => meta,
+                            Err(VfsError::NotFound | VfsError::MissingObject) => {
+                                (0, None, None, None, None)
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        match self
+                            .classify_genesis_for_entry(parent_base_policy, entry, genesis.as_ref())
+                            .await?
+                        {
+                            EntryVerdict::Visible => (sz, vh, wp, cr, domain_readonly),
+                            EntryVerdict::Quarantined(_) | EntryVerdict::Forbidden => continue,
+                        }
                     };
                 let name = VfsSegment::parse(entry.name.as_str())?;
                 out.push(VfsDirEntry {
@@ -1300,7 +1732,7 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::File {
                 return Err(VfsError::Unsupported);
             }
-            let (proj, _, _) = self.load_file_cached(node.domain, node.object).await?;
+            let (proj, _, _, _) = self.load_file_cached(node.domain, node.object).await?;
             self.read_file_content(proj.content().clone()).await
         })
     }
@@ -1319,7 +1751,7 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::File {
                 return Err(VfsError::Unsupported);
             }
-            let (proj, _, _) = self.load_file_cached(node.domain, node.object).await?;
+            let (proj, _, _, _) = self.load_file_cached(node.domain, node.object).await?;
             self.read_file_content_range(proj.content().clone(), offset, len)
                 .await
         })
@@ -1445,10 +1877,9 @@ impl VfsBackend for SpaceVfsBackend {
                 .list_object_records(dst_parent.domain, dst_parent.object)
                 .await
                 .map_err(map_fabric_err)?;
-            if project_dir(dst_parent.domain, dst_parent.object, &dst_recs)
-                .entries
-                .iter()
-                .any(|e| e.name == new_name)
+            if self
+                .has_visible_entry_named(dst_parent.domain, dst_parent.object, &dst_recs, &new_name)
+                .await?
             {
                 return Err(VfsError::AlreadyExists);
             }
@@ -1617,61 +2048,7 @@ impl VfsBackend for SpaceVfsBackend {
         path: &'a VfsPath,
         flags: VfsLogFlags,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async move {
-            if path.is_root() {
-                return Err(VfsError::AlreadyExists);
-            }
-            let (parent, name) = self.resolve_parent(path).await?;
-            let parent_recs = self
-                .fabric
-                .list_object_records(parent.domain, parent.object)
-                .await
-                .map_err(map_fabric_err)?;
-            if project_dir(parent.domain, parent.object, &parent_recs)
-                .entries
-                .iter()
-                .any(|e| e.name == name)
-            {
-                return Err(VfsError::AlreadyExists);
-            }
-            let parent_policy = extract_object_genesis(&parent_recs)
-                .map(|g| extract_base_write_policy(g.write_policy))
-                .unwrap_or(BaseWritePolicy::DomainEditors);
-            let user = self.fabric.local_user().await.map_err(map_fabric_err)?;
-            let log_type =
-                TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
-            let node_flags =
-                NodeFlags::from_bits(flags.bits()).map_err(|_| VfsError::Unsupported)?;
-            let dag_policy = DagPolicy::author_chained(MAX_LOG_PARENTS)
-                .map_err(|e| VfsError::Backend(e.to_string()))?;
-            let spec = ObjectGenesisV1 {
-                type_id: log_type,
-                write_policy: WritePolicy::SubkeyAuthorOnly {
-                    base: parent_policy,
-                },
-                dag_policy,
-                flags: node_flags.to_object_flags(),
-                creator_user: user,
-                creation_nonce: self.next_nonce(path.as_str().as_bytes()),
-                initial_content_root: None,
-            };
-            let (log_obj, _) = self
-                .fabric
-                .create_object(parent.domain, spec, None, BoundedCanonicalSet::empty())
-                .await
-                .map_err(map_fabric_err)?;
-            self.link_child_in_dir(
-                parent.domain,
-                parent.object,
-                name,
-                parent.domain,
-                log_obj,
-                NodeKind::AppendLog,
-                node_flags,
-            )
-            .await?;
-            Ok(())
-        })
+        Box::pin(async move { self.create_log_internal(path, flags, None).await })
     }
 
     fn append_log<'a>(
@@ -1831,7 +2208,7 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::AppendLog {
                 return Err(VfsError::Unsupported);
             }
-            let (proj, _, _) = self.load_log_cached(node.domain, node.object).await?;
+            let (proj, _, _, _) = self.load_log_cached(node.domain, node.object).await?;
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
             let cursor_bytes = cursor.and_then(|c| parse_hex_32(c).ok());
             let events = &proj.events;

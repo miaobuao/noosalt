@@ -272,40 +272,59 @@ abstract interface class ClientGateway {
     required String sessionId,
   });
 
-  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
   });
 
-  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
+    required String expectedSourcePin,
   });
 
-  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+  Future<HostAssetInfoDto> hostSetAssetBytes({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String fileName,
     required List<int> bytes,
   });
 
-  Future<void> hostClearWallpaper({
+  Future<void> hostClearAsset({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   });
 
-  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   });
 
-  Future<VfsReadChunkDto> hostReadWallpaperRange({
+  Future<VfsReadChunkDto> hostReadAssetRange({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required BigInt offset,
     required BigInt len,
+  });
+
+  Future<SafeRasterImageDto> mediaSanitizeRaster({
+    required List<int> bytes,
+    SafeImageBoundsDto? bounds,
+  });
+
+  Future<SafeRasterImageDto> mediaReadSafeImage({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+    SafeImageBoundsDto? bounds,
   });
 
   Future<List<BindingEntryDto>> bindingsList({
@@ -574,9 +593,12 @@ abstract interface class ClientGateway {
     String? spaceHex,
   });
 
+  Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId});
+
   Future<SelfProfileDto> setSelfProfile({
     required BigInt nodeId,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
   });
 
   Future<SelfProfileDto> membersGetSelfProfile({
@@ -588,14 +610,16 @@ abstract interface class ClientGateway {
   Future<SelfProfileDto> membersSetSelfProfile({
     required BigInt nodeId,
     required BigInt pid,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
   });
 
   Future<SelfProfileDto> membersSetSpaceProfile({
     required BigInt nodeId,
     required BigInt pid,
     String? spaceHex,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
   });
 
   Future<String?> membersSetAlias({
@@ -625,6 +649,34 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String grantIdHex,
     String? spaceHex,
+  });
+
+  Future<ManagementActionResultDto> membersSetRole({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    required GrantableRoleDto role,
+    String? spaceHex,
+  });
+
+  Future<ManagementActionResultDto> membersRemoveMember({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    String? spaceHex,
+  });
+
+  Future<ManagementActionResultDto> membersTransferOwnership({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String newOwnerHex,
+    String? spaceHex,
+  });
+
+  Future<void> procCheckSecurityAction({
+    required BigInt nodeId,
+    required BigInt pid,
+    required SecurityActionGroupDto group,
   });
 
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
@@ -1263,69 +1315,102 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
-  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
   }) =>
-      frb.sysInspectWallpaperSource(
+      frb.sysInspectHostAssetSource(
         nodeId: nodeId,
         callerPid: callerPid,
+        slot: slot,
         path: path,
       );
 
   @override
-  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
+    required String expectedSourcePin,
   }) =>
-      frb.sysCommitWallpaperFromVfs(
+      frb.sysCommitHostAssetFromVfs(
         nodeId: nodeId,
         callerPid: callerPid,
+        slot: slot,
         path: path,
+        expectedSourcePin: expectedSourcePin,
       );
 
   @override
-  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+  Future<HostAssetInfoDto> hostSetAssetBytes({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String fileName,
     required List<int> bytes,
   }) =>
-      frb.hostSetWallpaperBytes(
+      frb.hostSetAssetBytes(
         nodeId: nodeId,
         callerPid: callerPid,
+        slot: slot,
         fileName: fileName,
         bytes: bytes,
       );
 
   @override
-  Future<void> hostClearWallpaper({
+  Future<void> hostClearAsset({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   }) =>
-      frb.hostClearWallpaper(nodeId: nodeId, callerPid: callerPid);
+      frb.hostClearAsset(nodeId: nodeId, callerPid: callerPid, slot: slot);
 
   @override
-  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   }) =>
-      frb.hostGetWallpaperInfo(nodeId: nodeId, callerPid: callerPid);
+      frb.hostGetAssetMeta(nodeId: nodeId, callerPid: callerPid, slot: slot);
 
   @override
-  Future<VfsReadChunkDto> hostReadWallpaperRange({
+  Future<VfsReadChunkDto> hostReadAssetRange({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required BigInt offset,
     required BigInt len,
   }) =>
-      frb.hostReadWallpaperRange(
+      frb.hostReadAssetRange(
         nodeId: nodeId,
         callerPid: callerPid,
+        slot: slot,
         offset: offset,
         len: len,
+      );
+
+  @override
+  Future<SafeRasterImageDto> mediaSanitizeRaster({
+    required List<int> bytes,
+    SafeImageBoundsDto? bounds,
+  }) =>
+      frb.mediaSanitizeRaster(bytes: bytes, bounds: bounds);
+
+  @override
+  Future<SafeRasterImageDto> mediaReadSafeImage({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+    SafeImageBoundsDto? bounds,
+  }) =>
+      frb.mediaReadSafeImage(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        path: path,
+        bounds: bounds,
       );
 
   @override
@@ -1805,10 +1890,19 @@ class FrbClientGateway implements ClientGateway {
   }) => frb.getSelfProfile(nodeId: nodeId, spaceHex: spaceHex);
 
   @override
+  Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) =>
+      frb.getSelfAvatarBytes(nodeId: nodeId);
+
+  @override
   Future<SelfProfileDto> setSelfProfile({
     required BigInt nodeId,
-    String? displayName,
-  }) => frb.setSelfProfile(nodeId: nodeId, displayName: displayName);
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
+  }) => frb.setSelfProfile(
+    nodeId: nodeId,
+    nameUpdate: nameUpdate,
+    avatarUpdate: avatarUpdate,
+  );
 
   @override
   Future<SelfProfileDto> membersGetSelfProfile({
@@ -1821,11 +1915,13 @@ class FrbClientGateway implements ClientGateway {
   Future<SelfProfileDto> membersSetSelfProfile({
     required BigInt nodeId,
     required BigInt pid,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
   }) => frb.membersSetSelfProfile(
     nodeId: nodeId,
     pid: pid,
-    displayName: displayName,
+    nameUpdate: nameUpdate,
+    avatarUpdate: avatarUpdate,
   );
 
   @override
@@ -1833,12 +1929,14 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     String? spaceHex,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
   }) => frb.membersSetSpaceProfile(
     nodeId: nodeId,
     pid: pid,
     spaceHex: spaceHex,
-    displayName: displayName,
+    nameUpdate: nameUpdate,
+    avatarUpdate: avatarUpdate,
   );
 
   @override
@@ -1893,6 +1991,58 @@ class FrbClientGateway implements ClientGateway {
         grantIdHex: grantIdHex,
         spaceHex: spaceHex,
       );
+
+  @override
+  Future<ManagementActionResultDto> membersSetRole({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    required GrantableRoleDto role,
+    String? spaceHex,
+  }) =>
+      frb.membersSetRole(
+        nodeId: nodeId,
+        pid: pid,
+        userHex: userHex,
+        role: role,
+        spaceHex: spaceHex,
+      );
+
+  @override
+  Future<ManagementActionResultDto> membersRemoveMember({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String userHex,
+    String? spaceHex,
+  }) =>
+      frb.membersRemoveMember(
+        nodeId: nodeId,
+        pid: pid,
+        userHex: userHex,
+        spaceHex: spaceHex,
+      );
+
+  @override
+  Future<ManagementActionResultDto> membersTransferOwnership({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String newOwnerHex,
+    String? spaceHex,
+  }) =>
+      frb.membersTransferOwnership(
+        nodeId: nodeId,
+        pid: pid,
+        newOwnerHex: newOwnerHex,
+        spaceHex: spaceHex,
+      );
+
+  @override
+  Future<void> procCheckSecurityAction({
+    required BigInt nodeId,
+    required BigInt pid,
+    required SecurityActionGroupDto group,
+  }) =>
+      frb.procCheckSecurityAction(nodeId: nodeId, pid: pid, group: group);
 
   @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({

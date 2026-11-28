@@ -17,7 +17,7 @@ use peer_fabric::{
 use space_os::projectors::project_dir;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_COMPOSITOR, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_WM,
+    AppManifest, CAP_IO_HTTP, CAP_SYS_SERVICE, CAP_SYS_WM, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
     PKG_WORKBENCH, PackageRef,
 };
 use space_os::runtime_services::model::HttpHostPolicyDecision;
@@ -72,8 +72,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
-                        { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
+                        { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows" } }
                     ]
                 }
             ]
@@ -318,9 +317,9 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "id": "ui",
                     "kind": "surface",
                     "entry": "ui.html",
-                    "storage": { "domainData": { "writable": true } },
                     "capabilities": [
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
+                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 },
                 {
@@ -329,8 +328,8 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "entry": "helper.js",
                     "exported": true,
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Handle exported helper tasks" } },
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Handle exported helper tasks" } },
+                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -371,7 +370,11 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         .await
         .expect("bob pull pkg");
 
-    let caps = vec![CAP_NET_HTTP.to_owned(), CAP_SERVICE_BACKGROUND.to_owned()];
+    let caps = vec![
+        "vfs:mount:current_space:own_data:rw".to_owned(),
+        CAP_IO_HTTP.to_owned(),
+        "sys:service:background".to_owned(),
+    ];
     alice
         .pm
         .install_from_source(
@@ -633,9 +636,9 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "id": "ui",
                     "kind": "surface",
                     "entry": "ui.html",
-                    "storage": { "domainData": { "writable": true } },
                     "capabilities": [
-                        { "id": CAP_NET_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
+                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -655,7 +658,10 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
             Some(space_a),
             app_id,
             vec![],
-            vec![CAP_NET_HTTP.to_owned()],
+            vec![
+                "vfs:mount:current_space:own_data:rw".to_owned(),
+                CAP_IO_HTTP.to_owned(),
+            ],
             PackageAvailabilityScope::SpaceScoped,
             2_000,
         )
@@ -746,11 +752,17 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
                 "displayName": { "en": "FilesViewer" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
-                "storage": {
-                    "filesMounts": [
-                        { "mountPoint": "/space", "subpath": "/", "writable": true, "reason": { "en": "Browse space files" } }
-                    ]
-                }
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "scope": "current_space",
+                        "partition": "files",
+                        "mode": "rw",
+                        "mountPoint": "/space",
+                        "subpath": "/",
+                        "reason": { "en": "Browse space files" }
+                    }
+                ]
             }
         }),
         &[("index.html", b"<html>files</html>")],
@@ -767,7 +779,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
                 space_subpath: "/".to_owned(),
                 writable: true,
             }],
-            vec![],
+            vec!["vfs:mount:current_space:files:rw".to_owned()],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
         )
@@ -1118,7 +1130,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "displayName": { "en": "NoReason" },
             "icon": "assets/icon.svg",
             "entry": "index.html",
-            "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"] }]
+            "capabilities": [{ "id": CAP_IO_HTTP, "hosts": ["api.example.com"] }]
         }
     });
     assert!(
@@ -1143,8 +1155,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                 "kind": "service",
                 "entry": "svc.js",
                 "capabilities": [
-                    { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run service" } },
-                    { "id": CAP_WM, "reason": { "en": "Try hijack WM" } }
+                    { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run service" } },
+                    { "id": CAP_SYS_WM, "reason": { "en": "Try hijack WM" } }
                 ]
             }]
         }
@@ -1169,8 +1181,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                 "id": "tick",
                 "kind": "oneshot",
                 "entry": "tick.js",
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run timer" } }],
-                "triggers": [{ "kind": "timer", "id": "t1", "intervalSecs": 60 }]
+                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run timer" } }],
+                "triggers": [{ "kind": "timer", "intervalSecs": 60 }]
             }]
         }
     });
@@ -1195,7 +1207,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                 "kind": "oneshot",
                 "entry": "job.js",
                 "maxDurationSecs": 300,
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run job" } }]
+                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run job" } }]
             }]
         }
     });
@@ -1220,7 +1232,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                 "kind": "service",
                 "entry": "svc.js",
                 "idleTimeoutSecs": 600,
-                "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run svc" } }]
+                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run svc" } }]
             }]
         }
     });
@@ -1257,7 +1269,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch API" } }
+                { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1274,7 +1286,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             Some(team),
             app_id,
             vec![],
-            vec![CAP_NET_HTTP.to_owned()],
+            vec![CAP_IO_HTTP.to_owned()],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
         )
@@ -1292,7 +1304,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "evil.example.com"], "reason": { "en": "Fetch API" } }
+                { "id": CAP_IO_HTTP, "hosts": ["api.example.com", "evil.example.com"], "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1335,7 +1347,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     let _ = personal;
 
     // 8. Per-unit has_expanded_permissions catches unit-level privilege shifts, exported flips,
-    //    new privileged units, and widened contextMounts!
+    //    new privileged units, and widened vfs:mount files mode or subpath!
     let base_multi = AppManifest::parse_validated(
         serde_json::json!({
             "name": "org.example.perunit",
@@ -1351,17 +1363,25 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
-                        "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
-                        }
+                        "capabilities": [
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "ro",
+                                "mountPoint": "/space",
+                                "subpath": "/docs",
+                                "reason": { "en": "Read docs" }
+                            }
+                        ]
                     },
                     {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
+                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
                     }
                 ]
             }
@@ -1389,17 +1409,25 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
-                        "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
-                        }
+                        "capabilities": [
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "ro",
+                                "mountPoint": "/space",
+                                "subpath": "/docs",
+                                "reason": { "en": "Read docs" }
+                            }
+                        ]
                     },
                     {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
+                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
                     }
                 ]
             }
@@ -1412,7 +1440,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     .expect("flipped_exported");
     assert!(base_multi.has_expanded_permissions(&flipped_exported));
 
-    // Moving CAP_NET_HTTP from `ui` into `exported: true` `helper` MUST count as expansion.
+    // Moving CAP_IO_HTTP from `ui` into `exported: true` `helper` MUST count as expansion.
     let shifted_cap = AppManifest::parse_validated(
         serde_json::json!({
             "name": "org.example.perunit",
@@ -1428,10 +1456,18 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
-                        "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }]
-                        }
+                        "capabilities": [
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "ro",
+                                "mountPoint": "/space",
+                                "subpath": "/docs",
+                                "reason": { "en": "Read docs" }
+                            }
+                        ]
                     },
                     {
                         "id": "helper",
@@ -1439,8 +1475,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "helper.js",
                         "exported": true,
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
-                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }
+                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }
                         ]
                     }
                 ]
@@ -1454,8 +1490,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     .expect("shifted_cap");
     assert!(base_multi.has_expanded_permissions(&shifted_cap));
 
-    // Widening contextMounts (ro -> rw or /docs -> /) MUST count as expansion.
-    let widened_ctx = AppManifest::parse_validated(
+    // Widening vfs:mount files mode (ro -> rw) MUST count as expansion.
+    let widened_mode = AppManifest::parse_validated(
         serde_json::json!({
             "name": "org.example.perunit",
             "version": "1.0.1",
@@ -1470,17 +1506,25 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "kind": "surface",
                         "entry": "ui.html",
                         "exported": false,
-                        "capabilities": [{ "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }],
-                        "storage": {
-                            "contextMounts": [{ "subpath": "/docs", "writable": true, "reason": { "en": "Write docs" } }]
-                        }
+                        "capabilities": [
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "rw",
+                                "mountPoint": "/space",
+                                "subpath": "/docs",
+                                "reason": { "en": "Write docs" }
+                            }
+                        ]
                     },
                     {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
                         "exported": true,
-                        "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } }]
+                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
                     }
                 ]
             }
@@ -1490,6 +1534,53 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "org.example.perunit",
         false,
     )
-    .expect("widened_ctx");
-    assert!(base_multi.has_expanded_permissions(&widened_ctx));
+    .expect("widened_mode");
+    assert!(base_multi.has_expanded_permissions(&widened_mode));
+
+    // Widening vfs:mount files subpath (/docs -> /) MUST also count as expansion.
+    let widened_subpath = AppManifest::parse_validated(
+        serde_json::json!({
+            "name": "org.example.perunit",
+            "version": "1.0.1",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "PerUnit" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "units": [
+                    {
+                        "id": "ui",
+                        "kind": "surface",
+                        "entry": "ui.html",
+                        "exported": false,
+                        "capabilities": [
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "ro",
+                                "mountPoint": "/space",
+                                "subpath": "/",
+                                "reason": { "en": "Read all files" }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "helper",
+                        "kind": "service",
+                        "entry": "helper.js",
+                        "exported": true,
+                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
+                    }
+                ]
+            }
+        })
+        .to_string()
+        .as_bytes(),
+        "org.example.perunit",
+        false,
+    )
+    .expect("widened_subpath");
+    assert!(base_multi.has_expanded_permissions(&widened_subpath));
 }

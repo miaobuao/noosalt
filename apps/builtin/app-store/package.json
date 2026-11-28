@@ -23,42 +23,37 @@
         "entry": "index.html",
         "uiKit": true,
         "launchType": "singleton",
-        "storage": {
-          "domainData": {
-            "writable": true,
-            "reason": {
-              "en": "Sync installed application catalog and non-privileged default bindings across devices",
-              "zh": "在多设备间同步已安装应用目录与默认打开方式"
-            }
-          }
-        },
         "capabilities": [
           {
-            "id": "sys.spaces@1:mount_apps",
-            "reason": {
-              "en": "Scan joined Space apps/ directories to discover and publish applications",
-              "zh": "扫描已加入空间的应用目录以发现和发布应用"
-            }
-          },
-          {
-            "id": "sys.spaces@1:read",
+            "id": "sys:spaces",
+            "scope": "read",
             "reason": {
               "en": "Display source Space names alongside discoverable applications",
               "zh": "在应用列表中展示来源空间名称"
             }
           },
           {
-            "id": "sys.pkg@1:manage",
+            "id": "vfs:mount",
+            "scope": "current_space",
+            "partition": "own_data",
+            "mode": "rw"
+          },
+          {
+            "id": "vfs:mount",
+            "scope": "all_spaces",
+            "partition": "apps",
+            "mode": "rw",
             "reason": {
-              "en": "Install, update, and uninstall Space applications",
-              "zh": "安装、更新与卸载空间应用"
+              "en": "Scan joined Space apps/ directories to discover and publish applications",
+              "zh": "扫描已加入空间的应用目录以发现和发布应用"
             }
           },
           {
-            "id": "sys.bindings@1",
+            "id": "sys:pkg",
+            "scope": "manage",
             "reason": {
-              "en": "Configure default file and contract handlers",
-              "zh": "配置默认文件与契约处理程序"
+              "en": "Install, update, uninstall Space applications, and configure default bindings",
+              "zh": "安装、更新、卸载空间应用并配置默认打开方式"
             }
           }
         ]

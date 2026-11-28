@@ -460,87 +460,134 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         connectionId: connectionId,
       );
 
-  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
     required BigInt callerPid,
+    required String slot,
     required String path,
     BigInt? nodeId,
-  }) => gateway.sysInspectWallpaperSource(
+  }) => gateway.sysInspectHostAssetSource(
     nodeId: nodeId ?? _requireActiveNodeId(),
     callerPid: callerPid,
+    slot: slot,
     path: path,
   );
 
-  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
     required BigInt callerPid,
+    required String slot,
     required String path,
+    required String expectedSourcePin,
     BigInt? nodeId,
   }) async {
-    final info = await gateway.sysCommitWallpaperFromVfs(
+    final info = await gateway.sysCommitHostAssetFromVfs(
       nodeId: nodeId ?? _requireActiveNodeId(),
       callerPid: callerPid,
+      slot: slot,
       path: path,
+      expectedSourcePin: expectedSourcePin,
     );
-    _wallpaperInfo = info;
+    _hostAssets[info.slot] = info;
     _safeNotify();
     return info;
   }
 
-  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+  Future<HostAssetInfoDto> hostSetAssetBytes({
     required BigInt callerPid,
+    required String slot,
     required String fileName,
     required List<int> bytes,
     BigInt? nodeId,
   }) async {
-    final info = await gateway.hostSetWallpaperBytes(
+    final info = await gateway.hostSetAssetBytes(
       nodeId: nodeId ?? _requireActiveNodeId(),
       callerPid: callerPid,
+      slot: slot,
       fileName: fileName,
       bytes: bytes,
     );
-    _wallpaperInfo = info;
+    _hostAssets[info.slot] = info;
     _safeNotify();
     return info;
   }
 
-  Future<void> hostClearWallpaper({
+  Future<void> hostClearAsset({
     required BigInt callerPid,
+    required String slot,
     BigInt? nodeId,
   }) async {
-    await gateway.hostClearWallpaper(
+    await gateway.hostClearAsset(
       nodeId: nodeId ?? _requireActiveNodeId(),
       callerPid: callerPid,
+      slot: slot,
     );
-    if (_wallpaperInfo != null) {
-      _wallpaperInfo = null;
+    if (_hostAssets.remove(slot) != null) {
       _safeNotify();
     }
   }
 
-  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
     required BigInt callerPid,
+    required String slot,
     BigInt? nodeId,
     bool updateCache = true,
   }) async {
-    final info = await gateway.hostGetWallpaperInfo(
+    final info = await gateway.hostGetAssetMeta(
       nodeId: nodeId ?? _requireActiveNodeId(),
       callerPid: callerPid,
+      slot: slot,
     );
-    if (updateCache && info != _wallpaperInfo) {
-      _wallpaperInfo = info;
-      _safeNotify();
+    if (updateCache) {
+      final prev = _hostAssets[slot];
+      if (info != prev) {
+        if (info == null) {
+          _hostAssets.remove(slot);
+        } else {
+          _hostAssets[info.slot] = info;
+        }
+        _safeNotify();
+      }
     }
     return info;
   }
 
-  Future<VfsReadChunkDto> hostReadWallpaperRange({
+  Future<VfsReadChunkDto> hostReadAssetRange({
     required BigInt callerPid,
+    required String slot,
     required BigInt offset,
     required BigInt len,
     BigInt? nodeId,
-  }) => gateway.hostReadWallpaperRange(
+  }) => gateway.hostReadAssetRange(
     nodeId: nodeId ?? _requireActiveNodeId(),
     callerPid: callerPid,
+    slot: slot,
     offset: offset,
     len: len,
+  );
+
+  Future<SafeRasterImageDto> mediaSanitizeRaster({
+    required List<int> bytes,
+    SafeImageBoundsDto? bounds,
+  }) => gateway.mediaSanitizeRaster(bytes: bytes, bounds: bounds);
+
+  Future<SafeRasterImageDto> mediaReadSafeImage({
+    required BigInt callerPid,
+    required String path,
+    SafeImageBoundsDto? bounds,
+    BigInt? nodeId,
+  }) => gateway.mediaReadSafeImage(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    callerPid: callerPid,
+    path: path,
+    bounds: bounds,
+  );
+
+  Future<void> procCheckSecurityAction({
+    required BigInt pid,
+    required SecurityActionGroupDto group,
+    BigInt? nodeId,
+  }) => gateway.procCheckSecurityAction(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    group: group,
   );
 }

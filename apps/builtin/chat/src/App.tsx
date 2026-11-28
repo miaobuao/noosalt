@@ -28,8 +28,10 @@ import {
 import {
   SRV_DOMAINS,
   SRV_PUBSUB,
+  createAvatarLoader,
   formatMemberDisplayParts,
   localizeError,
+  memberAvatarPath,
   spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
@@ -39,7 +41,7 @@ import {
   type SpaceStatusSummary,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
-import { EmptyState, PromptModal } from "@spacekernel/ui";
+import { EmptyState, MemberAvatar, PromptModal } from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   conversationDomainHex,
@@ -261,8 +263,91 @@ export function App() {
   });
   const activeChannelsRoot = createMemo(() => {
     const hex = activeSpaceHex().trim().toLowerCase();
-    return hex ? `/spaces/${hex}/channels` : "/data/channels";
+    return hex ? `/spaces/${hex}/data/channels` : "/data/channels";
   });
+
+  const avatarLoader = createAvatarLoader(spacekernel);
+  const [avatarUrlMap, setAvatarUrlMap] = createSignal<Record<string, string>>({});
+
+  function hydrateSpaceMemberAvatars(spaceHex: string, memberList: MemberInfo[]) {
+    const spHex = spaceHex.trim().toLowerCase();
+    if (!spHex) return;
+    const immediateUpdates: Record<string, string> = {};
+    const clearedKeys: string[] = [];
+    for (const m of memberList) {
+      const uid = String(m.userHex || "").trim().toLowerCase();
+      if (!uid) continue;
+      const key = `${spHex}:${uid}`;
+      const avatar = m.avatar;
+      if (!avatar) {
+        clearedKeys.push(key);
+        continue;
+      }
+      const path = memberAvatarPath(spHex, avatar.fileName);
+      const cached = avatarLoader.peek(path, avatar.digest);
+      if (cached) {
+        immediateUpdates[key] = cached;
+        continue;
+      }
+      void avatarLoader
+        .load({
+          path,
+          avatar,
+          expectedUserHex: m.userHex,
+          signal: lifecycleAbort.signal,
+        })
+        .then((url) => {
+          if (disposed || !url) return;
+          setAvatarUrlMap((prev) =>
+            prev[key] === url ? prev : { ...prev, [key]: url },
+          );
+        });
+    }
+    if (Object.keys(immediateUpdates).length > 0 || clearedKeys.length > 0) {
+      setAvatarUrlMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of clearedKeys) {
+          if (k in next) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        for (const [k, v] of Object.entries(immediateUpdates)) {
+          if (next[k] !== v) {
+            next[k] = v;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }
+
+  function memberAvatarUrl(
+    userHex: string,
+    spaceHexOverride?: string | null,
+  ): string | null {
+    const uid = String(userHex || "").trim().toLowerCase();
+    if (!uid) return null;
+    const map = avatarUrlMap();
+    const explicitSpace = spaceHexOverride?.trim().toLowerCase();
+    if (explicitSpace) {
+      const direct = map[`${explicitSpace}:${uid}`];
+      if (direct) return direct;
+    }
+    const activeSp = activeSpaceHex().trim().toLowerCase();
+    return activeSp ? (map[`${activeSp}:${uid}`] ?? null) : null;
+  }
+
+  function dmPeerHex(conv: { participantUserHexes?: string[] }): string | null {
+    const participants = conv.participantUserHexes || [];
+    const self = selfHex();
+    const other = participants.find(
+      (u) => String(u || "").trim().toLowerCase() !== self,
+    );
+    return other ?? participants[0] ?? null;
+  }
 
   const selfHex = createMemo(() =>
     String(env().userHex || "").trim().toLowerCase(),
@@ -893,13 +978,19 @@ export function App() {
         listDirectMessageSpaces({
           vfs: spacekernel.vfs,
           spaces: spaces(),
-          listSpaceMembers: (hex) => spacekernel.members.list({ spaceHex: hex }),
+          listSpaceMembers: async (hex) => {
+            const list = await spacekernel.members.list({ spaceHex: hex });
+            const safe = Array.isArray(list) ? list : [];
+            hydrateSpaceMemberAvatars(hex, safe);
+            return safe;
+          },
           defaultChannelTitle: dict().defaultChannelTitle,
         }).catch(() => []),
       ]);
       if (disposed) return;
       const safeMembers = Array.isArray(memberList) ? memberList : [];
       setMembers(safeMembers);
+      hydrateSpaceMemberAvatars(spHex, safeMembers);
 
       const items = await listAllConversations({
         vfs: spacekernel.vfs,
@@ -1859,6 +1950,7 @@ export function App() {
       liveBarsRo = null;
       disposed = true;
       lifecycleAbort.abort();
+      avatarLoader.dispose();
       window.removeEventListener("pagehide", handlePageHide);
       document.removeEventListener("click", handleDocumentClick);
       document.removeEventListener("keydown", handleDocumentKeyDown);
@@ -2035,10 +2127,22 @@ export function App() {
                       selectConversation(conv.conversationId).catch(() => {});
                     }}
                   >
-                    <span class="conv-item-main">
-                      <span class="conv-glyph">@</span>
-                      <span class="ns-truncate">{displayTitle(conv)}</span>
-                    </span>
+                  <span class="conv-item-main">
+                    <Show
+                      when={dmPeerHex(conv)}
+                      fallback={<span class="conv-glyph">@</span>}
+                    >
+                      {(peer) => (
+                        <MemberAvatar
+                          userHex={peer()}
+                          name={displayTitle(conv)}
+                          src={memberAvatarUrl(peer(), conv.parentSpaceHex)}
+                          size={20}
+                        />
+                      )}
+                    </Show>
+                    <span class="ns-truncate">{displayTitle(conv)}</span>
+                  </span>
                     <span class="conv-item-badges">
                       <Show
                         when={
@@ -2150,6 +2254,16 @@ export function App() {
                   </svg>
                 </button>
                 <div class="thread-header-meta">
+                  <Show when={conv().kind === "Dm" ? dmPeerHex(conv()) : null}>
+                    {(peer) => (
+                      <MemberAvatar
+                        userHex={peer()}
+                        name={displayTitle(conv())}
+                        src={memberAvatarUrl(peer(), conv().parentSpaceHex)}
+                        size={24}
+                      />
+                    )}
+                  </Show>
                   <span class="bar-title ns-truncate" id="activeConvTitle">
                     {displayTitle(conv())}
                   </span>
@@ -2231,6 +2345,9 @@ export function App() {
                     boardLabels={boardLabels}
                     lifecycleSignal={lifecycleAbort.signal}
                     memberDisplay={memberDisplay}
+                    memberAvatarUrl={(uid) =>
+                      memberAvatarUrl(uid, conv().parentSpaceHex)
+                    }
                     deliveryLabel={deliveryLabel}
                     createBoardAdapter={(board) => createBoardAdapterFor(board)}
                     onLoadOlder={() => {
@@ -2655,6 +2772,12 @@ export function App() {
                         }}
                       >
                         <span class="modal-member-identity">
+                          <MemberAvatar
+                            userHex={m.userHex}
+                            name={memberDisplay(m.userHex).name}
+                            src={memberAvatarUrl(m.userHex)}
+                            size={24}
+                          />
                           <Show
                             when={memberDisplay(m.userHex).name}
                             fallback={<span class="ns-mono">{shortHex(m.userHex)}</span>}
@@ -2735,6 +2858,12 @@ export function App() {
                             onClick={() => toggleGroupPeer(m.userHex)}
                           >
                             <span class="modal-member-identity">
+                          <MemberAvatar
+                            userHex={m.userHex}
+                            name={memberDisplay(m.userHex).name}
+                            src={memberAvatarUrl(m.userHex)}
+                            size={24}
+                          />
                           <Show
                             when={memberDisplay(m.userHex).name}
                             fallback={<span class="ns-mono">{shortHex(m.userHex)}</span>}

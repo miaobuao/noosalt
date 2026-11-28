@@ -169,7 +169,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     final windowBlurPx = widget.controller.windowBlurPx;
     final wallpaperFit = widget.controller.wallpaperFit;
     final wallpaperDimPct = widget.controller.wallpaperDimPct;
-    final wallpaper = widget.controller.wallpaperInfo;
+    final workbenchBackdrop = widget.controller.workbenchBackdrop;
     final effectiveUiScale = resolveEffectiveUiScale(
       mode: uiScaleMode,
       manualPct: uiScalePct,
@@ -201,7 +201,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       windowBlurPx: windowBlurPx,
       wallpaperFit: wallpaperFit,
       wallpaperDimPct: wallpaperDimPct,
-      wallpaper: wallpaper,
+      workbenchBackdrop: workbenchBackdrop,
     );
     gw.updateDesignState(
       tokens: tokens,
@@ -308,6 +308,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
           }
         }
       case 'lock':
+        widget.controller.clearActiveSelfAvatar();
         _gateway?.notifySessionLocked();
     }
   }
@@ -411,15 +412,77 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   );
 
   @override
-  Future<bool> showSetWallpaperConfirm({
+  Future<bool> showSetHostAssetConfirm({
     required String appName,
-    required WallpaperSourceInfoDto source,
+    required HostAssetSourceInfoDto source,
   }) async {
     final result = await _runHostModal(
-      () => showSetWallpaperConfirmModal(
+      () => showSetHostAssetConfirmModal(
         context,
         appName: appName,
         source: source,
+      ),
+    );
+    return result == true;
+  }
+
+  @override
+  Future<bool> confirmRevokeGrant({
+    required String spaceName,
+    required String grantIdHex,
+  }) async {
+    final result = await _runHostModal(
+      () => showConfirmRevokeGrantModal(
+        context,
+        spaceName: spaceName,
+        grantIdHex: grantIdHex,
+      ),
+    );
+    return result == true;
+  }
+
+  @override
+  Future<bool> confirmSetMemberRole({
+    required String spaceName,
+    required String memberLabel,
+    required GrantableRoleDto role,
+  }) async {
+    final result = await _runHostModal(
+      () => showConfirmSetMemberRoleModal(
+        context,
+        spaceName: spaceName,
+        memberLabel: memberLabel,
+        role: role,
+      ),
+    );
+    return result == true;
+  }
+
+  @override
+  Future<bool> confirmRemoveMember({
+    required String spaceName,
+    required String memberLabel,
+  }) async {
+    final result = await _runHostModal(
+      () => showConfirmRemoveMemberModal(
+        context,
+        spaceName: spaceName,
+        memberLabel: memberLabel,
+      ),
+    );
+    return result == true;
+  }
+
+  @override
+  Future<bool> confirmTransferOwnership({
+    required String spaceName,
+    required String memberLabel,
+  }) async {
+    final result = await _runHostModal(
+      () => showConfirmTransferOwnershipModal(
+        context,
+        spaceName: spaceName,
+        memberLabel: memberLabel,
       ),
     );
     return result == true;

@@ -1178,23 +1178,67 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get capHostPreferencesRead =>
-      'Read client appearance, language, and wallpaper preferences';
+      'Read client appearance and language preferences';
 
   @override
   String get capHostPreferencesWrite =>
-      'Update client appearance, language, and wallpaper preferences';
+      'Update client appearance and language preferences';
+
+  @override
+  String get capHostAssetRead =>
+      'Read device-local host media assets (such as backdrop)';
+
+  @override
+  String get capHostAssetWrite =>
+      'Update or clear device-local host media assets';
 
   @override
   String get capHostNodeRead =>
       'Read local account summary, paired devices, and node details';
 
   @override
-  String get capHostSecurityAction =>
-      'Open trusted host dialogs for spaces, devices, and accounts';
+  String get capHostSecuritySpaceLifecycle =>
+      'Open trusted host dialogs to create, join, or remove Spaces';
 
   @override
-  String get capSpacesMountOwnData =>
+  String get capHostSecurityAccountAndDevice =>
+      'Open trusted host dialogs for accounts, devices, and locking';
+
+  @override
+  String get capSpacesRead => 'List Spaces you belong to';
+
+  @override
+  String get capActionsInvoke => 'Invoke declared actions in other apps';
+
+  @override
+  String get capVfsMountOwnDataCurrent =>
+      'Access this app\'s own data in the current Space';
+
+  @override
+  String get capVfsMountOwnDataAll =>
       'Access this app\'s own data across your Spaces (offline only)';
+
+  @override
+  String get capVfsMountFilesCurrent => 'Access files in the current Space';
+
+  @override
+  String get capVfsMountFilesAll =>
+      'Access files across your Spaces (offline only)';
+
+  @override
+  String get capVfsMountAppsAll => 'Access app packages across your Spaces';
+
+  @override
+  String get capVfsMountMembersRead => 'View member profiles and avatars';
+
+  @override
+  String get capVfsMountMembersWrite => 'Edit your member profile and avatar';
+
+  @override
+  String get capVfsMountAliasesRead => 'View your private member aliases';
+
+  @override
+  String get capVfsMountAliasesWrite => 'Edit your private member aliases';
 
   @override
   String get capMediaMicrophone => 'Record audio using your microphone';
@@ -1245,8 +1289,16 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capDomainsRead => 'Read encrypted sub-domains in this Space';
 
   @override
+  String get capDomainsReadAll =>
+      'Read encrypted sub-domains across your Spaces (offline only)';
+
+  @override
   String get capDomainsManage =>
-      'Create and manage encrypted sub-domains in this Space';
+      'Create and manage this app\'s encrypted sub-domains';
+
+  @override
+  String get capDomainsManageGovernance =>
+      'Manage root Space invitations, roles, members, and ownership';
 
   @override
   String get capPubsubWatch => 'Watch live Space and file change notifications';
@@ -1268,8 +1320,22 @@ class AppLocalizationsEn extends AppLocalizations {
       'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.';
 
   @override
-  String get capSysSetWallpaper =>
-      'Request setting a media file as your desktop wallpaper';
+  String get capSysSetHostAsset =>
+      'Request setting a media file as a device-local host asset';
+
+  @override
+  String get setHostAssetConfirmTitle => 'Set device media asset?';
+
+  @override
+  String setHostAssetConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+    String slot,
+  ) {
+    return '$app wants to set \"$fileName\" ($kind, $size) for slot \"$slot\" on this device.';
+  }
 
   @override
   String get setWallpaperConfirmTitle => 'Set as desktop wallpaper?';
@@ -1292,4 +1358,52 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get setWallpaperConfirmAction => 'Set wallpaper';
+
+  @override
+  String get setHostAssetConfirmAction => 'Apply asset';
+
+  @override
+  String get confirmRevokeGrantTitle => 'Revoke invitation?';
+
+  @override
+  String confirmRevokeGrantBody(String grantShort, String spaceName) {
+    return 'Revoke invitation #$grantShort in \"$spaceName\"? Anyone who has not yet redeemed it will no longer be able to join.';
+  }
+
+  @override
+  String get confirmSetMemberRoleTitle => 'Change member role?';
+
+  @override
+  String confirmSetMemberRoleBody(
+    String member,
+    String spaceName,
+    String role,
+  ) {
+    return 'Change $member in \"$spaceName\" to $role?';
+  }
+
+  @override
+  String get confirmSetMemberRoleAction => 'Update role';
+
+  @override
+  String get confirmRemoveMemberTitle => 'Remove member from Space?';
+
+  @override
+  String confirmRemoveMemberBody(String member, String spaceName) {
+    return 'Remove $member from \"$spaceName\"? They will lose access to future encrypted updates in this Space.';
+  }
+
+  @override
+  String get confirmRemoveMemberAction => 'Remove member';
+
+  @override
+  String get confirmTransferOwnershipTitle => 'Transfer Space ownership?';
+
+  @override
+  String confirmTransferOwnershipBody(String spaceName, String member) {
+    return 'Transfer ownership of \"$spaceName\" to $member? You will become a Manager and this action cannot be undone without the new Owner\'s approval.';
+  }
+
+  @override
+  String get confirmTransferOwnershipAction => 'Transfer ownership';
 }

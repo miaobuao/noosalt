@@ -180,18 +180,43 @@ class _StubUiDelegate implements HostUiDelegate {
     required int port,
   }) async => null;
 
-  bool confirmWallpaperResult = true;
-  final List<(String appName, WallpaperSourceInfoDto source)>
-      wallpaperConfirmCalls = [];
+  bool confirmHostAssetResult = true;
+  final List<(String appName, HostAssetSourceInfoDto source)>
+      hostAssetConfirmCalls = [];
 
   @override
-  Future<bool> showSetWallpaperConfirm({
+  Future<bool> showSetHostAssetConfirm({
     required String appName,
-    required WallpaperSourceInfoDto source,
+    required HostAssetSourceInfoDto source,
   }) async {
-    wallpaperConfirmCalls.add((appName, source));
-    return confirmWallpaperResult;
+    hostAssetConfirmCalls.add((appName, source));
+    return confirmHostAssetResult;
   }
+
+  @override
+  Future<bool> confirmRevokeGrant({
+    required String spaceName,
+    required String grantIdHex,
+  }) async => true;
+
+  @override
+  Future<bool> confirmSetMemberRole({
+    required String spaceName,
+    required String memberLabel,
+    required GrantableRoleDto role,
+  }) async => true;
+
+  @override
+  Future<bool> confirmRemoveMember({
+    required String spaceName,
+    required String memberLabel,
+  }) async => true;
+
+  @override
+  Future<bool> confirmTransferOwnership({
+    required String spaceName,
+    required String memberLabel,
+  }) async => true;
 
   final List<String> openedSecurityActions = [];
 
@@ -207,9 +232,10 @@ class _RpcTestGateway implements ClientGateway {
   final Map<String, ({String fileName, List<int> buffer})> _saveAsSessions = {};
   final Map<String, ({String name, List<int> buffer})> _attUploadSessions = {};
   final Map<String, ({String name, Uint8List bytes})> uploadedAttachments = {};
-  WallpaperInfoDto? activeWallpaper;
-  Uint8List? activeWallpaperBytes;
-  int _wallpaperRev = 0;
+  final Map<String, HostAssetInfoDto> hostAssets = {};
+  final Map<String, Uint8List> hostAssetBytes = {};
+  final List<String> seenSourcePins = [];
+  int _hostAssetRev = 0;
   final List<(String path, VfsWritePolicyDto? policy)> mkdirCalls = [];
   Stream<WatchBatchDto> Function(BigInt nodeId, BigInt cursor)?
   watchEventsHandler;
@@ -353,8 +379,8 @@ class _RpcTestGateway implements ClientGateway {
     capabilities: const [
       capWm,
       capPkgRead,
+      capPkgManage,
       capIntentOpen,
-      capBindingsManage,
     ],
     httpHosts: const [],
   );
@@ -395,7 +421,7 @@ class _RpcTestGateway implements ClientGateway {
         capIntentOpen,
         capIntentSaveAs,
         capIntentPickFiles,
-        capIntentSetWallpaper,
+        '${capIntentSetHostAssetPrefix}workbench.backdrop',
         capShellExec,
       ],
     );
@@ -590,89 +616,113 @@ class _RpcTestGateway implements ClientGateway {
     ),
   ];
 
+  String _computeSourcePin(String path, Uint8List data) =>
+      'pin:$path:${data.length}:${data.isEmpty ? 0 : data.first}:${data.isEmpty ? 0 : data.last}';
+
   @override
-  Future<WallpaperSourceInfoDto> sysInspectWallpaperSource({
+  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
   }) async {
     final data = files[path] ?? Uint8List(0);
     final name = path.split('/').last;
     final isVideo = name.endsWith('.mp4') || name.endsWith('.webm');
-    return WallpaperSourceInfoDto(
+    return HostAssetSourceInfoDto(
+      slot: slot,
       fileName: name,
       mime: isVideo ? 'video/mp4' : 'image/png',
-      kind: isVideo ? WallpaperMediaKindDto.video : WallpaperMediaKindDto.image,
+      kind: isVideo ? HostAssetMediaKindDto.video : HostAssetMediaKindDto.image,
       sizeBytes: BigInt.from(data.length),
+      sourcePin: _computeSourcePin(path, data),
     );
   }
 
   @override
-  Future<WallpaperInfoDto> sysCommitWallpaperFromVfs({
+  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String path,
+    required String expectedSourcePin,
   }) async {
-    final src = await sysInspectWallpaperSource(
+    seenSourcePins.add(expectedSourcePin);
+    final src = await sysInspectHostAssetSource(
       nodeId: nodeId,
       callerPid: callerPid,
+      slot: slot,
       path: path,
     );
-    _wallpaperRev++;
-    activeWallpaperBytes = Uint8List.fromList(files[path] ?? const <int>[]);
-    activeWallpaper = WallpaperInfoDto(
-      revision: BigInt.from(_wallpaperRev),
+    if (src.sourcePin != expectedSourcePin) {
+      throw const ClientErrorDto(
+        code: ClientErrorCodeDto.conflict,
+        message: 'host asset source changed during confirmation',
+      );
+    }
+    _hostAssetRev++;
+    hostAssetBytes[slot] = Uint8List.fromList(files[path] ?? const <int>[]);
+    final info = HostAssetInfoDto(
+      slot: slot,
+      revision: BigInt.from(_hostAssetRev),
       fileName: src.fileName,
       mime: src.mime,
       kind: src.kind,
       sizeBytes: src.sizeBytes,
     );
-    return activeWallpaper!;
+    hostAssets[slot] = info;
+    return info;
   }
 
   @override
-  Future<WallpaperInfoDto> hostSetWallpaperBytes({
+  Future<HostAssetInfoDto> hostSetAssetBytes({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required String fileName,
     required List<int> bytes,
   }) async {
-    _wallpaperRev++;
+    _hostAssetRev++;
     final isVideo = fileName.endsWith('.mp4') || fileName.endsWith('.webm');
-    activeWallpaperBytes = Uint8List.fromList(bytes);
-    activeWallpaper = WallpaperInfoDto(
-      revision: BigInt.from(_wallpaperRev),
+    hostAssetBytes[slot] = Uint8List.fromList(bytes);
+    final info = HostAssetInfoDto(
+      slot: slot,
+      revision: BigInt.from(_hostAssetRev),
       fileName: fileName,
       mime: isVideo ? 'video/mp4' : 'image/png',
-      kind: isVideo ? WallpaperMediaKindDto.video : WallpaperMediaKindDto.image,
+      kind: isVideo ? HostAssetMediaKindDto.video : HostAssetMediaKindDto.image,
       sizeBytes: BigInt.from(bytes.length),
     );
-    return activeWallpaper!;
+    hostAssets[slot] = info;
+    return info;
   }
 
   @override
-  Future<void> hostClearWallpaper({
+  Future<void> hostClearAsset({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   }) async {
-    activeWallpaper = null;
-    activeWallpaperBytes = null;
+    hostAssets.remove(slot);
+    hostAssetBytes.remove(slot);
   }
 
   @override
-  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
     required BigInt nodeId,
     required BigInt callerPid,
-  }) async => activeWallpaper;
+    required String slot,
+  }) async => hostAssets[slot];
 
   @override
-  Future<VfsReadChunkDto> hostReadWallpaperRange({
+  Future<VfsReadChunkDto> hostReadAssetRange({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
     required BigInt offset,
     required BigInt len,
   }) async {
-    final full = activeWallpaperBytes ?? Uint8List(0);
+    final full = hostAssetBytes[slot] ?? Uint8List(0);
     final start = offset.toInt().clamp(0, full.length);
     final end = (start + len.toInt()).clamp(start, full.length);
     return VfsReadChunkDto(
@@ -681,6 +731,10 @@ class _RpcTestGateway implements ClientGateway {
       eof: end >= full.length,
     );
   }
+
+  @override
+  Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
+      null;
 
   @override
   Future<OpenTargetDto> sysCommitSaveAs({
@@ -2614,7 +2668,7 @@ void main() {
   );
 
   test(
-    'wallpaper portal sys.setWallpaper confirmation and LocalOriginServer HTTP 206 Range streaming',
+    'host asset portal sys.setHostAsset confirmation, fail-closed sourcePin, and LocalOriginServer HTTP 206 Range streaming',
     () async {
       final gateway = _RpcTestGateway();
       final videoPayload = Uint8List.fromList(
@@ -2624,7 +2678,7 @@ void main() {
 
       final controller = WorkspaceController(
         gateway: gateway,
-        dataDir: '/tmp/noosalt-wallpaper-rpc',
+        dataDir: '/tmp/spacekernel-host-asset-rpc',
       );
       await controller.bootstrap();
 
@@ -2655,7 +2709,7 @@ void main() {
         entryHtml: '<html></html>',
         appFiles: const [],
         mounts: const [],
-        capabilities: const [capWm, capCompositor],
+        capabilities: const [capWm, capHostAssetRead],
         httpHosts: const [],
       );
       dispatcher.registerDesktop(desktopProc);
@@ -2683,34 +2737,35 @@ void main() {
         controller.dispose();
       });
 
-      // 1. User cancels portal confirmation -> no wallpaper committed.
-      uiDelegate.confirmWallpaperResult = false;
+      // 1. User cancels portal confirmation -> no host asset committed.
+      uiDelegate.confirmHostAssetResult = false;
       final cancelled = await dispatcher.dispatch(
         filesPid,
-        'sys.setWallpaper',
-        {'path': '/space/loop.mp4'},
+        'sys.setHostAsset',
+        {'slot': kWorkbenchBackdropSlot, 'path': '/space/loop.mp4'},
       );
       expect((cancelled as Map)['status'], 'cancelled');
-      expect(controller.wallpaperInfo, isNull);
-      expect(uiDelegate.wallpaperConfirmCalls.length, 1);
+      expect(controller.workbenchBackdrop, isNull);
+      expect(uiDelegate.hostAssetConfirmCalls.length, 1);
 
-      // 2. User approves portal confirmation -> wallpaper committed & cached on controller.
-      uiDelegate.confirmWallpaperResult = true;
+      // 2. User approves portal confirmation -> host asset committed with sourcePin & cached on controller.
+      uiDelegate.confirmHostAssetResult = true;
       final applied = await dispatcher.dispatch(
         filesPid,
-        'sys.setWallpaper',
-        {'path': '/space/loop.mp4'},
+        'sys.setHostAsset',
+        {'slot': kWorkbenchBackdropSlot, 'path': '/space/loop.mp4'},
       );
       expect((applied as Map)['status'], 'applied');
-      expect(controller.wallpaperInfo?.fileName, 'loop.mp4');
-      expect(controller.wallpaperInfo?.kind, WallpaperMediaKindDto.video);
+      expect(gateway.seenSourcePins, hasLength(1));
+      expect(controller.workbenchBackdrop?.fileName, 'loop.mp4');
+      expect(controller.workbenchBackdrop?.kind, HostAssetMediaKindDto.video);
 
-      // 3. Workbench server serves HTTP 206 Partial Content Range streaming for wallpaper.
-      final rev = controller.wallpaperInfo!.revision;
-      final wpUri = Uri.parse(
-        'http://localhost:${desktopServer.port}/_spacekernel/wallpaper/$rev',
+      // 3. Workbench server (with sys:host:asset_read) serves HTTP 206 Partial Content Range streaming.
+      final rev = controller.workbenchBackdrop!.revision;
+      final assetUri = Uri.parse(
+        'http://localhost:${desktopServer.port}/_spacekernel/host-asset/$kWorkbenchBackdropSlot/$rev',
       );
-      final req = await client.getUrl(wpUri);
+      final req = await client.getUrl(assetUri);
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
       final resp = await req.close();
       final body = await resp.fold<List<int>>(<int>[], (acc, b) => acc..addAll(b));
@@ -2723,9 +2778,11 @@ void main() {
       );
       expect(body, videoPayload.sublist(100, 200));
 
-      // 4. Unauthorized child process (without CAP_COMPOSITOR / CAP_HOST_PREFERENCES_READ) gets 403.
+      // 4. Unauthorized child process (without sys:host:asset_read / sys:host:asset_write) gets 403.
       final deniedReq = await client.getUrl(
-        Uri.parse('http://localhost:${filesServer.port}/_spacekernel/wallpaper/$rev'),
+        Uri.parse(
+          'http://localhost:${filesServer.port}/_spacekernel/host-asset/$kWorkbenchBackdropSlot/$rev',
+        ),
       );
       final deniedResp = await deniedReq.close();
       expect(deniedResp.statusCode, HttpStatus.forbidden);

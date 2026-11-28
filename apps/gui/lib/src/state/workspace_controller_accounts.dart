@@ -238,7 +238,15 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
         try {
           await gateway.setSelfProfile(
             nodeId: targetNodeId,
-            displayName: normalized,
+            nameUpdate: normalized == null
+                ? const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear)
+                : ProfileTextUpdateDto(
+                    kind: ProfileTextUpdateKindDto.set_,
+                    value: normalized,
+                  ),
+            avatarUpdate: const ProfileAvatarUpdateDto(
+              kind: ProfileAvatarUpdateKindDto.keep,
+            ),
           );
           target.spaceEventSeq++;
         } catch (_) {}

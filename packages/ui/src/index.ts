@@ -1,7 +1,9 @@
 export * from "./cn";
 export * from "./fuzzy";
 export * from "./avatar";
+export * from "./avatarCodec";
 export * from "./MemberAvatar";
+export * from "./AvatarEditor";
 export * from "./AppIcon";
 export * from "./FileTypeIcon";
 export * from "./Button";
@@ -12,6 +14,7 @@ export * from "./Popover";
 export * from "./DropdownMenu";
 export * from "./Tooltip";
 export * from "./Switch";
+export * from "./Slider";
 export * from "./Select";
 export * from "./Collapsible";
 export * from "./SegmentedControl";

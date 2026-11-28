@@ -25,10 +25,13 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "sys.intent@1:save_as"
+            "id": "intent:save_as"
           },
           {
-            "id": "sys.intent@1:set_wallpaper"
+            "id": "intent:set_host_asset",
+            "slots": [
+              "workbench.backdrop"
+            ]
           }
         ],
         "triggers": [

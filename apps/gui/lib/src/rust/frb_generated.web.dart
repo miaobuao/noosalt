@@ -125,10 +125,16 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  HostAssetInfoDto dco_decode_box_autoadd_host_asset_info_dto(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_i_32(dynamic raw);
 
   @protected
   LaunchedProcessDto dco_decode_box_autoadd_launched_process_dto(dynamic raw);
+
+  @protected
+  MemberAvatarDto dco_decode_box_autoadd_member_avatar_dto(dynamic raw);
 
   @protected
   MemberRoleDto dco_decode_box_autoadd_member_role_dto(dynamic raw);
@@ -141,6 +147,22 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PairingCandidateDto dco_decode_box_autoadd_pairing_candidate_dto(dynamic raw);
+
+  @protected
+  ProfileAvatarUpdateDto dco_decode_box_autoadd_profile_avatar_update_dto(
+    dynamic raw,
+  );
+
+  @protected
+  ProfileTextUpdateDto dco_decode_box_autoadd_profile_text_update_dto(
+    dynamic raw,
+  );
+
+  @protected
+  SafeImageBoundsDto dco_decode_box_autoadd_safe_image_bounds_dto(dynamic raw);
+
+  @protected
+  SafeRasterImageDto dco_decode_box_autoadd_safe_raster_image_dto(dynamic raw);
 
   @protected
   SaveBindingSpecDto dco_decode_box_autoadd_save_binding_spec_dto(dynamic raw);
@@ -161,9 +183,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWritePolicyDto dco_decode_box_autoadd_vfs_write_policy_dto(dynamic raw);
-
-  @protected
-  WallpaperInfoDto dco_decode_box_autoadd_wallpaper_info_dto(dynamic raw);
 
   @protected
   BundleKindDto dco_decode_bundle_kind_dto(dynamic raw);
@@ -230,6 +249,15 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw);
+
+  @protected
+  HostAssetInfoDto dco_decode_host_asset_info_dto(dynamic raw);
+
+  @protected
+  HostAssetMediaKindDto dco_decode_host_asset_media_kind_dto(dynamic raw);
+
+  @protected
+  HostAssetSourceInfoDto dco_decode_host_asset_source_info_dto(dynamic raw);
 
   @protected
   HttpHostPolicyDecisionDto dco_decode_http_host_policy_decision_dto(
@@ -375,6 +403,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  MemberAvatarDto dco_decode_member_avatar_dto(dynamic raw);
+
+  @protected
   MemberDto dco_decode_member_dto(dynamic raw);
 
   @protected
@@ -436,12 +467,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  HostAssetInfoDto? dco_decode_opt_box_autoadd_host_asset_info_dto(dynamic raw);
+
+  @protected
   int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
 
   @protected
   LaunchedProcessDto? dco_decode_opt_box_autoadd_launched_process_dto(
     dynamic raw,
   );
+
+  @protected
+  MemberAvatarDto? dco_decode_opt_box_autoadd_member_avatar_dto(dynamic raw);
 
   @protected
   MemberRoleDto? dco_decode_opt_box_autoadd_member_role_dto(dynamic raw);
@@ -454,6 +491,16 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PairingCandidateDto? dco_decode_opt_box_autoadd_pairing_candidate_dto(
+    dynamic raw,
+  );
+
+  @protected
+  SafeImageBoundsDto? dco_decode_opt_box_autoadd_safe_image_bounds_dto(
+    dynamic raw,
+  );
+
+  @protected
+  SafeRasterImageDto? dco_decode_opt_box_autoadd_safe_raster_image_dto(
     dynamic raw,
   );
 
@@ -475,9 +522,6 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsWritePolicyDto? dco_decode_opt_box_autoadd_vfs_write_policy_dto(
     dynamic raw,
   );
-
-  @protected
-  WallpaperInfoDto? dco_decode_opt_box_autoadd_wallpaper_info_dto(dynamic raw);
 
   @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
@@ -525,6 +569,20 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessSummaryDto dco_decode_process_summary_dto(dynamic raw);
 
   @protected
+  ProfileAvatarUpdateDto dco_decode_profile_avatar_update_dto(dynamic raw);
+
+  @protected
+  ProfileAvatarUpdateKindDto dco_decode_profile_avatar_update_kind_dto(
+    dynamic raw,
+  );
+
+  @protected
+  ProfileTextUpdateDto dco_decode_profile_text_update_dto(dynamic raw);
+
+  @protected
+  ProfileTextUpdateKindDto dco_decode_profile_text_update_kind_dto(dynamic raw);
+
+  @protected
   (String, Map<String, String>) dco_decode_record_string_map_string_string_none(
     dynamic raw,
   );
@@ -536,10 +594,19 @@ abstract class GuiBridgeLibApiImplPlatform
   RecoveryCardPreviewDto dco_decode_recovery_card_preview_dto(dynamic raw);
 
   @protected
+  SafeImageBoundsDto dco_decode_safe_image_bounds_dto(dynamic raw);
+
+  @protected
+  SafeRasterImageDto dco_decode_safe_raster_image_dto(dynamic raw);
+
+  @protected
   SaveAsStreamSessionDto dco_decode_save_as_stream_session_dto(dynamic raw);
 
   @protected
   SaveBindingSpecDto dco_decode_save_binding_spec_dto(dynamic raw);
+
+  @protected
+  SecurityActionGroupDto dco_decode_security_action_group_dto(dynamic raw);
 
   @protected
   SelfProfileDto dco_decode_self_profile_dto(dynamic raw);
@@ -651,15 +718,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   WallpaperFitDto dco_decode_wallpaper_fit_dto(dynamic raw);
-
-  @protected
-  WallpaperInfoDto dco_decode_wallpaper_info_dto(dynamic raw);
-
-  @protected
-  WallpaperMediaKindDto dco_decode_wallpaper_media_kind_dto(dynamic raw);
-
-  @protected
-  WallpaperSourceInfoDto dco_decode_wallpaper_source_info_dto(dynamic raw);
 
   @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw);
@@ -796,10 +854,20 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  HostAssetInfoDto sse_decode_box_autoadd_host_asset_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
   LaunchedProcessDto sse_decode_box_autoadd_launched_process_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MemberAvatarDto sse_decode_box_autoadd_member_avatar_dto(
     SseDeserializer deserializer,
   );
 
@@ -824,6 +892,26 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  ProfileAvatarUpdateDto sse_decode_box_autoadd_profile_avatar_update_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProfileTextUpdateDto sse_decode_box_autoadd_profile_text_update_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SafeImageBoundsDto sse_decode_box_autoadd_safe_image_bounds_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SafeRasterImageDto sse_decode_box_autoadd_safe_raster_image_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SaveBindingSpecDto sse_decode_box_autoadd_save_binding_spec_dto(
     SseDeserializer deserializer,
   );
@@ -844,11 +932,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWritePolicyDto sse_decode_box_autoadd_vfs_write_policy_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  WallpaperInfoDto sse_decode_box_autoadd_wallpaper_info_dto(
     SseDeserializer deserializer,
   );
 
@@ -937,6 +1020,19 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer);
+
+  @protected
+  HostAssetInfoDto sse_decode_host_asset_info_dto(SseDeserializer deserializer);
+
+  @protected
+  HostAssetMediaKindDto sse_decode_host_asset_media_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HostAssetSourceInfoDto sse_decode_host_asset_source_info_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   HttpHostPolicyDecisionDto sse_decode_http_host_policy_decision_dto(
@@ -1134,6 +1230,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  MemberAvatarDto sse_decode_member_avatar_dto(SseDeserializer deserializer);
+
+  @protected
   MemberDto sse_decode_member_dto(SseDeserializer deserializer);
 
   @protected
@@ -1209,10 +1308,20 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  HostAssetInfoDto? sse_decode_opt_box_autoadd_host_asset_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
   LaunchedProcessDto? sse_decode_opt_box_autoadd_launched_process_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MemberAvatarDto? sse_decode_opt_box_autoadd_member_avatar_dto(
     SseDeserializer deserializer,
   );
 
@@ -1237,6 +1346,16 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SafeImageBoundsDto? sse_decode_opt_box_autoadd_safe_image_bounds_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SafeRasterImageDto? sse_decode_opt_box_autoadd_safe_raster_image_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SaveBindingSpecDto? sse_decode_opt_box_autoadd_save_binding_spec_dto(
     SseDeserializer deserializer,
   );
@@ -1252,11 +1371,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsWritePolicyDto? sse_decode_opt_box_autoadd_vfs_write_policy_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  WallpaperInfoDto? sse_decode_opt_box_autoadd_wallpaper_info_dto(
     SseDeserializer deserializer,
   );
 
@@ -1322,6 +1436,26 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  ProfileAvatarUpdateDto sse_decode_profile_avatar_update_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProfileAvatarUpdateKindDto sse_decode_profile_avatar_update_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProfileTextUpdateDto sse_decode_profile_text_update_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ProfileTextUpdateKindDto sse_decode_profile_text_update_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   (String, Map<String, String>) sse_decode_record_string_map_string_string_none(
     SseDeserializer deserializer,
   );
@@ -1337,12 +1471,27 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SafeImageBoundsDto sse_decode_safe_image_bounds_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SafeRasterImageDto sse_decode_safe_raster_image_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SaveAsStreamSessionDto sse_decode_save_as_stream_session_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   SaveBindingSpecDto sse_decode_save_binding_spec_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SecurityActionGroupDto sse_decode_security_action_group_dto(
     SseDeserializer deserializer,
   );
 
@@ -1482,19 +1631,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   WallpaperFitDto sse_decode_wallpaper_fit_dto(SseDeserializer deserializer);
-
-  @protected
-  WallpaperInfoDto sse_decode_wallpaper_info_dto(SseDeserializer deserializer);
-
-  @protected
-  WallpaperMediaKindDto sse_decode_wallpaper_media_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  WallpaperSourceInfoDto sse_decode_wallpaper_source_info_dto(
-    SseDeserializer deserializer,
-  );
 
   @protected
   WatchBatchDto sse_decode_watch_batch_dto(SseDeserializer deserializer);
@@ -1667,11 +1803,23 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_host_asset_info_dto(
+    HostAssetInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_launched_process_dto(
     LaunchedProcessDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_member_avatar_dto(
+    MemberAvatarDto self,
     SseSerializer serializer,
   );
 
@@ -1700,6 +1848,30 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_profile_avatar_update_dto(
+    ProfileAvatarUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_profile_text_update_dto(
+    ProfileTextUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_safe_image_bounds_dto(
+    SafeImageBoundsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_safe_raster_image_dto(
+    SafeRasterImageDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_save_binding_spec_dto(
     SaveBindingSpecDto self,
     SseSerializer serializer,
@@ -1723,12 +1895,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_box_autoadd_vfs_write_policy_dto(
     VfsWritePolicyDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_wallpaper_info_dto(
-    WallpaperInfoDto self,
     SseSerializer serializer,
   );
 
@@ -1852,6 +2018,24 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_grantable_role_dto(
     GrantableRoleDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_host_asset_info_dto(
+    HostAssetInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_host_asset_media_kind_dto(
+    HostAssetMediaKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_host_asset_source_info_dto(
+    HostAssetSourceInfoDto self,
     SseSerializer serializer,
   );
 
@@ -2096,6 +2280,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_member_avatar_dto(
+    MemberAvatarDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_member_dto(MemberDto self, SseSerializer serializer);
 
   @protected
@@ -2183,11 +2373,23 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_host_asset_info_dto(
+    HostAssetInfoDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_launched_process_dto(
     LaunchedProcessDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_member_avatar_dto(
+    MemberAvatarDto? self,
     SseSerializer serializer,
   );
 
@@ -2216,6 +2418,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_safe_image_bounds_dto(
+    SafeImageBoundsDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_safe_raster_image_dto(
+    SafeRasterImageDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_save_binding_spec_dto(
     SaveBindingSpecDto? self,
     SseSerializer serializer,
@@ -2233,12 +2447,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_box_autoadd_vfs_write_policy_dto(
     VfsWritePolicyDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_wallpaper_info_dto(
-    WallpaperInfoDto? self,
     SseSerializer serializer,
   );
 
@@ -2327,6 +2535,30 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_profile_avatar_update_dto(
+    ProfileAvatarUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_profile_avatar_update_kind_dto(
+    ProfileAvatarUpdateKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_profile_text_update_dto(
+    ProfileTextUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_profile_text_update_kind_dto(
+    ProfileTextUpdateKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_record_string_map_string_string_none(
     (String, Map<String, String>) self,
     SseSerializer serializer,
@@ -2345,6 +2577,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_safe_image_bounds_dto(
+    SafeImageBoundsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_safe_raster_image_dto(
+    SafeRasterImageDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_save_as_stream_session_dto(
     SaveAsStreamSessionDto self,
     SseSerializer serializer,
@@ -2353,6 +2597,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_save_binding_spec_dto(
     SaveBindingSpecDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_security_action_group_dto(
+    SecurityActionGroupDto self,
     SseSerializer serializer,
   );
 
@@ -2542,24 +2792,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_wallpaper_fit_dto(
     WallpaperFitDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_wallpaper_info_dto(
-    WallpaperInfoDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_wallpaper_media_kind_dto(
-    WallpaperMediaKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_wallpaper_source_info_dto(
-    WallpaperSourceInfoDto self,
     SseSerializer serializer,
   );
 

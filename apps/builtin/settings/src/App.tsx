@@ -8,8 +8,13 @@ import {
   onMount,
 } from "solid-js";
 import {
+  SLOT_WORKBENCH_BACKDROP,
+  createAvatarLoader,
   getSpaceKernel,
-  resolveWallpaperMedia,
+  homeAvatarPath,
+  localizeError,
+  resolveHostAssetMedia,
+  type HostAssetInfo,
   type HostNodeStatus,
   type HostPreferencesPatch,
   type HostPreferencesState,
@@ -17,11 +22,13 @@ import {
   type HostThemeMode,
   type HostUiScaleMode,
   type HostWallpaperFit,
-  type ResolvedWallpaperMedia,
+  type ResolvedHostAssetMedia,
+  type SelfProfileInfo,
   type SpaceStatusSummary,
 } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
+  AvatarEditor,
   CheckIcon,
   CopyIcon,
   EjectIcon,
@@ -29,6 +36,7 @@ import {
   ImageIcon,
   LockIcon,
   NsButton,
+  NsSlider,
   NsSwitch,
   PlusIcon,
   ShieldPlusIcon,
@@ -37,6 +45,7 @@ import {
   UserIcon,
   UsersIcon,
   cn,
+  type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
 
@@ -49,13 +58,6 @@ function shortHex(hex: string): string {
 
 function groupHex(hex: string): string {
   return hex.replace(/(.{8})(?=.)/g, "$1 ");
-}
-
-function monogram(label: string | null, fallbackHex: string | null): string {
-  const trimmed = label?.trim() ?? "";
-  if (trimmed.length > 0) return trimmed.slice(0, 1).toUpperCase();
-  if (fallbackHex && fallbackHex.length > 0) return fallbackHex.slice(0, 2).toUpperCase();
-  return "N";
 }
 
 type GlassNumericKey =
@@ -113,18 +115,113 @@ export function App() {
   const [glassDraft, setGlassDraft] = createSignal<Partial<Record<GlassNumericKey, number>>>(
     {},
   );
-  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(
+  const [backdropAsset, setBackdropAsset] = createSignal<HostAssetInfo | null>(null);
+  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedHostAssetMedia | null>(
     null,
   );
   const [wallpaperBusy, setWallpaperBusy] = createSignal(false);
   const [wallpaperError, setWallpaperError] = createSignal<string | null>(null);
+  const [selfProfile, setSelfProfile] = createSignal<SelfProfileInfo | null>(null);
+  const [selfAvatarUrl, setSelfAvatarUrl] = createSignal<string | null>(null);
+  const [profileNameDraft, setProfileNameDraft] = createSignal("");
+  const [profileSaving, setProfileSaving] = createSignal(false);
+  const [profileSaved, setProfileSaved] = createSignal(false);
+  const [profileError, setProfileError] = createSignal<string | null>(null);
+  const avatarLoader = createAvatarLoader(api);
   let copyResetTimer: number | null = null;
+  let profileSavedTimer: number | null = null;
   let scaleCommitTimer: number | null = null;
   const glassCommitTimers: Partial<Record<GlassNumericKey, number>> = {};
   let prefsRefreshSeq = 0;
   let nodeRefreshSeq = 0;
+  let profileRefreshSeq = 0;
   let wallpaperLoadSeq = 0;
   let wallpaperLoadAbort: AbortController | null = null;
+
+  const avatarEditorLabels = createMemo<AvatarEditorLabels>(() => {
+    const d = dict();
+    return {
+      change: d.avatarChangeAction,
+      remove: d.avatarRemoveAction,
+      cropTitle: d.avatarCropTitle,
+      cropHint: d.avatarCropHint,
+      zoom: d.avatarCropZoom,
+      apply: d.avatarCropApply,
+      cancel: d.avatarCropCancel,
+      saving: d.avatarSaving,
+      errorUnsupported: d.avatarErrorUnsupported,
+      errorTooLarge: d.avatarErrorTooLarge,
+      errorGeneric: d.avatarErrorGeneric,
+    };
+  });
+
+  async function syncSelfAvatar(profile: SelfProfileInfo | null): Promise<void> {
+    const avatar = profile?.defaultAvatar;
+    if (!avatar) {
+      setSelfAvatarUrl(null);
+      return;
+    }
+    const url = await avatarLoader.load({
+      path: homeAvatarPath(avatar.fileName),
+      avatar,
+      expectedUserHex: nodeStatus()?.userHex ?? api.env().userHex ?? null,
+    });
+    setSelfAvatarUrl(url);
+  }
+
+  async function refreshSelfProfile(): Promise<void> {
+    const seq = ++profileRefreshSeq;
+    try {
+      const profile = await api.members.getSelfProfile();
+      if (seq !== profileRefreshSeq) return;
+      setSelfProfile(profile);
+      if (!profileSaving()) {
+        setProfileNameDraft(profile.defaultDisplayName ?? "");
+      }
+      await syncSelfAvatar(profile);
+    } catch {
+      // Keep cached profile snapshot on transient failure.
+    }
+  }
+
+  async function saveProfileDisplayName(value: string | null): Promise<void> {
+    if (profileSaving()) return;
+    setProfileSaving(true);
+    setProfileError(null);
+    setProfileSaved(false);
+    try {
+      const nextName = value === null ? null : value.trim() || null;
+      const updated = await api.members.setSelfProfile({ displayName: nextName });
+      setSelfProfile(updated);
+      setProfileNameDraft(updated.defaultDisplayName ?? "");
+      setProfileSaved(true);
+      if (profileSavedTimer !== null) window.clearTimeout(profileSavedTimer);
+      profileSavedTimer = window.setTimeout(() => {
+        setProfileSaved(false);
+        profileSavedTimer = null;
+      }, 1800);
+    } catch (err) {
+      setProfileError(localizeError(err, locale(), dict().profileSaveError));
+    } finally {
+      setProfileSaving(false);
+    }
+  }
+
+  async function commitSelfAvatar(bytes: Uint8Array | null): Promise<void> {
+    setProfileError(null);
+    const updated = await api.members.setSelfProfile({ avatarBytes: bytes });
+    setSelfProfile(updated);
+    await syncSelfAvatar(updated);
+  }
+
+  async function refreshBackdropMeta(): Promise<void> {
+    try {
+      const snap = await api.host.getAssetMeta(SLOT_WORKBENCH_BACKDROP);
+      setBackdropAsset(snap.asset);
+    } catch {
+      // Keep cached backdrop metadata on transient failure.
+    }
+  }
 
   async function refreshPreferences(): Promise<void> {
     const seq = ++prefsRefreshSeq;
@@ -151,7 +248,9 @@ export function App() {
   async function refreshAll(refreshDevices = false): Promise<void> {
     await Promise.all([
       refreshPreferences(),
+      refreshBackdropMeta(),
       refreshNodeStatus(refreshDevices),
+      refreshSelfProfile(),
       api.spaces
         .list()
         .then((nextSpaces) => setSpaces(nextSpaces))
@@ -238,8 +337,12 @@ export function App() {
       if (!Array.isArray(picked) || picked.length === 0) return;
       const first = picked[0];
       if (!first || !first.name || !(first.bytes instanceof Uint8Array)) return;
-      const updated = await api.host.setWallpaperBytes(first.name, first.bytes);
-      setPrefs((prev) => (prev ? { ...prev, wallpaper: updated.wallpaper } : prev));
+      const updated = await api.host.setAssetBytes(
+        SLOT_WORKBENCH_BACKDROP,
+        first.name,
+        first.bytes,
+      );
+      setBackdropAsset(updated.asset);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
@@ -261,8 +364,8 @@ export function App() {
     setWallpaperError(null);
     setWallpaperBusy(true);
     try {
-      await api.host.clearWallpaper();
-      setPrefs((prev) => (prev ? { ...prev, wallpaper: null } : prev));
+      await api.host.clearAsset(SLOT_WORKBENCH_BACKDROP);
+      setBackdropAsset(null);
     } catch {
       setWallpaperError(dict().wallpaperErrorGeneric);
     } finally {
@@ -319,7 +422,7 @@ export function App() {
   }
 
   createEffect(() => {
-    const rev = prefs()?.wallpaper?.revision ?? null;
+    const rev = backdropAsset()?.revision ?? null;
     wallpaperLoadAbort?.abort();
     if (!rev) {
       setWallpaperMedia((prev) => {
@@ -331,7 +434,7 @@ export function App() {
     const seq = ++wallpaperLoadSeq;
     const ac = new AbortController();
     wallpaperLoadAbort = ac;
-    void resolveWallpaperMedia(api, { signal: ac.signal })
+    void resolveHostAssetMedia(api, SLOT_WORKBENCH_BACKDROP, { signal: ac.signal })
       .then((resolved) => {
         if (seq !== wallpaperLoadSeq || ac.signal.aborted) {
           resolved?.revoke();
@@ -348,6 +451,9 @@ export function App() {
   onMount(() => {
     const offHost = api.onHostUpdate((meta) => {
       const env = meta.env;
+      if (env.workbenchBackdrop !== undefined) {
+        setBackdropAsset(env.workbenchBackdrop);
+      }
       setPrefs((prev) => {
         if (!prev) return prev;
         return {
@@ -375,7 +481,6 @@ export function App() {
             typeof env.wallpaperDimPct === "number"
               ? env.wallpaperDimPct
               : prev.wallpaperDimPct,
-          wallpaper: env.wallpaper !== undefined ? env.wallpaper : prev.wallpaper,
         };
       });
       void refreshPreferences();
@@ -397,6 +502,7 @@ export function App() {
       offSpaces();
       window.removeEventListener("focus", onFocus);
       if (copyResetTimer !== null) window.clearTimeout(copyResetTimer);
+      if (profileSavedTimer !== null) window.clearTimeout(profileSavedTimer);
       if (scaleCommitTimer !== null) window.clearTimeout(scaleCommitTimer);
       for (const key of Object.keys(glassCommitTimers) as GlassNumericKey[]) {
         const t = glassCommitTimers[key];
@@ -404,6 +510,7 @@ export function App() {
       }
       wallpaperLoadAbort?.abort();
       wallpaperMedia()?.revoke();
+      avatarLoader.dispose();
     });
 
     void api.ready().then(() => refreshAll(true));
@@ -510,19 +617,21 @@ export function App() {
 
         <Show when={nodeStatus()}>
           {(n) => (
-            <div class="mt-auto flex items-center gap-2.5 border-t border-ui-border/70 pt-3 max-[640px]:hidden">
-              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-xs font-bold text-ui-on-primary-container">
-                {monogram(n().accountLabel, n().userHex)}
-              </div>
-              <div class="min-w-0 flex-1">
-                <div class="truncate text-[0.8125rem] font-semibold text-ui-ink">
-                  {n().accountLabel?.trim() ||
-                    (n().userHex ? shortHex(n().userHex!) : dict().unnamedAccount)}
-                </div>
-                <div class="truncate text-[0.6875rem] text-ui-muted">
-                  {connectionLabel()}
-                </div>
-              </div>
+            <div class="mt-auto flex items-center gap-2 border-t border-ui-border/60 px-2 pt-3 max-[640px]:hidden">
+              <span
+                aria-hidden="true"
+                class={cn(
+                  "h-2 w-2 shrink-0 rounded-full",
+                  n().syncing
+                    ? "bg-ui-primary"
+                    : n().online
+                      ? "bg-ui-success"
+                      : "bg-ui-muted/50",
+                )}
+              />
+              <span class="truncate text-[0.75rem] font-medium text-ui-muted">
+                {connectionLabel()}
+              </span>
             </div>
           )}
         </Show>
@@ -769,7 +878,7 @@ export function App() {
                                         : dict().wallpaperChooseAction}
                                     </span>
                                   </NsButton>
-                                  <Show when={s().wallpaper}>
+                                  <Show when={backdropAsset()}>
                                     <NsButton
                                       size="sm"
                                       variant="outlined"
@@ -795,7 +904,7 @@ export function App() {
                                 </Show>
                               </div>
 
-                              <Show when={s().wallpaper}>
+                              <Show when={backdropAsset()}>
                                 <div class="ns-anim-slide-down divide-y divide-ui-border/60 border-t border-ui-border/60">
                                   {/* Fit mode */}
                                   <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -851,27 +960,19 @@ export function App() {
                                         {dimPct()}%
                                       </span>
                                     </div>
-                                    <input
-                                      type="range"
+                                    <NsSlider
                                       data-testid="wallpaper-dim-range"
                                       aria-label={dict().wallpaperDimLabel}
                                       min={0}
                                       max={60}
                                       step={2}
                                       value={dimPct()}
-                                      class="h-1.5 w-full cursor-pointer accent-ui-primary"
-                                      onInput={(e) => {
-                                        const next = Number(e.currentTarget.value);
-                                        if (Number.isFinite(next)) {
-                                          scheduleGlassCommit("wallpaperDimPct", next, false);
-                                        }
-                                      }}
-                                      onChange={(e) => {
-                                        const next = Number(e.currentTarget.value);
-                                        if (Number.isFinite(next)) {
-                                          scheduleGlassCommit("wallpaperDimPct", next, true);
-                                        }
-                                      }}
+                                      onChange={(next) =>
+                                        scheduleGlassCommit("wallpaperDimPct", next, false)
+                                      }
+                                      onChangeEnd={(next) =>
+                                        scheduleGlassCommit("wallpaperDimPct", next, true)
+                                      }
                                     />
                                   </div>
                                 </div>
@@ -911,27 +1012,19 @@ export function App() {
                                     {dockOpacity()}%
                                   </span>
                                 </div>
-                                <input
-                                  type="range"
+                                <NsSlider
                                   data-testid="dock-opacity-range"
                                   aria-label={dict().dockOpacityLabel}
                                   min={0}
                                   max={100}
                                   step={2}
                                   value={dockOpacity()}
-                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
-                                  onInput={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("dockOpacityPct", next, false);
-                                    }
-                                  }}
-                                  onChange={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("dockOpacityPct", next, true);
-                                    }
-                                  }}
+                                  onChange={(next) =>
+                                    scheduleGlassCommit("dockOpacityPct", next, false)
+                                  }
+                                  onChangeEnd={(next) =>
+                                    scheduleGlassCommit("dockOpacityPct", next, true)
+                                  }
                                 />
                               </div>
 
@@ -948,27 +1041,19 @@ export function App() {
                                     {dockBlur()} px
                                   </span>
                                 </div>
-                                <input
-                                  type="range"
+                                <NsSlider
                                   data-testid="dock-blur-range"
                                   aria-label={dict().dockBlurLabel}
                                   min={0}
                                   max={40}
                                   step={1}
                                   value={dockBlur()}
-                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
-                                  onInput={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("dockBlurPx", next, false);
-                                    }
-                                  }}
-                                  onChange={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("dockBlurPx", next, true);
-                                    }
-                                  }}
+                                  onChange={(next) =>
+                                    scheduleGlassCommit("dockBlurPx", next, false)
+                                  }
+                                  onChangeEnd={(next) =>
+                                    scheduleGlassCommit("dockBlurPx", next, true)
+                                  }
                                 />
                               </div>
 
@@ -990,27 +1075,19 @@ export function App() {
                                     {winOpacity()}%
                                   </span>
                                 </div>
-                                <input
-                                  type="range"
+                                <NsSlider
                                   data-testid="window-opacity-range"
                                   aria-label={dict().windowOpacityLabel}
                                   min={20}
                                   max={100}
                                   step={2}
                                   value={winOpacity()}
-                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
-                                  onInput={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("windowOpacityPct", next, false);
-                                    }
-                                  }}
-                                  onChange={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("windowOpacityPct", next, true);
-                                    }
-                                  }}
+                                  onChange={(next) =>
+                                    scheduleGlassCommit("windowOpacityPct", next, false)
+                                  }
+                                  onChangeEnd={(next) =>
+                                    scheduleGlassCommit("windowOpacityPct", next, true)
+                                  }
                                 />
                               </div>
 
@@ -1027,27 +1104,19 @@ export function App() {
                                     {winBlur()} px
                                   </span>
                                 </div>
-                                <input
-                                  type="range"
+                                <NsSlider
                                   data-testid="window-blur-range"
                                   aria-label={dict().windowBlurLabel}
                                   min={0}
                                   max={40}
                                   step={1}
                                   value={winBlur()}
-                                  class="h-1.5 w-full cursor-pointer accent-ui-primary"
-                                  onInput={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("windowBlurPx", next, false);
-                                    }
-                                  }}
-                                  onChange={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleGlassCommit("windowBlurPx", next, true);
-                                    }
-                                  }}
+                                  onChange={(next) =>
+                                    scheduleGlassCommit("windowBlurPx", next, false)
+                                  }
+                                  onChangeEnd={(next) =>
+                                    scheduleGlassCommit("windowBlurPx", next, true)
+                                  }
                                 />
                               </div>
                             </div>
@@ -1139,37 +1208,23 @@ export function App() {
                                 </div>
                               </div>
 
-                              <div class="space-y-1.5">
-                                <input
-                                  type="range"
-                                  data-testid="display-scale-range"
-                                  aria-label={dict().displayScaleManualLabel}
-                                  min={75}
-                                  max={160}
-                                  step={5}
-                                  disabled={isAuto()}
-                                  value={sliderPct()}
-                                  class="h-1.5 w-full cursor-pointer accent-ui-primary disabled:cursor-not-allowed"
-                                  onInput={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleManualScaleCommit(next, false);
-                                    }
-                                  }}
-                                  onChange={(e) => {
-                                    const next = Number(e.currentTarget.value);
-                                    if (Number.isFinite(next)) {
-                                      scheduleManualScaleCommit(next, true);
-                                    }
-                                  }}
-                                />
-                                <div class="relative h-4 font-mono text-[0.6875rem] text-ui-muted select-none">
-                                  <span class="absolute left-0">75%</span>
-                                  <span class="absolute left-[29.4%] -translate-x-1/2">100%</span>
-                                  <span class="absolute left-[58.8%] -translate-x-1/2">125%</span>
-                                  <span class="absolute right-0">160%</span>
-                                </div>
-                              </div>
+                              <NsSlider
+                                data-testid="display-scale-range"
+                                aria-label={dict().displayScaleManualLabel}
+                                min={75}
+                                max={160}
+                                step={5}
+                                disabled={isAuto()}
+                                value={sliderPct()}
+                                marks={[
+                                  { value: 75, label: "75%" },
+                                  { value: 100, label: "100%" },
+                                  { value: 125, label: "125%" },
+                                  { value: 160, label: "160%" },
+                                ]}
+                                onChange={(next) => scheduleManualScaleCommit(next, false)}
+                                onChangeEnd={(next) => scheduleManualScaleCommit(next, true)}
+                              />
                             </div>
                           </div>
                         </div>
@@ -1191,75 +1246,189 @@ export function App() {
               }
             >
               {(s) => (
-                <section class="ns-anim-view space-y-4">
-                    <div class="flex items-center gap-4 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
-                      <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-base font-bold text-ui-on-primary-container">
-                        {monogram(s().accountLabel, s().userHex)}
-                      </div>
-                      <div class="min-w-0 flex-1">
-                        <div class="flex items-center gap-2">
-                          <span class="truncate text-[1rem] font-semibold text-ui-ink">
-                            {s().accountLabel?.trim() || dict().unnamedAccount}
-                          </span>
+                <section class="ns-anim-view space-y-5">
+                    {/* Single Unified Default Personal Profile (Display Name & Avatar synced across Spaces) */}
+                    <Show when={s().userHex}>
+                      {(hex) => (
+                        <div data-testid="settings-profile-card" class="space-y-2.5">
+                          <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                            {dict().profileSectionLabel}
+                          </h2>
+                          <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                            <div class="px-4 py-4">
+                              <AvatarEditor
+                                testId="settings-avatar-editor"
+                                userHex={hex()}
+                                name={selfProfile()?.defaultDisplayName || s().accountLabel}
+                                src={selfAvatarUrl()}
+                                hasAvatar={Boolean(selfProfile()?.defaultAvatar)}
+                                size={64}
+                                labels={avatarEditorLabels()}
+                                onPickFiles={() => api.sys.pickFiles()}
+                                onSanitizeRaster={(bytes, bounds) =>
+                                  api.media.sanitizeRaster(bytes, bounds)
+                                }
+                                onCommit={(bytes) => commitSelfAvatar(bytes)}
+                              />
+                            </div>
+
+                            <div class="space-y-2 px-4 py-3.5">
+                              <div class="flex flex-wrap items-center justify-between gap-2">
+                                <label
+                                  for="settingsDisplayNameInput"
+                                  class="text-[0.8125rem] font-medium text-ui-ink"
+                                >
+                                  {dict().profileDisplayNameLabel}
+                                </label>
+                                <Show when={profileSaved()}>
+                                  <span
+                                    data-testid="settings-profile-saved"
+                                    class="inline-flex items-center gap-1 text-[0.75rem] font-medium text-ui-success"
+                                  >
+                                    <CheckIcon size={13} />
+                                    {dict().profileSaved}
+                                  </span>
+                                </Show>
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2">
+                                <input
+                                  id="settingsDisplayNameInput"
+                                  data-testid="settings-display-name-input"
+                                  type="text"
+                                  maxLength={64}
+                                  class="ns-input min-w-0 flex-1"
+                                  placeholder={dict().profileDisplayNamePlaceholder}
+                                  value={profileNameDraft()}
+                                  disabled={profileSaving()}
+                                  onInput={(e) => {
+                                    setProfileNameDraft(e.currentTarget.value);
+                                    setProfileSaved(false);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      void saveProfileDisplayName(profileNameDraft());
+                                    }
+                                  }}
+                                />
+                                <NsButton
+                                  size="sm"
+                                  variant="primary"
+                                  data-testid="settings-save-profile-name-btn"
+                                  disabled={
+                                    profileSaving() ||
+                                    profileNameDraft().trim() ===
+                                      (selfProfile()?.defaultDisplayName ?? "")
+                                  }
+                                  onClick={() =>
+                                    void saveProfileDisplayName(profileNameDraft())
+                                  }
+                                >
+                                  {dict().profileSaveAction}
+                                </NsButton>
+                                <Show when={selfProfile()?.defaultDisplayName}>
+                                  <NsButton
+                                    size="sm"
+                                    variant="outlined"
+                                    data-testid="settings-clear-profile-name-btn"
+                                    disabled={profileSaving()}
+                                    onClick={() => void saveProfileDisplayName(null)}
+                                  >
+                                    {dict().profileClearNameAction}
+                                  </NsButton>
+                                </Show>
+                              </div>
+                              <p class="m-0 text-[0.7188rem] text-ui-muted">
+                                {dict().profileDisplayNameHint}
+                              </p>
+                              <Show when={profileError()}>
+                                {(err) => (
+                                  <div
+                                    role="alert"
+                                    class="rounded-lg bg-ui-error-container px-3 py-2 text-[0.75rem] font-medium text-ui-on-error-container"
+                                  >
+                                    {err()}
+                                  </div>
+                                )}
+                              </Show>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </Show>
+
+                    {/* Cryptographic Identity & Device-Local Account Controls */}
+                    <div class="space-y-2.5">
+                      <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                        {dict().thisDeviceAccountSectionLabel}
+                      </h2>
+                      <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
+                        <Show when={s().userHex}>
+                          {(hex) => (
+                            <div class="flex items-start justify-between gap-3 px-4 py-3.5">
+                              <div class="min-w-0 flex-1">
+                                <div class="text-[0.7188rem] font-semibold text-ui-muted">
+                                  {dict().identityIdLabel}
+                                </div>
+                                <div class="mt-1 break-all font-mono text-[0.75rem] text-ui-ink select-text">
+                                  {groupHex(hex())}
+                                </div>
+                              </div>
+                              <NsButton
+                                size="sm"
+                                variant="tonal"
+                                onClick={() => void copyValue("userHex", hex())}
+                              >
+                                <Show
+                                  when={copiedKey() === "userHex"}
+                                  fallback={<CopyIcon size={13} />}
+                                >
+                                  <CheckIcon size={13} />
+                                </Show>
+                                <span>
+                                  {copiedKey() === "userHex" ? dict().copied : dict().copy}
+                                </span>
+                              </NsButton>
+                            </div>
+                          )}
+                        </Show>
+
+                        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div class="min-w-0 flex-1">
+                            <div class="text-[0.7188rem] font-semibold text-ui-muted">
+                              {dict().localAccountLabelTitle}
+                            </div>
+                            <div class="mt-0.5 truncate text-[0.875rem] font-medium text-ui-ink">
+                              {s().accountLabel?.trim() || dict().unnamedAccount}
+                            </div>
+                            <p class="mt-0.5 mb-0 text-[0.7188rem] text-ui-muted">
+                              {dict().localAccountLabelHint}
+                            </p>
+                          </div>
                           <NsButton
                             size="sm"
-                            variant="text"
+                            variant="outlined"
                             data-testid="settings-rename-account-btn"
                             onClick={() => void invokeSecurityAction("rename_account")}
                           >
                             {dict().renameAccount}
                           </NsButton>
                         </div>
-                        <div class="text-xs font-medium text-ui-muted">
-                          {connectionLabel()}
-                        </div>
-                      </div>
-                    </div>
 
-                    <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
-                      <Show when={s().userHex}>
-                        {(hex) => (
-                          <div class="flex items-start justify-between gap-3 px-4 py-3.5">
-                            <div class="min-w-0 flex-1">
-                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                                {dict().identityIdLabel}
-                              </div>
-                              <div class="mt-1 break-all font-mono text-[0.75rem] text-ui-ink select-text">
-                                {groupHex(hex())}
-                              </div>
-                            </div>
-                            <NsButton
-                              size="sm"
-                              variant="tonal"
-                              onClick={() => void copyValue("userHex", hex())}
-                            >
-                              <Show
-                                when={copiedKey() === "userHex"}
-                                fallback={<CopyIcon size={13} />}
-                              >
-                                <CheckIcon size={13} />
-                              </Show>
-                              <span>
-                                {copiedKey() === "userHex" ? dict().copied : dict().copy}
-                              </span>
-                            </NsButton>
+                        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                          <div class="flex items-center gap-2.5 text-[0.8438rem] font-medium text-ui-ink">
+                            <UserIcon size={16} class="text-ui-muted" />
+                            <span>{dict().localAccountsCount(s().localAccountCount)}</span>
                           </div>
-                        )}
-                      </Show>
-
-                      <div class="flex items-center justify-between gap-3 px-4 py-3">
-                        <div class="flex items-center gap-2.5 text-[0.8438rem] font-medium text-ui-ink">
-                          <UserIcon size={16} class="text-ui-muted" />
-                          <span>{dict().localAccountsCount(s().localAccountCount)}</span>
+                          <NsButton
+                            size="sm"
+                            variant="tonal"
+                            data-testid="settings-switch-account-btn"
+                            onClick={() => void invokeSecurityAction("accounts")}
+                          >
+                            {dict().switchAccount}
+                          </NsButton>
                         </div>
-                        <NsButton
-                          size="sm"
-                          variant="tonal"
-                          data-testid="settings-switch-account-btn"
-                          onClick={() => void invokeSecurityAction("accounts")}
-                        >
-                          {dict().switchAccount}
-                        </NsButton>
                       </div>
                     </div>
 
