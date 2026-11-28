@@ -16,6 +16,13 @@ class SpaceWebViewPlugin {
   ~SpaceWebViewPlugin();
 
   void DisposeAll();
+  void NotifyNativeKeyIntercepted(const std::string& view_id,
+                                  const std::string& shortcut_id,
+                                  const std::string& key,
+                                  bool ctrl,
+                                  bool meta,
+                                  bool alt,
+                                  bool shift);
 
  private:
   struct ViewEntry;
@@ -26,10 +33,13 @@ class SpaceWebViewPlugin {
 
   static bool IsLoopbackHttpUrl(const std::string& url);
   static std::wstring Utf8ToWide(const std::string& utf8);
+  static std::wstring CreateUniqueTempUserDataFolder();
+  static void DeleteDirectoryBestEffort(const std::wstring& dir);
   RECT ComputeScaledRect(double x, double y, double width, double height) const;
 
   HWND parent_hwnd_ = nullptr;
   HMODULE webview2_loader_ = nullptr;
+  std::wstring user_data_folder_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   std::unordered_map<std::string, std::unique_ptr<ViewEntry>> views_;
 };
