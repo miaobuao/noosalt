@@ -1144,3 +1144,198 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
     alice.shutdown();
     cust.shutdown();
 }
+
+#[tokio::test]
+async fn paginated_object_records_and_domain_members_exceeding_max_page_size() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(42, 1_700_000_000_000));
+    let mut alice = NodeRig::boot_fresh(
+        &hub,
+        &env,
+        [11u8; 32],
+        [12u8; 32],
+        [13u8; 32],
+        [14u8; 32],
+        StorageClass::Durable,
+    )
+    .await;
+
+    // 1. Domain with 270 effective members (> 256 hard page cap)
+    let mut member_ids = Vec::with_capacity(269);
+    for i in 0u16..269 {
+        let mut user_seed = [0u8; 32];
+        user_seed[0] = 0xAA;
+        user_seed[1..3].copy_from_slice(&i.to_be_bytes());
+        let mut dev_seed = [0u8; 32];
+        dev_seed[0] = 0xBB;
+        dev_seed[1..3].copy_from_slice(&i.to_be_bytes());
+        let u = UserIdentity::from_seed(user_seed);
+        let d = DeviceIdentity::from_seed(u.user_id(), dev_seed);
+        let uc = UserControlRecordV1::sign(
+            &u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice
+            .local
+            .apply_user_control(uc)
+            .await
+            .expect("auth member device");
+        member_ids.push(u.user_id());
+    }
+    let dom = AccessDomainId::from_bytes([0x77; 32]);
+    let mut initial_members = BTreeMap::new();
+    for &uid in member_ids.iter().take(64) {
+        initial_members.insert(uid, GrantableRole::Editor);
+    }
+    alice
+        .fab
+        .create_domain(DomainGenesisSpec {
+            domain: dom,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members,
+        })
+        .await
+        .expect("create domain");
+    for &uid in member_ids.iter().skip(64) {
+        alice
+            .fab
+            .apply_domain_control(
+                dom,
+                node_substrate::DomainControlOp::SetMemberRole {
+                    user: uid,
+                    role: GrantableRole::Editor,
+                },
+            )
+            .await
+            .expect("add member");
+    }
+
+    let mut paged_members = Vec::new();
+    let mut member_cursor = None;
+    let mut pages = 0usize;
+    let mut seen_rev = None;
+    loop {
+        let page = alice
+            .fab
+            .query_domain_members(peer_fabric::RosterPageQuery {
+                domain: dom,
+                cursor: member_cursor,
+                limit: peer_fabric::RosterPageLimit::DEFAULT,
+            })
+            .await
+            .expect("query_domain_members page");
+        pages += 1;
+        assert!(page.items().len() <= 64);
+        if let Some(prev) = seen_rev {
+            assert_eq!(prev, page.snapshot_rev());
+        } else {
+            seen_rev = Some(page.snapshot_rev());
+        }
+        let (items, next, _) = page.into_parts();
+        paged_members.extend(items);
+        match next {
+            Some(c) => member_cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 5, "270 members at 64/page must span 5 pages");
+    assert_eq!(paged_members.len(), 270);
+    for pair in paged_members.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "roster pages must be strictly sorted by UserId"
+        );
+    }
+    let full_members = alice
+        .fab
+        .domain_members(dom)
+        .await
+        .expect("domain_members aggregate");
+    assert_eq!(paged_members, full_members);
+
+    // 2. Object with 270 records (> 256 hard page cap)
+    let spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.file@1").expect("type"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: alice.user.user_id(),
+        creation_nonce: [0x55; 32],
+        initial_content_root: None,
+    };
+    let (obj, mut head) = alice
+        .fab
+        .create_object(dom, spec, None, BoundedCanonicalSet::empty())
+        .await
+        .expect("create object");
+
+    for i in 0u16..269 {
+        let parents = BoundedCanonicalSet::singleton(head).expect("parent");
+        let payload = RecordPayloadV1::Inline(
+            InlinePayload::new(format!("rec-{i}").into_bytes()).expect("inline"),
+        );
+        head = alice
+            .fab
+            .append_record(AppendRecordRequest {
+                domain: dom,
+                object: obj,
+                parents,
+                subkey: None,
+                payload,
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
+            .await
+            .expect("append record");
+    }
+
+    let mut paged_records = Vec::new();
+    let mut rec_cursor = None;
+    let mut rec_pages = 0usize;
+    let mut rec_rev = None;
+    loop {
+        let page = alice
+            .fab
+            .query_object_records(peer_fabric::ObjectRecordQuery {
+                domain: dom,
+                object: obj,
+                cursor: rec_cursor,
+                limit: peer_fabric::ObjectRecordPageLimit::DEFAULT,
+            })
+            .await
+            .expect("query_object_records page");
+        rec_pages += 1;
+        assert!(page.items().len() <= 64);
+        if let Some(prev) = rec_rev {
+            assert_eq!(prev, page.snapshot_rev());
+        } else {
+            rec_rev = Some(page.snapshot_rev());
+        }
+        let (items, next, _) = page.into_parts();
+        paged_records.extend(items);
+        match next {
+            Some(c) => rec_cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(rec_pages, 5, "270 records at 64/page must span 5 pages");
+    assert_eq!(paged_records.len(), 270);
+    for pair in paged_records.windows(2) {
+        assert!(
+            (pair[0].causal_height, pair[0].record_id) < (pair[1].causal_height, pair[1].record_id),
+            "record pages must be strictly sorted by (causal_height, record_id)"
+        );
+    }
+    let full_records = alice
+        .fab
+        .list_object_records(dom, obj)
+        .await
+        .expect("list_object_records aggregate");
+    assert_eq!(paged_records, full_records);
+
+    alice.shutdown();
+}

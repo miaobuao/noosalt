@@ -4175,26 +4175,11 @@ impl FabricFacade for FabricNode {
         })
     }
 
-    fn domain_members(
+    fn query_domain_members(
         &self,
-        domain: AccessDomainId,
-    ) -> FabricFuture<'_, Result<Vec<(UserId, Role)>, FabricError>> {
-        Box::pin(async move {
-            let Some(dom) = self.node.domain_state(domain)? else {
-                return Err(KernelError::UnknownDomain.into());
-            };
-            let parent_state = match dom.genesis().parent_domain() {
-                Some(pid) => self.node.domain_state(pid)?,
-                None => None,
-            };
-            let mut out = Vec::with_capacity(dom.members().len());
-            for &u in dom.members().keys() {
-                if let Some(eff) = dom.effective_role(u, parent_state.as_ref()) {
-                    out.push((u, eff));
-                }
-            }
-            Ok(out)
-        })
+        query: node_substrate::RosterPageQuery,
+    ) -> FabricFuture<'_, Result<node_substrate::DomainRosterPage, FabricError>> {
+        Box::pin(async move { Ok(self.node.query_domain_members(query)?) })
     }
 
     fn apply_domain_control(
@@ -4805,14 +4790,14 @@ impl FabricFacade for FabricNode {
         })
     }
 
-    fn list_object_records(
+    fn query_object_records(
         &self,
-        domain: AccessDomainId,
-        object: ObjectId,
-    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
+        query: node_substrate::ObjectRecordQuery,
+    ) -> FabricFuture<'_, Result<crate::facade::ObjectRecordPage, FabricError>> {
         Box::pin(async move {
-            let list = self.node.object_records_async(domain, object).await?;
-            Ok(list
+            let page = self.node.query_object_records_async(query).await?;
+            let (items, next_cursor, snapshot_rev) = page.into_parts();
+            let opened = items
                 .into_iter()
                 .map(|r| OpenedRecord {
                     record_id: r.record_id,
@@ -4821,7 +4806,12 @@ impl FabricFacade for FabricNode {
                     scope: r.scope,
                     causal_height: r.causal_height,
                 })
-                .collect())
+                .collect();
+            Ok(crate::facade::ObjectRecordPage::new(
+                opened,
+                next_cursor,
+                snapshot_rev,
+            ))
         })
     }
 

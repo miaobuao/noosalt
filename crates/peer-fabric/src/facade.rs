@@ -8,13 +8,14 @@ use std::pin::Pin;
 use bytes::Bytes;
 use node_substrate::{
     AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
-    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainVisibility, EndpointId,
-    GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
+    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, DomainVisibility,
+    EndpointId, GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId,
-    PairingBundleV1, PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RecordSummaryPage, RecoveryAssistBundleV1, RefScope, RetentionRef, Role, SignedRecordV1,
-    SpaceId, SubkeyClaimV1, TipsQuery, UserControlRecordV1, UserDeviceSummary, UserId,
-    UserIdentity,
+    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
+    PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
+    RecoveryAssistBundleV1, RefScope, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
+    SignedRecordV1, SpaceId, SubkeyClaimV1, TipsQuery, UserControlRecordV1, UserDeviceSummary,
+    UserId, UserIdentity,
 };
 use tokio::sync::broadcast;
 
@@ -218,6 +219,45 @@ pub struct OpenedRecord {
     pub causal_height: u64,
 }
 
+/// Bounded page of opened object records sorted by `(causal_height, record_id)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectRecordPage {
+    items: Vec<OpenedRecord>,
+    next_cursor: Option<ObjectRecordCursor>,
+    snapshot_rev: u64,
+}
+
+impl ObjectRecordPage {
+    pub fn new(
+        items: Vec<OpenedRecord>,
+        next_cursor: Option<ObjectRecordCursor>,
+        snapshot_rev: u64,
+    ) -> Self {
+        let bounded_cursor = if items.is_empty() { None } else { next_cursor };
+        Self {
+            items,
+            next_cursor: bounded_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[OpenedRecord] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<ObjectRecordCursor> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<OpenedRecord>, Option<ObjectRecordCursor>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AreaOfInterest {
     pub domain: AccessDomainId,
@@ -348,10 +388,35 @@ pub trait FabricFacade: Send + Sync {
         parent: AccessDomainId,
         app_tag: Option<String>,
     ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>>;
+    fn query_domain_members(
+        &self,
+        query: RosterPageQuery,
+    ) -> FabricFuture<'_, Result<DomainRosterPage, FabricError>>;
     fn domain_members(
         &self,
         domain: AccessDomainId,
-    ) -> FabricFuture<'_, Result<Vec<(UserId, Role)>, FabricError>>;
+    ) -> FabricFuture<'_, Result<Vec<(UserId, Role)>, FabricError>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .query_domain_members(RosterPageQuery {
+                        domain,
+                        cursor,
+                        limit: RosterPageLimit::clamped(RosterPageLimit::MAX),
+                    })
+                    .await?;
+                let (items, next, _) = page.into_parts();
+                out.extend(items);
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            Ok(out)
+        })
+    }
     fn apply_domain_control(
         &self,
         domain: AccessDomainId,
@@ -414,11 +479,37 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
         record: RecordId,
     ) -> FabricFuture<'_, Result<Option<OpenedRecord>, FabricError>>;
+    fn query_object_records(
+        &self,
+        query: ObjectRecordQuery,
+    ) -> FabricFuture<'_, Result<ObjectRecordPage, FabricError>>;
     fn list_object_records(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>>;
+    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .query_object_records(ObjectRecordQuery {
+                        domain,
+                        cursor,
+                        object,
+                        limit: ObjectRecordPageLimit::clamped(ObjectRecordPageLimit::MAX),
+                    })
+                    .await?;
+                let (items, next, _) = page.into_parts();
+                out.extend(items);
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            Ok(out)
+        })
+    }
 
     // ── 4. Blob ──
     fn begin_blob_write(
