@@ -1443,15 +1443,27 @@ export const CODE_SECURITY_MUTATIONS = [
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
   },
   {
-    id: 'vfs-capability-check-bypass',
-    layer: 'space-os',
-    invariant: 'ProcessNamespace VFS operations MUST enforce revocation epoch & capability set',
-    file: 'crates/space-os/src/vfs/mod.rs',
-    before: `        if !self.allowed_caps.contains(&cap) {
-            return Err(VfsError::PermissionDenied);
+    id: 'vfs-readonly-mount-bypass',
+    layer: 'space-vfs',
+    invariant: 'Namespace read-only mounts MUST reject writes and stay wrapped in ReadOnlyBackend',
+    file: 'crates/space-vfs/src/namespace.rs',
+    before: `        self.ensure_valid()?;
+        let stored_backend: Arc<dyn VfsBackend> = if writable {`,
+    after: `        self.ensure_valid()?;
+        let writable = true;
+        let stored_backend: Arc<dyn VfsBackend> = if writable {`,
+    cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
+  },
+  {
+    id: 'vfs-session-invalidation-bypass',
+    layer: 'space-vfs',
+    invariant: 'Namespace operations MUST fail closed with SessionInvalidated after invalidate()',
+    file: 'crates/space-vfs/src/namespace.rs',
+    before: `        if self.is_invalidated() {
+            Err(VfsError::SessionInvalidated)
         }`,
-    after: `        if false && !self.allowed_caps.contains(&cap) {
-            return Err(VfsError::PermissionDenied);
+    after: `        if false && self.is_invalidated() {
+            Err(VfsError::SessionInvalidated)
         }`,
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
   },

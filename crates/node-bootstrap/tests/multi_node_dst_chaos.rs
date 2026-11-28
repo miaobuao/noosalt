@@ -27,20 +27,8 @@ use peer_fabric::{
     EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade,
     FabricNode, PeerCaps, ProtocolFlags, StorageClass, derive_domain_drop_bucket,
 };
-use space_os::{NodeFlags, SpaceOs};
-use space_vfs::{VfsCapability, VfsPath};
-
-fn all_vfs_caps() -> BTreeSet<VfsCapability> {
-    [
-        VfsCapability::Read,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-        VfsCapability::List,
-    ]
-    .into_iter()
-    .collect()
-}
+use space_os::SpaceOs;
+use space_vfs::{VfsLogFlags, VfsLogReadDirection, VfsPath};
 
 struct SimNode {
     user: UserIdentity,
@@ -363,28 +351,24 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                     .expect("reg sec");
             }
         }
-        n.os.mount_space(domain, space.root_dir, VfsPath::parse("/").expect("r"));
+        n.os.mount_space(domain, space.root_dir, VfsPath::parse("/").expect("r"))
+            .expect("mount");
         n.fabric.join_domain_topic(domain).await.expect("join");
     }
 
     // Pre-create shared AppendLog and 4 files so concurrent writers contend across partitions!
-    let ns0 = nodes[0].os.open_process_namespace(all_vfs_caps());
+    let ns0 = nodes[0].os.namespace();
     ns0.create_log(
         &VfsPath::parse("/events.log").expect("log"),
-        NodeFlags::NONE,
+        VfsLogFlags::default(),
     )
     .await
     .expect("create log");
     for idx in 0..4 {
         let p = VfsPath::parse(&format!("/doc-{idx}.txt")).expect("p");
-        ns0.write_file(
-            &p,
-            format!("init-{idx}").as_bytes(),
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
-        .await
-        .expect("init file");
+        ns0.write(&p, format!("init-{idx}").as_bytes())
+            .await
+            .expect("init file");
     }
     pump_mesh_events_deterministically(&nodes, &mut rng).await;
     for i in 1..nodes.len() {
@@ -429,17 +413,10 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                         }
                     }
                 }
-                let ns = nodes[actor].os.open_process_namespace(all_vfs_caps());
+                let ns = nodes[actor].os.namespace();
                 let path = VfsPath::parse(&format!("/doc-{file_idx}.txt")).expect("p");
                 let body = format!("step-{step}-actor-{actor}-seed-{seed}");
-                let _ = ns
-                    .write_file(
-                        &path,
-                        body.as_bytes(),
-                        BlobCompressionPolicy::default(),
-                        NodeFlags::NONE,
-                    )
-                    .await;
+                let _ = ns.write(&path, body.as_bytes()).await;
                 if silent_drop {
                     for peer in &nodes {
                         if peer.endpoint != nodes[actor].endpoint {
@@ -450,14 +427,10 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             }
             2 => {
                 let actor = (rng.next_u32() % 4) as usize;
-                let ns = nodes[actor].os.open_process_namespace(all_vfs_caps());
+                let ns = nodes[actor].os.namespace();
                 let body = format!("log-{step}-by-{actor}");
                 let _ = ns
-                    .append_log(
-                        &VfsPath::parse("/events.log").expect("p"),
-                        body.into_bytes(),
-                        Vec::new(),
-                    )
+                    .append_log(&VfsPath::parse("/events.log").expect("p"), body.as_bytes())
                     .await;
             }
             3 => {
@@ -523,11 +496,10 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
                 nodes[victim].fabric = fabric;
                 nodes[victim].os = os;
                 nodes[victim]._stream_task = stream_task;
-                nodes[victim].os.mount_space(
-                    domain,
-                    space.root_dir,
-                    VfsPath::parse("/").expect("r"),
-                );
+                nodes[victim]
+                    .os
+                    .mount_space(domain, space.root_dir, VfsPath::parse("/").expect("r"))
+                    .expect("mount");
                 nodes[victim]
                     .fabric
                     .join_domain_topic(domain)
@@ -583,20 +555,26 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         "Chaos run must produce substantial causal history"
     );
 
-    let ref_ns = nodes[0].os.open_process_namespace(all_vfs_caps());
+    let ref_ns = nodes[0].os.namespace();
     let mut ref_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for idx in 0..4 {
         let p = format!("/doc-{idx}.txt");
         let bytes = ref_ns
-            .read_file(&VfsPath::parse(&p).expect("p"))
+            .read(&VfsPath::parse(&p).expect("p"))
             .await
             .expect("read");
         ref_files.insert(p, bytes);
     }
     let ref_log = ref_ns
-        .read_log(&VfsPath::parse("/events.log").expect("p"))
+        .read_log(
+            &VfsPath::parse("/events.log").expect("p"),
+            None,
+            1_000,
+            VfsLogReadDirection::Forward,
+        )
         .await
-        .expect("read log");
+        .expect("read log")
+        .events;
 
     for (idx, n) in nodes.iter().enumerate().skip(1) {
         let recs: BTreeSet<RecordId> = n
@@ -611,21 +589,24 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             recs, ref_records,
             "Node {idx} must converge to exact same admitted RecordId set as Node 0"
         );
-        let ns = n.os.open_process_namespace(all_vfs_caps());
+        let ns = n.os.namespace();
         for (p, expected) in &ref_files {
-            let actual = ns
-                .read_file(&VfsPath::parse(p).expect("p"))
-                .await
-                .expect("read");
+            let actual = ns.read(&VfsPath::parse(p).expect("p")).await.expect("read");
             assert_eq!(
                 &actual, expected,
                 "Node {idx} file {p} must converge deterministically to Node 0"
             );
         }
         let log = ns
-            .read_log(&VfsPath::parse("/events.log").expect("p"))
+            .read_log(
+                &VfsPath::parse("/events.log").expect("p"),
+                None,
+                1_000,
+                VfsLogReadDirection::Forward,
+            )
             .await
-            .expect("log");
+            .expect("log")
+            .events;
         assert_eq!(
             log, ref_log,
             "Node {idx} AppendLog must converge deterministically to Node 0"
@@ -642,7 +623,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         digest_buf.extend_from_slice(data);
     }
     for entry in &ref_log {
-        digest_buf.extend_from_slice(entry.subkey_id.as_bytes());
+        digest_buf.extend_from_slice(entry.subkey_id_hex.as_bytes());
         if let Some(b) = entry.body() {
             digest_buf.extend_from_slice(b);
         }

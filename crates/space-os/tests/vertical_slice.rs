@@ -21,13 +21,15 @@ use peer_fabric::{
     AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricFacade, FabricNode,
     ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
 };
+use space_os::vfs::SpaceVfsBackend;
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, CanonicalSet, DagPolicy, EphemeralPublishRequest, FabricEvent,
-    FileContentView, LogMutationOp, NodeFlags, ObjectFlags, ObjectGenesisV1, RetentionRef, Role,
-    SpaceOs, SubkeyClaimV1, TypeId, UserId, project_dir, project_file, project_log,
+    BlobCompressionV1, CanonicalSet, DagPolicy, DirEntryName, DirOpV1, EphemeralPublishRequest,
+    FabricEvent, FileContentView, LogMutationOp, LogPayloadV1, NodeFlags, NodeKind, ObjectFlags,
+    ObjectGenesisV1, ObjectId, RetentionRef, Role, SpaceOs, SubkeyClaimV1, TYPE_CORE_FILE, TypeId,
+    UserId, WritePolicy, project_dir, project_file, project_log,
 };
-use space_vfs::{VfsCapability, VfsError, VfsPath};
+use space_vfs::{Namespace, VfsError, VfsLogFlags, VfsLogReadDirection, VfsPath};
 
 struct TestNode {
     user: UserIdentity,
@@ -180,8 +182,195 @@ async fn share_domain_bootstrap(
             .join_domain_topic(domain)
             .await
             .expect("join topic");
-        peer.os.mount_space(domain, root_dir, mp.clone());
+        peer.os
+            .mount_space(domain, root_dir, mp.clone())
+            .expect("mount");
     }
+}
+
+async fn stat_object_id(ns: &Namespace, path: &VfsPath) -> ObjectId {
+    let hex_id = ns
+        .stat(path)
+        .await
+        .expect("stat")
+        .resource_hex
+        .expect("resource_hex");
+    let raw: [u8; 32] = hex::decode(hex_id)
+        .expect("hex")
+        .try_into()
+        .expect("32 bytes");
+    ObjectId::from_bytes(raw)
+}
+
+async fn create_file_in_dir(
+    node: &TestNode,
+    (domain, dir_obj): (AccessDomainId, ObjectId),
+    name: &str,
+    data: &[u8],
+    compression: BlobCompressionPolicy,
+    flags: NodeFlags,
+    nonce_seed: u8,
+) -> (ObjectId, RecordId) {
+    let effective_compression = if flags.is_no_compress() {
+        BlobCompressionPolicy::Off
+    } else {
+        compression
+    };
+    let (payload, retained) = if data.len() <= peer_fabric::MAX_INLINE_RECORD_BYTES
+        && effective_compression == BlobCompressionPolicy::default()
+    {
+        (
+            RecordPayloadV1::Inline(InlinePayload::from_slice(data).expect("inline")),
+            BoundedCanonicalSet::empty(),
+        )
+    } else {
+        let sid = node
+            .fabric
+            .begin_blob_write(domain, effective_compression)
+            .await
+            .expect("begin blob");
+        node.fabric
+            .write_blob_chunk(sid, bytes::Bytes::copy_from_slice(data))
+            .await
+            .expect("chunk");
+        let blob = node.fabric.commit_blob_write(sid).await.expect("commit");
+        (
+            RecordPayloadV1::External(blob.clone()),
+            BoundedCanonicalSet::singleton(RetentionRef::Blob(blob)).expect("ref"),
+        )
+    };
+    let (file_obj, rid) = node
+        .fabric
+        .create_object(
+            domain,
+            ObjectGenesisV1 {
+                type_id: TypeId::new(TYPE_CORE_FILE).expect("t"),
+                write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+                dag_policy: DagPolicy::mergeable(peer_fabric::MAX_MERGEABLE_PARENTS).expect("dp"),
+                flags: flags.to_object_flags(),
+                creator_user: node.user.user_id(),
+                creation_nonce: [nonce_seed; 32],
+                initial_content_root: Some(payload.content_root()),
+            },
+            Some(payload),
+            retained,
+        )
+        .await
+        .expect("create file object");
+    let dir_tips = node
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: dir_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("dir tips");
+    let entry_subkey = SubkeyClaimV1 {
+        owner_user: node.user.user_id(),
+        nonce: [nonce_seed.wrapping_add(1); 32],
+    };
+    let op = DirOpV1::CreateEntry {
+        entry_subkey,
+        name: DirEntryName::parse(name).expect("name"),
+        target_domain: domain,
+        target_object: file_obj,
+        kind: NodeKind::File,
+        flags,
+    };
+    node.fabric
+        .append_record(peer_fabric::AppendRecordRequest {
+            domain,
+            object: dir_obj,
+            parents: BoundedCanonicalSet::try_new(
+                dir_tips.items().iter().map(|s| s.record_id).collect(),
+            )
+            .expect("parents"),
+            subkey: Some(entry_subkey),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(op.to_canonical_bytes()).expect("inline"),
+            ),
+            retained_refs: BoundedCanonicalSet::singleton(RetentionRef::Object {
+                domain,
+                object: file_obj,
+            })
+            .expect("obj ref"),
+        })
+        .await
+        .expect("link file");
+    (file_obj, rid)
+}
+
+async fn append_log_with_refs(
+    node: &TestNode,
+    domain: AccessDomainId,
+    log_obj: ObjectId,
+    body: Vec<u8>,
+    retained_refs: Vec<RetentionRef>,
+    nonce: [u8; 32],
+) -> (SubkeyClaimV1, RecordId) {
+    let subkey = SubkeyClaimV1 {
+        owner_user: node.user.user_id(),
+        nonce,
+    };
+    let payload_bytes = LogPayloadV1::AppendEvent {
+        event_subkey: subkey,
+        body,
+    }
+    .to_canonical_bytes();
+    let tips = node
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: log_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::new(peer_fabric::MAX_LOG_PARENTS as u16)
+                .expect("limit"),
+        })
+        .await
+        .expect("log tips");
+    let parents = BoundedCanonicalSet::try_new(tips.items().iter().map(|t| t.record_id).collect())
+        .expect("parents");
+    let rid = node
+        .fabric
+        .append_record(peer_fabric::AppendRecordRequest {
+            domain,
+            object: log_obj,
+            parents,
+            subkey: Some(subkey),
+            payload: RecordPayloadV1::Inline(InlinePayload::new(payload_bytes).expect("inline")),
+            retained_refs: BoundedCanonicalSet::try_new(retained_refs).expect("refs"),
+        })
+        .await
+        .expect("append log");
+    (subkey, rid)
+}
+
+async fn mutate_log_with_refs(
+    node: &TestNode,
+    domain: AccessDomainId,
+    log_obj: ObjectId,
+    subkey: SubkeyClaimV1,
+    parents: Vec<RecordId>,
+    op: LogMutationOp,
+    retained_refs: Vec<RetentionRef>,
+) -> Result<RecordId, peer_fabric::FabricError> {
+    let payload_bytes = LogPayloadV1::MutateEvent {
+        target_subkey: subkey,
+        op,
+    }
+    .to_canonical_bytes();
+    node.fabric
+        .append_record(peer_fabric::AppendRecordRequest {
+            domain,
+            object: log_obj,
+            parents: BoundedCanonicalSet::try_new(parents).expect("parents"),
+            subkey: Some(subkey),
+            payload: RecordPayloadV1::Inline(InlinePayload::new(payload_bytes).expect("inline")),
+            retained_refs: BoundedCanonicalSet::try_new(retained_refs).expect("refs"),
+        })
+        .await
 }
 
 #[tokio::test]
@@ -252,72 +441,61 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.files_dir, "/space").await;
 
     // 1. User-space Chat Channel built 100% over uniform 9P VFS (File + Dir + AppendLog + TMP)
-    let all_caps = [
-        VfsCapability::Read,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-        VfsCapability::List,
-    ]
-    .into_iter()
-    .collect();
-    let ns_a = alice.os.open_process_namespace(all_caps);
-    ns_a.mkdir(
-        &VfsPath::parse("/space/channels").expect("p"),
-        NodeFlags::NONE,
-    )
-    .await
-    .expect("mkdir channels");
-    ns_a.mkdir(
-        &VfsPath::parse("/space/channels/general").expect("p"),
-        NodeFlags::NONE,
-    )
-    .await
-    .expect("mkdir general");
-    ns_a.mkdir(
-        &VfsPath::parse("/space/channels/general/attachments").expect("p"),
-        NodeFlags::NONE,
-    )
-    .await
-    .expect("mkdir attachments");
-    ns_a.write_file(
+    let ns_a = alice.os.namespace();
+    ns_a.mkdir(&VfsPath::parse("/space/channels").expect("p"))
+        .await
+        .expect("mkdir channels");
+    ns_a.mkdir(&VfsPath::parse("/space/channels/general").expect("p"))
+        .await
+        .expect("mkdir general");
+    ns_a.mkdir(&VfsPath::parse("/space/channels/general/attachments").expect("p"))
+        .await
+        .expect("mkdir attachments");
+    ns_a.write(
         &VfsPath::parse("/space/channels/general/meta.json").expect("p"),
         br#"{"topic":"general"}"#,
-        BlobCompressionPolicy::default(),
-        NodeFlags::NONE,
     )
     .await
     .expect("write meta");
     let log_path = VfsPath::parse("/space/channels/general/messages").expect("p");
-    ns_a.create_log(&log_path, NodeFlags::NONE)
+    ns_a.create_log(&log_path, VfsLogFlags::default())
         .await
         .expect("create log");
+    let log_obj = stat_object_id(ns_a, &log_path).await;
 
     // TMP flag propagation (9P QTTMP <-> L1 ObjectFlags::NO_ARCHIVE)
-    let tmp_path = VfsPath::parse("/space/scratch.tmp").expect("p");
-    ns_a.write_file(
-        &tmp_path,
+    let _ = create_file_in_dir(
+        &alice,
+        (domain, space.files_dir),
+        "scratch.tmp",
         b"ephemeral cache",
         BlobCompressionPolicy::default(),
         NodeFlags::TMP,
+        0x31,
     )
-    .await
-    .expect("write tmp");
-    assert!(ns_a.stat(&tmp_path).await.expect("stat tmp").flags.is_tmp());
+    .await;
+    let alice_backend = SpaceVfsBackend::new(
+        Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
+        domain,
+        space.files_dir,
+    );
+    assert!(
+        alice_backend
+            .resolve_object_ref(&VfsPath::parse("/scratch.tmp").expect("p"))
+            .await
+            .expect("resolve tmp")
+            .flags
+            .is_tmp()
+    );
 
     // 2. Large structured file (> 256 KiB) with transparent Zstd compression + Off dedup isolation
     let big_payload = b"spacekernel structured collaborative log & markdown text\n".repeat(7_000);
     let compressed_path =
         VfsPath::parse("/space/channels/general/attachments/report.md").expect("p");
-    let (report_obj, _) = ns_a
-        .write_file(
-            &compressed_path,
-            &big_payload,
-            BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
-            NodeFlags::NONE,
-        )
+    ns_a.write(&compressed_path, &big_payload)
         .await
         .expect("write compressed blob");
+    let report_obj = stat_object_id(ns_a, &compressed_path).await;
 
     let recs = alice
         .fabric
@@ -340,16 +518,16 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     );
 
     // Write identical plaintext with Policy::Off -> MUST NOT reuse compressed chunk via dedup!
-    let secret_path = VfsPath::parse("/space/secret.env").expect("p");
-    let (secret_obj, _) = ns_a
-        .write_file(
-            &secret_path,
-            &big_payload,
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
-        .await
-        .expect("write secret Off");
+    let (secret_obj, _) = create_file_in_dir(
+        &alice,
+        (domain, space.files_dir),
+        "secret.env",
+        &big_payload,
+        BlobCompressionPolicy::Off,
+        NodeFlags::NONE,
+        0x33,
+    )
+    .await;
     let secret_recs = alice
         .fabric
         .list_object_records(domain, secret_obj)
@@ -370,16 +548,16 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     );
 
     // 3. AppendLog with attachment RetentionRef + cross-device Edit & Redact + unauthorized spoof rejection
-    let (msg1_subkey, msg1_rid) = ns_a
-        .append_log(
-            &log_path,
-            b"hello with report attached".to_vec(),
-            vec![RetentionRef::Blob(comp_blob.clone())],
-        )
-        .await
-        .expect("append msg1");
-    let (_msg2_subkey, _msg2_rid) = ns_a
-        .append_log(&log_path, b"second independent event".to_vec(), Vec::new())
+    let (msg1_subkey, msg1_rid) = append_log_with_refs(
+        &alice,
+        domain,
+        log_obj,
+        b"hello with report attached".to_vec(),
+        vec![RetentionRef::Blob(comp_blob.clone())],
+        [0x41; 32],
+    )
+    .await;
+    ns_a.append_log(&log_path, b"second independent event")
         .await
         .expect("append msg2");
 
@@ -397,64 +575,67 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // Bob reads compressed blob seamlessly & verifies arbitrary range slice
     let bob_report = bob
         .os
-        .vfs()
-        .read_file(&compressed_path)
+        .namespace()
+        .read(&compressed_path)
         .await
         .expect("bob read compressed");
     assert_eq!(bob_report, big_payload);
     let range = bob
         .os
-        .vfs()
-        .read_file_range(&compressed_path, 1234, 512)
+        .namespace()
+        .read_range(&compressed_path, 1234, 512)
         .await
         .expect("bob range read");
-    assert_eq!(range, &big_payload[1234..1234 + 512]);
+    assert_eq!(range.data(), &big_payload[1234..1234 + 512]);
 
     // Bob (Editor, not Owner/Admin) trying to spoof-redact Alice's message MUST fail O(1) at L1!
-    let spoof = bob
-        .os
-        .vfs()
-        .mutate_log(
-            &log_path,
-            msg1_subkey,
-            vec![msg1_rid],
-            LogMutationOp::Redact,
-            Vec::new(),
-        )
-        .await;
+    let spoof = mutate_log_with_refs(
+        &bob,
+        domain,
+        log_obj,
+        msg1_subkey,
+        vec![msg1_rid],
+        LogMutationOp::Redact,
+        Vec::new(),
+    )
+    .await;
     assert!(spoof.is_err(), "Bob must not mutate Alice's SubkeyClaimV1");
 
     // Alice's Device 2 (same UserId, different DeviceId) CAN edit and redact Alice's message!
-    let edit_rid = alice2
-        .os
-        .vfs()
-        .mutate_log(
-            &log_path,
-            msg1_subkey,
-            vec![msg1_rid],
-            LogMutationOp::Edit(b"edited from phone".to_vec()),
-            vec![RetentionRef::Blob(comp_blob.clone())],
-        )
-        .await
-        .expect("cross-device edit");
-    let _redact_rid = alice2
-        .os
-        .vfs()
-        .mutate_log(
-            &log_path,
-            msg1_subkey,
-            vec![edit_rid],
-            LogMutationOp::Redact,
-            Vec::new(),
-        )
-        .await
-        .expect("cross-device redact");
+    let edit_rid = mutate_log_with_refs(
+        &alice2,
+        domain,
+        log_obj,
+        msg1_subkey,
+        vec![msg1_rid],
+        LogMutationOp::Edit(b"edited from phone".to_vec()),
+        vec![RetentionRef::Blob(comp_blob.clone())],
+    )
+    .await
+    .expect("cross-device edit");
+    let _redact_rid = mutate_log_with_refs(
+        &alice2,
+        domain,
+        log_obj,
+        msg1_subkey,
+        vec![edit_rid],
+        LogMutationOp::Redact,
+        Vec::new(),
+    )
+    .await
+    .expect("cross-device redact");
 
     bob.fabric
         .sync_with_peer(alice2.endpoint, domain)
         .await
         .expect("bob sync a2");
-    let events = bob.os.vfs().read_log(&log_path).await.expect("read log");
+    let events = bob
+        .os
+        .namespace()
+        .read_log(&log_path, None, 100, VfsLogReadDirection::Forward)
+        .await
+        .expect("read log")
+        .events;
     assert_eq!(events.len(), 2);
     assert!(events[0].is_redacted() && events[0].body().is_none());
     assert_eq!(
@@ -462,22 +643,27 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         Some(b"second independent event".as_slice())
     );
 
-    // 4. ProcessNamespace capability & revocation epoch enforcement
-    let ro_ns = bob
-        .os
-        .open_process_namespace([VfsCapability::Read].into_iter().collect());
+    // 4. Namespace read-only mount & invalidation enforcement
+    let ro_ns = Namespace::new();
+    ro_ns
+        .bind(
+            VfsPath::parse("/space").expect("p"),
+            Arc::new(SpaceVfsBackend::new(
+                Arc::clone(&bob.fabric) as Arc<dyn FabricFacade>,
+                domain,
+                space.files_dir,
+            )),
+            false,
+            "space-ro",
+        )
+        .expect("bind ro");
     assert_eq!(
         ro_ns
-            .write_file(
-                &VfsPath::parse("/space/denied.txt").expect("p"),
-                b"nope",
-                BlobCompressionPolicy::default(),
-                NodeFlags::NONE,
-            )
+            .write(&VfsPath::parse("/space/denied.txt").expect("p"), b"nope")
             .await,
-        Err(VfsError::PermissionDenied)
+        Err(VfsError::ReadOnly)
     );
-    bob.os.vfs().revoke_all_namespaces();
+    ro_ns.invalidate();
     assert_eq!(
         ro_ns.stat(&log_path).await,
         Err(VfsError::SessionInvalidated)
@@ -511,24 +697,14 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
     let shared_path = VfsPath::parse("/space/shared.txt").expect("p");
     alice
         .os
-        .vfs()
-        .write_file(
-            &doc_path,
-            &vec![b'0'; 80 * 1024],
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&doc_path, &vec![b'0'; 80 * 1024])
         .await
         .expect("init doc");
     alice
         .os
-        .vfs()
-        .write_file(
-            &shared_path,
-            b"important",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&shared_path, b"important")
         .await
         .expect("init shared");
     bob.fabric
@@ -544,36 +720,27 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
     let blob_b_data = vec![b'B'; 80 * 1024];
     alice
         .os
-        .vfs()
-        .write_file(
-            &doc_path,
-            &blob_a_data,
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&doc_path, &blob_a_data)
         .await
         .expect("alice offline overwrite");
     bob.os
-        .vfs()
-        .write_file(
-            &doc_path,
-            &blob_b_data,
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&doc_path, &blob_b_data)
         .await
         .expect("bob offline overwrite");
 
     // Concurrent Dir Rename (Alice) vs Remove (Bob)
+    let kept_path = VfsPath::parse("/space/kept.txt").expect("p");
     alice
         .os
-        .vfs()
-        .rename_entry(&shared_path, "kept.txt")
+        .namespace()
+        .rename(&shared_path, &kept_path)
         .await
         .expect("alice rename");
     bob.os
-        .vfs()
-        .remove_entry(&shared_path)
+        .namespace()
+        .remove(&shared_path)
         .await
         .expect("bob remove");
 
@@ -590,11 +757,10 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         .expect("bob sync alice");
 
     // Verify concurrent Dir Rename + Remove preserves `kept.txt`!
-    let kept_path = VfsPath::parse("/space/kept.txt").expect("p");
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&kept_path)
+            .namespace()
+            .read(&kept_path)
             .await
             .expect("kept survives"),
         b"important"
@@ -602,38 +768,46 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
     // Sequential remove observing `kept.txt` deletes it
     alice
         .os
-        .vfs()
-        .remove_entry(&kept_path)
+        .namespace()
+        .remove(&kept_path)
         .await
         .expect("seq remove");
     assert_eq!(
-        alice.os.vfs().stat(&kept_path).await,
+        alice.os.namespace().stat(&kept_path).await,
         Err(VfsError::NotFound)
     );
 
     // Verify paginated read_tips sees BOTH concurrent File branches!
+    let doc_obj = stat_object_id(alice.os.namespace(), &doc_path).await;
     let p1 = alice
-        .os
-        .vfs()
-        .read_file_tips(&doc_path, None, 1)
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: doc_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::new(1).expect("limit"),
+        })
         .await
         .expect("page 1");
     assert_eq!(p1.items().len(), 1);
     assert!(p1.next_cursor().is_some());
     let p2 = alice
-        .os
-        .vfs()
-        .read_file_tips(&doc_path, p1.next_cursor(), 1)
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: doc_obj,
+            cursor: p1.next_cursor(),
+            limit: peer_fabric::TipsPageLimit::new(1).expect("limit"),
+        })
         .await
         .expect("page 2");
     assert_eq!(p2.items().len(), 1);
     assert!(p2.next_cursor().is_none());
 
     // Fetch Bob's blob to Alice and verify BOTH concurrent branch blobs survive conservative GC!
-    let doc_stat = alice.os.vfs().stat(&doc_path).await.expect("doc stat");
     let doc_recs = alice
         .fabric
-        .list_object_records(domain, doc_stat.object)
+        .list_object_records(domain, doc_obj)
         .await
         .expect("doc recs");
     let mut branch_chunks = Vec::new();
@@ -719,14 +893,19 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
 
     // Merge branches on Alice, advance monotonic clock past both the explicit pin TTL and the
     // honest Sync FullClosureWithBlobs RetentionPin TTL (3_600_000ms) -> chunk reclaimed!
+    let tip_hexes: Vec<String> = alice
+        .os
+        .namespace()
+        .read_tips(&doc_path)
+        .await
+        .expect("read tips")
+        .into_iter()
+        .map(|t| t.version_hex)
+        .collect();
     alice
         .os
-        .vfs()
-        .merge_file(
-            &doc_path,
-            &vec![b'M'; 80 * 1024],
-            BlobCompressionPolicy::Off,
-        )
+        .namespace()
+        .merge_write(&doc_path, &tip_hexes, &vec![b'M'; 80 * 1024])
         .await
         .expect("merge doc");
     env.advance_ms(3_660_000);
@@ -832,12 +1011,10 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
     );
     let blocked_write = alice
         .os
-        .vfs()
-        .write_file(
+        .namespace()
+        .write(
             &VfsPath::parse("/dm/blocked.txt").expect("p"),
             b"must not leak under old phase secret",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await;
     assert!(blocked_write.is_err());
@@ -1000,12 +1177,10 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
 
     alice
         .os
-        .vfs()
-        .write_file(
+        .namespace()
+        .write(
             &VfsPath::parse("/space_b/still_works.txt").expect("p"),
             b"domain B unaffected",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("write B");
@@ -1015,8 +1190,8 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         .expect("Space B PeerLink stays uninterrupted");
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&VfsPath::parse("/space_b/still_works.txt").expect("p"))
+            .namespace()
+            .read(&VfsPath::parse("/space_b/still_works.txt").expect("p"))
             .await
             .expect("read B"),
         b"domain B unaffected"
@@ -1052,17 +1227,13 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
     let note_path = VfsPath::parse("/space/note.txt").expect("p");
-    let (note_obj, _) = alice
+    alice
         .os
-        .vfs()
-        .write_file(
-            &note_path,
-            b"survived silent gossip drop and crash",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&note_path, b"survived silent gossip drop and crash")
         .await
         .expect("write note");
+    let note_obj = stat_object_id(alice.os.namespace(), &note_path).await;
     assert!(hub.silent_gossip_dropped_count() > 0);
     assert!(!alice.fabric.pending_obligations().is_empty());
 
@@ -1093,8 +1264,8 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     assert!(rebooted_fabric.pending_obligations().is_empty());
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&note_path)
+            .namespace()
+            .read(&note_path)
             .await
             .expect("bob got note"),
         b"survived silent gossip drop and crash"
@@ -1102,28 +1273,21 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
 
     // 2. Shared AOI intersection S steady-state zero redundant Sync (#7) + local write invalidation (#15)
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, false);
-    let (obj_a, _) = alice
+    let only_a_path = VfsPath::parse("/space/only_a.txt").expect("p");
+    alice
         .os
-        .vfs()
-        .write_file(
-            &VfsPath::parse("/space/only_a.txt").expect("p"),
-            b"a",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&only_a_path, b"a")
         .await
         .expect("only_a");
-    let (obj_b, _) = bob
-        .os
-        .vfs()
-        .write_file(
-            &VfsPath::parse("/space/only_b.txt").expect("p"),
-            b"b",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+    let obj_a = stat_object_id(alice.os.namespace(), &only_a_path).await;
+    let only_b_path = VfsPath::parse("/space/only_b.txt").expect("p");
+    bob.os
+        .namespace()
+        .write(&only_b_path, b"b")
         .await
         .expect("only_b");
+    let obj_b = stat_object_id(bob.os.namespace(), &only_b_path).await;
 
     alice
         .fabric
@@ -1175,20 +1339,15 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
     // Local write inside S immediately invalidates converged_shared_root and syncs (#15)!
     alice
         .os
-        .vfs()
-        .write_file(
-            &note_path,
-            b"updated inside shared S",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&note_path, b"updated inside shared S")
         .await
         .expect("update inside S");
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&note_path)
+            .namespace()
+            .read(&note_path)
             .await
             .expect("read updated S"),
         b"updated inside shared S"
@@ -1254,12 +1413,13 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     let f1 = VfsPath::parse("/space/f1.bin").expect("p");
     let v1_bytes = vec![0x11; 80 * 1024];
     let v2_bytes = vec![0x22; 80 * 1024];
-    let (f1_obj, _) = alice
+    alice
         .os
-        .vfs()
-        .write_file(&f1, &v1_bytes, BlobCompressionPolicy::Off, NodeFlags::NONE)
+        .namespace()
+        .write(&f1, &v1_bytes)
         .await
         .expect("v1");
+    let f1_obj = stat_object_id(alice.os.namespace(), &f1).await;
     let v1_recs = alice
         .fabric
         .list_object_records(domain, f1_obj)
@@ -1273,8 +1433,8 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     // Overwrite f1 -> v1_chunk becomes a reclaimable candidate
     alice
         .os
-        .vfs()
-        .write_file(&f1, &v2_bytes, BlobCompressionPolicy::Off, NodeFlags::NONE)
+        .namespace()
+        .write(&f1, &v2_bytes)
         .await
         .expect("v2");
 
@@ -1362,27 +1522,27 @@ async fn concurrent_gc_mark_commit_sweep_race_object_lease_and_dedup_pruning() {
     let f2 = VfsPath::parse("/space/f2_rewritten.bin").expect("p");
     alice
         .os
-        .vfs()
-        .write_file(&f2, &v1_bytes, BlobCompressionPolicy::Off, NodeFlags::NONE)
+        .namespace()
+        .write(&f2, &v1_bytes)
         .await
         .expect("rewrite identical");
     assert_eq!(
-        alice.os.vfs().read_file(&f2).await.expect("read back"),
+        alice.os.namespace().read(&f2).await.expect("read back"),
         v1_bytes
     );
 
     // 5. DomainRoot reachability: unlinking f2 via RemoveEntry makes its blob reclaimable by GC!
-    let f2_stat = alice.os.vfs().stat(&f2).await.expect("stat f2");
+    let f2_obj = stat_object_id(alice.os.namespace(), &f2).await;
     let f2_recs = alice
         .fabric
-        .list_object_records(domain, f2_stat.object)
+        .list_object_records(domain, f2_obj)
         .await
         .expect("f2 recs");
     let FileContentView::External(f2_blob) = project_file(&f2_recs).into_content() else {
         panic!("expected external blob");
     };
     let f2_chunk = f2_blob.chunks()[0].chunk_id();
-    alice.os.vfs().remove_entry(&f2).await.expect("unlink f2");
+    alice.os.namespace().remove(&f2).await.expect("unlink f2");
     let _ = alice.local.step_conservative_gc(100).await.expect("gc");
     assert_eq!(
         alice
@@ -1401,7 +1561,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     let env = Arc::new(DeterministicEnv::new(202, 1_750_000_000_000));
     let alice = boot_test_node(&hub, 22, 221, 22, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let domain = AccessDomainId::from_bytes([0xF2; 32]);
-    let _space = alice
+    let space = alice
         .os
         .create_space(domain, "Hardening", "/space", BTreeMap::new(), [22; 32])
         .await
@@ -1421,17 +1581,25 @@ async fn kernel_hardening_and_persist_before_commit() {
 
     // 1. WritePolicy::Direct MUST reject Append with subkey: Some(...)!
     let plain_path = VfsPath::parse("/space/plain.txt").expect("p");
-    let (plain_obj, plain_gen_rid) = alice
+    alice
         .os
-        .vfs()
-        .write_file(
-            &plain_path,
-            b"v1",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&plain_path, b"v1")
         .await
         .expect("write plain");
+    let plain_obj = stat_object_id(alice.os.namespace(), &plain_path).await;
+    let plain_gen_rid = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("plain tips")
+        .items()[0]
+        .record_id;
     let forged_subkey_payload =
         RecordPayloadV1::Inline(InlinePayload::new(b"bad".to_vec()).expect("inline"));
     let forged_subkey_pt = RecordPlaintextV1::append(
@@ -1560,25 +1728,26 @@ async fn kernel_hardening_and_persist_before_commit() {
     );
 
     // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
-    let secret_path = VfsPath::parse("/space/vault.key").expect("p");
-    let (vault_obj, vault_gen_rid) = alice
-        .os
-        .vfs()
-        .write_file(
-            &secret_path,
-            &compressible,
-            BlobCompressionPolicy::Auto(BlobCompressionPreset::High), // Even if caller asks High!
-            NodeFlags::NO_COMPRESS,
-        )
-        .await
-        .expect("write no_compress");
+    let (vault_obj, vault_gen_rid) = create_file_in_dir(
+        &alice,
+        (domain, space.files_dir),
+        "vault.key",
+        &compressible,
+        BlobCompressionPolicy::Auto(BlobCompressionPreset::High), // Even if caller asks High!
+        NodeFlags::NO_COMPRESS,
+        0x44,
+    )
+    .await;
+    let alice_backend = SpaceVfsBackend::new(
+        Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
+        domain,
+        space.files_dir,
+    );
     assert!(
-        alice
-            .os
-            .vfs()
-            .stat(&secret_path)
+        alice_backend
+            .resolve_object_ref(&VfsPath::parse("/vault.key").expect("p"))
             .await
-            .expect("stat")
+            .expect("resolve")
             .flags
             .is_no_compress()
     );
@@ -1652,13 +1821,8 @@ async fn kernel_hardening_and_persist_before_commit() {
     alice.store.set_fail_next_commit(true);
     let err1 = alice
         .os
-        .vfs()
-        .write_file(
-            &plain_path,
-            b"must-not-commit-on-io-error",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&plain_path, b"must-not-commit-on-io-error")
         .await;
     assert!(err1.is_err());
     assert!(
@@ -1699,13 +1863,8 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert!(
         alice
             .os
-            .vfs()
-            .write_file(
-                &plain_path,
-                b"blocked-while-indeterminate",
-                BlobCompressionPolicy::default(),
-                NodeFlags::NONE,
-            )
+            .namespace()
+            .write(&plain_path, b"blocked-while-indeterminate")
             .await
             .is_err(),
         "subsequent write MUST fail while IndeterminateCommit is latched"
@@ -1722,7 +1881,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         .expect("recover after commit_batch failure");
     assert!(!alice.local.is_commit_indeterminate());
     assert_eq!(
-        alice.os.vfs().read_file(&plain_path).await.expect("read"),
+        alice.os.namespace().read(&plain_path).await.expect("read"),
         b"v1"
     );
 
@@ -1743,13 +1902,8 @@ async fn kernel_hardening_and_persist_before_commit() {
     alice.store.set_fail_next_flush(true);
     let err2 = alice
         .os
-        .vfs()
-        .write_file(
-            &plain_path,
-            b"reconciled-from-live-wal",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&plain_path, b"reconciled-from-live-wal")
         .await;
     assert!(err2.is_err());
     assert!(alice.local.is_commit_indeterminate());
@@ -1800,7 +1954,7 @@ async fn kernel_hardening_and_persist_before_commit() {
         .await
         .expect("recover after flush error");
     assert_eq!(
-        alice.os.vfs().read_file(&plain_path).await.expect("read"),
+        alice.os.namespace().read(&plain_path).await.expect("read"),
         b"reconciled-from-live-wal"
     );
     let count_after_b = alice
@@ -1896,13 +2050,8 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert!(
         alice
             .os
-            .vfs()
-            .write_file(
-                &plain_path,
-                b"must-not-overwrite-commit-seq",
-                BlobCompressionPolicy::default(),
-                NodeFlags::NONE,
-            )
+            .namespace()
+            .write(&plain_path, b"must-not-overwrite-commit-seq")
             .await
             .is_err(),
         "subsequent write MUST NOT overwrite disk-committed commit_seq"
@@ -1918,8 +2067,8 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert_eq!(
         alice
             .os
-            .vfs()
-            .read_file(&plain_path)
+            .namespace()
+            .read(&plain_path)
             .await
             .expect("read reconciled disk-committed blob"),
         big_persisted
@@ -1929,28 +2078,23 @@ async fn kernel_hardening_and_persist_before_commit() {
     assert_eq!(
         alice
             .os
-            .vfs()
-            .read_file(&plain_path)
+            .namespace()
+            .read(&plain_path)
             .await
             .expect("blob survives post-recovery GC"),
         big_persisted
     );
     alice
         .os
-        .vfs()
-        .write_file(
-            &plain_path,
-            b"v3-after-recovery",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&plain_path, b"v3-after-recovery")
         .await
         .expect("subsequent write after recovery succeeds cleanly");
     assert_eq!(
         alice
             .os
-            .vfs()
-            .read_file(&plain_path)
+            .namespace()
+            .read(&plain_path)
             .await
             .expect("read v3"),
         b"v3-after-recovery"
@@ -1963,7 +2107,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     let env = Arc::new(DeterministicEnv::new(203, 1_750_000_000_000));
     let alice = boot_test_node(&hub, 23, 231, 23, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let domain = AccessDomainId::from_bytes([0xF3; 32]);
-    let _space = alice
+    let space = alice
         .os
         .create_space(domain, "Pin TTL", "/space", BTreeMap::new(), [23; 32])
         .await
@@ -1987,19 +2131,18 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
             .is_err()
     );
 
-    // 2. Write a real chunk, supersede it so ONLY the RetentionPin protects it!
+    // 2. Write a real uncompressed 80 KiB chunk, supersede it so ONLY the RetentionPin protects it!
     let path = VfsPath::parse("/space/pinned.bin").expect("p");
-    let (obj, _) = alice
-        .os
-        .vfs()
-        .write_file(
-            &path,
-            &vec![b'P'; 80 * 1024],
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
-        .await
-        .expect("v1");
+    let (obj, _) = create_file_in_dir(
+        &alice,
+        (domain, space.files_dir),
+        "pinned.bin",
+        &vec![b'P'; 80 * 1024],
+        BlobCompressionPolicy::Off,
+        NodeFlags::NONE,
+        0x61,
+    )
+    .await;
     let recs = alice
         .fabric
         .list_object_records(domain, obj)
@@ -2012,13 +2155,8 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
 
     alice
         .os
-        .vfs()
-        .write_file(
-            &path,
-            &vec![b'Q'; 80 * 1024],
-            BlobCompressionPolicy::Off,
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&path, &vec![b'Q'; 80 * 1024])
         .await
         .expect("v2");
 
@@ -2114,29 +2252,23 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
 
     let f = VfsPath::parse("/space/item.txt").expect("p");
     let log_path = VfsPath::parse("/space/chat.log").expect("p");
+    alice.os.namespace().write(&f, b"data").await.expect("f");
     alice
         .os
-        .vfs()
-        .write_file(
-            &f,
-            b"data",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
-        .await
-        .expect("f");
-    let log_obj = alice
-        .os
-        .vfs()
-        .create_log(&log_path, NodeFlags::NONE)
+        .namespace()
+        .create_log(&log_path, VfsLogFlags::default())
         .await
         .expect("log");
-    let (msg_subkey, msg_rid) = alice
-        .os
-        .vfs()
-        .append_log(&log_path, b"original".to_vec(), Vec::new())
-        .await
-        .expect("append");
+    let log_obj = stat_object_id(alice.os.namespace(), &log_path).await;
+    let (msg_subkey, msg_rid) = append_log_with_refs(
+        &alice,
+        domain,
+        log_obj,
+        b"original".to_vec(),
+        Vec::new(),
+        [0x51; 32],
+    )
+    .await;
     bob.fabric
         .sync_with_peer(alice.endpoint, domain)
         .await
@@ -2148,43 +2280,42 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     // Concurrent Dir Rename ("alpha.txt" by Alice vs "beta.txt" by Bob)
     alice
         .os
-        .vfs()
-        .rename_entry(&f, "alpha.txt")
+        .namespace()
+        .rename(&f, &VfsPath::parse("/space/alpha.txt").expect("p"))
         .await
         .expect("alice rename");
     bob.os
-        .vfs()
-        .rename_entry(&f, "beta.txt")
+        .namespace()
+        .rename(&f, &VfsPath::parse("/space/beta.txt").expect("p"))
         .await
         .expect("bob rename");
 
     // Concurrent Log Edit (Alice, with attachment ref) vs Redact (Bob Manager)
-    alice
-        .os
-        .vfs()
-        .mutate_log(
-            &log_path,
-            msg_subkey,
-            vec![msg_rid],
-            LogMutationOp::Edit(b"late-edit-must-not-resurrect".to_vec()),
-            vec![RetentionRef::Object {
-                domain,
-                object: space.files_dir,
-            }],
-        )
-        .await
-        .expect("alice edit");
-    bob.os
-        .vfs()
-        .mutate_log(
-            &log_path,
-            msg_subkey,
-            vec![msg_rid],
-            LogMutationOp::Redact,
-            Vec::new(),
-        )
-        .await
-        .expect("bob redact");
+    mutate_log_with_refs(
+        &alice,
+        domain,
+        log_obj,
+        msg_subkey,
+        vec![msg_rid],
+        LogMutationOp::Edit(b"late-edit-must-not-resurrect".to_vec()),
+        vec![RetentionRef::Object {
+            domain,
+            object: space.files_dir,
+        }],
+    )
+    .await
+    .expect("alice edit");
+    mutate_log_with_refs(
+        &bob,
+        domain,
+        log_obj,
+        msg_subkey,
+        vec![msg_rid],
+        LogMutationOp::Redact,
+        Vec::new(),
+    )
+    .await
+    .expect("bob redact");
 
     // Heal & sync
     hub.set_partition(alice.endpoint, bob.endpoint, false);
@@ -2374,17 +2505,25 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
 
     // Carol writes a historical file BEFORE parent revocation & ownership transfer.
     let hist_path = VfsPath::parse("/team/history.txt").expect("p");
-    let (hist_obj, hist_rid) = carol
+    carol
         .os
-        .vfs()
-        .write_file(
-            &hist_path,
-            b"pre-cascade history",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&hist_path, b"pre-cascade history")
         .await
         .expect("hist file");
+    let hist_obj = stat_object_id(carol.os.namespace(), &hist_path).await;
+    let hist_rid = carol
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain: team_id,
+            object: hist_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("hist tips")
+        .items()[0]
+        .record_id;
     let phase0_control = carol
         .local
         .domain_state(team_id)
@@ -2475,12 +2614,10 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
     assert!(
         alice
             .os
-            .vfs()
-            .write_file(
+            .namespace()
+            .write(
                 &VfsPath::parse("/team/blocked.txt").expect("p"),
                 b"must not publish under stale key",
-                BlobCompressionPolicy::default(),
-                NodeFlags::NONE,
             )
             .await
             .is_err(),
@@ -2651,21 +2788,24 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
         .expect("new sovereign child Owner Dave promotes Bob to Manager");
     let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
     dave.os
-        .vfs()
-        .write_file(
-            &cont_path,
-            b"seamless post-transfer write by Dave",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .namespace()
+        .write(&cont_path, b"seamless post-transfer write by Dave")
         .await
         .expect("post-transfer write");
     assert_eq!(
-        dave.os.vfs().read_file(&hist_path).await.expect("old hist"),
+        dave.os
+            .namespace()
+            .read(&hist_path)
+            .await
+            .expect("old hist"),
         b"pre-cascade history"
     );
     assert_eq!(
-        dave.os.vfs().read_file(&cont_path).await.expect("new file"),
+        dave.os
+            .namespace()
+            .read(&cont_path)
+            .await
+            .expect("new file"),
         b"seamless post-transfer write by Dave"
     );
 
@@ -2709,16 +2849,16 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
     assert!(!bob_team_state.members().contains_key(&carol.user.user_id()));
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&hist_path)
+            .namespace()
+            .read(&hist_path)
             .await
             .expect("bob reads sealed Phase 0 hist"),
         b"pre-cascade history"
     );
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&cont_path)
+            .namespace()
+            .read(&cont_path)
             .await
             .expect("bob reads post-transfer file"),
         b"seamless post-transfer write by Dave"
@@ -2751,22 +2891,11 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
         .expect("create space");
     share_domain_bootstrap(&alice, &[&bob], space_id, space.files_dir, "/space").await;
 
-    let all_caps = [
-        VfsCapability::Read,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-        VfsCapability::List,
-    ]
-    .into_iter()
-    .collect();
-    let ns_alice = alice.os.open_process_namespace(all_caps);
+    let ns_alice = alice.os.namespace();
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/space/notes.txt").expect("path"),
             b"shared space document",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("alice write file");
@@ -2785,8 +2914,8 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
     );
     assert_eq!(
         bob.os
-            .vfs()
-            .read_file(&VfsPath::parse("/space/notes.txt").expect("path"))
+            .namespace()
+            .read(&VfsPath::parse("/space/notes.txt").expect("path"))
             .await
             .expect("bob reads file before removal"),
         b"shared space document"
@@ -2838,11 +2967,9 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
 
     // Alice writes a new file after Bob disconnected; Bob must not receive or re-admit it.
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/space/after_eject.txt").expect("path"),
             b"post-removal message",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("alice write post-removal");

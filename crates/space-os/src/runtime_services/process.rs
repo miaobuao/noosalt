@@ -584,19 +584,6 @@ impl AppProcess {
             .any(|m| m.backend.domain() == domain && (!require_writable || m.writable))
     }
 
-    pub fn fork_shell_namespace(&self) -> Result<Arc<Namespace>, VfsError> {
-        if self.namespace.is_invalidated() {
-            return Err(VfsError::SessionInvalidated);
-        }
-        if self.has_capability(&GrantedCapability::IoHttp) {
-            return Ok(Arc::new(Namespace::masked_view(
-                Arc::clone(&self.namespace),
-                [VfsPath::parse("/var")?, VfsPath::parse("/data")?],
-            )?));
-        }
-        Ok(Arc::clone(&self.namespace))
-    }
-
     fn resolve_open_handle(
         &self,
         vfs_path: &VfsPath,
@@ -1919,8 +1906,8 @@ impl ProcessManager {
             .map_err(|_| VfsError::PermissionDenied)?;
         let ns = Arc::new(Namespace::new());
 
-        if granted_caps.contains(&GrantedCapability::SysWm)
-            || granted_caps.contains(&GrantedCapability::IoShell)
+        if granted_caps.contains(&GrantedCapability::SysPkg(PkgScope::Read))
+            || granted_caps.contains(&GrantedCapability::SysPkg(PkgScope::Manage))
         {
             ns.bind(
                 VfsPath::parse("/sys")?,
@@ -2419,9 +2406,6 @@ impl ProcessManager {
         seat_epoch: Option<u64>,
     ) -> Result<(Option<LaunchedProcess>, WmEvent), VfsError> {
         validate_package_id(app_id)?;
-        if app_id == PKG_WORKBENCH {
-            return Err(VfsError::PermissionDenied);
-        }
         let wb = self.ensure_wm(workbench_pid)?;
         let resolved_space = match target_space {
             Some(sp) => Some(sp),
@@ -2777,58 +2761,6 @@ impl ProcessManager {
             None => proc_ref.require_space()?,
         };
         self.list_installed_packages(space).await
-    }
-
-    pub async fn spawn_app_from(
-        &self,
-        desktop_pid: u64,
-        source_space_hex: Option<&str>,
-        app_id: &str,
-    ) -> Result<LaunchedProcess, VfsError> {
-        validate_package_id(app_id)?;
-        if app_id == PKG_WORKBENCH {
-            return Err(VfsError::PermissionDenied);
-        }
-        let desktop = self.ensure_wm(desktop_pid)?;
-        let desktop_space = desktop.require_space()?;
-        let can_write = self.space_is_writable(desktop_space).await?;
-        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let personal_space = SpaceId::personal(actor);
-        let _guard = self.registry_lock.lock().await;
-        let mut resolved = resolve_runnable_package(
-            &self.sys,
-            &self.local_fs,
-            desktop_space,
-            personal_space,
-            source_space_hex,
-            app_id,
-            desktop.safe_mode,
-        )
-        .await?;
-        drop(_guard);
-        if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
-            return Err(VfsError::PermissionDenied);
-        }
-        let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
-        let (_, launched) = self
-            .build_and_register_process(
-                Some(desktop_space),
-                resolved,
-                SpawnProcessOptions {
-                    ppid: Some(desktop_pid),
-                    kind: ProcessKind::Gui,
-                    unit,
-                    can_write_space: can_write,
-                    safe_mode: desktop.safe_mode,
-                },
-            )
-            .await?;
-        Ok(launched)
-    }
-
-    pub fn list_processes_for_pid(&self, pid: u64) -> Result<Vec<ProcessSummary>, VfsError> {
-        let proc_ref = self.ensure_wm(pid)?;
-        self.list_processes(proc_ref.require_space()?)
     }
 
     async fn list_installed_unlocked(
@@ -3425,13 +3357,10 @@ impl ProcessManager {
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
         let allowed_parent = info.parent_domain == Some(own_space.default_domain())
-            || (proc_ref.has_vfs_mount(
-                VfsMountScope::AllSpaces,
-                VfsMountPartition::OwnData,
-                false,
-            ) && info
-                .parent_domain
-                .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
+            || (proc_ref.has_domain_read_scope(DomainReadScope::AllSpaces)
+                && info
+                    .parent_domain
+                    .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
         if !allowed_parent {
             return Err(VfsError::PermissionDenied);
         }

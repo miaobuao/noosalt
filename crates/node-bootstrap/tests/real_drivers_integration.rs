@@ -26,16 +26,15 @@ use node_bootstrap::{
 use node_substrate::hal::{AlpnId, EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryNetHub};
 use node_substrate::{
-    AccessDomainId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome,
-    GrantableRole, UserControlOp, UserControlRecordV1, UserIdentity,
+    AccessDomainId, DeviceIdentity, EndpointId, GcStepOutcome, GrantableRole, UserControlOp,
+    UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
     DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel, EphemeralPayload,
     EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, PEER_LINK_ALPN,
     StorageClass, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
 };
-use space_os::NodeFlags;
-use space_vfs::{VfsCapability, VfsPath};
+use space_vfs::VfsPath;
 
 struct TempDirGuard {
     path: PathBuf,
@@ -57,18 +56,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn all_vfs_caps() -> BTreeSet<VfsCapability> {
-    [
-        VfsCapability::Read,
-        VfsCapability::Write,
-        VfsCapability::Create,
-        VfsCapability::Delete,
-        VfsCapability::List,
-    ]
-    .into_iter()
-    .collect()
 }
 
 async fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
@@ -183,16 +170,11 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
         .create_space(domain, "SQLite Space", "/", BTreeMap::new(), [0x51; 32])
         .await
         .expect("create space");
-    let ns1 = node1.os.open_process_namespace(all_vfs_caps());
+    let ns1 = node1.os.namespace();
     let large_payload = vec![0x5Au8; 96 * 1024]; // > 64 KiB -> External(BlobRef) stored in SQLite `blob_chunks`!
-    ns1.write_file(
-        &VfsPath::parse("/report.bin").expect("p"),
-        &large_payload,
-        BlobCompressionPolicy::default(),
-        NodeFlags::NONE,
-    )
-    .await
-    .expect("write external file");
+    ns1.write(&VfsPath::parse("/report.bin").expect("p"), &large_payload)
+        .await
+        .expect("write external file");
 
     // Also pin an opaque chunk in SQLite with 5_000ms monotonic TTL (simulating custodian pin).
     let pin_id = node_substrate::RecordId::from_bytes([0x88; 32]);
@@ -213,9 +195,8 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
         "Expected External blob + pinned opaque chunk in SQLite"
     );
 
-    // 2. Simulate abrupt restart: drop ALL handles to node1/ns1/sqlite/key_port, then reopen immediately!
+    // 2. Simulate abrupt restart: drop ALL handles to node1/sqlite/key_port, then reopen immediately!
     //    `shutdown().await` MUST synchronously await task unwind so ExclusiveDirLock releases with ZERO sleep/yield!
-    drop(ns1);
     node1.shutdown().await;
     drop(sqlite);
     drop(key_port);
@@ -246,10 +227,11 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     // Verify file content survived SQLite crash/restart intact!
     node2
         .os
-        .mount_space(domain, space.files_dir, VfsPath::parse("/").expect("root"));
-    let ns2 = node2.os.open_process_namespace(all_vfs_caps());
+        .mount_space(domain, space.files_dir, VfsPath::parse("/").expect("root"))
+        .expect("mount");
+    let ns2 = node2.os.namespace();
     let read_back = ns2
-        .read_file(&VfsPath::parse("/report.bin").expect("p"))
+        .read(&VfsPath::parse("/report.bin").expect("p"))
         .await
         .expect("read after restart");
     assert_eq!(read_back, large_payload);
@@ -404,16 +386,21 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         )
         .await
         .expect("create parent space");
-    alice.os.mount_space(
-        parent_domain,
-        parent_space.root_dir,
-        VfsPath::parse("/").expect("r"),
-    );
-    bob.os.mount_space(
-        parent_domain,
-        parent_space.root_dir,
-        VfsPath::parse("/").expect("r"),
-    );
+    alice
+        .os
+        .mount_space(
+            parent_domain,
+            parent_space.root_dir,
+            VfsPath::parse("/").expect("r"),
+        )
+        .expect("mount");
+    bob.os
+        .mount_space(
+            parent_domain,
+            parent_space.root_dir,
+            VfsPath::parse("/").expect("r"),
+        )
+        .expect("mount");
     share_domain(&alice, &[&bob, &custodian], parent_domain).await;
 
     // Register peers so real iroh-gossip mesh bootstraps!
@@ -440,7 +427,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
 
     // 2. Write a 96 KiB compressible file (> 64 KiB -> External(BlobRef) with Zstd chunk compression)
     //    on Alice and sync + fetch blobs over REAL QUIC `PeerLink` to Bob!
-    let ns_alice = alice.os.open_process_namespace(all_vfs_caps());
+    let ns_alice = alice.os.namespace();
     let big_doc: Vec<u8> = b"SpaceKernel real QUIC iroh-driver streaming payload! "
         .iter()
         .copied()
@@ -448,12 +435,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .take(96 * 1024)
         .collect();
     ns_alice
-        .write_file(
-            &VfsPath::parse("/shared-big.txt").expect("p"),
-            &big_doc,
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .write(&VfsPath::parse("/shared-big.txt").expect("p"), &big_doc)
         .await
         .expect("write big file");
 
@@ -461,9 +443,9 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .sync_with_peer(alice_ep, parent_domain)
         .await
         .expect("real QUIC sync_with_peer");
-    let ns_bob = bob.os.open_process_namespace(all_vfs_caps());
+    let ns_bob = bob.os.namespace();
     let bob_big = ns_bob
-        .read_file(&VfsPath::parse("/shared-big.txt").expect("p"))
+        .read(&VfsPath::parse("/shared-big.txt").expect("p"))
         .await
         .expect("bob read big file over real QUIC");
     assert_eq!(bob_big, big_doc);
@@ -517,11 +499,9 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .await
         .expect("create private child");
     ns_alice
-        .write_file(
+        .write(
             &VfsPath::parse("/priv/secret.txt").expect("p"),
             b"real-quic-blind-drop-secret",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
         )
         .await
         .expect("write secret");
@@ -630,13 +610,15 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     );
     sub.abort();
 
-    bob.os.mount_space(
-        child_domain,
-        child_handle.root_dir,
-        VfsPath::parse("/priv").expect("mp"),
-    );
+    bob.os
+        .mount_space(
+            child_domain,
+            child_handle.root_dir,
+            VfsPath::parse("/priv").expect("mp"),
+        )
+        .expect("mount");
     let secret_back = ns_bob
-        .read_file(&VfsPath::parse("/priv/secret.txt").expect("p"))
+        .read(&VfsPath::parse("/priv/secret.txt").expect("p"))
         .await
         .expect("bob read secret");
     assert_eq!(secret_back, b"real-quic-blind-drop-secret");
