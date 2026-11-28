@@ -21,6 +21,7 @@ export const chatEn = {
   noConversations: "Choose a conversation",
   noMessages: "No messages yet.",
   loadOlderMessages: "Load older messages",
+  loadingOlderMessages: "Loading…",
   composerPlaceholder: "Message…",
   viewerReadOnly: "Viewer access: channels are read-only.",
   parentBlockedBanner:

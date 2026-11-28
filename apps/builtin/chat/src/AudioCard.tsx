@@ -1,4 +1,13 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+  type JSX,
+} from "solid-js";
 import {
   DEFAULT_WAVEFORM_BARS,
   audioMimeTypeForName,
@@ -43,6 +52,8 @@ export interface AudioCardProps {
   /** Pre-send preview mode: discard callback. */
   onDiscard?: () => void;
   previewMode?: boolean;
+  /** Optional inline message meta (timestamp + delivery tick) placed on the bottom control row. */
+  footerSlot?: JSX.Element;
   labels: AudioCardLabels;
 }
 
@@ -525,16 +536,6 @@ export function AudioCard(props: AudioCardProps) {
         </div>
 
         <div class="audio-head-actions">
-          <button
-            type="button"
-            class="audio-speed-pill"
-            data-testid="audio-speed-btn"
-            title={props.labels.speed}
-            aria-label={props.labels.speed}
-            onClick={cycleSpeed}
-          >
-            {`${PLAYBACK_SPEEDS[speedIdx()] ?? 1}×`}
-          </button>
           <Show when={props.onSave}>
             {(save) => (
               <button
@@ -636,118 +637,123 @@ export function AudioCard(props: AudioCardProps) {
         </div>
       </div>
 
-      <div class="audio-controls">
-        <div class="audio-transport-group">
-          <button
-            type="button"
-            class="audio-transport-btn"
-            data-testid="audio-rewind-btn"
-            title={props.labels.rewind}
-            aria-label={props.labels.rewind}
-            onClick={() => seekDelta(-SEEK_STEP_SEC)}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.1"
-              stroke-linecap="round"
-              stroke-linejoin="round"
+      <div class={`audio-controls${props.footerSlot ? " has-footer-slot" : ""}`}>
+        <div class="audio-controls-main">
+          <div class="audio-transport-group">
+            <button
+              type="button"
+              class="audio-transport-btn"
+              data-testid="audio-rewind-btn"
+              title={props.labels.rewind}
+              aria-label={props.labels.rewind}
+              onClick={() => seekDelta(-SEEK_STEP_SEC)}
             >
-              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-              <path d="M3 3v5h5" />
-              <text
-                x="9.2"
-                y="15.5"
-                font-size="7.5"
-                font-weight="700"
-                stroke="none"
-                fill="currentColor"
-                font-family="sans-serif"
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
               >
-                5
-              </text>
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            class="audio-transport-btn play-primary"
-            data-testid="audio-play-btn"
-            title={playing() ? props.labels.pause : props.labels.play}
-            aria-label={playing() ? props.labels.pause : props.labels.play}
-            disabled={loading()}
-            onClick={() => {
-              togglePlay().catch(() => {});
-            }}
-          >
-            <Show
-              when={playing()}
-              fallback={
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <polygon points="7 4 20 12 7 20 7 4" />
-                </svg>
-              }
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                <rect x="6" y="4" width="4" height="16" rx="1" />
-                <rect x="14" y="4" width="4" height="16" rx="1" />
+                <path d="M9.5 5H12a8.5 8.5 0 1 1-8.5 8.5" />
+                <path d="M12 2.4 9.3 5 12 7.6" />
+                <path
+                  d="M14.1 10h-3.9v3.1h2.3a2.1 2.1 0 0 1 0 4.2h-2.5"
+                  stroke-width="1.65"
+                />
               </svg>
-            </Show>
-          </button>
+            </button>
 
-          <button
-            type="button"
-            class="audio-transport-btn"
-            data-testid="audio-forward-btn"
-            title={props.labels.forward}
-            aria-label={props.labels.forward}
-            onClick={() => seekDelta(SEEK_STEP_SEC)}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.1"
-              stroke-linecap="round"
-              stroke-linejoin="round"
+            <button
+              type="button"
+              class="audio-transport-btn play-primary"
+              data-testid="audio-play-btn"
+              title={playing() ? props.labels.pause : props.labels.play}
+              aria-label={playing() ? props.labels.pause : props.labels.play}
+              disabled={loading()}
+              onClick={() => {
+                togglePlay().catch(() => {});
+              }}
             >
-              <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
-              <path d="M21 3v5h-5" />
-              <text
-                x="9.6"
-                y="15.5"
-                font-size="7.5"
-                font-weight="700"
-                stroke="none"
-                fill="currentColor"
-                font-family="sans-serif"
+              <Show
+                when={playing()}
+                fallback={
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <polygon points="7 4 20 12 7 20 7 4" />
+                  </svg>
+                }
               >
-                5
-              </text>
-            </svg>
-          </button>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="4" width="4" height="16" rx="1" />
+                  <rect x="14" y="4" width="4" height="16" rx="1" />
+                </svg>
+              </Show>
+            </button>
+
+            <button
+              type="button"
+              class="audio-transport-btn"
+              data-testid="audio-forward-btn"
+              title={props.labels.forward}
+              aria-label={props.labels.forward}
+              onClick={() => seekDelta(SEEK_STEP_SEC)}
+            >
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M14.5 5H12a8.5 8.5 0 1 0 8.5 8.5" />
+                <path d="M12 2.4 14.7 5 12 7.6" />
+                <path
+                  d="M14.1 10h-3.9v3.1h2.3a2.1 2.1 0 0 1 0 4.2h-2.5"
+                  stroke-width="1.65"
+                />
+              </svg>
+            </button>
+
+            <button
+              type="button"
+              class={`audio-speed-btn${(PLAYBACK_SPEEDS[speedIdx()] ?? 1) > 1 ? " is-fast" : ""}`}
+              data-testid="audio-speed-btn"
+              title={props.labels.speed}
+              aria-label={props.labels.speed}
+              onClick={cycleSpeed}
+            >
+              {`${PLAYBACK_SPEEDS[speedIdx()] ?? 1}×`}
+            </button>
+          </div>
+
+          <div class="audio-time" data-testid="audio-time">
+            <Show
+              when={!loadFailed()}
+              fallback={<span class="audio-err-text">{props.labels.loadError}</span>}
+            >
+              <Show
+                when={!loading()}
+                fallback={<span>{props.labels.loading}</span>}
+              >
+                <strong>{formatAudioDuration(currentSec())}</strong>
+                <span class="audio-time-total">/</span>
+                <span class="audio-time-total">{formatAudioDuration(durationSec())}</span>
+              </Show>
+            </Show>
+          </div>
         </div>
 
-        <div class="audio-time" data-testid="audio-time">
-          <Show
-            when={!loadFailed()}
-            fallback={<span class="audio-err-text">{props.labels.loadError}</span>}
-          >
-            <Show
-              when={!loading()}
-              fallback={<span>{props.labels.loading}</span>}
-            >
-              <strong>{formatAudioDuration(currentSec())}</strong>
-              <span>/</span>
-              <span>{formatAudioDuration(durationSec())}</span>
-            </Show>
-          </Show>
-        </div>
+        <Show when={props.footerSlot}>
+          {(slot) => <div class="audio-footer-slot">{slot()}</div>}
+        </Show>
       </div>
     </div>
   );

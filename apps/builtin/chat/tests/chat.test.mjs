@@ -13,6 +13,8 @@ import {
   generateClientMessageId,
   groupConversations,
   mergeConversationMessage,
+  mergeConversationMessages,
+  mergeReactionEventsForMessages,
   pruneExpiredTyping,
   reactionShardPath,
   reduceMessageReactions,
@@ -30,6 +32,7 @@ import {
   createSpaceChannel,
   listAllConversations,
   listConversationMessages,
+  listConversationMessagesPage,
   listReactionsForMessages,
   readConversationReceipts,
   upsertConversationReaction,
@@ -62,6 +65,17 @@ import {
   saveComposerDraft,
   saveFailedDraft,
 } from "../src/draftStore.ts";
+import {
+  AUTO_LOAD_OLDER_THRESHOLD_PX,
+  STICK_BREAKOUT_THRESHOLD_PX,
+  STICK_REENGAGE_THRESHOLD_PX,
+  buildChatThreadRows,
+  computeNextStickState,
+  computePrependAnchorScrollTop,
+  estimateChatThreadRowHeight,
+  messageRowKey,
+  shouldAutoLoadOlder,
+} from "../src/threadVirtual.ts";
 
 test("groupConversations pins #general first and separates DMs and private groups", () => {
   const items = [
@@ -367,9 +381,38 @@ function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
     },
     async readLog(path, opts = {}) {
       const list = logs.get(path) ?? [];
-      const limit = opts.limit ?? 50;
-      const slice = opts.direction === "Backward" ? list.slice(-limit) : list.slice(0, limit);
-      return { events: slice, nextCursor: null };
+      const limit = Math.max(1, opts.limit ?? 50);
+      if (opts.direction === "Backward") {
+        const rev = [...list].reverse();
+        const start = opts.cursor
+          ? (() => {
+              const idx = rev.findIndex(
+                (e) => e.subkeyIdHex === opts.cursor || e.latestRecordHex === opts.cursor,
+              );
+              return idx >= 0 ? idx + 1 : 0;
+            })()
+          : 0;
+        const slice = rev.slice(start, start + limit);
+        const hasMore = start + slice.length < rev.length;
+        return {
+          events: slice,
+          nextCursor: hasMore ? (slice[slice.length - 1]?.subkeyIdHex ?? null) : null,
+        };
+      }
+      const start = opts.cursor
+        ? (() => {
+            const idx = list.findIndex(
+              (e) => e.subkeyIdHex === opts.cursor || e.latestRecordHex === opts.cursor,
+            );
+            return idx >= 0 ? idx + 1 : 0;
+          })()
+        : 0;
+      const slice = list.slice(start, start + limit);
+      const hasMore = start + slice.length < list.length;
+      return {
+        events: slice,
+        nextCursor: hasMore ? (slice[slice.length - 1]?.subkeyIdHex ?? null) : null,
+      };
     },
   };
 }
@@ -1581,5 +1624,332 @@ test("resolveConversationDisplayTitle formats unnamed DM peers with custom peer 
       (hex) => `Alice · ${hex.slice(0, 6)}`,
     ),
     "Alice · b1c2d3",
+  );
+});
+
+test("listConversationMessagesPage paginates arbitrarily deep history beyond 200 messages with cursor and skips redacted pages", async () => {
+  const alice = "aa".repeat(32);
+  const vfs = createMemoryChatVfs(alice);
+  const conv = {
+    conversationId: "channel:general",
+    kind: "SpaceChannel",
+    parentSpaceHex: "11".repeat(32),
+    rootPath: "/data/channels/general",
+    title: "#general",
+    participantUserHexes: [alice],
+    createdAtMs: 1,
+  };
+  await vfs.createLog(`${conv.rootPath}/messages`);
+
+  const totalMessages = 260;
+  for (let i = 1; i <= totalMessages; i += 1) {
+    const payload = JSON.stringify({
+      schema_version: 1,
+      messageId: `m_${String(i).padStart(4, "0")}`,
+      sentAtMs: 1_700_000_000_000 + i * 1000,
+      content: { kind: "text", body: `message #${i}` },
+    });
+    await vfs.appendLog(`${conv.rootPath}/messages`, payload);
+    // Insert a full page of redacted entries right between m_0060 and m_0061
+    if (i === 60) {
+      for (let r = 0; r < 50; r += 1) {
+        const ev = await vfs.appendLog(`${conv.rootPath}/messages`, "to-redact");
+        await vfs.mutateLog(
+          `${conv.rootPath}/messages`,
+          ev.subkeyOwnerHex,
+          ev.subkeyNonceHex,
+          ev.activeRecordHexes,
+          { kind: "Redact" },
+        );
+      }
+    }
+  }
+
+  let cursor = null;
+  let accumulated = [];
+  let pageCount = 0;
+  do {
+    const page = await listConversationMessagesPage(vfs, conv, {
+      limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+      cursor,
+      selfUserHex: alice,
+    });
+    pageCount += 1;
+    accumulated = mergeConversationMessages(accumulated, page.messages);
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+
+  assert.equal(accumulated.length, totalMessages);
+  assert.equal(accumulated[0].messageId, "m_0001");
+  assert.equal(accumulated[totalMessages - 1].messageId, "m_0260");
+  assert.equal(pageCount, 6);
+});
+
+test("mergeReactionEventsForMessages replaces refreshed messages while preserving older message reactions", () => {
+  const existing = [
+    {
+      recordHex: "r_old",
+      targetMessageId: "m_old",
+      reaction: { kind: "unicode", value: "👍" },
+      reactionKey: "u:👍",
+      op: "add",
+      authorUserHex: "aa",
+      sentAtMs: 100,
+    },
+    {
+      recordHex: "r_new_1",
+      targetMessageId: "m_new",
+      reaction: { kind: "unicode", value: "🔥" },
+      reactionKey: "u:🔥",
+      op: "add",
+      authorUserHex: "aa",
+      sentAtMs: 200,
+    },
+  ];
+  const fresh = [
+    {
+      recordHex: "r_new_2",
+      targetMessageId: "m_new",
+      reaction: { kind: "unicode", value: "🔥" },
+      reactionKey: "u:🔥",
+      op: "remove",
+      authorUserHex: "aa",
+      sentAtMs: 300,
+    },
+  ];
+  const merged = mergeReactionEventsForMessages(existing, fresh, new Set(["m_new"]));
+  assert.equal(merged.length, 2);
+  assert.equal(merged.find((e) => e.targetMessageId === "m_old")?.recordHex, "r_old");
+  assert.equal(merged.find((e) => e.targetMessageId === "m_new")?.recordHex, "r_new_2");
+});
+
+test("buildChatThreadRows, estimateChatThreadRowHeight, and prepend anchor restoration preserve grouping and scroll position", () => {
+  const self = "aa".repeat(32);
+  const peer = "bb".repeat(32);
+  assert.deepEqual(
+    buildChatThreadRows({
+      conversationId: "channel:general",
+      messages: [],
+      failedDrafts: [],
+      selfUserHex: self,
+      hasOlderMessages: true,
+    }),
+    [],
+  );
+
+  const msgs = [
+    {
+      messageId: "m1",
+      recordHex: "01".repeat(32),
+      authorUserHex: peer,
+      sentAtMs: 10_000,
+      content: { kind: "text", body: "hello", attachments: [] },
+      deliveryStatus: "Delivered",
+    },
+    {
+      messageId: "m2",
+      recordHex: "02".repeat(32),
+      authorUserHex: peer,
+      sentAtMs: 60_000,
+      content: {
+        kind: "text",
+        body: "",
+        attachments: [{ name: "photo.png", path: "/data/channels/general/attachments/p.png", size: 1024, imageMeta: { width: 400, height: 300 } }],
+      },
+      deliveryStatus: "Delivered",
+    },
+    {
+      messageId: "m3",
+      recordHex: "03".repeat(32),
+      authorUserHex: self,
+      sentAtMs: 70_000,
+      content: {
+        kind: "board",
+        boardId: "b1",
+        title: "Arch",
+        bundlePath: "/data/channels/general/boards/2026-01/b1",
+        background: "dot",
+      },
+      deliveryStatus: "Pending",
+    },
+  ];
+  const failed = [
+    {
+      conversationId: "channel:general",
+      clientMessageId: "f1",
+      body: "retry me",
+      attachment: { kind: "none" },
+      errorMessage: "offline",
+    },
+  ];
+
+  const rows = buildChatThreadRows({
+    conversationId: "channel:general",
+    messages: msgs,
+    failedDrafts: failed,
+    selfUserHex: self,
+    hasOlderMessages: true,
+  });
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].kind, "loadOlder");
+  assert.equal(rows[1].kind, "message");
+  assert.equal(rows[1].isGrouped, false);
+  assert.equal(rows[1].isLastInGroup, false);
+  assert.equal(rows[1].clusterPos, "first");
+  assert.equal(rows[2].kind, "message");
+  assert.equal(rows[2].isGrouped, true);
+  assert.equal(rows[2].isLastInGroup, true);
+  assert.equal(rows[2].clusterPos, "last");
+  assert.equal(rows[3].kind, "message");
+  assert.equal(rows[3].isOwn, true);
+  assert.equal(rows[3].isLastInGroup, true);
+  assert.equal(rows[3].clusterPos, "single");
+  assert.equal(rows[4].kind, "failed");
+
+  // Height estimates scale reasonably by content kind
+  const loadH = estimateChatThreadRowHeight(rows[0], 0, 0);
+  const textH = estimateChatThreadRowHeight(rows[1], 0, 1);
+  const imgH = estimateChatThreadRowHeight(rows[2], 2, 2);
+  const boardH = estimateChatThreadRowHeight(rows[3], 0, 3);
+  assert.ok(loadH > 0 && loadH < textH);
+  assert.ok(imgH > textH);
+  assert.ok(boardH > textH);
+
+  // Prepend anchor math keeps anchor row at identical viewport offset when older rows prepend and loadOlder disappears
+  const anchorKey = messageRowKey("channel:general", msgs[0]);
+  const prependedMsgs = [
+    {
+      messageId: "m0",
+      recordHex: "00".repeat(32),
+      authorUserHex: peer,
+      sentAtMs: 1_000,
+      content: { kind: "text", body: "older", attachments: [] },
+      deliveryStatus: "Delivered",
+    },
+    ...msgs,
+  ];
+  const afterRows = buildChatThreadRows({
+    conversationId: "channel:general",
+    messages: prependedMsgs,
+    failedDrafts: failed,
+    selfUserHex: self,
+    hasOlderMessages: false,
+  });
+  const starts = [18, 98, 280, 520, 780];
+  const restored = computePrependAnchorScrollTop({
+    anchorKey,
+    anchorOffsetWithinItem: -62,
+    rows: afterRows,
+    getItemStart: (idx) => starts[idx],
+  });
+  assert.equal(restored, 98 - 62);
+  assert.equal(
+    computePrependAnchorScrollTop({
+      anchorKey: "missing",
+      anchorOffsetWithinItem: 0,
+      rows: afterRows,
+      getItemStart: (idx) => starts[idx],
+    }),
+    null,
+  );
+});
+
+test("computeNextStickState and shouldAutoLoadOlder enforce scroll stickiness and top-edge autoload invariants", () => {
+  // Sticking: content growth keeps sticking
+  assert.equal(
+    computeNextStickState({
+      scrollTop: 500,
+      scrollHeight: 1500,
+      clientHeight: 600,
+      lastScrollTop: 500,
+      wasSticking: true,
+    }),
+    true,
+  );
+  // Sticking: upward scroll beyond breakout detaches immediately
+  assert.equal(
+    computeNextStickState({
+      scrollTop: 800,
+      scrollHeight: 1500,
+      clientHeight: 600,
+      lastScrollTop: 900,
+      wasSticking: true,
+    }),
+    false,
+  );
+  // Sticking: tiny upward jitter within breakout stays sticking
+  assert.equal(
+    computeNextStickState({
+      scrollTop: 900 - STICK_BREAKOUT_THRESHOLD_PX,
+      scrollHeight: 1500,
+      clientHeight: 600,
+      lastScrollTop: 900,
+      wasSticking: true,
+    }),
+    true,
+  );
+  // Detached: transient shrink without downward scroll stays detached
+  assert.equal(
+    computeNextStickState({
+      scrollTop: 600,
+      scrollHeight: 1200,
+      clientHeight: 600,
+      lastScrollTop: 600,
+      wasSticking: false,
+    }),
+    false,
+  );
+  // Detached: intentional downward scroll into re-engage margin re-attaches
+  assert.equal(
+    computeNextStickState({
+      scrollTop: 900 - STICK_REENGAGE_THRESHOLD_PX,
+      scrollHeight: 1500,
+      clientHeight: 600,
+      lastScrollTop: 820,
+      wasSticking: false,
+    }),
+    true,
+  );
+
+  // Auto-load older only fires when detached, scrolling up, and within top threshold
+  assert.equal(
+    shouldAutoLoadOlder({
+      scrollTop: AUTO_LOAD_OLDER_THRESHOLD_PX,
+      lastScrollTop: 200,
+      isSticking: false,
+      hasOlder: true,
+      loadingOlder: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoLoadOlder({
+      scrollTop: 0,
+      lastScrollTop: 0,
+      isSticking: true,
+      hasOlder: true,
+      loadingOlder: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoLoadOlder({
+      scrollTop: 40,
+      lastScrollTop: 10,
+      isSticking: false,
+      hasOlder: true,
+      loadingOlder: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoLoadOlder({
+      scrollTop: 40,
+      lastScrollTop: 100,
+      isSticking: false,
+      hasOlder: true,
+      loadingOlder: true,
+    }),
+    false,
   );
 });
