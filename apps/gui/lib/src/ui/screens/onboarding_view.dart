@@ -2,7 +2,9 @@ import 'dart:async' show unawaited;
 import 'dart:convert' show utf8;
 import 'dart:typed_data';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show TextInput;
 
@@ -257,13 +259,13 @@ class _OnboardingViewState extends State<OnboardingView>
 
   Future<void> _pickRecoveryCardFile() async {
     final l10n = AppLocalizations.of(context)!;
-    final file = await openFile(
-      acceptedTypeGroups: [
-        XTypeGroup(
-          label: l10n.recoveryCardFileTypeLabel,
-          extensions: const ['space-card', 'card'],
-        ),
-      ],
+    final isMobileNative = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS);
+    final file = await FilePicker.pickFile(
+      dialogTitle: l10n.recoveryCardFileTypeLabel,
+      type: isMobileNative ? FileType.any : FileType.custom,
+      allowedExtensions: isMobileNative ? null : const ['space-card', 'card'],
     );
     if (!mounted || file == null) {
       return;

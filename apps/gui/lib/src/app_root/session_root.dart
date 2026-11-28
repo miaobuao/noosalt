@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:file_selector/file_selector.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -362,7 +362,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     if (custom != null) {
       return custom();
     }
-    final files = await _runHostModal(() => openFiles());
+    final files = await _runHostModal(() => FilePicker.pickFiles());
     if (files == null || files.isEmpty) return const [];
     final out = <ImportedFilePayload>[];
     for (final f in files) {

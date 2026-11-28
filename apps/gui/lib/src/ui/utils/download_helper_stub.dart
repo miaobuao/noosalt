@@ -1,9 +1,13 @@
 import 'dart:typed_data';
 
+import 'download_helper_types.dart';
+
 bool get supportsRecoveryCardFileSave => false;
 
-Future<String?> pickRecoveryCardSavePath(String fileName) async => null;
-
-Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
-  return false;
+Future<RecoveryCardSaveOutcome> saveRecoveryCardFile({
+  required Uint8List bytes,
+  required String fileName,
+  String? dialogTitle,
+}) async {
+  return const RecoveryCardSaveFailed();
 }

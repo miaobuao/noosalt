@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show Uint8List, kIsWeb;
+import 'package:flutter/foundation.dart' show Uint8List;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show TextInput;
 
@@ -183,44 +183,38 @@ class _RecoveryCardHandoverModalState
         ? prepared.userHex.substring(0, 8)
         : prepared.userHex;
     final fileName = 'space-recovery-$shortUser.space-card';
+    final l10n = AppLocalizations.of(context)!;
+    final bytes = Uint8List.fromList(prepared.cardBytes);
     try {
-      if (kIsWeb) {
-        final saved = await saveRecoveryCardBytes(
-          Uint8List.fromList(prepared.cardBytes),
-          fileName,
-        );
-        if (!mounted) {
+      final outcome = await saveRecoveryCardFile(
+        bytes: bytes,
+        fileName: fileName,
+        dialogTitle: l10n.saveRecoveryFile,
+      );
+      if (!mounted) {
+        return;
+      }
+      switch (outcome) {
+        case RecoveryCardSaveCancelled():
           return;
-        }
-        if (saved) {
+        case RecoveryCardSaveFailed():
+          setState(() {
+            _localError = AppLocalizations.of(context)!.recoveryCardSaveFailed;
+          });
+          return;
+        case RecoveryCardSaved(:final localPath):
+          if (localPath != null) {
+            await widget.controller.exportRecoveryCardFile(localPath, bytes);
+            if (!mounted) {
+              return;
+            }
+          }
           setState(() {
             if (_phase case final _ExportPreparedPhase current) {
               _phase = current.copyWith(savedFile: true);
             }
           });
-        } else {
-          setState(() {
-            _localError = AppLocalizations.of(context)!.recoveryCardSaveFailed;
-          });
-        }
-        return;
       }
-      final targetPath = await pickRecoveryCardSavePath(fileName);
-      if (!mounted || targetPath == null) {
-        return;
-      }
-      await widget.controller.exportRecoveryCardFile(
-        targetPath,
-        Uint8List.fromList(prepared.cardBytes),
-      );
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        if (_phase case final _ExportPreparedPhase current) {
-          _phase = current.copyWith(savedFile: true);
-        }
-      });
     } on ClientErrorDto catch (e) {
       if (!mounted) {
         return;
