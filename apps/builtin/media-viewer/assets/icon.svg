@@ -1,12 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="mvBg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FB7185"/>
-      <stop offset="100%" stop-color="#E11D48"/>
+    <linearGradient id="mv-bg" x1="8" y1="0" x2="56" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E4426B"/>
+      <stop offset="56%" stop-color="#C9224E"/>
+      <stop offset="100%" stop-color="#96133A"/>
     </linearGradient>
+    <radialGradient id="mv-glow" cx="20" cy="12" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDA4AF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#E4426B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mv-frame" x1="12" y1="15" x2="52" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="mv-peak-back" x1="30" y1="28" x2="49" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE4E6" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FECDD3" stop-opacity="0.46"/>
+    </linearGradient>
+    <linearGradient id="mv-peak-front" x1="15" y1="27" x2="40" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFE8EC"/>
+    </linearGradient>
+    <clipPath id="mv-inner-clip">
+      <rect x="13" y="16" width="38" height="32" rx="6.5"/>
+    </clipPath>
   </defs>
-  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#mvBg)"/>
-  <rect x="14" y="16" width="36" height="32" rx="6" fill="rgba(255,255,255,0.16)" stroke="#ffffff" stroke-width="2.5"/>
-  <circle cx="24" cy="26" r="3.5" fill="#ffffff"/>
-  <path d="M16 42L27.5 31L36 39L41.5 33.5L48 41.5V43C48 45.2 46.2 47 44 47H20C17.8 47 16 45.2 16 43V42Z" fill="#ffffff" fill-opacity="0.92"/>
+  <rect width="64" height="64" fill="url(#mv-bg)"/>
+  <rect width="64" height="64" fill="url(#mv-glow)"/>
+  <ellipse cx="32" cy="50.5" rx="17" ry="2.2" fill="#590821" fill-opacity="0.34"/>
+  <rect x="12" y="15" width="40" height="34" rx="7.5" fill="url(#mv-frame)" stroke="#FFFFFF" stroke-opacity="0.84" stroke-width="2.1"/>
+  <g clip-path="url(#mv-inner-clip)">
+    <circle cx="40.8" cy="24.2" r="3.9" fill="#FFF1F2"/>
+    <path d="M28 49L39.6 34.6C40.7 33.2 42.8 33.2 43.9 34.6L53 46V49H28Z" fill="url(#mv-peak-back)"/>
+    <path d="M11 49L23.4 31.8C24.5 30.2 26.8 30.2 27.9 31.8L40 49H11Z" fill="url(#mv-peak-front)"/>
+  </g>
 </svg>

@@ -19,6 +19,8 @@ import {
   type HostPreferencesPatch,
   type HostPreferencesState,
   type HostSecurityAction,
+  type HostStorageOverview,
+  type HostStorageReclaimResult,
   type HostThemeMode,
   type HostUiScaleMode,
   type HostWallpaperFit,
@@ -32,7 +34,6 @@ import {
   CheckIcon,
   CopyIcon,
   EjectIcon,
-  HardDriveIcon,
   ImageIcon,
   LockIcon,
   NsButton,
@@ -48,13 +49,9 @@ import {
   type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
+import { StorageSection, type StorageSubView } from "./components/StorageSection";
 
 type SectionId = "appearance" | "account" | "devices" | "spaces" | "storage";
-
-function shortHex(hex: string): string {
-  if (hex.length <= 16) return hex;
-  return `${hex.slice(0, 8)}…${hex.slice(-6)}`;
-}
 
 function groupHex(hex: string): string {
   return hex.replace(/(.{8})(?=.)/g, "$1 ");
@@ -109,6 +106,9 @@ export function App() {
   const [section, setSection] = createSignal<SectionId>("appearance");
   const [prefs, setPrefs] = createSignal<HostPreferencesState | null>(null);
   const [nodeStatus, setNodeStatus] = createSignal<HostNodeStatus | null>(null);
+  const [storageOverview, setStorageOverview] = createSignal<HostStorageOverview | null>(null);
+  const [storageLoading, setStorageLoading] = createSignal(false);
+  const [storageSubView, setStorageSubView] = createSignal<StorageSubView>({ kind: "main" });
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   const [scaleDraftPct, setScaleDraftPct] = createSignal<number | null>(null);
@@ -134,6 +134,7 @@ export function App() {
   const glassCommitTimers: Partial<Record<GlassNumericKey, number>> = {};
   let prefsRefreshSeq = 0;
   let nodeRefreshSeq = 0;
+  let storageRefreshSeq = 0;
   let profileRefreshSeq = 0;
   let wallpaperLoadSeq = 0;
   let wallpaperLoadAbort: AbortController | null = null;
@@ -245,12 +246,40 @@ export function App() {
     }
   }
 
+  async function refreshStorageOverview(): Promise<void> {
+    const seq = ++storageRefreshSeq;
+    setStorageLoading(true);
+    try {
+      const nextOverview = await api.host.getStorageOverview();
+      if (seq !== storageRefreshSeq) return;
+      setStorageOverview(nextOverview);
+    } catch {
+      // Keep cached storage overview snapshot on transient failure.
+    } finally {
+      if (seq === storageRefreshSeq) {
+        setStorageLoading(false);
+      }
+    }
+  }
+
+  async function updateStorageQuota(quotaBytes: number | null): Promise<void> {
+    const updated = await api.host.setStorageQuota(quotaBytes);
+    setStorageOverview(updated);
+  }
+
+  async function reclaimStorageCache(): Promise<HostStorageReclaimResult | null> {
+    const result = await api.host.reclaimStorage();
+    await refreshStorageOverview();
+    return result;
+  }
+
   async function refreshAll(refreshDevices = false): Promise<void> {
     await Promise.all([
       refreshPreferences(),
       refreshBackdropMeta(),
       refreshNodeStatus(refreshDevices),
       refreshSelfProfile(),
+      ...(section() === "storage" ? [refreshStorageOverview()] : []),
       api.spaces
         .list()
         .then((nextSpaces) => setSpaces(nextSpaces))
@@ -273,12 +302,7 @@ export function App() {
                 res.uiScaleMode === "manual"
                   ? res.uiScalePct / 100
                   : prev.effectiveUiScale,
-              dockOpacityPct: res.dockOpacityPct,
-              dockBlurPx: res.dockBlurPx,
-              windowOpacityPct: res.windowOpacityPct,
-              windowBlurPx: res.windowBlurPx,
-              wallpaperFit: res.wallpaperFit,
-              wallpaperDimPct: res.wallpaperDimPct,
+              surfacePrefs: res.surfacePrefs,
             }
           : prev,
       );
@@ -302,7 +326,7 @@ export function App() {
     }
     const commit = () => {
       delete glassCommitTimers[key];
-      void updatePrefs({ [key]: clamped } as HostPreferencesPatch).finally(() => {
+      void updatePrefs({ surfacePrefs: { [key]: String(clamped) } }).finally(() => {
         setGlassDraft((prev) => {
           if (prev[key] !== clamped) return prev;
           const next = { ...prev };
@@ -325,7 +349,14 @@ export function App() {
       delete glassCommitTimers[key];
     }
     setGlassDraft({});
-    void updatePrefs({ ...GLASS_DEFAULTS });
+    void updatePrefs({
+      surfacePrefs: {
+        dockOpacityPct: String(GLASS_DEFAULTS.dockOpacityPct),
+        dockBlurPx: String(GLASS_DEFAULTS.dockBlurPx),
+        windowOpacityPct: String(GLASS_DEFAULTS.windowOpacityPct),
+        windowBlurPx: String(GLASS_DEFAULTS.windowBlurPx),
+      },
+    });
   }
 
   async function pickWallpaperFile(): Promise<void> {
@@ -451,8 +482,8 @@ export function App() {
   onMount(() => {
     const offHost = api.onHostUpdate((meta) => {
       const env = meta.env;
-      if (env.workbenchBackdrop !== undefined) {
-        setBackdropAsset(env.workbenchBackdrop);
+      if (env.hostAssets && SLOT_WORKBENCH_BACKDROP in env.hostAssets) {
+        setBackdropAsset(env.hostAssets[SLOT_WORKBENCH_BACKDROP] ?? null);
       }
       setPrefs((prev) => {
         if (!prev) return prev;
@@ -466,21 +497,7 @@ export function App() {
             typeof env.viewportWidth === "number" ? env.viewportWidth : prev.viewportWidth,
           viewportHeight:
             typeof env.viewportHeight === "number" ? env.viewportHeight : prev.viewportHeight,
-          dockOpacityPct:
-            typeof env.dockOpacityPct === "number" ? env.dockOpacityPct : prev.dockOpacityPct,
-          dockBlurPx: typeof env.dockBlurPx === "number" ? env.dockBlurPx : prev.dockBlurPx,
-          windowOpacityPct:
-            typeof env.windowOpacityPct === "number"
-              ? env.windowOpacityPct
-              : prev.windowOpacityPct,
-          windowBlurPx:
-            typeof env.windowBlurPx === "number" ? env.windowBlurPx : prev.windowBlurPx,
-          wallpaperFit:
-            (env.wallpaperFit as HostWallpaperFit | undefined) ?? prev.wallpaperFit,
-          wallpaperDimPct:
-            typeof env.wallpaperDimPct === "number"
-              ? env.wallpaperDimPct
-              : prev.wallpaperDimPct,
+          surfacePrefs: env.surfacePrefs ?? prev.surfacePrefs,
         };
       });
       void refreshPreferences();
@@ -490,6 +507,9 @@ export function App() {
     });
     const offSpaces = api.spaces.subscribe((next) => {
       setSpaces(next);
+      if (section() === "storage") {
+        void refreshStorageOverview();
+      }
     });
     const onFocus = () => {
       void refreshAll(false);
@@ -539,26 +559,26 @@ export function App() {
     const lightThumb = (
       <div class="flex h-14 w-full gap-1 bg-[#eeeff7] p-1.5">
         <div class="w-4 rounded bg-[#e2e5f1] p-1">
-          <div class="mb-1 h-1.5 w-1.5 rounded-full bg-[#3145d2]/50" />
+          <div class="mb-1 h-1.5 w-1.5 rounded-full bg-[#2563eb]/55" />
           <div class="h-1 w-full rounded bg-[#c5cae0]" />
         </div>
         <div class="flex flex-1 flex-col rounded bg-white p-1.5">
           <div class="mb-1 h-1 w-6 rounded bg-[#d5d9e8]" />
           <div class="h-3.5 w-full rounded bg-[#f1f3fa]" />
-          <div class="mt-auto ml-auto h-1.5 w-4 rounded-full bg-[#3145d2]" />
+          <div class="mt-auto ml-auto h-1.5 w-4 rounded-full bg-[#2563eb]" />
         </div>
       </div>
     );
     const darkThumb = (
-      <div class="flex h-14 w-full gap-1 bg-[#14151c] p-1.5">
-        <div class="w-4 rounded bg-[#1d1f2b] p-1">
-          <div class="mb-1 h-1.5 w-1.5 rounded-full bg-[#759bff]/60" />
+      <div class="flex h-14 w-full gap-1 bg-[#14161d] p-1.5">
+        <div class="w-4 rounded bg-[#181b24] p-1">
+          <div class="mb-1 h-1.5 w-1.5 rounded-full bg-[#6c8cff]/65" />
           <div class="h-1 w-full rounded bg-[#34384c]" />
         </div>
-        <div class="flex flex-1 flex-col rounded bg-[#232533] p-1.5">
+        <div class="flex flex-1 flex-col rounded bg-[#1d212d] p-1.5">
           <div class="mb-1 h-1 w-6 rounded bg-[#3b3f56]" />
-          <div class="h-3.5 w-full rounded bg-[#181924]" />
-          <div class="mt-auto ml-auto h-1.5 w-4 rounded-full bg-[#759bff]" />
+          <div class="h-3.5 w-full rounded bg-[#14161d]" />
+          <div class="mt-auto ml-auto h-1.5 w-4 rounded-full bg-[#6c8cff]" />
         </div>
       </div>
     );
@@ -578,10 +598,10 @@ export function App() {
       class="flex h-full w-full flex-row overflow-hidden bg-ui-surface text-ui-ink max-[640px]:flex-col"
     >
       {/* Navigation Rail (left sidebar on desktop, scrollable pill strip on narrow/mobile) */}
-      <aside class="flex w-[clamp(12rem,20vw,15rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/65 p-3 max-[640px]:w-full max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2">
+      <aside class="flex w-[clamp(12rem,20vw,15rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/65 p-3 max-[640px]:w-full max-[640px]:flex-row max-[640px]:items-center max-[640px]:gap-2 max-[640px]:border-r-0 max-[640px]:border-b max-[640px]:px-3 max-[640px]:py-2">
         <nav
           aria-label={dict().title}
-          class="flex flex-col gap-1 max-[640px]:flex-row max-[640px]:overflow-x-auto max-[640px]:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          class="flex flex-col gap-1 max-[640px]:min-w-0 max-[640px]:flex-1 max-[640px]:flex-row max-[640px]:overflow-x-auto max-[640px]:pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           <For each={navItems()}>
             {(item) => {
@@ -590,16 +610,20 @@ export function App() {
                 <button
                   type="button"
                   data-testid={`settings-nav-${item.id}`}
+                  aria-current={active() ? "page" : undefined}
                   class={cn(
                     "flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-ui-control px-3 py-2 text-left text-[0.8125rem] font-medium transition-colors max-[640px]:rounded-full max-[640px]:px-3 max-[640px]:py-1.5 max-[640px]:text-[0.75rem]",
                     active()
-                      ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                      ? "bg-ui-primary-container/80 font-semibold text-ui-on-primary-container ring-1 ring-inset ring-ui-primary/20"
                       : "text-ui-muted hover:bg-ui-surface-high/70 hover:text-ui-ink",
                   )}
                   onClick={() => {
                     setSection(item.id);
                     if (item.id === "devices") {
                       void refreshNodeStatus(true);
+                    } else if (item.id === "storage") {
+                      setStorageSubView({ kind: "main" });
+                      void refreshStorageOverview();
                     }
                   }}
                 >
@@ -617,7 +641,10 @@ export function App() {
 
         <Show when={nodeStatus()}>
           {(n) => (
-            <div class="mt-auto flex items-center gap-2 border-t border-ui-border/60 px-2 pt-3 max-[640px]:hidden">
+            <div
+              class="mt-auto flex items-center gap-2 border-t border-ui-border/60 px-2 pt-3 max-[640px]:mt-0 max-[640px]:shrink-0 max-[640px]:gap-1.5 max-[640px]:border-t-0 max-[640px]:border-l max-[640px]:px-0 max-[640px]:pt-0 max-[640px]:pl-2.5"
+              title={connectionLabel()}
+            >
               <span
                 aria-hidden="true"
                 class={cn(
@@ -629,7 +656,7 @@ export function App() {
                       : "bg-ui-muted/50",
                 )}
               />
-              <span class="truncate text-[0.75rem] font-medium text-ui-muted">
+              <span class="truncate text-[0.75rem] font-medium text-ui-muted max-[640px]:text-[0.6875rem]">
                 {connectionLabel()}
               </span>
             </div>
@@ -740,17 +767,26 @@ export function App() {
 
                     {/* Wallpaper & Frosted Glass Controls */}
                     {(() => {
+                      const readInt = (key: GlassNumericKey, fallback: number): number => {
+                        const raw = s().surfacePrefs?.[key];
+                        if (typeof raw !== "string") return fallback;
+                        const n = Number.parseInt(raw, 10);
+                        return Number.isFinite(n) ? n : fallback;
+                      };
                       const dockOpacity = () =>
-                        glassDraft().dockOpacityPct ?? s().dockOpacityPct ?? 84;
+                        glassDraft().dockOpacityPct ?? readInt("dockOpacityPct", 84);
                       const dockBlur = () =>
-                        glassDraft().dockBlurPx ?? s().dockBlurPx ?? 20;
+                        glassDraft().dockBlurPx ?? readInt("dockBlurPx", 20);
                       const winOpacity = () =>
-                        glassDraft().windowOpacityPct ?? s().windowOpacityPct ?? 100;
+                        glassDraft().windowOpacityPct ?? readInt("windowOpacityPct", 100);
                       const winBlur = () =>
-                        glassDraft().windowBlurPx ?? s().windowBlurPx ?? 20;
+                        glassDraft().windowBlurPx ?? readInt("windowBlurPx", 20);
                       const dimPct = () =>
-                        glassDraft().wallpaperDimPct ?? s().wallpaperDimPct ?? 0;
-                      const fit = () => s().wallpaperFit ?? "cover";
+                        glassDraft().wallpaperDimPct ?? readInt("wallpaperDimPct", 0);
+                      const fit = (): HostWallpaperFit => {
+                        const raw = s().surfacePrefs?.wallpaperFit;
+                        return raw === "contain" || raw === "center" ? raw : "cover";
+                      };
                       const fitClass = () =>
                         fit() === "contain"
                           ? "object-contain"
@@ -936,7 +972,9 @@ export function App() {
                                               : "text-ui-muted hover:text-ui-ink",
                                           )}
                                           onClick={() =>
-                                            void updatePrefs({ wallpaperFit: opt.id })
+                                            void updatePrefs({
+                                              surfacePrefs: { wallpaperFit: opt.id },
+                                            })
                                           }
                                         >
                                           {opt.label}
@@ -980,147 +1018,177 @@ export function App() {
                             </div>
                           </div>
 
-                          {/* 4 Independent KDE-style Translucency & Blur Sliders */}
-                          <div data-testid="glass-settings-card" class="space-y-2.5">
-                            <div class="flex flex-wrap items-center justify-between gap-2">
-                              <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
-                                {dict().glassSectionLabel}
-                              </h2>
-                              <Show when={isGlassModified()}>
-                                <NsButton
-                                  size="xs"
-                                  variant="outlined"
-                                  data-testid="glass-reset-btn"
-                                  onClick={resetGlassDefaults}
-                                >
-                                  {dict().glassResetAction}
-                                </NsButton>
-                              </Show>
-                            </div>
-
-                            <div class="divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50">
-                              {/* 1. Dock Opacity */}
-                              <div class="space-y-2 px-4 py-3">
-                                <div class="flex items-center justify-between gap-3">
-                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
-                                    {dict().dockOpacityLabel}
-                                  </span>
-                                  <span
-                                    data-testid="dock-opacity-readout"
-                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
-                                  >
-                                    {dockOpacity()}%
-                                  </span>
+                          {/* 4 Independent Translucency & Blur Sliders */}
+                          {(() => {
+                            const hasBackdrop = () => backdropAsset() !== null;
+                            const winBlurDisabled = () =>
+                              !hasBackdrop() || winOpacity() >= 100;
+                            return (
+                              <div data-testid="glass-settings-card" class="space-y-2.5">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                  <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
+                                    {dict().glassSectionLabel}
+                                  </h2>
+                                  <Show when={isGlassModified()}>
+                                    <NsButton
+                                      size="xs"
+                                      variant="outlined"
+                                      data-testid="glass-reset-btn"
+                                      onClick={resetGlassDefaults}
+                                    >
+                                      {dict().glassResetAction}
+                                    </NsButton>
+                                  </Show>
                                 </div>
-                                <NsSlider
-                                  data-testid="dock-opacity-range"
-                                  aria-label={dict().dockOpacityLabel}
-                                  min={0}
-                                  max={100}
-                                  step={2}
-                                  value={dockOpacity()}
-                                  onChange={(next) =>
-                                    scheduleGlassCommit("dockOpacityPct", next, false)
-                                  }
-                                  onChangeEnd={(next) =>
-                                    scheduleGlassCommit("dockOpacityPct", next, true)
-                                  }
-                                />
-                              </div>
 
-                              {/* 2. Dock Blur */}
-                              <div class="space-y-2 px-4 py-3">
-                                <div class="flex items-center justify-between gap-3">
-                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
-                                    {dict().dockBlurLabel}
-                                  </span>
-                                  <span
-                                    data-testid="dock-blur-readout"
-                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                <Show when={!hasBackdrop()}>
+                                  <div
+                                    data-testid="glass-needs-wallpaper-hint"
+                                    class="rounded-xl border border-dashed border-ui-border bg-ui-surface-low/60 px-3.5 py-2.5 text-[0.75rem] leading-relaxed text-ui-muted"
                                   >
-                                    {dockBlur()} px
-                                  </span>
-                                </div>
-                                <NsSlider
-                                  data-testid="dock-blur-range"
-                                  aria-label={dict().dockBlurLabel}
-                                  min={0}
-                                  max={40}
-                                  step={1}
-                                  value={dockBlur()}
-                                  onChange={(next) =>
-                                    scheduleGlassCommit("dockBlurPx", next, false)
-                                  }
-                                  onChangeEnd={(next) =>
-                                    scheduleGlassCommit("dockBlurPx", next, true)
-                                  }
-                                />
-                              </div>
-
-                              {/* 3. Window Opacity */}
-                              <div class="space-y-2 px-4 py-3">
-                                <div class="flex items-center justify-between gap-3">
-                                  <div class="min-w-0 flex-1">
-                                    <div class="text-[0.8125rem] font-medium text-ui-ink">
-                                      {dict().windowOpacityLabel}
-                                    </div>
-                                    <div class="text-[0.7188rem] text-ui-muted">
-                                      {dict().windowOpacityHint}
-                                    </div>
+                                    {dict().glassNeedsWallpaperHint}
                                   </div>
-                                  <span
-                                    data-testid="window-opacity-readout"
-                                    class="shrink-0 font-mono text-[0.8125rem] font-semibold text-ui-ink"
-                                  >
-                                    {winOpacity()}%
-                                  </span>
-                                </div>
-                                <NsSlider
-                                  data-testid="window-opacity-range"
-                                  aria-label={dict().windowOpacityLabel}
-                                  min={20}
-                                  max={100}
-                                  step={2}
-                                  value={winOpacity()}
-                                  onChange={(next) =>
-                                    scheduleGlassCommit("windowOpacityPct", next, false)
-                                  }
-                                  onChangeEnd={(next) =>
-                                    scheduleGlassCommit("windowOpacityPct", next, true)
-                                  }
-                                />
-                              </div>
+                                </Show>
 
-                              {/* 4. Window Blur */}
-                              <div class="space-y-2 px-4 py-3">
-                                <div class="flex items-center justify-between gap-3">
-                                  <span class="text-[0.8125rem] font-medium text-ui-ink">
-                                    {dict().windowBlurLabel}
-                                  </span>
-                                  <span
-                                    data-testid="window-blur-readout"
-                                    class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                <div
+                                  class={cn(
+                                    "divide-y divide-ui-border/60 overflow-hidden rounded-2xl border border-ui-border bg-ui-surface-low/50 transition-opacity",
+                                    !hasBackdrop() && "opacity-55",
+                                  )}
+                                >
+                                  {/* 1. Dock Opacity */}
+                                  <div class="space-y-2 px-4 py-3">
+                                    <div class="flex items-center justify-between gap-3">
+                                      <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                        {dict().dockOpacityLabel}
+                                      </span>
+                                      <span
+                                        data-testid="dock-opacity-readout"
+                                        class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                      >
+                                        {dockOpacity()}%
+                                      </span>
+                                    </div>
+                                    <NsSlider
+                                      data-testid="dock-opacity-range"
+                                      aria-label={dict().dockOpacityLabel}
+                                      min={0}
+                                      max={100}
+                                      step={2}
+                                      value={dockOpacity()}
+                                      disabled={!hasBackdrop()}
+                                      onChange={(next) =>
+                                        scheduleGlassCommit("dockOpacityPct", next, false)
+                                      }
+                                      onChangeEnd={(next) =>
+                                        scheduleGlassCommit("dockOpacityPct", next, true)
+                                      }
+                                    />
+                                  </div>
+
+                                  {/* 2. Dock Blur */}
+                                  <div class="space-y-2 px-4 py-3">
+                                    <div class="flex items-center justify-between gap-3">
+                                      <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                        {dict().dockBlurLabel}
+                                      </span>
+                                      <span
+                                        data-testid="dock-blur-readout"
+                                        class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                      >
+                                        {dockBlur()} px
+                                      </span>
+                                    </div>
+                                    <NsSlider
+                                      data-testid="dock-blur-range"
+                                      aria-label={dict().dockBlurLabel}
+                                      min={0}
+                                      max={40}
+                                      step={1}
+                                      value={dockBlur()}
+                                      disabled={!hasBackdrop()}
+                                      onChange={(next) =>
+                                        scheduleGlassCommit("dockBlurPx", next, false)
+                                      }
+                                      onChangeEnd={(next) =>
+                                        scheduleGlassCommit("dockBlurPx", next, true)
+                                      }
+                                    />
+                                  </div>
+
+                                  {/* 3. Window Opacity */}
+                                  <div class="space-y-2 px-4 py-3">
+                                    <div class="flex items-center justify-between gap-3">
+                                      <div class="min-w-0 flex-1">
+                                        <div class="text-[0.8125rem] font-medium text-ui-ink">
+                                          {dict().windowOpacityLabel}
+                                        </div>
+                                        <div class="text-[0.7188rem] text-ui-muted">
+                                          {dict().windowOpacityHint}
+                                        </div>
+                                      </div>
+                                      <span
+                                        data-testid="window-opacity-readout"
+                                        class="shrink-0 font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                      >
+                                        {winOpacity()}%
+                                      </span>
+                                    </div>
+                                    <NsSlider
+                                      data-testid="window-opacity-range"
+                                      aria-label={dict().windowOpacityLabel}
+                                      min={20}
+                                      max={100}
+                                      step={2}
+                                      value={winOpacity()}
+                                      disabled={!hasBackdrop()}
+                                      onChange={(next) =>
+                                        scheduleGlassCommit("windowOpacityPct", next, false)
+                                      }
+                                      onChangeEnd={(next) =>
+                                        scheduleGlassCommit("windowOpacityPct", next, true)
+                                      }
+                                    />
+                                  </div>
+
+                                  {/* 4. Window Blur */}
+                                  <div
+                                    class={cn(
+                                      "space-y-2 px-4 py-3 transition-opacity",
+                                      hasBackdrop() && winOpacity() >= 100 && "opacity-60",
+                                    )}
                                   >
-                                    {winBlur()} px
-                                  </span>
+                                    <div class="flex items-center justify-between gap-3">
+                                      <span class="text-[0.8125rem] font-medium text-ui-ink">
+                                        {dict().windowBlurLabel}
+                                      </span>
+                                      <span
+                                        data-testid="window-blur-readout"
+                                        class="font-mono text-[0.8125rem] font-semibold text-ui-ink"
+                                      >
+                                        {winBlur()} px
+                                      </span>
+                                    </div>
+                                    <NsSlider
+                                      data-testid="window-blur-range"
+                                      aria-label={dict().windowBlurLabel}
+                                      min={0}
+                                      max={40}
+                                      step={1}
+                                      value={winBlur()}
+                                      disabled={winBlurDisabled()}
+                                      onChange={(next) =>
+                                        scheduleGlassCommit("windowBlurPx", next, false)
+                                      }
+                                      onChangeEnd={(next) =>
+                                        scheduleGlassCommit("windowBlurPx", next, true)
+                                      }
+                                    />
+                                  </div>
                                 </div>
-                                <NsSlider
-                                  data-testid="window-blur-range"
-                                  aria-label={dict().windowBlurLabel}
-                                  min={0}
-                                  max={40}
-                                  step={1}
-                                  value={winBlur()}
-                                  onChange={(next) =>
-                                    scheduleGlassCommit("windowBlurPx", next, false)
-                                  }
-                                  onChangeEnd={(next) =>
-                                    scheduleGlassCommit("windowBlurPx", next, true)
-                                  }
-                                />
                               </div>
-                            </div>
-                          </div>
+                            );
+                          })()}
                         </>
                       );
                     })()}
@@ -1600,8 +1668,18 @@ export function App() {
                                         : "bg-ui-surface-high text-ui-muted",
                                   )}
                                 >
-                                  <Show when={sp.isPersonal || !sp.canWrite} fallback={<UsersIcon size={10} />}>
-                                    <LockIcon size={10} />
+                                  <Show
+                                    when={sp.isPersonal}
+                                    fallback={
+                                      <Show
+                                        when={!sp.canWrite}
+                                        fallback={<UsersIcon size={10} />}
+                                      >
+                                        <LockIcon size={10} />
+                                      </Show>
+                                    }
+                                  >
+                                    <UserIcon size={10} />
                                   </Show>
                                   <span>
                                     {sp.isPersonal
@@ -1616,7 +1694,7 @@ export function App() {
                                     size="sm"
                                     variant="text"
                                     data-testid={`settings-remove-space-${sp.spaceHex.slice(0, 8)}`}
-                                    class="text-ui-muted hover:text-ui-error"
+                                    class="!text-ui-muted hover:!bg-ui-error-container/60 hover:!text-ui-error"
                                     title={dict().removeSpace}
                                     onClick={() =>
                                       void invokeSecurityAction("remove_space", {
@@ -1637,131 +1715,24 @@ export function App() {
             </section>
           </Show>
 
-          {/* 5. Storage & Node */}
+          {/* 5. Storage */}
           <Show when={section() === "storage"}>
-            <Show
-              when={nodeStatus()}
-              fallback={
-                <div class="py-12 text-center text-xs text-ui-muted">
-                  {dict().loading}
-                </div>
+            <StorageSection
+              dict={dict()}
+              overview={storageOverview()}
+              loading={storageLoading()}
+              nodeStatus={nodeStatus()}
+              subView={storageSubView()}
+              onSubViewChange={setStorageSubView}
+              onRefresh={refreshStorageOverview}
+              onSetQuota={updateStorageQuota}
+              onReclaimCache={reclaimStorageCache}
+              onRemoveSpace={(spaceHex) =>
+                invokeSecurityAction("remove_space", { spaceHex })
               }
-            >
-              {(s) => (
-                <section class="ns-anim-view space-y-4">
-                    <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
-                      <div class="flex items-start justify-between gap-3 px-4 py-3">
-                        <div class="min-w-0 flex-1">
-                          <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                            {dict().workspaceStorageLabel}
-                          </div>
-                          <div class="mt-1 break-all font-mono text-[0.7813rem] text-ui-ink select-text">
-                            {s().dataDir}
-                          </div>
-                        </div>
-                        <NsButton
-                          size="sm"
-                          variant="text"
-                          onClick={() => void copyValue("dataDir", s().dataDir)}
-                        >
-                          <Show
-                            when={copiedKey() === "dataDir"}
-                            fallback={<CopyIcon size={13} />}
-                          >
-                            <CheckIcon size={13} />
-                          </Show>
-                        </NsButton>
-                      </div>
-
-                      <div class="px-4 py-3">
-                        <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                          {dict().accountsLabel}
-                        </div>
-                        <div class="mt-1 text-[0.8125rem] text-ui-ink">
-                          {dict().localAccountsCount(s().localAccountCount)}
-                        </div>
-                      </div>
-
-                      <Show when={s().deviceHex}>
-                        {(hex) => (
-                          <div class="flex items-start justify-between gap-3 px-4 py-3">
-                            <div class="min-w-0 flex-1">
-                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                                {dict().deviceIdLabel}
-                              </div>
-                              <div class="mt-1 font-mono text-[0.7813rem] text-ui-ink select-text">
-                                {shortHex(hex())}
-                              </div>
-                            </div>
-                            <NsButton
-                              size="sm"
-                              variant="text"
-                              onClick={() => void copyValue("deviceHex", hex())}
-                            >
-                              <Show
-                                when={copiedKey() === "deviceHex"}
-                                fallback={<CopyIcon size={13} />}
-                              >
-                                <CheckIcon size={13} />
-                              </Show>
-                            </NsButton>
-                          </div>
-                        )}
-                      </Show>
-
-                      <Show when={s().endpointHex}>
-                        {(hex) => (
-                          <div class="flex items-start justify-between gap-3 px-4 py-3">
-                            <div class="min-w-0 flex-1">
-                              <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                                {dict().nodeEndpointLabel}
-                              </div>
-                              <div class="mt-1 font-mono text-[0.7813rem] text-ui-ink select-text">
-                                {shortHex(hex())}
-                              </div>
-                            </div>
-                            <NsButton
-                              size="sm"
-                              variant="text"
-                              onClick={() => void copyValue("endpointHex", hex())}
-                            >
-                              <Show
-                                when={copiedKey() === "endpointHex"}
-                                fallback={<CopyIcon size={13} />}
-                              >
-                                <CheckIcon size={13} />
-                              </Show>
-                            </NsButton>
-                          </div>
-                        )}
-                      </Show>
-
-                      <Show when={s().addrs.length > 0}>
-                        <div class="px-4 py-3">
-                          <div class="text-[0.7188rem] font-semibold text-ui-muted">
-                            {dict().listeningAddressesLabel}
-                          </div>
-                          <div class="mt-1 whitespace-pre-wrap break-all font-mono text-[0.75rem] text-ui-ink select-text">
-                            {s().addrs.join("\n")}
-                          </div>
-                        </div>
-                      </Show>
-                    </div>
-
-                    <div class="flex items-center gap-3 px-1">
-                      <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-ui-primary-container text-ui-on-primary-container">
-                        <HardDriveIcon size={16} />
-                      </div>
-                      <div>
-                        <div class="text-[0.8438rem] font-semibold text-ui-ink">
-                          {dict().aboutTitle}
-                        </div>
-                        <div class="text-xs text-ui-muted">{dict().aboutSummary}</div>
-                      </div>
-                    </div>
-                </section>
-              )}
-            </Show>
+              copiedKey={copiedKey()}
+              onCopy={(key, val) => void copyValue(key, val)}
+            />
           </Show>
         </div>
       </main>

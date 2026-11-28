@@ -3,6 +3,7 @@ import type { VfsDirEntry } from "@spacekernel/sdk";
 import {
   AlertTriangleIcon,
   EditIcon,
+  EllipsisIcon,
   ExternalLinkIcon,
   LockIcon,
   NsIconButton,
@@ -151,49 +152,61 @@ export function FileRow(props: FileRowProps) {
         </span>
       </Show>
 
-      <Show when={!isDir() || props.canWrite}>
-        <div class="entry-actions pointer-events-none flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-140 group-focus-within:pointer-events-auto group-focus-within:max-w-[140px] group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:max-w-[140px] group-hover:opacity-100">
-          <Show when={!isDir()}>
-            <NsIconButton
-              size="sm"
-              data-open-with={props.item.name}
-              title={props.dict.openWith}
-              aria-label={props.dict.openWith}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onOpenFile(props.fullPath, true);
-              }}
-            >
-              <ExternalLinkIcon size={14} strokeWidth={2} />
-            </NsIconButton>
-          </Show>
-          <Show when={props.canWrite}>
-            <NsIconButton
-              size="sm"
-              title={props.dict.rename}
-              aria-label={props.dict.rename}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onRename(props.fullPath, props.item.name);
-              }}
-            >
-              <EditIcon size={14} strokeWidth={2} />
-            </NsIconButton>
-            <NsIconButton
-              size="sm"
-              variant="danger"
-              title={props.dict.delete}
-              aria-label={props.dict.delete}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onDelete(props.fullPath, props.item.name, isDir());
-              }}
-            >
-              <TrashIcon size={14} strokeWidth={2} />
-            </NsIconButton>
-          </Show>
-        </div>
-      </Show>
+      <div class="entry-actions pointer-events-none flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-140 group-focus-within:pointer-events-auto group-focus-within:max-w-[180px] group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:max-w-[180px] group-hover:opacity-100 max-[540px]:pointer-events-auto max-[540px]:max-w-[180px] max-[540px]:opacity-100">
+        <Show when={!isDir()}>
+          <NsIconButton
+            size="sm"
+            data-open-with={props.item.name}
+            class="max-[540px]:hidden"
+            title={props.dict.openWith}
+            aria-label={props.dict.openWith}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onOpenFile(props.fullPath, true);
+            }}
+          >
+            <ExternalLinkIcon size={14} strokeWidth={2} />
+          </NsIconButton>
+        </Show>
+        <Show when={props.canWrite}>
+          <NsIconButton
+            size="sm"
+            class="max-[540px]:hidden"
+            title={props.dict.rename}
+            aria-label={props.dict.rename}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onRename(props.fullPath, props.item.name);
+            }}
+          >
+            <EditIcon size={14} strokeWidth={2} />
+          </NsIconButton>
+          <NsIconButton
+            size="sm"
+            variant="danger"
+            class="max-[540px]:hidden"
+            title={props.dict.delete}
+            aria-label={props.dict.delete}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onDelete(props.fullPath, props.item.name, isDir());
+            }}
+          >
+            <TrashIcon size={14} strokeWidth={2} />
+          </NsIconButton>
+        </Show>
+        <NsIconButton
+          size="sm"
+          title={props.dict.moreActions}
+          aria-label={props.dict.moreActions}
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onContextMenu(e, props.item, props.fullPath);
+          }}
+        >
+          <EllipsisIcon size={15} strokeWidth={2.2} />
+        </NsIconButton>
+      </div>
     </div>
   );
 }

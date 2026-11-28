@@ -8,6 +8,7 @@ export const filesEn = {
   pinnedSection: "Pinned",
   personalBadge: "Personal",
   readOnlyBadge: "Read-only",
+  volumesCount: (n: number) => (n === 1 ? "1 Space" : `${n} Spaces`),
   membersCount: (n: number) => (n === 1 ? "1 member" : `${n} members`),
   togglePlaces: "Toggle Places",
   noVolumes: "No Space volumes available",

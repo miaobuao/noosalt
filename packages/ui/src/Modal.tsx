@@ -34,6 +34,7 @@ export function PromptModal(props: PromptModalProps) {
   const [val, setVal] = createSignal("");
   let contentRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
+  let cancelRef: HTMLButtonElement | undefined;
   let confirmRef: HTMLButtonElement | undefined;
 
   createEffect(() => {
@@ -72,7 +73,7 @@ export function PromptModal(props: PromptModalProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay class="ns-modal-backdrop ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim" />
+        <Dialog.Overlay class="ns-modal-backdrop ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim backdrop-blur-[2px]" />
         <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <Dialog.Content
             ref={contentRef}
@@ -98,6 +99,8 @@ export function PromptModal(props: PromptModalProps) {
                   } else {
                     inputRef.select();
                   }
+                } else if (props.mode === "confirm" && props.destructive && cancelRef) {
+                  cancelRef.focus();
                 } else {
                   confirmRef?.focus();
                 }
@@ -136,6 +139,7 @@ export function PromptModal(props: PromptModalProps) {
             <div class="ns-modal-actions mt-1 flex justify-end gap-2">
               <Show when={props.mode !== "alert"}>
                 <button
+                  ref={cancelRef}
                   type="button"
                   class={cn(
                     "ns-btn ns-btn-text inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ui-control px-3 text-[0.8125rem] font-semibold text-ui-primary hover:bg-ui-surface-container",

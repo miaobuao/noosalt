@@ -1,25 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="ch-bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#D2FBF4"/>
-      <stop offset="100%" stop-color="#A5EAE0"/>
+    <linearGradient id="ch-bg" x1="10" y1="0" x2="54" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18B981"/>
+      <stop offset="56%" stop-color="#0C9669"/>
+      <stop offset="100%" stop-color="#076B4B"/>
     </linearGradient>
-    <linearGradient id="ch-back" x1="26" y1="11" x2="53" y2="35" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5EEAD4"/>
-      <stop offset="100%" stop-color="#14B8A6"/>
+    <radialGradient id="ch-glow" cx="18" cy="10" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A7F3D0" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ch-back" x1="26" y1="12" x2="53" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D1FAE5" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#6EE7B7" stop-opacity="0.46"/>
     </linearGradient>
-    <linearGradient id="ch-front" x1="11" y1="20" x2="45" y2="49" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14B8A6"/>
-      <stop offset="48%" stop-color="#0D9488"/>
-      <stop offset="100%" stop-color="#0F766E"/>
+    <linearGradient id="ch-front" x1="12" y1="20" x2="45" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2FBF0"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="18" fill="url(#ch-bg)"/>
-  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#0F766E" stroke-opacity="0.16"/>
-  <ellipse cx="29" cy="51.6" rx="14.5" ry="2.1" fill="#0F766E" fill-opacity="0.16"/>
-  <path d="M25.5 21C25.5 15.75 29.75 11.5 35 11.5H43.5C48.75 11.5 53 15.75 53 21V26.2C53 29.1 51.7 31.7 49.65 33.45L50.8 38.1C51.05 39.15 49.95 40 49 39.45L43.2 36.1H35C29.75 36.1 25.5 31.85 25.5 26.6V21Z" fill="url(#ch-back)" fill-opacity="0.92"/>
-  <path d="M11 28.4C11 22.88 15.48 18.4 21 18.4H36.2C41.72 18.4 46.2 22.88 46.2 28.4V34.6C46.2 40.12 41.72 44.6 36.2 44.6H24.6C23.5 44.6 22.4 44.95 21.5 45.6L15.4 50C14.3 50.8 12.8 49.85 13.05 48.52L14.2 42.3C12.2 40.4 11 37.65 11 34.6V28.4Z" fill="url(#ch-front)"/>
-  <path d="M19.2 20.6H37.8" stroke="#99F6E4" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round"/>
-  <rect x="18.4" y="26.8" width="20.4" height="4.1" rx="2.05" fill="#F0FDFA"/>
-  <rect x="18.4" y="33.8" width="13.4" height="4.1" rx="2.05" fill="#99F6E4" fill-opacity="0.95"/>
+  <rect width="64" height="64" fill="url(#ch-bg)"/>
+  <rect width="64" height="64" fill="url(#ch-glow)"/>
+  <ellipse cx="29" cy="52" rx="14.5" ry="2.2" fill="#043D2B" fill-opacity="0.32"/>
+  <path d="M26 20.5C26 15.8 29.8 12 34.5 12H44C48.7 12 52.5 15.8 52.5 20.5V26C52.5 28.8 51.2 31.3 49.1 32.9L50.1 37.2C50.3 38.2 49.3 39 48.4 38.5L43.2 35.4H34.5C29.8 35.4 26 31.6 26 26.9V20.5Z" fill="url(#ch-back)"/>
+  <path d="M25.5 20.2C25.5 19.5 26 19 26.8 19H36C41.8 19 46.5 23.7 46.5 29.5V34.2C46.5 36.2 46 37.9 45 39.4H26V20.2Z" fill="#065F46" fill-opacity="0.18"/>
+  <path d="M11.5 28.5C11.5 23.25 15.75 19 21 19H36C41.25 19 45.5 23.25 45.5 28.5V34.2C45.5 39.45 41.25 43.7 36 43.7H24.2C23.1 43.7 22 44.05 21.1 44.7L15.4 48.9C14.3 49.7 12.8 48.75 13.05 47.42L14.2 41.5C12.5 39.65 11.5 37.05 11.5 34.2V28.5Z" fill="url(#ch-front)"/>
+  <circle cx="21.3" cy="31.4" r="2.35" fill="#0C9669" fill-opacity="0.78"/>
+  <circle cx="28.5" cy="31.4" r="2.35" fill="#0C9669" fill-opacity="0.56"/>
+  <circle cx="35.7" cy="31.4" r="2.35" fill="#0C9669" fill-opacity="0.36"/>
 </svg>

@@ -18,7 +18,7 @@ import {
   SearchIcon,
   UserIcon,
   XIcon,
-  cn,
+  resolveAppAccent,
 } from "@spacekernel/ui";
 import type { Rect, SurfaceId } from "../layout/types";
 import type { WorkbenchDict } from "../locales";
@@ -70,6 +70,13 @@ type DockMenuTarget =
   | { kind: "pinned"; pin: DockPinSpec; index: number; inst: InstanceRecord | null }
   | { kind: "running"; inst: InstanceRecord; pin: DockPinSpec };
 
+interface ActiveTrackState {
+  visible: boolean;
+  centerY: number;
+  accent: string;
+  animate: boolean;
+}
+
 function spaceMonogram(name: string): string {
   const trimmed = name.trim();
   return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : "S";
@@ -83,15 +90,26 @@ function instancePinSpec(inst: InstanceRecord): DockPinSpec {
 }
 
 /**
- * macOS-style vertical App Dock on the far-left edge.
- * Top: App Drawer & Quick Switcher.
- * Middle: User-pinned global apps & Space-scoped shortcuts, followed by a divider and running non-pinned apps.
- * Bottom: Global Pinned Pane toggle & Host Security actions.
+ * Vertical App Dock on the far-left edge with gliding accent indicator,
+ * concentric frosted plinth for the focused app, and subtle live embers for running apps.
  */
+const MOD_KEY =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+    ? "⌘"
+    : "Ctrl+";
+
 export function AppDock(props: AppDockProps) {
   const locale = useLocale();
   const [menuTarget, setMenuTarget] = createSignal<DockMenuTarget | null>(null);
   const [menuY, setMenuY] = createSignal(16);
+  const [activeTrack, setActiveTrack] = createSignal<ActiveTrackState>({
+    visible: false,
+    centerY: 0,
+    accent: "#2563EB",
+    animate: false,
+  });
+  let navRef: HTMLElement | undefined;
 
   function closeMenu() {
     if (menuTarget() === null) return;
@@ -177,6 +195,41 @@ export function AppDock(props: AppDockProps) {
     return out;
   });
 
+  function syncActiveTrack() {
+    const nav = navRef;
+    if (!nav) return;
+    const activeRow = nav.querySelector<HTMLElement>('[data-dock-row-active="true"]');
+    if (!activeRow) {
+      setActiveTrack((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const centerY = activeRow.offsetTop + activeRow.offsetHeight / 2;
+    const accent = activeRow.dataset.appAccent || "#2563EB";
+    setActiveTrack((prev) => ({
+      visible: true,
+      centerY,
+      accent,
+      animate: prev.visible,
+    }));
+  }
+
+  createEffect(() => {
+    // Subscribe to dock membership & active surface changes so the gliding pill stays exact.
+    void props.activeSurfaceId;
+    void visiblePins();
+    void runningNonPinned();
+    const raf = window.requestAnimationFrame(syncActiveTrack);
+    onCleanup(() => window.cancelAnimationFrame(raf));
+  });
+
+  createEffect(() => {
+    const nav = navRef;
+    if (!nav || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncActiveTrack());
+    ro.observe(nav);
+    onCleanup(() => ro.disconnect());
+  });
+
   function labelForPin(pin: DockPinSpec): string {
     const pkg = packageLookup().get(pin.appId);
     const appName = pkg
@@ -201,46 +254,67 @@ export function AppDock(props: AppDockProps) {
   return (
     <aside
       data-testid="workbench-dock"
-      class="wb-rail flex h-full w-[3.375rem] shrink-0 flex-col items-center border-r py-2.5 max-[960px]:w-11"
+      class="wb-rail flex h-full w-[3.75rem] shrink-0 flex-col items-center border-r py-2.5 max-[960px]:w-[3.25rem]"
     >
       {/* Top: App Drawer + Quick Switcher */}
-      <div class="flex flex-col items-center gap-1.5 pb-2">
+      <div class="flex w-full flex-col items-center gap-1 pb-1.5">
         <button
           type="button"
           data-testid="dock-launcher-btn"
+          data-active={props.drawerOpen ? "true" : "false"}
           aria-pressed={props.drawerOpen}
-          class={cn(
-            "flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-colors",
-            props.drawerOpen
-              ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)] shadow-[var(--ui-shadow-xs)]"
-              : "text-[var(--ui-ink)] hover:bg-[var(--ui-surface-high)]",
-          )}
+          class="wb-dock-util-btn"
           title={props.dict.appDrawer}
           aria-label={props.dict.appDrawer}
           onClick={props.onToggleDrawer}
         >
-          <LayoutGridIcon size={18} />
+          <LayoutGridIcon size={17} />
         </button>
 
         <button
           type="button"
           data-testid="open-quick-switcher"
-          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] text-[var(--ui-muted)] transition-colors hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
-          title={`${props.dict.quickSwitcher} (⌘K)`}
+          class="wb-dock-util-btn"
+          title={`${props.dict.quickSwitcher} (${MOD_KEY}K)`}
           aria-label={props.dict.quickSwitcher}
           onClick={props.onOpenQuickSwitcher}
         >
-          <SearchIcon size={17} />
+          <SearchIcon size={16} />
         </button>
       </div>
 
-      <div class="mb-1 h-px w-6 shrink-0 bg-[var(--ui-border)]" />
+      <div class="wb-rail-divider my-1 shrink-0" />
 
       {/* Middle: Pinned Apps + Running Non-Pinned Apps */}
       <nav
+        ref={(el) => {
+          navRef = el;
+        }}
         aria-label={props.dict.apps}
-        class="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto px-1 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        class="wb-dock-nav relative flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-x-hidden overflow-y-auto py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
+        {/* Gliding active ambient aura + precision luminous edge capsule */}
+        <span
+          aria-hidden="true"
+          class="wb-dock-active-aura"
+          data-visible={activeTrack().visible ? "true" : "false"}
+          data-animate={activeTrack().animate ? "true" : "false"}
+          style={{
+            "--wb-active-accent": activeTrack().accent,
+            transform: `translate3d(0, ${activeTrack().centerY}px, 0) translateY(-50%)`,
+          }}
+        />
+        <span
+          aria-hidden="true"
+          class="wb-dock-active-pill"
+          data-visible={activeTrack().visible ? "true" : "false"}
+          data-animate={activeTrack().animate ? "true" : "false"}
+          style={{
+            "--wb-active-accent": activeTrack().accent,
+            transform: `translate3d(0, ${activeTrack().centerY}px, 0) translateY(-50%)`,
+          }}
+        />
+
         <For each={visiblePins()}>
           {(pin, idx) => {
             const inst = () => matchingInstanceForPin(pin);
@@ -251,22 +325,22 @@ export function AppDock(props: AppDockProps) {
             const isRunning = () => inst() !== null;
             const space = () => (pin.spaceHex ? props.spacesByHex.get(pin.spaceHex) : undefined);
             const pkg = () => packageLookup().get(pin.appId);
+            const accent = () => resolveAppAccent(pin.appId);
             const testId = () =>
               pin.spaceHex
                 ? `dock-app-${pin.appId}-${pin.spaceHex.slice(0, 8)}`
                 : `dock-app-${pin.appId}`;
             return (
-              <div class="relative flex items-center justify-center">
+              <div
+                class="wb-dock-row group"
+                data-dock-row-active={isActive() ? "true" : "false"}
+                data-app-accent={accent()}
+                style={{ "--wb-app-accent": accent() }}
+              >
                 <span
                   aria-hidden="true"
-                  class={cn(
-                    "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ui-primary)] transition-all duration-150",
-                    isActive()
-                      ? "h-5 opacity-100"
-                      : isRunning()
-                        ? "h-1.5 opacity-75"
-                        : "h-0 opacity-0",
-                  )}
+                  class="wb-dock-pip"
+                  data-state={isActive() ? "active" : isRunning() ? "running" : "idle"}
                 />
                 <button
                   type="button"
@@ -274,12 +348,8 @@ export function AppDock(props: AppDockProps) {
                   data-dock-pin-key={dockPinKey(pin)}
                   data-dock-surface-id={inst()?.surfaceId ?? ""}
                   data-active={isActive() ? "true" : "false"}
-                  class={cn(
-                    "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
-                    isActive()
-                      ? "bg-[var(--ui-primary-container)]/55 ring-1 ring-[var(--ui-primary)]/35"
-                      : "hover:bg-[var(--ui-surface-high)]/70",
-                  )}
+                  data-running={isRunning() ? "true" : "false"}
+                  class="wb-dock-btn"
                   title={labelForPin(pin)}
                   aria-label={labelForPin(pin)}
                   onClick={(e) => props.onActivatePin(pin, rectFromEl(e.currentTarget))}
@@ -292,21 +362,25 @@ export function AppDock(props: AppDockProps) {
                     })
                   }
                 >
-                  <AppIcon
-                    appId={pin.appId}
-                    iconDataUrl={inst()?.iconDataUrl ?? pkg()?.iconDataUrl}
-                    size={28}
-                  />
-                  <Show when={space()}>
-                    {(sp) => (
-                      <span
-                        aria-hidden="true"
-                        class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-primary-container)] px-0.5 text-[0.5313rem] font-bold leading-none text-[var(--ui-on-primary-container)]"
-                      >
-                        {spaceMonogram(sp().name)}
-                      </span>
-                    )}
-                  </Show>
+                  <span class="wb-dock-icon-wrap">
+                    <AppIcon
+                      appId={pin.appId}
+                      iconDataUrl={inst()?.iconDataUrl ?? pkg()?.iconDataUrl}
+                      size={32}
+                      radius={8}
+                    />
+                    <Show when={space()}>
+                      {(sp) => (
+                        <span
+                          aria-hidden="true"
+                          class="wb-dock-space-badge"
+                          data-active={isActive() ? "true" : "false"}
+                        >
+                          {spaceMonogram(sp().name)}
+                        </span>
+                      )}
+                    </Show>
+                  </span>
                 </button>
               </div>
             );
@@ -314,10 +388,11 @@ export function AppDock(props: AppDockProps) {
         </For>
 
         <Show when={runningNonPinned().length > 0}>
-          <div class="my-1 h-px w-5 shrink-0 bg-[var(--ui-border)]" />
+          <div class="wb-rail-divider my-1.5 shrink-0" />
           <For each={runningNonPinned()}>
             {(inst) => {
               const isActive = () => props.activeSurfaceId === inst.surfaceId;
+              const accent = () => resolveAppAccent(inst.appId);
               const space = () =>
                 inst.domainKind === "space"
                   ? props.spacesByHex.get(inst.domainId.toLowerCase())
@@ -328,25 +403,24 @@ export function AppDock(props: AppDockProps) {
                 return sp ? `${base} · ${sp.name}` : base;
               };
               return (
-                <div class="relative flex items-center justify-center">
+                <div
+                  class="wb-dock-row group"
+                  data-dock-row-active={isActive() ? "true" : "false"}
+                  data-app-accent={accent()}
+                  style={{ "--wb-app-accent": accent() }}
+                >
                   <span
                     aria-hidden="true"
-                    class={cn(
-                      "absolute -left-1 w-[3px] rounded-r-full bg-[var(--ui-primary)] transition-all duration-150",
-                      isActive() ? "h-5 opacity-100" : "h-1.5 opacity-65",
-                    )}
+                    class="wb-dock-pip"
+                    data-state={isActive() ? "active" : "running"}
                   />
                   <button
                     type="button"
                     data-testid={`dock-running-${inst.appId}`}
                     data-dock-surface-id={inst.surfaceId}
                     data-active={isActive() ? "true" : "false"}
-                    class={cn(
-                      "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-all duration-150 hover:scale-[1.06] active:scale-[0.95]",
-                      isActive()
-                        ? "bg-[var(--ui-primary-container)]/55 ring-1 ring-[var(--ui-primary)]/35"
-                        : "hover:bg-[var(--ui-surface-high)]/70",
-                    )}
+                    data-running="true"
+                    class="wb-dock-btn"
                     title={label()}
                     aria-label={label()}
                     onClick={(e) => props.onFocusInstance(inst, rectFromEl(e.currentTarget))}
@@ -358,17 +432,25 @@ export function AppDock(props: AppDockProps) {
                       })
                     }
                   >
-                    <AppIcon appId={inst.appId} iconDataUrl={inst.iconDataUrl} size={28} />
-                    <Show when={space()}>
-                      {(sp) => (
-                        <span
-                          aria-hidden="true"
-                          class="absolute -right-0.5 -bottom-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-[4px] border border-[var(--ui-bg)] bg-[var(--ui-surface-highest)] px-0.5 text-[0.5313rem] font-bold leading-none text-[var(--ui-ink)]"
-                        >
-                          {spaceMonogram(sp().name)}
-                        </span>
-                      )}
-                    </Show>
+                    <span class="wb-dock-icon-wrap">
+                      <AppIcon
+                        appId={inst.appId}
+                        iconDataUrl={inst.iconDataUrl}
+                        size={32}
+                        radius={8}
+                      />
+                      <Show when={space()}>
+                        {(sp) => (
+                          <span
+                            aria-hidden="true"
+                            class="wb-dock-space-badge"
+                            data-active={isActive() ? "true" : "false"}
+                          >
+                            {spaceMonogram(sp().name)}
+                          </span>
+                        )}
+                      </Show>
+                    </span>
                   </button>
                 </div>
               );
@@ -378,17 +460,14 @@ export function AppDock(props: AppDockProps) {
       </nav>
 
       {/* Bottom: Pinned Pane toggle + Trusted Account Switcher */}
-      <div class="mt-2 flex flex-col items-center gap-1.5 border-t border-[var(--ui-border)] pt-2">
+      <div class="wb-rail-divider my-1 shrink-0" />
+      <div class="flex w-full flex-col items-center gap-1.5 pt-1">
         <Show when={props.pinnedPaneCount > 0}>
           <button
             type="button"
             data-testid="toggle-pinned-pane"
-            class={cn(
-              "relative flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-[0.625rem] transition-colors",
-              props.pinnedPaneOpen
-                ? "bg-[var(--ui-primary-container)] text-[var(--ui-on-primary-container)]"
-                : "text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]",
-            )}
+            data-active={props.pinnedPaneOpen ? "true" : "false"}
+            class="wb-dock-util-btn relative"
             title={
               props.pinnedPaneOpen ? props.dict.collapsePinnedPane : props.dict.showPinnedPane
             }
@@ -397,11 +476,11 @@ export function AppDock(props: AppDockProps) {
             }
             onClick={props.onTogglePinnedPane}
           >
-            <Show when={props.pinnedPaneOpen} fallback={<PanelRightOpenIcon size={17} />}>
-              <PanelRightCloseIcon size={17} />
+            <Show when={props.pinnedPaneOpen} fallback={<PanelRightOpenIcon size={16} />}>
+              <PanelRightCloseIcon size={16} />
             </Show>
             <Show when={!props.pinnedPaneOpen && props.pinnedPaneCount > 0}>
-              <span class="ns-anim-pop absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 text-[0.625rem] font-bold text-[var(--ui-on-primary)]">
+              <span class="ns-anim-pop absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 text-[0.625rem] font-bold text-[var(--ui-on-primary)] shadow-xs">
                 {props.pinnedPaneCount}
               </span>
             </Show>
@@ -411,7 +490,7 @@ export function AppDock(props: AppDockProps) {
         <button
           type="button"
           data-testid="host-action-accounts"
-          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center overflow-hidden rounded-full bg-[var(--ui-surface-high)] text-[var(--ui-ink)] ring-1 ring-[var(--ui-border)]/70 transition-all hover:bg-[var(--ui-surface-highest)] hover:ring-[var(--ui-primary)]/45"
+          class="wb-dock-account-btn"
           title={
             props.selfDisplayName
               ? `${props.selfDisplayName} · ${props.dict.accounts}`
@@ -424,7 +503,7 @@ export function AppDock(props: AppDockProps) {
             when={
               props.selfUserHex && (props.selfAvatarUrl || props.selfDisplayName)
             }
-            fallback={<UserIcon size={17} />}
+            fallback={<UserIcon size={16} />}
           >
             <MemberAvatar
               userHex={props.selfUserHex!}
@@ -451,8 +530,8 @@ export function AppDock(props: AppDockProps) {
             <div
               role="menu"
               data-testid="dock-context-menu"
-              style={{ top: `${menuY()}px`, left: "3.75rem" }}
-              class="ns-anim-popover fixed z-50 w-48 origin-top-left rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)]"
+              style={{ top: `${menuY()}px` }}
+              class="ns-anim-popover fixed left-[4.125rem] z-50 w-48 origin-top-left rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)] max-[960px]:left-[3.625rem]"
             >
               <div class="truncate px-2 py-1 text-[0.6875rem] font-semibold text-[var(--ui-muted)]">
                 {labelForPin(target().pin)}

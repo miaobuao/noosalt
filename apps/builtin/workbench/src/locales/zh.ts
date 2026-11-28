@@ -54,4 +54,6 @@ export const zh: WorkbenchDict = {
   spaceAliasPlaceholder: "输入自定义显示名称...",
   spaceActions: "空间选项",
   save: "保存",
+  qsNavigateHint: "切换",
+  qsOpenHint: "打开",
 };

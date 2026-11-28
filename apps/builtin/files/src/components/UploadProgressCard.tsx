@@ -199,7 +199,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
               aria-hidden="true"
             >
               <Show when={isActive()}>
-                <span class="h-[15px] w-[15px] animate-spin rounded-full border-2 border-ui-primary/24 border-t-ns-primary" />
+                <span class="h-[15px] w-[15px] animate-spin rounded-full border-2 border-ui-primary/24 border-t-ui-primary" />
               </Show>
               <Show when={!isActive() && pr().phase === "done" && !hasIssues()}>
                 <svg
@@ -453,7 +453,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         aria-hidden="true"
                       >
                         <Show when={t.status === "uploading"}>
-                          <span class="h-[11px] w-[11px] animate-spin rounded-full border-[1.8px] border-ui-primary/24 border-t-ns-primary" />
+                          <span class="h-[11px] w-[11px] animate-spin rounded-full border-[1.8px] border-ui-primary/24 border-t-ui-primary" />
                         </Show>
                         <Show when={t.status === "queued"}>
                           <span class="h-1.5 w-1.5 rounded-full bg-ui-outline-variant" />

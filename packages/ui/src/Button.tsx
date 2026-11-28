@@ -33,7 +33,7 @@ export function NsButton(props: NsButtonProps) {
     <button
       type={local.type ?? "button"}
       class={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-ui-control border font-semibold whitespace-nowrap no-underline transition duration-140 active:not-disabled:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary",
+        "ns-touch-btn inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-ui-control border font-semibold whitespace-nowrap no-underline transition duration-140 active:not-disabled:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary",
         BUTTON_SIZE_CLASS[local.size ?? "md"],
         BUTTON_VARIANT_CLASS[local.variant ?? "primary"],
         local.class,
@@ -73,7 +73,7 @@ export function NsIconButton(props: NsIconButtonProps) {
     <button
       type={local.type ?? "button"}
       class={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-ui-control border p-0 transition duration-140 disabled:cursor-not-allowed disabled:opacity-42 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary",
+        "ns-touch-icon-btn inline-flex shrink-0 cursor-pointer items-center justify-center rounded-ui-control border p-0 transition duration-140 disabled:cursor-not-allowed disabled:opacity-42 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-primary",
         ICON_BTN_SIZE_CLASS[local.size ?? "md"],
         ICON_BTN_VARIANT_CLASS[local.variant ?? "ghost"],
         local.class,

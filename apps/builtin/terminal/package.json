@@ -40,6 +40,14 @@
             }
           },
           {
+            "id": "sys:pkg",
+            "scope": "read",
+            "reason": {
+              "en": "Read system application bundles under /sys/apps for app-copy workflows",
+              "zh": "读取 /sys/apps 下的系统应用包以便执行 app-copy 二开工作流"
+            }
+          },
+          {
             "id": "vfs:mount",
             "scope": "all_spaces",
             "partition": "files",

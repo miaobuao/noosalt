@@ -1,30 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="as-bg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FCE4FF"/>
-      <stop offset="100%" stop-color="#ECC1FA"/>
+    <linearGradient id="as-bg" x1="8" y1="0" x2="56" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B54F0"/>
+      <stop offset="56%" stop-color="#4338CA"/>
+      <stop offset="100%" stop-color="#2B2491"/>
     </linearGradient>
-    <linearGradient id="as-handle" x1="23" y1="10" x2="41" y2="25" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A21CAF"/>
-      <stop offset="100%" stop-color="#701A75"/>
+    <radialGradient id="as-glow" cx="46" cy="14" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#4338CA" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="as-tile" x1="14" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
     </linearGradient>
-    <linearGradient id="as-bag" x1="14" y1="20" x2="50" y2="52" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#D946EF"/>
-      <stop offset="52%" stop-color="#A21CAF"/>
-      <stop offset="100%" stop-color="#701A75"/>
+    <linearGradient id="as-accent" x1="34" y1="12" x2="50" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CFFAFE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="18" fill="url(#as-bg)"/>
-  <rect x="0.5" y="0.5" width="63" height="63" rx="17.5" stroke="#A21CAF" stroke-opacity="0.16"/>
-  <ellipse cx="32" cy="52" rx="16.5" ry="2.3" fill="#701A75" fill-opacity="0.18"/>
-  <path d="M14.2 25.2C14.5 22.2 17 20 20 20H44C47 20 49.5 22.2 49.8 25.2L51.6 43.2C52.1 47.5 48.7 51.2 44.4 51.2H19.6C15.3 51.2 11.9 47.5 12.4 43.2L14.2 25.2Z" fill="url(#as-bag)"/>
-  <path d="M18.5 22H45.5" stroke="#F5D0FE" stroke-opacity="0.58" stroke-width="1.5" stroke-linecap="round"/>
-  <circle cx="23.5" cy="24.5" r="2.2" fill="#4A044E" fill-opacity="0.45"/>
-  <circle cx="40.5" cy="24.5" r="2.2" fill="#4A044E" fill-opacity="0.45"/>
-  <path d="M23.5 24.5V18.8C23.5 14.1 27.3 10.5 32 10.5C36.7 10.5 40.5 14.1 40.5 18.8V24.5" stroke="url(#as-handle)" stroke-width="4" stroke-linecap="round"/>
-  <path d="M25 18.2C25.5 14.8 28.4 12.2 32 12.2C34 12.2 35.8 13 37.1 14.3" stroke="#F0ABFC" stroke-opacity="0.5" stroke-width="1.3" stroke-linecap="round"/>
-  <rect x="23" y="29.4" width="8" height="8" rx="3" fill="#FFF0FD"/>
-  <circle cx="37" cy="33.4" r="4" fill="#F5D0FE" fill-opacity="0.92"/>
-  <circle cx="27" cy="43" r="4" fill="#F5D0FE" fill-opacity="0.72"/>
-  <rect x="33" y="39" width="8" height="8" rx="3" fill="#FFF0FD"/>
+  <rect width="64" height="64" fill="url(#as-bg)"/>
+  <rect width="64" height="64" fill="url(#as-glow)"/>
+  <ellipse cx="32" cy="51.6" rx="16" ry="2.2" fill="#171259" fill-opacity="0.36"/>
+  <rect x="14.5" y="16" width="14.8" height="14.8" rx="4.2" fill="url(#as-tile)"/>
+  <rect x="14.5" y="34.2" width="14.8" height="14.8" rx="4.2" fill="url(#as-tile)" fill-opacity="0.82"/>
+  <rect x="33.2" y="34.2" width="14.8" height="14.8" rx="4.2" fill="url(#as-tile)"/>
+  <rect x="34.2" y="16.2" width="14.6" height="14.6" rx="4.2" transform="rotate(14 41.5 23.5)" fill="#1E1B4B" fill-opacity="0.28"/>
+  <rect x="34.2" y="14.5" width="14.6" height="14.6" rx="4.2" transform="rotate(14 41.5 21.8)" fill="url(#as-accent)"/>
 </svg>

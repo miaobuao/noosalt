@@ -233,7 +233,7 @@ export function AppDrawer(props: AppDrawerProps) {
     if (space.isPersonal) {
       return (
         <span class="inline-flex items-center gap-1 rounded-full bg-[var(--ui-primary-container)]/70 px-1.5 py-0.5 text-[0.625rem] font-medium text-[var(--ui-on-primary-container)]">
-          <LockIcon size={9} />
+          <UserIcon size={9} />
           <span>{props.dict.personalBadge}</span>
         </span>
       );
@@ -290,24 +290,25 @@ export function AppDrawer(props: AppDrawerProps) {
         >
           <span
             data-origin-icon="true"
-            class="relative inline-flex items-center justify-center transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-hover:scale-[1.06] group-active:scale-[0.95]"
+            class="relative inline-flex items-center justify-center transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-hover:-translate-y-0.5 group-hover:scale-[1.06] group-active:scale-[0.95]"
           >
             <AppIcon
               appId={app.appId}
               iconDataUrl={app.iconDataUrl}
-              size={props.mode === "mobile" ? 50 : 46}
-              class="shadow-[0_2px_8px_rgba(15,23,42,0.08)]"
+              size={props.mode === "mobile" ? 52 : 48}
             />
-            <Show when={props.mode === "overlay" && isPinned()}>
-              <span
-                aria-hidden="true"
-                class="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[var(--ui-primary)] ring-2 ring-[var(--ui-surface)]"
-              />
-            </Show>
           </span>
-          <span class="w-full truncate text-[0.7188rem] font-medium text-[var(--ui-ink)]">
-            {resolveLocalizedText(app.name, locale(), app.appId)}
+          <span class="flex w-full items-center justify-center gap-1">
+            <span class="truncate text-[0.7188rem] font-medium text-[var(--ui-ink)]">
+              {resolveLocalizedText(app.name, locale(), app.appId)}
+            </span>
           </span>
+          <Show when={props.mode === "overlay" && isPinned()}>
+            <span
+              aria-hidden="true"
+              class="-mt-0.5 h-[2.5px] w-3 rounded-full bg-[var(--ui-ink)]/20 transition-colors group-hover:bg-[var(--ui-primary)]/55"
+            />
+          </Show>
         </button>
 
         <Show when={props.mode === "overlay"}>
@@ -542,6 +543,7 @@ export function AppDrawer(props: AppDrawerProps) {
                           type="button"
                           class="rounded-md px-1.5 py-0.5 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                           title={props.dict.moveSpaceUp}
+                          aria-label={props.dict.moveSpaceUp}
                           onClick={() => props.onMoveSpace(section.space.spaceHex, -1)}
                         >
                           ↑
@@ -552,6 +554,7 @@ export function AppDrawer(props: AppDrawerProps) {
                           type="button"
                           class="rounded-md px-1.5 py-0.5 text-[0.6875rem] text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
                           title={props.dict.moveSpaceDown}
+                          aria-label={props.dict.moveSpaceDown}
                           onClick={() => props.onMoveSpace(section.space.spaceHex, 1)}
                         >
                           ↓
@@ -687,19 +690,18 @@ export function AppDrawer(props: AppDrawerProps) {
       >
         <div
           data-testid="app-drawer-overlay"
+          data-closed={overlayExiting() ? "" : undefined}
           class={cn(
-            "wb-overlay-backdrop !items-center !pt-0 p-4 transition-opacity duration-150 ease-out",
-            overlayExiting() ? "pointer-events-none opacity-0" : "opacity-100",
+            "wb-overlay-backdrop ns-anim-scrim !items-center !pt-0 p-4",
+            overlayExiting() && "pointer-events-none",
           )}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) props.onClose?.();
           }}
         >
           <div
-            class={cn(
-              "wb-surface-card ns-anim-dialog flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl transition-[transform,opacity] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
-              overlayExiting() ? "scale-[0.96] opacity-0" : "scale-100 opacity-100",
-            )}
+            data-closed={overlayExiting() ? "" : undefined}
+            class="wb-surface-card ns-anim-dialog flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
           >
             <div class="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4 py-2.5">
               <span class="text-[0.875rem] font-semibold text-[var(--ui-ink)]">

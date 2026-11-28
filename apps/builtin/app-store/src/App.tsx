@@ -645,8 +645,17 @@ export function App() {
 
       <Show when={errorMsg()}>
         {(msg) => (
-          <div class="ns-banner warn" id="storeErrorBanner" role="alert">
+          <div class="ns-banner warn justify-between" id="storeErrorBanner" role="alert">
             <span>{msg()}</span>
+            <button
+              type="button"
+              class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-current opacity-75 transition hover:opacity-100"
+              aria-label={dict().close}
+              title={dict().close}
+              onClick={() => setErrorMsg(null)}
+            >
+              <XIcon size={13} />
+            </button>
           </div>
         )}
       </Show>
@@ -726,7 +735,7 @@ export function App() {
                         class={cn(
                           "inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-[inherit] text-[0.7813rem] font-semibold transition-colors duration-120",
                           active()
-                            ? "border-transparent bg-ui-secondary-container text-ui-on-secondary-container"
+                            ? "border-ui-primary/25 bg-ui-primary-container text-ui-on-primary-container"
                             : "border-ui-border bg-ui-surface text-ui-muted hover:bg-ui-surface-low hover:text-ui-ink",
                         )}
                       >

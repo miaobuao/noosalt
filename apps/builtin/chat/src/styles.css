@@ -241,6 +241,70 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .chat-thread {
+    --chat-own-bg: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--ui-primary) 48%, var(--ui-primary-container)) 0%,
+      color-mix(in srgb, var(--ui-primary) 32%, var(--ui-primary-container)) 100%
+    );
+    --chat-own-ink: #f3f6ff;
+    --chat-own-border: color-mix(in srgb, var(--ui-primary) 34%, transparent);
+    --chat-own-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.36),
+      0 4px 14px -3px rgba(0, 0, 0, 0.44),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --chat-peer-bg: var(--ui-surface-elevated);
+    --chat-peer-border: rgba(255, 255, 255, 0.07);
+    --chat-peer-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.34),
+      0 4px 12px -4px rgba(0, 0, 0, 0.42),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+}
+
+.conv-member-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--ui-muted);
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.chat-error-banner {
+  justify-content: space-between;
+}
+
+.chat-banner-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.75;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chat-banner-dismiss:hover {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.chat-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .thread-header-meta {
   display: flex;
   align-items: center;
@@ -356,6 +420,15 @@
   align-items: inherit;
   max-width: 100%;
   min-width: 0;
+}
+
+.msg-bubble-wrap:focus {
+  outline: none;
+}
+
+.msg-bubble-wrap:focus-visible .msg-bubble {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
 }
 
 .msg-row:hover .msg-bubble-wrap::before,
@@ -753,6 +826,16 @@
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0.32),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .audio-speed-btn {
+    background: var(--ui-surface-high);
+    border-color: color-mix(in srgb, #ffffff 14%, transparent);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.32),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
 }
 
 .audio-speed-btn:hover {
@@ -2064,7 +2147,7 @@
   border-radius: 999px;
   border: 0;
   background: var(--ui-error);
-  color: #fff;
+  color: var(--ui-on-error);
   display: inline-flex;
   align-items: center;
   justify-content: center;

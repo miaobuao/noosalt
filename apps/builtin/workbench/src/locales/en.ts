@@ -52,6 +52,8 @@ export const en = {
   spaceAliasPlaceholder: "Custom display name...",
   spaceActions: "Space options",
   save: "Save",
+  qsNavigateHint: "Navigate",
+  qsOpenHint: "Open",
 };
 
 export type WorkbenchDict = typeof en;

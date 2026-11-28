@@ -1509,6 +1509,7 @@ export default function App() {
         { id: "quick-switcher", key: "k", meta: true },
         { id: "quick-switcher", key: "k", ctrl: true },
         { id: "close-active", key: "w", meta: true },
+        { id: "close-active", key: "w", ctrl: true },
       ])
       .catch(() => {});
 
@@ -1651,9 +1652,14 @@ export default function App() {
     scheduleFrameCommit();
   });
 
+  let backdropPrimed = false;
   createEffect(() => {
     if (!sdkReady()) return;
-    const meta = env().workbenchBackdrop;
+    if (!backdropPrimed) {
+      backdropPrimed = true;
+      void api.host.getAssetMeta(SLOT_WORKBENCH_BACKDROP).catch(() => {});
+    }
+    const meta = env().hostAssets?.[SLOT_WORKBENCH_BACKDROP] ?? null;
     const rev = meta ? meta.revision : null;
     if (rev === loadedWallpaperRevision && (rev === null || wallpaperMedia() !== null)) {
       return;
@@ -1704,14 +1710,21 @@ export default function App() {
     }
     return frozenMobileRunning;
   });
+  const readSurfaceInt = (key: string, min: number, max: number, fallback: number): number => {
+    const raw = env().surfacePrefs?.[key];
+    if (typeof raw !== "string") return fallback;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
   const hasWallpaper = createMemo(() => wallpaperMedia() !== null);
-  const wallpaperFit = createMemo<HostWallpaperFit>(
-    () => (env().wallpaperFit as HostWallpaperFit | undefined) ?? "cover",
-  );
-  const wallpaperDimPct = createMemo(() => env().wallpaperDimPct ?? 0);
-  const windowOpacityPct = createMemo(() => env().windowOpacityPct ?? 100);
-  const windowBlurPx = createMemo(() => env().windowBlurPx ?? 20);
-  const dockOpacityPct = createMemo(() => env().dockOpacityPct ?? 84);
+  const wallpaperFit = createMemo<HostWallpaperFit>(() => {
+    const raw = env().surfacePrefs?.wallpaperFit;
+    return raw === "contain" || raw === "center" ? raw : "cover";
+  });
+  const wallpaperDimPct = createMemo(() => readSurfaceInt("wallpaperDimPct", 0, 60, 0));
+  const windowOpacityPct = createMemo(() => readSurfaceInt("windowOpacityPct", 20, 100, 100));
+  const windowBlurPx = createMemo(() => readSurfaceInt("windowBlurPx", 0, 40, 20));
+  const dockOpacityPct = createMemo(() => readSurfaceInt("dockOpacityPct", 0, 100, 84));
   const windowFrosted = createMemo(
     () => windowOpacityPct() < 100 && windowBlurPx() > 0,
   );

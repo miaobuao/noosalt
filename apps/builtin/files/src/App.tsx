@@ -27,6 +27,7 @@ import {
   PromptModal,
   SearchIcon,
   UploadIcon,
+  UserIcon,
   XIcon,
   cn,
   matchFuzzyFields,
@@ -1270,13 +1271,6 @@ export function App() {
   return (
     <>
       <div class="relative flex min-h-0 flex-1 overflow-hidden bg-ui-surface">
-        <Show when={placesOpen()}>
-          <div
-            class="fixed inset-0 z-20 hidden bg-ui-scrim max-[480px]:block"
-            onClick={() => setPlacesOpen(false)}
-          />
-        </Show>
-
         <PlacesSidebar
           volumes={volumes()}
           pinnedPlaces={pinnedPlaces()}
@@ -1384,7 +1378,9 @@ export function App() {
                         : "bg-amber-500/15 text-amber-700 dark:text-amber-300",
                     )}
                   >
-                    <LockIcon size={10} />
+                    <Show when={vol().isPersonal} fallback={<LockIcon size={10} />}>
+                      <UserIcon size={10} />
+                    </Show>
                     <span>
                       {vol().isPersonal
                         ? dict().personalBadge
@@ -1415,7 +1411,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      class="ml-0.5 inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded hover:bg-black/10"
+                      class="ml-0.5 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded hover:bg-ui-surface-high"
                       title={dict().clearClipboard}
                       aria-label={dict().clearClipboard}
                       onClick={() => setClipboard(null)}
@@ -1743,10 +1739,15 @@ export function App() {
             }}
           />
 
-          <footer class="flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[0.7188rem] text-ui-muted max-[540px]:hidden">
-            <span>{dict().itemsCount(sortedEntries().length)}</span>
+          <footer
+            class={cn(
+              "flex h-7 shrink-0 items-center justify-between border-t border-ui-border/60 bg-transparent px-3.5 text-[0.7188rem] text-ui-muted",
+              !transferStatus() && "max-[540px]:hidden",
+            )}
+          >
+            <span class="max-[540px]:hidden">{dict().itemsCount(sortedEntries().length)}</span>
             <Show when={transferStatus()}>
-              {(msg) => <span class="font-medium text-ui-primary">{msg()}</span>}
+              {(msg) => <span class="ns-truncate font-medium text-ui-primary">{msg()}</span>}
             </Show>
           </footer>
         </section>

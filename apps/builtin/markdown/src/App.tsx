@@ -667,7 +667,7 @@ export function App() {
             class={cn(
               effectiveOutlineOpen() &&
                 "bg-ui-secondary-container text-ui-on-secondary-container",
-              "max-[420px]:hidden",
+              "max-[560px]:hidden",
             )}
             title={dict().outlineTitle}
             aria-label={dict().outlineTitle}
@@ -697,7 +697,7 @@ export function App() {
         <div class="flex min-w-0 items-center gap-1.5 max-[560px]:flex-1 max-[560px]:justify-between">
           <SegmentedControl
             id="modeSwitch"
-            value={activeTab() === "history" ? "reading" : viewMode()}
+            value={activeTab() === "history" ? null : viewMode()}
             onChange={(next) => setMode(next)}
             options={[
               {
@@ -781,9 +781,7 @@ export function App() {
           <NsButton
             id="saveBtn"
             size="sm"
-            variant={
-              isDirty() || (!target() && canWrite()) ? "primary" : "tonal"
-            }
+            variant={isDirty() ? "primary" : "tonal"}
             class={
               canWrite()
                 ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[0.75rem]"

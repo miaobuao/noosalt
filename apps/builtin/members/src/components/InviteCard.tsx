@@ -81,10 +81,16 @@ export function InviteCard(props: InviteCardProps) {
         <span class="text-[0.7188rem] font-semibold text-ui-muted">
           {props.dict.audienceLabel}
         </span>
-        <div class="flex flex-wrap items-center gap-1.5" role="radiogroup">
+        <div
+          class="flex flex-wrap items-center gap-1.5"
+          role="radiogroup"
+          aria-label={props.dict.audienceLabel}
+        >
           <button
             type="button"
             id="audienceOpenBtn"
+            role="radio"
+            aria-checked={props.audience.kind === "open"}
             class={cn(
               CHIP_BASE,
               props.audience.kind === "open" ? CHIP_ACTIVE : CHIP_IDLE,
@@ -104,6 +110,8 @@ export function InviteCard(props: InviteCardProps) {
           <button
             type="button"
             id="audienceTargetedBtn"
+            role="radio"
+            aria-checked={props.audience.kind === "targeted"}
             class={cn(
               CHIP_BASE,
               props.audience.kind === "targeted" ? CHIP_ACTIVE : CHIP_IDLE,

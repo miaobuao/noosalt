@@ -70,6 +70,7 @@ export const membersZh: MembersDict = {
   aliasFromProfile: (name: string) => `原名：${name}`,
   save: "保存",
   cancel: "取消",
+  dismiss: "关闭",
   saveFailed: "保存失败。",
   noMembers: "暂无匹配的成员。",
   spacesTitle: "空间",

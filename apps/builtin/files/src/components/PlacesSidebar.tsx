@@ -141,25 +141,34 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
                           <div class="ns-truncate text-[0.8125rem] font-medium leading-tight">
                             {vol.name}
                           </div>
-                          <div class="flex items-center gap-1.5 text-[0.6563rem] text-ui-muted">
-                            <span>
-                              {vol.isPersonal
-                                ? props.dict.personalBadge
-                                : props.dict.membersCount(vol.memberCount)}
-                            </span>
-                            <Show when={!vol.writable}>
-                              <span class="inline-flex items-center gap-0.5 text-ui-muted">
-                                · <LockIcon size={9} /> {props.dict.readOnlyBadge}
+                          <Show
+                            when={
+                              !vol.isPersonal ||
+                              !vol.writable ||
+                              vol.name.trim().toLowerCase() !==
+                                props.dict.personalBadge.trim().toLowerCase()
+                            }
+                          >
+                            <div class="flex items-center gap-1.5 text-[0.6563rem] text-ui-muted">
+                              <span>
+                                {vol.isPersonal
+                                  ? props.dict.personalBadge
+                                  : props.dict.membersCount(vol.memberCount)}
                               </span>
-                            </Show>
-                          </div>
+                              <Show when={!vol.writable}>
+                                <span class="inline-flex items-center gap-0.5 text-ui-muted">
+                                  · <LockIcon size={9} /> {props.dict.readOnlyBadge}
+                                </span>
+                              </Show>
+                            </div>
+                          </Show>
                         </div>
                       </button>
                       <Show when={!vol.isPersonal && props.onRemoveSpace}>
                         <button
                           type="button"
                           data-testid={`eject-volume-${vol.spaceHex.slice(0, 8)}`}
-                          class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ui-muted opacity-65 transition hover:bg-ui-surface-highest hover:text-ui-ink hover:opacity-100 focus-visible:opacity-100"
+                          class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ui-muted opacity-0 transition group-hover:opacity-75 focus-visible:opacity-100 hover:bg-ui-error-container/60 hover:text-ui-on-error-container hover:opacity-100 max-[480px]:opacity-65"
                           title={props.dict.removeSpace}
                           aria-label={props.dict.removeSpace}
                           onClick={(e) => {
@@ -243,7 +252,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
 
         <div class="flex h-7 shrink-0 items-center gap-1.5 border-t border-ui-border/60 px-3 text-[0.6875rem] text-ui-muted">
           <HardDriveIcon size={12} />
-          <span>{props.volumes.length}</span>
+          <span>{props.dict.volumesCount(props.volumes.length)}</span>
         </div>
       </aside>
     </Show>
