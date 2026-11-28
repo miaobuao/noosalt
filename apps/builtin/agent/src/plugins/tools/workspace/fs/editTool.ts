@@ -18,11 +18,12 @@ export type EditToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText">;
 
 export interface EditToolOptions {
   threadId?: string;
+  defaultCwd?: string | null;
   observationTracker?: FsObservationTracker;
 }
 
 export const EDIT_TOOL_DESCRIPTION =
-  "Edit a single file under a writable /ctx/* mount using targeted text replacement. Supports one or multiple disjoint edits in `edits[]` (matched against the original file, preserving BOM and CRLF/LF endings).";
+  "Edit a single file under a writable /ctx/* or /(data|var)/scratch/* workspace folder using targeted text replacement. Relative paths resolve against the active workspace primary folder. Supports one or multiple disjoint edits in `edits[]` (matched against the original file, preserving BOM and CRLF/LF endings).";
 
 export const EDIT_ITEM_SCHEMA = obj({
   oldText: str({
@@ -33,7 +34,7 @@ export const EDIT_ITEM_SCHEMA = obj({
 });
 
 export const EDIT_TOOL_PARAMETERS = obj({
-  path: str({ description: "File path under /ctx/..." }),
+  path: str({ description: "File path under /ctx/..., /(data|var)/scratch/..., or relative to the active workspace primary folder" }),
   edits: opt(
     arr(EDIT_ITEM_SCHEMA, {
       description:
@@ -49,10 +50,11 @@ export const EDIT_TOOL_PARAMETERS = obj({
 export async function previewEditDiff(
   vfs: Pick<SpaceKernelApi["vfs"], "readText">,
   args: Record<string, unknown>,
+  defaultCwd?: string | null,
 ): Promise<UnifiedDiffResult | undefined> {
   try {
     const { path, edits } = prepareEditArguments(args);
-    const target = normalizeWritablePath(path);
+    const target = normalizeWritablePath(path, defaultCwd);
     const before = await vfs.readText(target);
     const applied = applyFileEdits(before, edits, target);
     return generateUnifiedDiff(
@@ -78,7 +80,7 @@ export function createEditTool(
     parameters: EDIT_TOOL_PARAMETERS,
     async execute(_id, params, signal) {
       const { path, edits } = prepareEditArguments(params);
-      const target = normalizeWritablePath(path);
+      const target = normalizeWritablePath(path, options.defaultCwd);
       return withFileMutationQueue(target, async () => {
         if (signal?.aborted) throw new Error("Operation aborted");
         const observed = options.observationTracker?.getObservation(

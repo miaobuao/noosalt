@@ -233,7 +233,7 @@ export function ThreadTree(props: ThreadTreeProps) {
 
     return (
       <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-        <div class="flex min-w-0 items-center gap-1.5">
+        <div class="relative flex min-w-0 items-center gap-1.5">
           {renderStatusDot(session, isChild)}
           <Show when={isChild}>{renderChildGlyph(session)}</Show>
           <Show
@@ -316,10 +316,10 @@ export function ThreadTree(props: ThreadTreeProps) {
             </span>
           </Show>
 
-          <div class="relative ml-auto inline-flex shrink-0 items-center">
+          <div class="ml-auto inline-flex shrink-0 items-center">
             <Show when={relTime()}>
               <span
-                class="text-[0.6563rem] leading-none whitespace-nowrap text-ui-muted/75 tabular-nums group-focus-within/row:hidden group-hover/row:hidden"
+                class="text-[0.6563rem] leading-none whitespace-nowrap text-ui-muted/75 tabular-nums transition-opacity group-focus-within/row:opacity-0 group-hover/row:opacity-0"
                 title={new Date(
                   session.searchMatch?.messageTs ?? session.updatedAt,
                 ).toLocaleString()}
@@ -327,7 +327,7 @@ export function ThreadTree(props: ThreadTreeProps) {
                 {relTime()}
               </span>
             </Show>
-            <div class="hidden shrink-0 items-center gap-0.5 group-focus-within/row:inline-flex group-hover/row:inline-flex">
+            <div class="pointer-events-none absolute top-1/2 right-0 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-ag-canvas/94 pl-1.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100 group-hover/row:pointer-events-auto group-hover/row:opacity-100">
               <button
                 type="button"
                 class={`${iconBtnCls}${session.pinned ? " !text-ui-primary !opacity-100" : ""}`}

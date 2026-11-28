@@ -46,6 +46,12 @@ export interface PaletteOpenThreadOptions {
   highlightQuery?: string;
 }
 
+const MOD_KEY =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+    ? "⌘"
+    : "Ctrl+";
+
 export function CommandPalette(props: {
   open: Accessor<boolean>;
   currentThreadId: Accessor<string>;
@@ -156,7 +162,7 @@ export function CommandPalette(props: {
       {
         id: "toggle_sidebar",
         label: t.toggleSidebar,
-        shortcut: "⌘B",
+        shortcut: `${MOD_KEY}B`,
         keywords: ["sidebar", "threads", "panel", "边栏", "侧栏", "展开", "收起"],
       },
       {
@@ -170,7 +176,7 @@ export function CommandPalette(props: {
         id: "open_settings",
         label: t.settingsTooltip,
         subtitle: "AI Models & MCP",
-        shortcut: "⌘,",
+        shortcut: `${MOD_KEY},`,
         keywords: ["settings", "models", "provider", "mcp", "设置", "模型"],
       },
     ];

@@ -18,6 +18,68 @@ export type SessionStorageMode = "home" | "local";
 export type RuntimeMode = "read-only" | "approval-required" | "auto";
 export type InteractionMode = "default" | "plan";
 
+export const SCRATCH_WORKSPACE_ID = "ws_scratch" as const;
+
+export type WorkspaceFolderRef =
+  | {
+      kind: "space";
+      id: string;
+      label: string;
+      spaceHex: string;
+      spaceSubpath: string;
+      mountPoint: string;
+      writable: boolean;
+    }
+  | {
+      kind: "scratch";
+      id: string;
+      label: string;
+      scratchPath: string;
+    };
+
+export interface AgentWorkspace {
+  id: string;
+  name: string;
+  folders: WorkspaceFolderRef[];
+  primaryFolderId?: string;
+  defaultPolicy?: Partial<ThreadPolicy>;
+  defaultProviderId?: string;
+  defaultModelId?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  createdAt: number;
+  updatedAtMs: number;
+}
+
+export interface ResolvedWorkspaceFolder {
+  id: string;
+  kind: "space" | "scratch";
+  label: string;
+  path: string;
+  primary: boolean;
+  mounted: boolean;
+  writable: boolean;
+  desiredWritable: boolean;
+  sourceLabel: string;
+  spaceHex?: string;
+  spaceSubpath?: string;
+}
+
+export interface ResolvedThreadWorkspace {
+  workspaceId: string;
+  isScratch: boolean;
+  name: string;
+  folders: ResolvedWorkspaceFolder[];
+  primaryRoot: string | null;
+  mountedRoots: string[];
+  missingSpaceFolders: ResolvedWorkspaceFolder[];
+  otherNamespaceMounts: Array<{
+    mountPoint: string;
+    writable: boolean;
+    sourceLabel: string;
+  }>;
+}
+
 export interface ThreadPolicy {
   runtimeMode: RuntimeMode;
   interactionMode: InteractionMode;
@@ -366,6 +428,8 @@ export interface ThreadMetaPatch {
   pinned?: boolean;
   archived?: boolean;
   settled?: boolean;
+  workspaceId?: string;
+  scratchDir?: string | null;
   policy?: ThreadPolicy;
   providerId?: string;
   modelId?: string;
@@ -514,6 +578,8 @@ export type ThreadEvent =
       policy: ThreadPolicy;
       title: string;
       createdBy: ThreadActor;
+      workspaceId?: string;
+      scratchDir?: string | null;
     }
   | {
       id: string;
@@ -697,6 +763,8 @@ export interface ThreadShell {
   createdBy: ThreadActor;
   origin: ThreadOrigin;
   policy: ThreadPolicy;
+  workspaceId: string;
+  scratchDir: string | null;
   pinned: boolean;
   archived: boolean;
   settled: boolean;
@@ -773,6 +841,8 @@ export interface ToolRunContext {
   threadId: string;
   originKind: ThreadOriginKind;
   policy: ThreadPolicy;
+  workspaceId?: string;
+  scratchDir?: string | null;
   activeTools?: Tool[];
   signal?: AbortSignal;
   toolCallId?: string;
@@ -822,6 +892,8 @@ export interface ContextSectionRegistration {
     origin: ThreadOrigin;
     policy: ThreadPolicy;
     activePlan: ActivePlanSummary | null;
+    workspaceId?: string;
+    scratchDir?: string | null;
   }) => string | null | Promise<string | null>;
 }
 

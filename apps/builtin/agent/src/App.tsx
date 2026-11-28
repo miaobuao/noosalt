@@ -8,6 +8,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ComposerPanel } from "./components/ComposerPanel";
 import { SideThreadPane } from "./components/SideThreadPane";
 import { ThreadList } from "./components/ThreadList";
+import { WorkspaceModal } from "./components/WorkspaceModal";
 import { useAgentState } from "./state/useAgentState";
 
 export function App() {
@@ -55,6 +56,9 @@ export function App() {
               <ThreadList
                 mode="sidebar"
                 threads={s.visibleThreads()}
+                workspaces={s.workspaces()}
+                activeWorkspaceId={s.currentThread().workspaceId}
+                liveMounts={s.meta().mounts ?? []}
                 currentThreadId={s.currentThread().id}
                 sideThreadId={s.sideThreadId()}
                 runningThreadIds={s.runningThreadIds()}
@@ -68,6 +72,13 @@ export function App() {
                 isZh={s.isZhLocale()}
                 t={t}
                 onNewChat={s.startNewChat}
+                onNewChatInWorkspace={(wsId) => s.startNewChatInWorkspace(wsId)}
+                onCreateWorkspace={s.openCreateWorkspaceModal}
+                onEditWorkspace={s.openEditWorkspaceModal}
+                onDeleteWorkspace={(wsId) => void s.deleteWorkspaceById(wsId)}
+                onRemountWorkspace={(wsId) =>
+                  void s.remountMissingWorkspaceFolders(wsId)
+                }
                 onSelectThread={(item) =>
                   void s.openThreadById(
                     item.id,
@@ -157,6 +168,19 @@ export function App() {
           void s.openThreadById(tid, storage, opts)
         }
         onRunAction={s.handlePaletteAction}
+      />
+
+      <WorkspaceModal
+        state={s.workspaceModalState()}
+        availableSpaces={s.availableSpaces()}
+        liveMounts={s.meta().mounts ?? []}
+        hasScratchMount={s.hasScratchMount()}
+        t={t}
+        onClose={s.closeWorkspaceModal}
+        onMountSpaceFolder={s.mountSpaceFolderForWorkspace}
+        onRemountSpaceFolder={s.remountWorkspaceFolder}
+        onSubmit={s.submitWorkspaceModal}
+        onDelete={s.deleteWorkspaceById}
       />
 
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>

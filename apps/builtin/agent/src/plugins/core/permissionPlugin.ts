@@ -125,6 +125,7 @@ export const permissionPlugin: Plugin = {
     const bus = kernel.require(TOKENS.eventBus);
     const threads = kernel.require(TOKENS.threads);
     const contextRegistry = kernel.require(TOKENS.context);
+    const workspace = kernel.optional(TOKENS.workspace);
 
     let defaultSyncWaitMs = 1500;
     const pendingPolicyIntents = new Map<string, Partial<ThreadPolicy>>();
@@ -200,6 +201,39 @@ export const permissionPlugin: Plugin = {
         normalized === "/data/skills" ||
         normalized.startsWith("/data/skills/")
       );
+    };
+
+    const isOutsideWorkspaceWrite = (
+      threadId: string,
+      effect: ToolEffect,
+      args: Record<string, unknown>,
+    ): boolean => {
+      if (effect !== "write" || !workspace) return false;
+      const rawPath = typeof args.path === "string" ? args.path.trim() : "";
+      if (!rawPath) return false;
+      const threadState = threads.getCachedState(threadId);
+      if (!threadState) return false;
+      const resolved = workspace.resolveThreadWorkspace(
+        threadState.workspaceId,
+        threadState.scratchDir,
+      );
+      if (resolved.mountedRoots.length === 0) return false;
+      const absPath = rawPath.startsWith("/")
+        ? `/${rawPath.replace(/^\/+/, "").split("/").filter(Boolean).join("/")}`
+        : resolved.primaryRoot
+          ? `${resolved.primaryRoot.replace(/\/+$/, "")}/${rawPath.split("/").filter(Boolean).join("/")}`
+          : `/${rawPath.split("/").filter(Boolean).join("/")}`;
+      if (
+        !absPath.startsWith("/ctx/") &&
+        !absPath.startsWith("/data/scratch/") &&
+        !absPath.startsWith("/var/scratch/")
+      ) {
+        return false;
+      }
+      return !resolved.mountedRoots.some((root) => {
+        const cleanRoot = root.replace(/\/+$/, "");
+        return absPath === cleanRoot || absPath.startsWith(`${cleanRoot}/`);
+      });
     };
 
     const service: PermissionService = {
@@ -546,10 +580,9 @@ export const permissionPlugin: Plugin = {
           };
         }
 
-        const requiresExplicitApproval = isSensitivePersistenceWrite(
-          input.effect,
-          input.args,
-        );
+        const requiresExplicitApproval =
+          isSensitivePersistenceWrite(input.effect, input.args) ||
+          isOutsideWorkspaceWrite(input.threadId, input.effect, input.args);
 
         if (!requiresExplicitApproval && input.policy.runtimeMode === "auto") {
           return { allowed: true };

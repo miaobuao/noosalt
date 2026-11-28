@@ -363,6 +363,14 @@ ol.md-list {
 :root[data-theme="dark"] .composer-chip.is-mention {
   background: color-mix(in srgb, var(--ui-primary) 16%, var(--ag-chip-hover-dark));
 }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .composer-chip {
+    background: color-mix(in srgb, #ffffff 8%, var(--ag-chip-surface-dark));
+  }
+  :root:not([data-theme="light"]) .composer-chip.is-mention {
+    background: color-mix(in srgb, var(--ui-primary) 16%, var(--ag-chip-hover-dark));
+  }
+}
 .composer-chip-thumb { width: 16px; height: 16px; border-radius: 4px; object-fit: cover; flex-shrink: 0; cursor: pointer; }
 .composer-chip-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--ui-muted); flex-shrink: 0; }
 .composer-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

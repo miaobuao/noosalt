@@ -15,24 +15,26 @@ export type WriteToolVfs = Pick<SpaceKernelApi["vfs"], "readText" | "writeText" 
 
 export interface WriteToolOptions {
   threadId?: string;
+  defaultCwd?: string | null;
   observationTracker?: FsObservationTracker;
 }
 
 export const WRITE_TOOL_DESCRIPTION =
-  "Create or overwrite a UTF-8 file inside a read-write /ctx/* mount. Automatically creates missing parent directories.";
+  "Create or overwrite a UTF-8 file inside a read-write /ctx/* or /(data|var)/scratch/* workspace folder. Relative paths resolve against the active workspace primary folder. Automatically creates missing parent directories.";
 
 export const WRITE_TOOL_PARAMETERS = obj({
-  path: str({ description: "File path under a writable /ctx/... mount" }),
+  path: str({ description: "File path under a writable /ctx/... or /(data|var)/scratch/... folder, or relative to the active workspace primary folder" }),
   content: str({ description: "Full UTF-8 file contents to write" }),
 });
 
 export async function previewWriteDiff(
   vfs: Pick<SpaceKernelApi["vfs"], "readText">,
   args: Record<string, unknown>,
+  defaultCwd?: string | null,
 ): Promise<UnifiedDiffResult | undefined> {
   try {
     if (typeof args.path !== "string") return undefined;
-    const target = normalizeWritablePath(args.path);
+    const target = normalizeWritablePath(args.path, defaultCwd);
     let before = "";
     try {
       before = await vfs.readText(target);
@@ -57,7 +59,7 @@ export function createWriteTool(
     executionMode: "sequential",
     parameters: WRITE_TOOL_PARAMETERS,
     async execute(_id, params, signal) {
-      const target = normalizeWritablePath(params.path);
+      const target = normalizeWritablePath(params.path, options.defaultCwd);
       return withFileMutationQueue(target, async () => {
         if (signal?.aborted) throw new Error("Operation aborted");
         let before = "";

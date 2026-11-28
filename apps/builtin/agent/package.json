@@ -46,6 +46,22 @@
               "en": "Run sandboxed shell commands on mounted Space folders",
               "zh": "在已挂载的空间目录中执行沙箱命令"
             }
+          },
+          {
+            "id": "sys:spaces",
+            "scope": "read",
+            "reason": {
+              "en": "List joined Spaces to pick folders for Agent workspaces",
+              "zh": "列出已加入的空间以选择智能体工作区目录"
+            }
+          },
+          {
+            "id": "sys:pkg",
+            "scope": "read",
+            "reason": {
+              "en": "Read system application bundles under /sys/apps for app creation",
+              "zh": "读取 /sys/apps 下的系统应用包以便二开与复用"
+            }
           }
         ]
       }

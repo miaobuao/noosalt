@@ -17,6 +17,8 @@ export interface ContextResolutionInput {
   origin: ThreadOrigin;
   policy: ThreadPolicy;
   activePlan: ActivePlanSummary | null;
+  workspaceId?: string;
+  scratchDir?: string | null;
 }
 
 export interface ResolvedContextLayers {

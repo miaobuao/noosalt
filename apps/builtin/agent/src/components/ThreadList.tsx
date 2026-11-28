@@ -1,13 +1,30 @@
-import { createMemo, createSignal, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
+import type { VfsMountInfo } from "@spacekernel/sdk";
 import {
+  ChevronRightIcon,
+  EditIcon,
+  EllipsisIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  NsDropdownMenu,
+  NsDropdownMenuContent,
+  NsDropdownMenuItem,
+  NsDropdownMenuSeparator,
+  NsDropdownMenuTrigger,
   PanelLeftCloseIcon,
   PlusIcon,
+  RefreshCwIcon,
   SearchIcon,
+  TrashIcon,
   UndoIcon,
   XIcon,
 } from "@spacekernel/ui";
+import {
+  SCRATCH_WORKSPACE_ID,
+  type AgentWorkspace,
+  type ThreadShell,
+} from "../domain/types";
 import type { AgentMessages } from "../locales";
-import type { ThreadShell } from "../domain/types";
 import { buildThreadTree } from "../threads/threadUiHelpers";
 import { ThreadTree, type ThreadRowItem } from "./ThreadTree";
 
@@ -21,6 +38,9 @@ export interface ThreadUndoNoticeState {
 export function ThreadList(props: {
   mode: "sidebar" | "popover";
   threads: ThreadRowItem[];
+  workspaces?: AgentWorkspace[];
+  activeWorkspaceId?: string;
+  liveMounts?: VfsMountInfo[];
   currentThreadId: string;
   sideThreadId: string | null;
   runningThreadIds: Set<string>;
@@ -34,6 +54,11 @@ export function ThreadList(props: {
   isZh: boolean;
   t: () => AgentMessages;
   onNewChat: () => void;
+  onNewChatInWorkspace?: (workspaceId: string) => void;
+  onCreateWorkspace?: () => void;
+  onEditWorkspace?: (ws: AgentWorkspace) => void;
+  onDeleteWorkspace?: (workspaceId: string) => void;
+  onRemountWorkspace?: (workspaceId: string) => void;
   onSelectThread: (item: ThreadRowItem) => void;
   onPin: (summary: ThreadShell, ev: MouseEvent) => void;
   onArchive: (summary: ThreadShell, ev: MouseEvent) => void;
@@ -46,10 +71,16 @@ export function ThreadList(props: {
   const [collapsedParents, setCollapsedParents] = createSignal<Set<string>>(
     new Set(),
   );
+  const [collapsedWorkspaces, setCollapsedWorkspaces] = createSignal<Set<string>>(
+    new Set(),
+  );
   const [editingId, setEditingId] = createSignal<string | null>(null);
   const [draftTitle, setDraftTitle] = createSignal("");
 
   const isSearchMode = () => props.searchQuery.trim().length > 0;
+  const customWorkspaces = () => props.workspaces ?? [];
+  const useWorkspaceGrouping = () =>
+    customWorkspaces().length > 0 && !isSearchMode() && !props.filterArchived;
 
   const tree = createMemo(() =>
     buildThreadTree(props.threads, {
@@ -60,8 +91,62 @@ export function ThreadList(props: {
     }),
   );
 
+  const groupedByWorkspace = createMemo(() => {
+    const wsList = customWorkspaces();
+    const knownWsIds = new Set(wsList.map((w) => w.id));
+    const pinnedNodes = tree().pinned;
+    const allRoots = tree().roots;
+    const byWs = new Map<string, typeof allRoots>();
+    for (const ws of wsList) byWs.set(ws.id, []);
+    const scratchRoots: typeof allRoots = [];
+
+    for (const node of allRoots) {
+      const wsId = node.session.workspaceId;
+      if (wsId && knownWsIds.has(wsId)) {
+        byWs.get(wsId)!.push(node);
+      } else {
+        scratchRoots.push(node);
+      }
+    }
+
+    return {
+      pinned: pinnedNodes,
+      groups: wsList.map((ws) => ({
+        workspace: ws,
+        nodes: byWs.get(ws.id) ?? [],
+      })),
+      scratchNodes: scratchRoots,
+    };
+  });
+
   const hasAnyRows = () =>
-    tree().pinned.length > 0 || tree().roots.length > 0;
+    useWorkspaceGrouping() ||
+    tree().pinned.length > 0 ||
+    tree().roots.length > 0;
+
+  const missingFolderCount = (ws: AgentWorkspace): number => {
+    const live = props.liveMounts ?? [];
+    let missing = 0;
+    for (const f of ws.folders) {
+      if (f.kind !== "space") continue;
+      const found = live.some(
+        (m) =>
+          m.mountPoint === f.mountPoint ||
+          m.source.startsWith(`space:${f.spaceHex}:`),
+      );
+      if (!found) missing += 1;
+    }
+    return missing;
+  };
+
+  const toggleWorkspaceCollapsed = (id: string) => {
+    setCollapsedWorkspaces((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const toggleParentExpanded = (id: string, ev?: Event) => {
     ev?.stopPropagation();
@@ -104,6 +189,18 @@ export function ThreadList(props: {
       <div class="flex items-center justify-between gap-1.5 border-b border-ag-rim bg-transparent px-2.5 py-2 text-[0.7188rem] font-bold text-ui-muted">
         <span>{props.t().sessions}</span>
         <div class="inline-flex items-center gap-1">
+          <Show when={props.onCreateWorkspace}>
+            <button
+              type="button"
+              class={iconBtnCls}
+              data-testid="agent-new-workspace-btn"
+              title={props.t().newWorkspaceAction}
+              aria-label={props.t().newWorkspaceAction}
+              onClick={() => props.onCreateWorkspace?.()}
+            >
+              <FolderPlusIcon size={13} />
+            </button>
+          </Show>
           <button
             type="button"
             class="inline-flex h-6 cursor-pointer items-center justify-center gap-1 rounded-md border-none bg-ui-primary-container px-2 text-[0.6875rem] leading-none font-semibold text-ui-on-primary-container transition hover:brightness-95"
@@ -217,37 +314,286 @@ export function ThreadList(props: {
               onDelete={props.onDelete}
             />
           </Show>
-          <Show when={tree().roots.length > 0}>
-            <Show when={tree().pinned.length > 0 && !isSearchMode()}>
-              <div class="px-3 pt-2 pb-[3px] text-[0.625rem] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
-                {props.t().recentSection}
-              </div>
-            </Show>
-            <ThreadTree
-              nodes={tree().roots}
-              ariaLabel={props.t().recentSection}
-              currentThreadId={props.currentThreadId}
-              sideThreadId={props.sideThreadId}
-              runningThreadIds={props.runningThreadIds}
-              editingId={editingId()}
-              draftTitle={draftTitle()}
-              onDraftTitleChange={setDraftTitle}
-              searchQuery={props.searchQuery}
-              isSearchMode={isSearchMode()}
-              nowMs={props.nowMs}
-              isZh={props.isZh}
-              t={props.t}
-              collapsedParents={collapsedParents()}
-              onToggleExpanded={toggleParentExpanded}
-              onSetExpanded={setParentExpanded}
-              onSelectThread={props.onSelectThread}
-              onStartRename={startRename}
-              onCommitRename={commitRename}
-              onCancelRename={() => setEditingId(null)}
-              onPin={props.onPin}
-              onArchive={props.onArchive}
-              onDelete={props.onDelete}
-            />
+
+          <Show
+            when={useWorkspaceGrouping()}
+            fallback={
+              <Show when={tree().roots.length > 0}>
+                <Show when={tree().pinned.length > 0 && !isSearchMode()}>
+                  <div class="px-3 pt-2 pb-[3px] text-[0.625rem] leading-none font-bold tracking-[0.04em] text-ui-muted uppercase opacity-78">
+                    {props.t().recentSection}
+                  </div>
+                </Show>
+                <ThreadTree
+                  nodes={tree().roots}
+                  ariaLabel={props.t().recentSection}
+                  currentThreadId={props.currentThreadId}
+                  sideThreadId={props.sideThreadId}
+                  runningThreadIds={props.runningThreadIds}
+                  editingId={editingId()}
+                  draftTitle={draftTitle()}
+                  onDraftTitleChange={setDraftTitle}
+                  searchQuery={props.searchQuery}
+                  isSearchMode={isSearchMode()}
+                  nowMs={props.nowMs}
+                  isZh={props.isZh}
+                  t={props.t}
+                  collapsedParents={collapsedParents()}
+                  onToggleExpanded={toggleParentExpanded}
+                  onSetExpanded={setParentExpanded}
+                  onSelectThread={props.onSelectThread}
+                  onStartRename={startRename}
+                  onCommitRename={commitRename}
+                  onCancelRename={() => setEditingId(null)}
+                  onPin={props.onPin}
+                  onArchive={props.onArchive}
+                  onDelete={props.onDelete}
+                />
+              </Show>
+            }
+          >
+            <div class="flex flex-col gap-1 pt-1" data-testid="agent-workspace-groups">
+              <For each={groupedByWorkspace().groups}>
+                {(group) => {
+                  const ws = group.workspace;
+                  const collapsed = () => collapsedWorkspaces().has(ws.id);
+                  const isActiveWs = () => props.activeWorkspaceId === ws.id;
+                  const missing = () => missingFolderCount(ws);
+                  return (
+                    <section
+                      class="flex flex-col"
+                      data-testid={`workspace-group-${ws.id}`}
+                    >
+                      <div
+                        class={`group mx-1.5 flex h-7 items-center gap-1 rounded-md px-1.5 transition hover:bg-ui-ink/[0.05] ${
+                          isActiveWs() ? "text-ui-ink" : "text-ui-muted"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-none bg-transparent p-0 text-left font-[inherit] text-[0.7188rem] font-semibold text-inherit"
+                          onClick={() => toggleWorkspaceCollapsed(ws.id)}
+                        >
+                          <ChevronRightIcon
+                            size={12}
+                            class={`shrink-0 opacity-65 transition-transform ${
+                              collapsed() ? "" : "rotate-90"
+                            }`}
+                          />
+                          <FolderIcon
+                            size={12}
+                            class={`shrink-0 ${
+                              isActiveWs() ? "text-ui-primary" : "text-ui-muted"
+                            }`}
+                          />
+                          <span class="truncate">{ws.name}</span>
+                          <Show when={missing() > 0}>
+                            <span
+                              class="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                              title={props.t().workspaceMissingBanner(missing())}
+                            />
+                          </Show>
+                        </button>
+                        <div class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+                          <Show when={props.onNewChatInWorkspace}>
+                            <button
+                              type="button"
+                              class={iconBtnCls}
+                              data-testid={`workspace-new-chat-${ws.id}`}
+                              title={props.t().newChatInWorkspaceAction}
+                              aria-label={props.t().newChatInWorkspaceAction}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                props.onNewChatInWorkspace?.(ws.id);
+                              }}
+                            >
+                              <PlusIcon size={12} />
+                            </button>
+                          </Show>
+                          <NsDropdownMenu>
+                            <NsDropdownMenuTrigger
+                              type="button"
+                              class={iconBtnCls}
+                              aria-label={props.t().editWorkspaceAction}
+                              onClick={(ev: MouseEvent) => ev.stopPropagation()}
+                            >
+                              <EllipsisIcon size={12} />
+                            </NsDropdownMenuTrigger>
+                            <NsDropdownMenuContent class="w-44 border-ag-rim-strong bg-[var(--ag-popover-glass-bg)] shadow-[var(--ag-shadow-lg)] backdrop-blur-md">
+                              <Show when={props.onNewChatInWorkspace}>
+                                <NsDropdownMenuItem
+                                  class="gap-2 text-[0.75rem]"
+                                  onSelect={() => props.onNewChatInWorkspace?.(ws.id)}
+                                >
+                                  <PlusIcon size={12} />
+                                  <span>{props.t().newChatInWorkspaceAction}</span>
+                                </NsDropdownMenuItem>
+                              </Show>
+                              <Show when={props.onEditWorkspace}>
+                                <NsDropdownMenuItem
+                                  class="gap-2 text-[0.75rem]"
+                                  onSelect={() => props.onEditWorkspace?.(ws)}
+                                >
+                                  <EditIcon size={12} />
+                                  <span>{props.t().editWorkspaceAction}</span>
+                                </NsDropdownMenuItem>
+                              </Show>
+                              <Show when={missing() > 0 && props.onRemountWorkspace}>
+                                <NsDropdownMenuItem
+                                  class="gap-2 text-[0.75rem] text-amber-600 dark:text-amber-400"
+                                  onSelect={() => props.onRemountWorkspace?.(ws.id)}
+                                >
+                                  <RefreshCwIcon size={12} />
+                                  <span>{props.t().workspaceRemountAllAction}</span>
+                                </NsDropdownMenuItem>
+                              </Show>
+                              <Show when={props.onDeleteWorkspace}>
+                                <NsDropdownMenuSeparator />
+                                <NsDropdownMenuItem
+                                  class="gap-2 text-[0.75rem] text-ui-error"
+                                  onSelect={() => props.onDeleteWorkspace?.(ws.id)}
+                                >
+                                  <TrashIcon size={12} />
+                                  <span>{props.t().deleteWorkspaceAction}</span>
+                                </NsDropdownMenuItem>
+                              </Show>
+                            </NsDropdownMenuContent>
+                          </NsDropdownMenu>
+                        </div>
+                      </div>
+
+                      <Show when={!collapsed()}>
+                        <Show
+                          when={group.nodes.length > 0}
+                          fallback={
+                            <button
+                              type="button"
+                              class="mx-3 my-0.5 cursor-pointer rounded-md border-none bg-transparent px-2 py-1 text-left font-[inherit] text-[0.6875rem] text-ui-muted/70 transition hover:bg-ui-ink/[0.04] hover:text-ui-muted"
+                              onClick={() => props.onNewChatInWorkspace?.(ws.id)}
+                            >
+                              {props.t().workspaceNoChatsYet}
+                            </button>
+                          }
+                        >
+                          <ThreadTree
+                            nodes={group.nodes}
+                            ariaLabel={ws.name}
+                            currentThreadId={props.currentThreadId}
+                            sideThreadId={props.sideThreadId}
+                            runningThreadIds={props.runningThreadIds}
+                            editingId={editingId()}
+                            draftTitle={draftTitle()}
+                            onDraftTitleChange={setDraftTitle}
+                            searchQuery={props.searchQuery}
+                            isSearchMode={isSearchMode()}
+                            nowMs={props.nowMs}
+                            isZh={props.isZh}
+                            t={props.t}
+                            collapsedParents={collapsedParents()}
+                            onToggleExpanded={toggleParentExpanded}
+                            onSetExpanded={setParentExpanded}
+                            onSelectThread={props.onSelectThread}
+                            onStartRename={startRename}
+                            onCommitRename={commitRename}
+                            onCancelRename={() => setEditingId(null)}
+                            onPin={props.onPin}
+                            onArchive={props.onArchive}
+                            onDelete={props.onDelete}
+                          />
+                        </Show>
+                      </Show>
+                    </section>
+                  );
+                }}
+              </For>
+
+              {/* Built-in Scratch section (always accessible for zero-friction chats) */}
+              <section
+                class="flex flex-col"
+                data-testid="workspace-group-scratch"
+              >
+                <div
+                  class={`group mx-1.5 flex h-7 items-center gap-1 rounded-md px-1.5 transition hover:bg-ui-ink/[0.05] ${
+                    props.activeWorkspaceId === SCRATCH_WORKSPACE_ID
+                      ? "text-ui-ink"
+                      : "text-ui-muted"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    class="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 border-none bg-transparent p-0 text-left font-[inherit] text-[0.7188rem] font-semibold text-inherit"
+                    onClick={() => toggleWorkspaceCollapsed(SCRATCH_WORKSPACE_ID)}
+                  >
+                    <ChevronRightIcon
+                      size={12}
+                      class={`shrink-0 opacity-65 transition-transform ${
+                        collapsedWorkspaces().has(SCRATCH_WORKSPACE_ID)
+                          ? ""
+                          : "rotate-90"
+                      }`}
+                    />
+                    <span class="truncate">{props.t().scratchWorkspaceName}</span>
+                  </button>
+                  <Show when={props.onNewChatInWorkspace}>
+                    <button
+                      type="button"
+                      class={`${iconBtnCls} opacity-0 group-focus-within:opacity-100 group-hover:opacity-100`}
+                      data-testid="workspace-new-chat-scratch"
+                      title={props.t().newChatInWorkspaceAction}
+                      aria-label={props.t().newChatInWorkspaceAction}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        props.onNewChatInWorkspace?.(SCRATCH_WORKSPACE_ID);
+                      }}
+                    >
+                      <PlusIcon size={12} />
+                    </button>
+                  </Show>
+                </div>
+                <Show when={!collapsedWorkspaces().has(SCRATCH_WORKSPACE_ID)}>
+                  <Show
+                    when={groupedByWorkspace().scratchNodes.length > 0}
+                    fallback={
+                      <button
+                        type="button"
+                        class="mx-3 my-0.5 cursor-pointer rounded-md border-none bg-transparent px-2 py-1 text-left font-[inherit] text-[0.6875rem] text-ui-muted/70 transition hover:bg-ui-ink/[0.04] hover:text-ui-muted"
+                        onClick={() =>
+                          props.onNewChatInWorkspace?.(SCRATCH_WORKSPACE_ID)
+                        }
+                      >
+                        {props.t().workspaceNoChatsYet}
+                      </button>
+                    }
+                  >
+                    <ThreadTree
+                      nodes={groupedByWorkspace().scratchNodes}
+                      ariaLabel={props.t().scratchWorkspaceName}
+                      currentThreadId={props.currentThreadId}
+                      sideThreadId={props.sideThreadId}
+                      runningThreadIds={props.runningThreadIds}
+                      editingId={editingId()}
+                      draftTitle={draftTitle()}
+                      onDraftTitleChange={setDraftTitle}
+                      searchQuery={props.searchQuery}
+                      isSearchMode={isSearchMode()}
+                      nowMs={props.nowMs}
+                      isZh={props.isZh}
+                      t={props.t}
+                      collapsedParents={collapsedParents()}
+                      onToggleExpanded={toggleParentExpanded}
+                      onSetExpanded={setParentExpanded}
+                      onSelectThread={props.onSelectThread}
+                      onStartRename={startRename}
+                      onCommitRename={commitRename}
+                      onCancelRename={() => setEditingId(null)}
+                      onPin={props.onPin}
+                      onArchive={props.onArchive}
+                      onDelete={props.onDelete}
+                    />
+                  </Show>
+                </Show>
+              </section>
+            </div>
           </Show>
         </Show>
       </div>
