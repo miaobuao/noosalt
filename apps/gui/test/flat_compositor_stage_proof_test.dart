@@ -816,5 +816,105 @@ void main() {
         }
       },
     );
+    test(
+      'HostOperation foreground focus gate rejects hidden/unfocused surfaces and enforces single-flight modals',
+      () async {
+        final gw = _FakeHostGateway();
+        final backend = _FakeStageBackend();
+        final ctrl = CompositorController(gateway: gw, backend: backend);
+        try {
+          await ctrl.start();
+          final wbPid = ctrl.workbenchPid!;
+
+          // Launch two surfaces s1 and s2
+          final r1 = await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+            'appId': 'sys.files',
+          }) as Map<String, Object?>;
+          final s1 = (r1['instance'] as Map<String, Object?>)['surfaceId'] as String;
+          final p1 = ((r1['instance'] as Map<String, Object?>)['lifecycle']
+              as Map<String, Object?>)['pid'] as int;
+
+          final r2 = await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+            'appId': 'sys.markdown',
+          }) as Map<String, Object?>;
+          final s2 = (r2['instance'] as Map<String, Object?>)['surfaceId'] as String;
+          final p2 = ((r2['instance'] as Map<String, Object?>)['lifecycle']
+              as Map<String, Object?>)['pid'] as int;
+
+          // Commit frame: s1 visible, s2 hidden; focus on s1
+          await ctrl.dispatchRpc(wbPid, 'compositor.commitFrame', <String, dynamic>{
+            'controlEpoch': ctrl.state.controlEpoch,
+            'revision': 1,
+            'viewportRevision': ctrl.state.viewportRevision,
+            'shellLayer': 'bottom',
+            'focusPolicy': 'on_demand',
+            'surfaces': [
+              {
+                'surfaceId': s1,
+                'visible': true,
+                'rect': {'x': 0, 'y': 0, 'width': 800, 'height': 600},
+              },
+              {
+                'surfaceId': s2,
+                'visible': false,
+                'rect': {'x': 0, 'y': 0, 'width': 800, 'height': 600},
+              },
+            ],
+            'focusIntent': {'kind': 'activate', 'target': s1, 'grantId': r1['grantId']},
+          });
+
+          // Hidden/unfocused s2 MUST be rejected for interactive HostOperations
+          for (final method in const [
+            'sys.pickFiles',
+            'sys.saveAs',
+            'sys.open',
+            'pkg.installFromSource',
+            'sys.requestMount',
+            'host.openSecurityAction',
+          ]) {
+            await expectLater(
+              ctrl.dispatchRpc(p2, method, const <String, dynamic>{
+                'action': 'manage_devices',
+              }),
+              throwsA(
+                isA<CompositorRpcError>().having(
+                  (e) => e.code,
+                  'code',
+                  'PermissionDenied',
+                ),
+              ),
+              reason: 'hidden surface s2 must not initiate $method',
+            );
+          }
+
+          // Foreground focused s1 MUST be allowed
+          await ctrl.dispatchRpc(p1, 'sys.pickFiles', const <String, dynamic>{});
+          expect(gw.kernelRpcMethods, contains('$p1:sys.pickFiles'));
+
+          // While a host modal is active, even focused s1 MUST be rejected
+          ctrl.state.enterHostModal();
+          await expectLater(
+            ctrl.dispatchRpc(p1, 'sys.pickFiles', const <String, dynamic>{}),
+            throwsA(
+              isA<CompositorRpcError>().having(
+                (e) => e.code,
+                'code',
+                'PermissionDenied',
+              ),
+            ),
+          );
+          ctrl.state.exitHostModal();
+
+          // Non-interactive VFS RPC from hidden s2 still passes through normally
+          await ctrl.dispatchRpc(p2, 'vfs.stat', const <String, dynamic>{
+            'path': '/space',
+          });
+          expect(gw.kernelRpcMethods, contains('$p2:vfs.stat'));
+        } finally {
+          await ctrl.dispose();
+          await gw.dispose();
+        }
+      },
+    );
   });
 }

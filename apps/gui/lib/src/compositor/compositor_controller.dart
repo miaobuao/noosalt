@@ -88,9 +88,32 @@ class CompositorController {
   final CompositorStateMachine state = CompositorStateMachine();
   final void Function(bool safeMode)? onSafeModeChanged;
 
+  static const Set<String> _foregroundHostOpMethods = <String>{
+    'host.openSecurityAction',
+    'pkg.installFromSource',
+    'sys.requestMount',
+    'sys.requestSpaceMount',
+    'sys.pickFiles',
+    'sys.saveAs',
+    'sys.beginSaveAs',
+    'sys.open',
+  };
+
+  static const Set<String> _modalHostOpMethods = <String>{
+    'host.openSecurityAction',
+    'pkg.installFromSource',
+    'sys.requestMount',
+    'sys.requestSpaceMount',
+    'sys.pickFiles',
+    'sys.saveAs',
+    'sys.beginSaveAs',
+  };
+
   HostLaunchedProcess? _workbenchProc;
   bool _safeMode = false;
   bool _disposed = false;
+  int? _activeHostOpPid;
+  String? _activeHostOpMethod;
 
   final Map<int, HostLaunchedProcess> _processesByPid = <int, HostLaunchedProcess>{};
   final Map<int, String> _surfaceIdByPid = <int, String>{};
@@ -829,10 +852,20 @@ class CompositorController {
         if (action.isEmpty) {
           throw const CompositorRpcError('InvalidInput', 'action is required');
         }
-        if (state.hostModalActive) {
-          throw const CompositorRpcError(
-            'PermissionDenied',
-            'cannot open security action while a host modal is active',
+        return _dispatchGatedHostOperation(
+          callerPid: callerPid,
+          method: method,
+          params: params,
+          connectionId: connectionId,
+        );
+
+      default:
+        if (_foregroundHostOpMethods.contains(method)) {
+          return _dispatchGatedHostOperation(
+            callerPid: callerPid,
+            method: method,
+            params: params,
+            connectionId: connectionId,
           );
         }
         return gateway.dispatchKernelRpc(
@@ -841,14 +874,47 @@ class CompositorController {
           params: params,
           connectionId: connectionId,
         );
+    }
+  }
 
-      default:
-        return gateway.dispatchKernelRpc(
-          pid: callerPid,
-          method: method,
-          params: params,
-          connectionId: connectionId,
-        );
+  Future<Object?> _dispatchGatedHostOperation({
+    required int callerPid,
+    required String method,
+    required Map<String, dynamic> params,
+    required String? connectionId,
+  }) async {
+    final callerTarget = callerPid == _workbenchProc?.pid
+        ? CompositorStateMachine.seatWorkbench
+        : _surfaceIdByPid[callerPid];
+    if (callerTarget == null || !state.canInitiateHostOperation(callerTarget)) {
+      throw CompositorRpcError(
+        'PermissionDenied',
+        'foreground focus is required for $method',
+      );
+    }
+    final isModal = _modalHostOpMethods.contains(method);
+    if (isModal && _activeHostOpPid != null) {
+      throw CompositorRpcError(
+        'PermissionDenied',
+        'another host operation ($_activeHostOpMethod) is already in progress',
+      );
+    }
+    if (isModal) {
+      _activeHostOpPid = callerPid;
+      _activeHostOpMethod = method;
+    }
+    try {
+      return await gateway.dispatchKernelRpc(
+        pid: callerPid,
+        method: method,
+        params: params,
+        connectionId: connectionId,
+      );
+    } finally {
+      if (isModal && _activeHostOpPid == callerPid) {
+        _activeHostOpPid = null;
+        _activeHostOpMethod = null;
+      }
     }
   }
 
