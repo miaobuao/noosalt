@@ -22,7 +22,7 @@ export const PKG_AGENT = "sys.agent" as const;
 export const PKG_CHAT = "sys.chat" as const;
 export const PKG_SETTINGS = "sys.settings" as const;
 
-export const CONTRACT_SURFACE_WORKBENCH = "sys.surface.workbench@1" as const;
+export const CONTRACT_SURFACE_WM = "sys.surface.wm@1" as const;
 export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
 export const CONTRACT_BUILDER_STATIC = "sys.builder.static@1" as const;
 export const CONTRACT_BUILDER_TSX = "sys.builder.tsx@1" as const;

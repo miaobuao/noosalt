@@ -2,7 +2,7 @@ use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsPath};
 
-use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH, validate_package_id};
+use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, validate_package_id};
 use crate::vfs::LocalFsBackend;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -126,7 +126,7 @@ pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String
 pub fn is_local_only_binding(match_kind: BindingMatchKind, key: &str) -> bool {
     match_kind == BindingMatchKind::Contract
         && normalize_binding_key(match_kind, key)
-            .is_ok_and(|norm| norm == CONTRACT_SURFACE_WORKBENCH || norm == CONTRACT_SURFACE_FILES)
+            .is_ok_and(|norm| norm == CONTRACT_SURFACE_WM || norm == CONTRACT_SURFACE_FILES)
 }
 
 #[allow(

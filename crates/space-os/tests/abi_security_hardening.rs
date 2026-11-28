@@ -25,7 +25,7 @@ use space_os::runtime_services::manifest::{
     CAP_HOST_NODE_READ, CAP_HOST_PREFERENCES_READ, CAP_HOST_PREFERENCES_WRITE, CAP_INTENT_OPEN,
     CAP_INTENT_SET_WALLPAPER, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND,
     CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES,
-    CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
+    CONTRACT_SURFACE_WM, PKG_WORKBENCH,
 };
 use space_os::runtime_services::model::WallpaperMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -76,7 +76,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
                         { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
                         { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
@@ -1388,7 +1388,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WORKBENCH, CONTRACT_SURFACE_FILES],
+                    "provides": [CONTRACT_SURFACE_WM, CONTRACT_SURFACE_FILES],
                     "capabilities": [
                         { "id": CAP_PUBSUB_WATCH },
                         { "id": CAP_PKG_MANAGE, "reason": { "en": "Manage packages" } },
@@ -1458,7 +1458,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     .expect("install caller app");
 
     // 1. Spawn ordinary app holding `CAP_BINDINGS_MANAGE` and verify `set_binding_for_pid` /
-    //    `clear_binding_for_pid` CANNOT hijack `CONTRACT_SURFACE_WORKBENCH` or `CONTRACT_SURFACE_FILES`!
+    //    `clear_binding_for_pid` CANNOT hijack `CONTRACT_SURFACE_WM` or `CONTRACT_SURFACE_FILES`!
     let workbench =
         h.pm.spawn_workbench(TargetKind::SessionGraphical)
             .await
@@ -1480,7 +1480,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         .expect("spawn caller app");
     let app_pid = launched_app.expect("launched").pid;
 
-    for privileged_contract in [CONTRACT_SURFACE_WORKBENCH, CONTRACT_SURFACE_FILES] {
+    for privileged_contract in [CONTRACT_SURFACE_WM, CONTRACT_SURFACE_FILES] {
         let err =
             h.pm.set_binding_for_pid(
                 app_pid,
@@ -1535,7 +1535,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     h.pm.set_privileged_contract_binding(
         personal,
         BindingScope::Space,
-        CONTRACT_SURFACE_WORKBENCH,
+        CONTRACT_SURFACE_WM,
         app_id,
         Some(hex::encode(space_a.as_bytes())),
         None,
@@ -3136,7 +3136,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
                         { "id": CAP_WM, "reason": { "en": "Manage windows" } },
                         { "id": CAP_COMPOSITOR, "reason": { "en": "Composite surfaces" } }
@@ -3199,7 +3199,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     h.pm.set_privileged_contract_binding(
         personal,
         BindingScope::Global,
-        CONTRACT_SURFACE_WORKBENCH,
+        CONTRACT_SURFACE_WM,
         custom_wb_id,
         Some(space_a_hex.clone()),
         None,

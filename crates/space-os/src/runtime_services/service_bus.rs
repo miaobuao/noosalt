@@ -1629,7 +1629,7 @@ mod tests {
     use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
         ApprovedMount, CAP_COMPOSITOR, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_WM,
-        CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
+        CONTRACT_SURFACE_WM, PKG_WORKBENCH,
     };
     use crate::runtime_services::package::PackageAvailabilityScope;
     use crate::runtime_services::process::TargetKind;
@@ -1724,7 +1724,7 @@ mod tests {
                         "displayName": { "en": "Workbench" },
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
                             { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
                             { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
@@ -2084,7 +2084,7 @@ mod tests {
                         "displayName": { "en": "Workbench" },
                         "icon": "assets/icon.svg",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
                             { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
                             { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
@@ -2447,7 +2447,7 @@ mod tests {
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
             CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM,
-            CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
+            CONTRACT_SURFACE_WM, PKG_WORKBENCH,
         };
         use crate::runtime_services::package::PackageAvailabilityScope;
         use crate::runtime_services::process::TargetKind;
@@ -2533,7 +2533,7 @@ mod tests {
                         "id": "main",
                         "kind": "surface",
                         "entry": "index.html",
-                        "provides": [CONTRACT_SURFACE_WORKBENCH],
+                        "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
                             { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
                             { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }

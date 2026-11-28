@@ -41,6 +41,7 @@ function rectFromEl(el: Element | null | undefined): Rect | undefined {
 export interface AppDrawerProps {
   mode: "overlay" | "mobile";
   open: boolean;
+  receded?: boolean;
   dict: WorkbenchDict;
   spaces: SpaceStatusSummary[];
   globalApps: PackageSummary[];
@@ -647,26 +648,40 @@ export function AppDrawer(props: AppDrawerProps) {
         fallback={
           <div
             data-testid="mobile-app-home"
-            class="wb-chrome flex h-full w-full flex-col overflow-hidden"
+            class="wb-chrome relative flex h-full w-full flex-col overflow-hidden"
           >
-            <header class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4">
-              <span class="text-[0.9375rem] font-semibold text-[var(--ui-ink)]">
-                {props.dict.apps}
-              </span>
-              <div class="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  data-testid="host-action-accounts"
-                  class="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
-                  title={props.dict.accounts}
-                  aria-label={props.dict.accounts}
-                  onClick={() => props.onHostAction?.("accounts")}
-                >
-                  <UserIcon size={16} />
-                </button>
-              </div>
-            </header>
-            {renderDrawerBody()}
+            <div
+              class={cn(
+                "flex h-full w-full flex-col overflow-hidden transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                props.receded ? "scale-[0.975]" : "scale-100",
+              )}
+            >
+              <header class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4">
+                <span class="text-[0.9375rem] font-semibold text-[var(--ui-ink)]">
+                  {props.dict.apps}
+                </span>
+                <div class="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid="host-action-accounts"
+                    class="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--ui-muted)] hover:bg-[var(--ui-surface-high)] hover:text-[var(--ui-ink)]"
+                    title={props.dict.accounts}
+                    aria-label={props.dict.accounts}
+                    onClick={() => props.onHostAction?.("accounts")}
+                  >
+                    <UserIcon size={16} />
+                  </button>
+                </div>
+              </header>
+              {renderDrawerBody()}
+            </div>
+            <div
+              aria-hidden="true"
+              class={cn(
+                "pointer-events-none absolute inset-0 bg-black/[0.06] transition-opacity duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] dark:bg-black/25",
+                props.receded ? "opacity-100" : "opacity-0",
+              )}
+            />
           </div>
         }
       >

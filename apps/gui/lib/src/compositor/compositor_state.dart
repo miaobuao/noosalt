@@ -3,7 +3,7 @@
 /// Enforces:
 /// - Single active DE `controlEpoch` + monotonic `revision` + `viewportRevision` matching.
 /// - External `Seat` focus observation (`activeTarget` + `seatInteractionEpoch`).
-/// - Two classes of `FocusGrant` (`targeted` / `workbenchInteractive`) verified at consumption
+/// - Two classes of `FocusGrant` (`targeted` / `wmInteractive`) verified at consumption
 ///   time against `issuedEpoch == seatInteractionEpoch` (returning `StaleFocusGrant` on benign races).
 /// - Strict `Dormant`/`Resuming` `focusEligible` delayed activation (secondary panes never steal focus).
 /// - Atomic `commitFrame` forbidding `bottom + exclusive` and locking `overlay -> overlay` `sessionId/kind`.
@@ -45,7 +45,7 @@ enum OverlayEndReason {
 
 enum FocusGrantKind {
   targeted,
-  workbenchInteractive,
+  wmInteractive,
 }
 
 enum SurfaceLifecycleState {
@@ -91,13 +91,13 @@ final class PreserveFocusProposal extends FocusProposal {
   const PreserveFocusProposal();
 }
 
-final class WorkbenchChromeFocusProposal extends FocusProposal {
+final class WmChromeFocusProposal extends FocusProposal {
   final String? grantId;
-  const WorkbenchChromeFocusProposal({this.grantId});
+  const WmChromeFocusProposal({this.grantId});
 }
 
-final class WorkbenchOverlayFocusProposal extends FocusProposal {
-  const WorkbenchOverlayFocusProposal();
+final class WmOverlayFocusProposal extends FocusProposal {
+  const WmOverlayFocusProposal();
 }
 
 final class ActivateSurfaceProposal extends FocusProposal {
@@ -239,12 +239,12 @@ class OverlayEndedOutcome {
 
 enum BackDispatchTarget {
   focusedApp,
-  workbench,
+  wm,
   systemOs,
 }
 
 class CompositorStateMachine {
-  static const String seatWorkbench = 'workbench';
+  static const String seatWm = 'wm';
   static const String seatHost = 'host';
   static const int defaultGrantTtlMs = 15000;
   static const int crashLoopWindowMs = 30000;
@@ -256,7 +256,7 @@ class CompositorStateMachine {
   int _seatInteractionEpoch = 1;
   int _nextGrantNum = 1;
 
-  String _seatTarget = seatWorkbench;
+  String _seatTarget = seatWm;
   ShellLayer _shellLayer = ShellLayer.bottom;
   ActiveOverlaySession? _overlaySession;
   String? _preOverlayFocusTarget;
@@ -268,7 +268,7 @@ class CompositorStateMachine {
   final Map<String, SurfaceLifecycleState> _surfaceStates = {};
   final Map<String, bool> _surfaceVisible = {};
   final Map<String, bool> _appCanGoBack = {};
-  bool _workbenchCanHandleBack = false;
+  bool _wmCanHandleBack = false;
   final List<int> _deCrashTimestampsMs = [];
 
   int get controlEpoch => _controlEpoch;
@@ -283,18 +283,18 @@ class CompositorStateMachine {
   bool get hostModalActive => _hostModalActive;
 
   /// Advances DE control epoch atomically, clearing active overlay sessions and revision counter.
-  int activateNewWorkbench() {
+  int activateNewWm() {
     _controlEpoch += 1;
     _lastAcceptedRevision = -1;
     _overlaySession = null;
     _shellLayer = ShellLayer.bottom;
-    _workbenchCanHandleBack = false;
+    _wmCanHandleBack = false;
     _bumpSeatEpoch();
     return _controlEpoch;
   }
 
   /// Records an abnormal DE exit and returns `true` when the 30s crash-loop breaker trips (>= 2).
-  bool recordWorkbenchCrash(int nowMs) {
+  bool recordWmCrash(int nowMs) {
     _deCrashTimestampsMs.removeWhere((t) => nowMs - t > crashLoopWindowMs);
     _deCrashTimestampsMs.add(nowMs);
     return _deCrashTimestampsMs.length >= crashLoopThreshold;
@@ -334,8 +334,8 @@ class CompositorStateMachine {
         closedSurfaceId: closedSurfaceId,
         epoch: _seatInteractionEpoch,
       );
-      _seatTarget = seatWorkbench;
-      return (clearedDomFocus: true, newSeatTarget: seatWorkbench);
+      _seatTarget = seatWm;
+      return (clearedDomFocus: true, newSeatTarget: seatWm);
     }
 
     if (_overlaySession != null && _preOverlayFocusTarget == closedSurfaceId) {
@@ -348,7 +348,7 @@ class CompositorStateMachine {
     }
 
     if (_postHostModalRestoreTarget == closedSurfaceId) {
-      _postHostModalRestoreTarget = seatWorkbench;
+      _postHostModalRestoreTarget = seatWm;
     }
 
     return (clearedDomFocus: false, newSeatTarget: null);
@@ -359,10 +359,10 @@ class CompositorStateMachine {
     if (_hostModalActive && target != seatHost) {
       return false;
     }
-    if (_overlaySession != null && target != seatWorkbench) {
+    if (_overlaySession != null && target != seatWm) {
       return false;
     }
-    if (target != seatWorkbench &&
+    if (target != seatWm &&
         target != seatHost &&
         (_surfaceVisible[target] != true ||
             _surfaceStates[target] != SurfaceLifecycleState.running)) {
@@ -377,8 +377,8 @@ class CompositorStateMachine {
   /// Foreground focus gate for interactive `HostOperation`s (`intent.open`, `wm.launch`, host modals).
   bool canInitiateHostOperation(String surfaceOrWorkbench) {
     if (_hostModalActive) return false;
-    if (surfaceOrWorkbench == seatWorkbench) {
-      return _seatTarget == seatWorkbench;
+    if (surfaceOrWorkbench == seatWm) {
+      return _seatTarget == seatWm;
     }
     return _seatTarget == surfaceOrWorkbench &&
         _surfaceVisible[surfaceOrWorkbench] == true &&
@@ -401,14 +401,14 @@ class CompositorStateMachine {
     return rec;
   }
 
-  FocusGrantRecord issueWorkbenchInteractiveGrant({
+  FocusGrantRecord issueWmInteractiveGrant({
     required int nowMs,
     int ttlMs = defaultGrantTtlMs,
   }) {
     _bumpSeatEpoch();
     final rec = FocusGrantRecord(
       id: 'fg-${_nextGrantNum++}',
-      kind: FocusGrantKind.workbenchInteractive,
+      kind: FocusGrantKind.wmInteractive,
       issuedEpoch: _seatInteractionEpoch,
       expiresAtMs: nowMs + ttlMs,
     );
@@ -525,7 +525,7 @@ class CompositorStateMachine {
         }
       } else {
         // bottom -> overlay requires Seat already on workbench OR valid WorkbenchInteractive grant.
-        if (_seatTarget != seatWorkbench) {
+        if (_seatTarget != seatWm) {
           if (spec.grantId == null) {
             throw const CommitFrameException(
               CommitFrameErrorCode.unauthorizedFocusProposal,
@@ -536,7 +536,7 @@ class CompositorStateMachine {
             _validateGrant(
               spec.grantId!,
               nowMs: nowMs,
-              requiredKind: FocusGrantKind.workbenchInteractive,
+              requiredKind: FocusGrantKind.wmInteractive,
             ),
           );
         }
@@ -553,18 +553,18 @@ class CompositorStateMachine {
     String? authorizedDormantTarget;
 
     switch (frame.keyboardTarget) {
-      case WorkbenchOverlayFocusProposal():
+      case WmOverlayFocusProposal():
         if (!wantsOverlay) {
           throw const CommitFrameException(
             CommitFrameErrorCode.invalidOverlaySession,
-            'workbench overlay focus requires shellLayer=overlay',
+            'wm overlay focus requires shellLayer=overlay',
           );
         }
-        nextSeatTarget = seatWorkbench;
-        if (_seatTarget != seatWorkbench) bumpEpoch = true;
+        nextSeatTarget = seatWm;
+        if (_seatTarget != seatWm) bumpEpoch = true;
 
-      case WorkbenchChromeFocusProposal(:final grantId):
-        if (_seatTarget != seatWorkbench) {
+      case WmChromeFocusProposal(:final grantId):
+        if (_seatTarget != seatWm) {
           if (grantId == null) {
             throw const CommitFrameException(
               CommitFrameErrorCode.unauthorizedFocusProposal,
@@ -575,10 +575,10 @@ class CompositorStateMachine {
             _validateGrant(
               grantId,
               nowMs: nowMs,
-              requiredKind: FocusGrantKind.workbenchInteractive,
+              requiredKind: FocusGrantKind.wmInteractive,
             ),
           );
-          nextSeatTarget = seatWorkbench;
+          nextSeatTarget = seatWm;
           bumpEpoch = true;
         }
 
@@ -600,7 +600,7 @@ class CompositorStateMachine {
             concludingSessionId != null &&
             concludingSessionId == _overlaySession?.sessionId;
 
-        if (!isConcludingDrag && _seatTarget != seatWorkbench) {
+        if (!isConcludingDrag && _seatTarget != seatWm) {
           if (grantId == null) {
             throw const CommitFrameException(
               CommitFrameErrorCode.unauthorizedFocusProposal,
@@ -628,7 +628,7 @@ class CompositorStateMachine {
               _validateGrant(
                 grantId,
                 nowMs: nowMs,
-                requiredKind: FocusGrantKind.workbenchInteractive,
+                requiredKind: FocusGrantKind.wmInteractive,
               ),
             );
           }
@@ -642,7 +642,7 @@ class CompositorStateMachine {
             targetState == SurfaceLifecycleState.resuming) {
           // Delayed activation: temporarily park Seat on workbench & mark ONLY targetSurfaceId focusEligible!
           authorizedDormantTarget = targetSurfaceId;
-          nextSeatTarget = seatWorkbench;
+          nextSeatTarget = seatWm;
           bumpEpoch = true;
         } else {
           nextSeatTarget = targetSurfaceId;
@@ -654,8 +654,8 @@ class CompositorStateMachine {
           // Active DE overlay -> bottom close: deterministic recovery from preOverlayFocusTarget!
           final pre = _preOverlayFocusTarget;
           final dead = _pendingDeadFocusRecovery;
-          if (pre == seatWorkbench) {
-            nextSeatTarget = seatWorkbench;
+          if (pre == seatWm) {
+            nextSeatTarget = seatWm;
           } else if (pre != null &&
               _isRunningAndVisible(pre, placementById)) {
             nextSeatTarget = pre;
@@ -667,12 +667,12 @@ class CompositorStateMachine {
                 _isRunningAndVisible(candidate, placementById)) {
               nextSeatTarget = candidate;
             } else {
-              nextSeatTarget = seatWorkbench;
+              nextSeatTarget = seatWm;
             }
             _pendingDeadFocusRecovery = null;
           } else {
             // Live preOverlayFocusTarget was hidden without authorization -> safe fallback ONLY to workbench!
-            nextSeatTarget = seatWorkbench;
+            nextSeatTarget = seatWm;
           }
           if (nextSeatTarget != _seatTarget) bumpEpoch = true;
         } else if (_pendingDeadFocusRecovery != null &&
@@ -685,15 +685,15 @@ class CompositorStateMachine {
               _isRunningAndVisible(candidate, placementById)) {
             nextSeatTarget = candidate;
           } else {
-            nextSeatTarget = seatWorkbench;
+            nextSeatTarget = seatWm;
           }
           _pendingDeadFocusRecovery = null;
           if (nextSeatTarget != _seatTarget) bumpEpoch = true;
-        } else if (_seatTarget != seatWorkbench && _seatTarget != seatHost) {
+        } else if (_seatTarget != seatWm && _seatTarget != seatHost) {
           final curPlacement = placementById[_seatTarget];
           if (curPlacement == null || !curPlacement.visible) {
             // Unilateral hide of live focused surface -> blur & safe fallback to workbench ONLY!
-            nextSeatTarget = seatWorkbench;
+            nextSeatTarget = seatWm;
             bumpEpoch = true;
           }
         }
@@ -808,7 +808,7 @@ class CompositorStateMachine {
 
     final restored = (prevPre != null && _isCurrentlyRunningAndVisible(prevPre))
         ? prevPre
-        : seatWorkbench;
+        : seatWm;
     _seatTarget = restored;
     _bumpSeatEpoch();
     return OverlayEndedOutcome(
@@ -831,17 +831,17 @@ class CompositorStateMachine {
     _bumpSeatEpoch();
   }
 
-  /// Exits a trusted host modal, safely restoring prior live visible focus (or `"workbench"`).
+  /// Exits a trusted host modal, safely restoring prior live visible focus (or `"wm"`).
   String exitHostModal() {
     _hostModalActive = false;
     final candidate = _postHostModalRestoreTarget;
     _postHostModalRestoreTarget = null;
     if (candidate != null &&
         candidate != seatHost &&
-        (candidate == seatWorkbench || _isCurrentlyRunningAndVisible(candidate))) {
+        (candidate == seatWm || _isCurrentlyRunningAndVisible(candidate))) {
       _seatTarget = candidate;
     } else {
-      _seatTarget = seatWorkbench;
+      _seatTarget = seatWm;
     }
     _bumpSeatEpoch();
     return _seatTarget;
@@ -858,30 +858,30 @@ class CompositorStateMachine {
     _appCanGoBack[surfaceId] = canGoBack;
   }
 
-  void setWorkbenchCanHandleBack(bool canHandle) {
-    _workbenchCanHandleBack = canHandle;
+  void setWmCanHandleBack(bool canHandle) {
+    _wmCanHandleBack = canHandle;
   }
 
   bool get effectiveCanInterceptBack {
     if (_hostModalActive) return true;
     if (_overlaySession != null) return true;
-    if (_seatTarget != seatWorkbench &&
+    if (_seatTarget != seatWm &&
         _seatTarget != seatHost &&
         _appCanGoBack[_seatTarget] == true) {
       return true;
     }
-    return _workbenchCanHandleBack;
+    return _wmCanHandleBack;
   }
 
-  /// Two-level vertical back arbitration: Focused App -> Session Workbench -> OS.
+  /// Two-level vertical back arbitration: Focused App -> Session WM -> OS.
   BackDispatchTarget arbitrateSystemBack() {
-    if (_seatTarget != seatWorkbench &&
+    if (_seatTarget != seatWm &&
         _seatTarget != seatHost &&
         _appCanGoBack[_seatTarget] == true) {
       return BackDispatchTarget.focusedApp;
     }
-    if (_workbenchCanHandleBack) {
-      return BackDispatchTarget.workbench;
+    if (_wmCanHandleBack) {
+      return BackDispatchTarget.wm;
     }
     return BackDispatchTarget.systemOs;
   }

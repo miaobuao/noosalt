@@ -18,7 +18,7 @@ use space_os::projectors::project_dir;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
     AppManifest, CAP_COMPOSITOR, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM,
-    CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH, PackageRef,
+    CONTRACT_SURFACE_WM, PKG_WORKBENCH, PackageRef,
 };
 use space_os::runtime_services::model::HttpHostPolicyDecision;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -70,7 +70,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "id": "main",
                     "kind": "surface",
                     "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WORKBENCH],
+                    "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
                         { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
                         { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }

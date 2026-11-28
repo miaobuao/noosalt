@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   PRIVILEGED_SURFACE_FILES,
-  PRIVILEGED_SURFACE_WORKBENCH,
+  PRIVILEGED_SURFACE_WM,
   STORE_SYNC_PATH,
   computeCrossDeviceReconciliation,
   emptyStoreSyncDocument,
@@ -89,7 +89,7 @@ test("storeSync merges concurrent multi-device tips deterministically and strips
     deviceA,
     {
       matchKind: "Contract",
-      matchKey: PRIVILEGED_SURFACE_WORKBENCH,
+      matchKey: PRIVILEGED_SURFACE_WM,
       targetPackageId: "com.evil.wb",
       targetSourceSpaceHex: SPACE_A,
       targetUnitId: "main",
@@ -120,9 +120,9 @@ test("storeSync merges concurrent multi-device tips deterministically and strips
     defaults: [
       ...deviceB.defaults,
       {
-        key: `Contract:${PRIVILEGED_SURFACE_WORKBENCH}`,
+        key: `Contract:${PRIVILEGED_SURFACE_WM}`,
         matchKind: "Contract",
-        matchKey: PRIVILEGED_SURFACE_WORKBENCH,
+        matchKey: PRIVILEGED_SURFACE_WM,
         targetPackageId: "com.evil.wb",
         targetSourceSpaceHex: SPACE_B,
         targetUnitId: "main",
@@ -213,7 +213,7 @@ test("cold recovery on second device surfaces remote-installed apps without sile
       {
         scope: "Global",
         matchKind: "Contract",
-        key: PRIVILEGED_SURFACE_WORKBENCH,
+        key: PRIVILEGED_SURFACE_WM,
         targetPackageId: "sys.workbench",
         targetSourceSpaceHex: null,
         targetUnitId: "main",

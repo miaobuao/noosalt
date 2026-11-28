@@ -159,7 +159,7 @@ async function bootApp(page, url) {
     () =>
       document.querySelectorAll('[role="button"], [role="tab"], [role="textbox"]').length > 0 ||
       Boolean(document.querySelector("flt-semantics")?.textContent?.trim()) ||
-      Boolean(document.querySelector('iframe[data-surface-id="workbench"]')),
+      Boolean(document.querySelector('iframe[data-surface-id="wm"]')),
     { timeout: 25000 },
   );
   if (pageErrors.length > 0) {
@@ -281,9 +281,9 @@ async function createIdentity(
 }
 
 async function getWorkbenchFrame(page, timeout = 25000) {
-  const workbenchIframeEl = page.locator('iframe[data-surface-id="workbench"]').first();
+  const workbenchIframeEl = page.locator('iframe[data-surface-id="wm"]').first();
   await workbenchIframeEl.waitFor({ state: "attached", timeout });
-  const workbenchFrame = page.frameLocator('iframe[data-surface-id="workbench"]').first();
+  const workbenchFrame = page.frameLocator('iframe[data-surface-id="wm"]').first();
   await workbenchFrame.locator('[data-testid="workbench-root"]').waitFor({ state: "visible", timeout });
   return { workbenchIframeEl, workbenchFrame };
 }
@@ -345,6 +345,21 @@ async function assertSpaceVolumeAbsent(page, spaceName, message) {
   assert(count === 0, message);
 }
 
+async function waitForSurfaceSettled(iframeLocator, timeout = 25000) {
+  await iframeLocator.waitFor({ state: "visible", timeout });
+  const handle = await iframeLocator.elementHandle({ timeout });
+  if (!handle) return;
+  try {
+    await handle.evaluate(async (el) => {
+      const anims = typeof el.getAnimations === "function" ? el.getAnimations() : [];
+      if (anims.length === 0) return;
+      await Promise.allSettled(anims.map((a) => a.finished));
+    });
+  } finally {
+    await handle.dispose();
+  }
+}
+
 async function launchApp(page, workbenchFrame, appId, { spaceName = null, timeout = 25000 } = {}) {
   if (!spaceName) {
     const dockBtn = workbenchFrame.locator(`[data-testid="dock-app-${appId}"]`).first();
@@ -369,7 +384,7 @@ async function launchApp(page, workbenchFrame, appId, { spaceName = null, timeou
   const appIframeEl = page
     .locator(`iframe[data-role="window"][data-app-id="${appId}"]:not([inert])`)
     .first();
-  await appIframeEl.waitFor({ state: "visible", timeout });
+  await waitForSurfaceSettled(appIframeEl, timeout);
   const appFrame = page
     .frameLocator(`iframe[data-role="window"][data-app-id="${appId}"]:not([inert])`)
     .first();
@@ -424,6 +439,10 @@ async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
   await modalInput.fill(fileName);
   await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
+  const editorIframeEl = page
+    .locator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
+    .first();
+  await waitForSurfaceSettled(editorIframeEl, 25000);
   const editorFrame = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();
@@ -453,6 +472,11 @@ async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } =
   const editorFrame = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();
+  await editorFrame.locator("#tabHistoryBtn:not([disabled])").waitFor({ state: "visible", timeout });
+  await waitForSurfaceSettled(
+    page.locator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])').first(),
+    timeout,
+  );
   await editorFrame.locator("#editor .cm-content").waitFor({ state: "visible", timeout });
   return editorFrame;
 }
@@ -488,7 +512,7 @@ async function testMultiTabWebLocks(browser, baseUrl) {
       .getByText("Workspace storage is already open in another window.")
       .waitFor({ timeout: 20000 });
     assert(
-      (await tabB.locator('iframe[data-surface-id="workbench"]').count()) === 0,
+      (await tabB.locator('iframe[data-surface-id="wm"]').count()) === 0,
       "Tab B must not enter workspace while Tab A holds the Web Lock",
     );
 
@@ -773,7 +797,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await bootApp(page, `${baseUrl}/?profile=pw-desktop`);
     await createIdentity(page);
 
-    const { workbenchIframeEl } = await getWorkbenchFrame(page);
+    const { workbenchIframeEl, workbenchFrame } = await getWorkbenchFrame(page);
     await createSpaceViaFiles(page, "Desktop Space");
 
     // 1. Flat Stage & Workbench invariants: ZERO nested iframes, strict allow-scripts only.
@@ -890,6 +914,10 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await fileModalInput.fill("notes.md");
     await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
+    const notesIframeEl = page
+      .locator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
+      .first();
+    await waitForSurfaceSettled(notesIframeEl, 25000);
     const notesEditor = page
       .frameLocator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
       .first();
@@ -904,15 +932,17 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     // Assert real horizontal BSP split on Desktop (1280x800): Files left | Markdown right, both visible & non-overlapping!
     await workbenchFrame.locator('[data-testid="bsp-split-horizontal"]').waitFor({ state: "visible", timeout: 10000 });
     await filesFrame.locator('[data-testid="files-places-sidebar"]').waitFor({ state: "visible", timeout: 10000 });
-    await filesFrame.locator('[data-testid="active-volume-trust-pill"]').waitFor({ state: "visible", timeout: 10000 });
-    const desktopFilesBox = await page
+    await filesFrame.locator("#breadcrumbs").getByText("Desktop Space", { exact: true }).first().waitFor({ state: "visible", timeout: 10000 });
+    const desktopFilesIframe = page
       .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
-      .first()
-      .boundingBox();
-    const desktopMdBox = await page
+      .first();
+    const desktopMdIframe = page
       .locator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
-      .first()
-      .boundingBox();
+      .first();
+    await waitForSurfaceSettled(desktopFilesIframe, 10000);
+    await waitForSurfaceSettled(desktopMdIframe, 10000);
+    const desktopFilesBox = await desktopFilesIframe.boundingBox();
+    const desktopMdBox = await desktopMdIframe.boundingBox();
     assert(
       desktopFilesBox && desktopMdBox && desktopFilesBox.width >= 300 && desktopMdBox.width >= 300 &&
         desktopFilesBox.x + desktopFilesBox.width <= desktopMdBox.x + 2,
@@ -1333,14 +1363,16 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await launchApp(page, workbenchFrame, "sys.files");
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).first().click();
     await workbenchFrame.locator('[data-testid="bsp-split-vertical"]').waitFor({ state: "visible", timeout: 15000 });
-    const tabletFilesBox = await page
+    const tabletFilesIframe = page
       .locator('iframe[data-role="window"][data-app-id="sys.files"]:not([inert])')
-      .first()
-      .boundingBox();
-    const tabletMdBox = await page
+      .first();
+    const tabletMdIframe = page
       .locator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
-      .first()
-      .boundingBox();
+      .first();
+    await waitForSurfaceSettled(tabletFilesIframe, 10000);
+    await waitForSurfaceSettled(tabletMdIframe, 10000);
+    const tabletFilesBox = await tabletFilesIframe.boundingBox();
+    const tabletMdBox = await tabletMdIframe.boundingBox();
     assert(
       tabletFilesBox && tabletMdBox && tabletFilesBox.height >= 250 && tabletMdBox.height >= 250 &&
         tabletFilesBox.y + tabletFilesBox.height <= tabletMdBox.y + 2,

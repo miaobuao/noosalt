@@ -161,7 +161,7 @@ export function MessageThread(props: MessageThreadProps) {
     },
     measureElement: (el) => Math.ceil(el.getBoundingClientRect().height),
     get paddingStart() {
-      return paddingY();
+      return Math.max(paddingY(), 30);
     },
     get paddingEnd() {
       return paddingY();

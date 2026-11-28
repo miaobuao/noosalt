@@ -13,7 +13,7 @@ import {
 } from "@spacekernel/sdk";
 
 export const STORE_SYNC_PATH = "/data/store-sync.json";
-export const PRIVILEGED_SURFACE_WORKBENCH = "sys.surface.workbench@1";
+export const PRIVILEGED_SURFACE_WM = "sys.surface.wm@1";
 export const PRIVILEGED_SURFACE_FILES = "sys.surface.files@1";
 
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
@@ -148,7 +148,7 @@ export function isPrivilegedContractBinding(
   if (matchKind !== "Contract") return false;
   const norm = key.trim().toLowerCase();
   return (
-    norm === PRIVILEGED_SURFACE_WORKBENCH || norm === PRIVILEGED_SURFACE_FILES
+    norm === PRIVILEGED_SURFACE_WM || norm === PRIVILEGED_SURFACE_FILES
   );
 }
 

@@ -341,7 +341,7 @@ class _CompositorStageIoState extends State<CompositorStage>
       'type': 'mount_surface',
       'surfaceId': surfaceId,
       'pid': process.pid,
-      'role': isWorkbench ? 'workbench' : 'window',
+      'role': isWorkbench ? 'wm' : 'window',
       'launchUrl': server.launchUrl,
       'colorScheme': widget.gateway.isDark ? 'dark' : 'light',
     });
@@ -376,12 +376,14 @@ class _CompositorStageIoState extends State<CompositorStage>
     required String shellLayer,
     required List<Map<String, Object?>> surfaces,
     required String? focusTarget,
+    String? seatTarget,
   }) {
     _stageServer?.sendControl(<String, Object?>{
       'type': 'apply_frame',
       'shellLayer': shellLayer,
       'surfaces': surfaces,
       'focusTarget': ?focusTarget,
+      'seatTarget': ?seatTarget,
     });
   }
 

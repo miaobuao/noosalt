@@ -27,7 +27,7 @@ use super::instances::{
     VisibleResumeOutcome, WmEvent,
 };
 use super::manifest::{
-    Actor, ApprovedMount, CAP_SERVICE_BACKGROUND, CONTRACT_SURFACE_WORKBENCH, ContextDomain,
+    Actor, ApprovedMount, CAP_SERVICE_BACKGROUND, CONTRACT_SURFACE_WM, ContextDomain,
     DomainKind, LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, SystemCapability,
     UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries,
     guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
@@ -2007,7 +2007,7 @@ impl ProcessManager {
         }
     }
 
-    /// Spawns the global Session Workbench (`sys.surface.workbench@1`) bound to the
+    /// Spawns the global Session Workbench (`sys.surface.wm@1`) bound to the
     /// account's default personal volume (or local-only `/var` cold-start if not yet synced,
     /// NEVER creating a duplicate personal root domain).
     ///
@@ -2029,7 +2029,7 @@ impl ProcessManager {
             )
         } else if let Some(home) = ready_home {
             let bindings = list_bindings(&self.local_fs, home).await?;
-            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WORKBENCH) {
+            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WM) {
                 match resolve_runnable_package(
                     &self.sys,
                     &self.local_fs,
@@ -2060,7 +2060,7 @@ impl ProcessManager {
                                     .find(|u| u.kind == UnitKind::Surface),
                             };
                             surface_unit.is_some_and(|u| {
-                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_WORKBENCH)
+                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_WM)
                             })
                         } =>
                     {
@@ -2173,7 +2173,7 @@ impl ProcessManager {
 
         if resolved
             .manifest
-            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
+            .provides_contract(CONTRACT_SURFACE_WM)
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -2525,7 +2525,7 @@ impl ProcessManager {
         drop(_guard);
         if resolved
             .manifest
-            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
+            .provides_contract(CONTRACT_SURFACE_WM)
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -2951,7 +2951,7 @@ impl ProcessManager {
     }
 
     /// Trusted host-only operation for modifying device-local privileged surface contracts
-    /// (`sys.surface.workbench@1`, `sys.surface.files@1`) after explicit native
+    /// (`sys.surface.wm@1`, `sys.surface.files@1`) after explicit native
     /// user confirmation. Ordinary user-space `set_binding_for_pid` always denies these keys.
     #[allow(
         clippy::too_many_arguments,
@@ -3474,7 +3474,7 @@ impl ProcessManager {
         drop(_guard);
         if resolved_pkg
             .manifest
-            .provides_contract(CONTRACT_SURFACE_WORKBENCH)
+            .provides_contract(CONTRACT_SURFACE_WM)
         {
             return Err(VfsError::PermissionDenied);
         }

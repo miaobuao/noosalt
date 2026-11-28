@@ -12,8 +12,9 @@ import '../host/trusted_host_gateway.dart';
 import '../runtime/app_web_surface_driver.dart';
 import '../ui/theme/design_tokens.dart';
 import 'compositor_controller.dart';
+import 'compositor_state.dart';
 import 'stage_page.dart';
-import 'stage_projection_web.dart';
+import 'stage_scene_web.dart';
 
 const bool kCompositorUsesWebShell = true;
 
@@ -56,8 +57,6 @@ class _WebMountedSurface {
   final String attachNonce;
   final Map<String, Object?>? launchTarget;
   int loadCount = 0;
-  bool visible;
-  StageRect? lastRect;
   JSObject? port;
 
   _WebMountedSurface({
@@ -66,7 +65,6 @@ class _WebMountedSurface {
     required this.process,
     required this.iframe,
     required this.attachNonce,
-    required this.visible,
     this.launchTarget,
   });
 }
@@ -119,7 +117,7 @@ class _CompositorStageWebState extends State<CompositorStage>
       <int, _WebMountedSurface>{};
   final Map<String, _WebMountedSurface> _pendingByNonce =
       <String, _WebMountedSurface>{};
-  final WebStageProjectionEngine _projection = WebStageProjectionEngine();
+  final WebStageSceneRuntime _scene = WebStageSceneRuntime();
   List<Map<String, Object?>> _registeredShortcuts = const [];
 
   Uint8List? _sdkJsBytes;
@@ -181,7 +179,7 @@ class _CompositorStageWebState extends State<CompositorStage>
   void dispose() {
     _disposed = true;
     _teardownWebAudioCapture();
-    _projection.dispose();
+    _scene.dispose();
     widget.onControllerReady?.call(null);
     _nestedFrameSweep?.cancel();
     unawaited(_modalSub?.cancel());
@@ -207,6 +205,13 @@ class _CompositorStageWebState extends State<CompositorStage>
     style['background'] = 'transparent'.toJS;
     style['colorScheme'] = (widget.gateway.isDark ? 'dark' : 'light').toJS;
     _stageRoot = div;
+    _scene.attach(
+      stageRoot: div,
+      onInactiveSurfacePointer: (surfaceId) {
+        if (_disposed) return;
+        _controller.handleSurfaceInteracted(surfaceId);
+      },
+    );
     ui_web.platformViewRegistry.registerViewFactory(_viewType, (int viewId) {
       return div;
     });
@@ -233,7 +238,7 @@ class _CompositorStageWebState extends State<CompositorStage>
         if (active == null) return;
         for (final entry in _surfacesById.values) {
           if (_jsStrictEquals(entry.iframe, active)) {
-            if (!entry.visible) {
+            if (!_scene.isVisible(entry.surfaceId)) {
               try {
                 active.callMethod<JSAny?>('blur'.toJS);
               } catch (_) {}
@@ -403,7 +408,7 @@ class _CompositorStageWebState extends State<CompositorStage>
         ),
       }.jsify(),
     );
-    if (pending.surfaceId == 'workbench') {
+    if (pending.surfaceId == CompositorStateMachine.seatWm) {
       pushProcessEvent(pending.pid, 'compositor-event', <String, Object?>{
         'payload': <String, Object?>{
           'kind': 'viewport_changed',
@@ -446,29 +451,40 @@ class _CompositorStageWebState extends State<CompositorStage>
     return _jsStrictEquals(entry.iframe, active);
   }
 
-  bool _isHostVerifiedSurfaceInteraction(_WebMountedSurface entry) {
-    if (!entry.visible) return false;
+  bool _isHostVerifiedSurfaceInteraction(
+    _WebMountedSurface entry, {
+    required String eventType,
+  }) {
+    if (!_scene.isVisible(entry.surfaceId)) return false;
     final inert = (entry.iframe['inert'] as JSBoolean?)?.toDart ?? false;
     if (inert) return false;
     // Require exact DOM focus on `entry.iframe` for guest surfaces; do NOT trust shared
     // parent `navigator.userActivation.isActive`, which turns true on ANY sibling iframe click.
     if (_isSurfaceDomFocused(entry)) return true;
-    // Secondary-button clicks (right-click contextmenu) inside the trusted workbench
+    // Secondary-button clicks (right-click contextmenu) inside the active WM
     // iframe do not always move activeElement in Firefox/Chrome; promote DOM focus to
-    // workbench when it is visible and non-inert (and not behind a host modal).
-    if (entry.surfaceId == 'workbench' && !_controller.state.hostModalActive) {
+    // the WM ONLY for contextmenu events (never for stale focus/pointer events that
+    // could race and steal focus back from a newly activated app surface).
+    if (entry.surfaceId == CompositorStateMachine.seatWm &&
+        eventType == 'contextmenu' &&
+        !_controller.state.hostModalActive) {
       try {
-        entry.iframe.callMethod<JSAny?>('focus'.toJS);
+        final cw = entry.iframe['contentWindow'] as JSObject?;
+        if (cw != null) {
+          cw.callMethod<JSAny?>('focus'.toJS);
+        } else {
+          entry.iframe.callMethod<JSAny?>('focus'.toJS);
+        }
       } catch (_) {}
       return true;
     }
     return false;
   }
 
-  void _observePortSurfaceInteraction(int callerPid) {
+  void _observePortSurfaceInteraction(int callerPid, String eventType) {
     final entry = _surfacesByPid[callerPid];
-    if (entry == null || !entry.visible) return;
-    if (_isHostVerifiedSurfaceInteraction(entry)) {
+    if (entry == null || !_scene.isVisible(entry.surfaceId)) return;
+    if (_isHostVerifiedSurfaceInteraction(entry, eventType: eventType)) {
       _controller.handleSurfaceInteracted(entry.surfaceId);
       return;
     }
@@ -476,7 +492,7 @@ class _CompositorStageWebState extends State<CompositorStage>
       if (_disposed) return;
       final latest = _surfacesByPid[callerPid];
       if (latest == null) return;
-      if (_isHostVerifiedSurfaceInteraction(latest)) {
+      if (_isHostVerifiedSurfaceInteraction(latest, eventType: eventType)) {
         _controller.handleSurfaceInteracted(latest.surfaceId);
       }
     });
@@ -493,7 +509,11 @@ class _CompositorStageWebState extends State<CompositorStage>
     final typeJs = dataJs['type'];
     if (typeJs.isA<JSString>() &&
         (typeJs as JSString).toDart == 'spacekernel:surface-interacted') {
-      _observePortSurfaceInteraction(callerPid);
+      final evTypeJs = dataJs['eventType'];
+      final eventType = evTypeJs.isA<JSString>()
+          ? (evTypeJs as JSString).toDart
+          : '';
+      _observePortSurfaceInteraction(callerPid, eventType);
       return;
     }
     final id = dataJs['id']?.dartify();
@@ -626,7 +646,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     iframe.callMethod<JSAny?>(
       'setAttribute'.toJS,
       'data-role'.toJS,
-      (isWorkbench ? 'workbench' : 'window').toJS,
+      (isWorkbench ? 'wm' : 'window').toJS,
     );
     iframe.callMethod<JSAny?>(
       'setAttribute'.toJS,
@@ -667,12 +687,16 @@ class _CompositorStageWebState extends State<CompositorStage>
       process: process,
       iframe: iframe,
       attachNonce: attachNonce,
-      visible: isWorkbench,
       launchTarget: launchTarget,
     );
     _surfacesById[surfaceId] = entry;
     _surfacesByPid[process.pid] = entry;
     _pendingByNonce[attachNonce] = entry;
+    _scene.registerSurface(
+      surfaceId: surfaceId,
+      iframe: iframe,
+      isWm: isWorkbench,
+    );
 
     // Attach load listener in the SAME turn BEFORE DOM insertion!
     iframe.callMethod<JSAny?>(
@@ -724,7 +748,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     }
     final entry = _surfacesById.remove(surfaceId);
     _surfacesByPid.remove(pid);
-    _projection.cancelPendingClose(surfaceId);
+    _scene.unregisterSurface(surfaceId);
     if (entry != null) {
       _pendingByNonce.remove(entry.attachNonce);
       try {
@@ -742,100 +766,13 @@ class _CompositorStageWebState extends State<CompositorStage>
     required String shellLayer,
     required List<Map<String, Object?>> surfaces,
     required String? focusTarget,
+    String? seatTarget,
   }) {
-    final wb = _surfacesById['workbench'];
-    if (wb != null) {
-      final style = wb.iframe['style'] as JSObject;
-      style['zIndex'] = (shellLayer == 'overlay' ? '1000' : '1').toJS;
-      style['display'] = 'block'.toJS;
-      wb.iframe['inert'] = false.toJS;
-    }
-
-    final seen = <String>{'workbench'};
-    for (final spec in surfaces) {
-      final sid = spec['surfaceId']?.toString() ?? '';
-      if (sid.isEmpty || sid == 'workbench') continue;
-      seen.add(sid);
-      final entry = _surfacesById[sid];
-      if (entry == null) continue;
-      final wasVisible = entry.visible;
-      final prevRect = entry.lastRect;
-      final visible = spec['visible'] == true;
-      final rawRect = spec['rect'] is Map
-          ? spec['rect'] as Map<Object?, Object?>
-          : const <Object?, Object?>{};
-      final originRect = StageRect.fromWire(spec['originRect']);
-      final zOrder = (spec['zOrder'] as num?)?.toInt() ?? 0;
-      final style = entry.iframe['style'] as JSObject;
-      entry.visible = visible;
-      if (!visible) {
-        entry.lastRect = null;
-        entry.iframe['inert'] = true.toJS;
-        try {
-          entry.iframe.callMethod<JSAny?>('blur'.toJS);
-        } catch (_) {}
-        if (wasVisible && prevRect != null) {
-          _projection.playClose(
-            surfaceId: sid,
-            iframe: entry.iframe,
-            fromRect: prevRect,
-            originRect: originRect,
-            onHideComplete: () {
-              if (!_disposed && !entry.visible) {
-                style['display'] = 'none'.toJS;
-              }
-            },
-          );
-        } else {
-          _projection.cancelPendingClose(sid);
-          style['display'] = 'none'.toJS;
-        }
-      } else {
-        _projection.cancelPendingClose(sid);
-        final nextX = (rawRect['x'] as num? ?? 0).round().toDouble();
-        final nextY = (rawRect['y'] as num? ?? 0).round().toDouble();
-        final nextW = max(0, (rawRect['width'] as num? ?? 0).round()).toDouble();
-        final nextH = max(0, (rawRect['height'] as num? ?? 0).round()).toDouble();
-        final nextRect = StageRect(x: nextX, y: nextY, width: nextW, height: nextH);
-
-        entry.iframe['inert'] = false.toJS;
-        style['display'] = 'block'.toJS;
-        style['left'] = '${nextX.round()}px'.toJS;
-        style['top'] = '${nextY.round()}px'.toJS;
-        style['width'] = '${nextW.round()}px'.toJS;
-        style['height'] = '${nextH.round()}px'.toJS;
-        style['zIndex'] = '${10 + max(0, zOrder)}'.toJS;
-
-        if (nextW > 0 && nextH > 0) {
-          if (!wasVisible) {
-            _projection.playOpen(
-              surfaceId: sid,
-              iframe: entry.iframe,
-              targetRect: nextRect,
-              originRect: originRect,
-            );
-          } else if (prevRect != null && !prevRect.approxEquals(nextRect)) {
-            _projection.playRelayoutFlip(
-              iframe: entry.iframe,
-              prevRect: prevRect,
-              nextRect: nextRect,
-            );
-          }
-        }
-        entry.lastRect = nextRect;
-      }
-    }
-
-    for (final entry in _surfacesById.values) {
-      if (seen.contains(entry.surfaceId)) continue;
-      entry.visible = false;
-      entry.lastRect = null;
-      entry.iframe['inert'] = true.toJS;
-      (entry.iframe['style'] as JSObject)['display'] = 'none'.toJS;
-      try {
-        entry.iframe.callMethod<JSAny?>('blur'.toJS);
-      } catch (_) {}
-    }
+    _scene.applyFrame(
+      shellLayer: shellLayer,
+      surfaces: surfaces,
+      seatTarget: seatTarget,
+    );
 
     if (focusTarget != null) {
       focusSurface(focusTarget);
@@ -853,11 +790,18 @@ class _CompositorStageWebState extends State<CompositorStage>
       return;
     }
     final entry = _surfacesById[target];
-    if (entry == null || !entry.visible) return;
+    if (entry == null || !_scene.isVisible(target)) return;
     try {
-      entry.iframe.callMethod<JSAny?>('focus'.toJS);
+      // Focus the child WindowProxy directly (NOT `iframe.focus()`), because in
+      // Chromium calling `HTMLIFrameElement.focus()` locks `parent.document.activeElement`
+      // to that iframe element and prevents subsequent clicks in sibling opaque
+      // `sandbox="allow-scripts"` iframes from updating `document.activeElement`.
       final cw = entry.iframe['contentWindow'] as JSObject?;
-      cw?.callMethod<JSAny?>('focus'.toJS);
+      if (cw != null) {
+        cw.callMethod<JSAny?>('focus'.toJS);
+      } else {
+        entry.iframe.callMethod<JSAny?>('focus'.toJS);
+      }
     } catch (_) {}
   }
 
