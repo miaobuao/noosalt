@@ -117,7 +117,7 @@ export function PinnedPane(props: PinnedPaneProps) {
       <aside
         ref={(el) => props.onContainerRef(el)}
         data-testid="global-pinned-pane"
-        class="flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ui-border)] bg-transparent"
+        class="ns-anim-slide-right flex h-full shrink-0 flex-col overflow-hidden border-l border-[var(--ui-border)] bg-transparent"
         style={{ width: `${clampedWidth()}px` }}
       >
         <div

@@ -4,6 +4,11 @@
   inset: 0;
   z-index: 999;
   background: var(--ui-scrim, rgba(10, 12, 16, 0.56));
+  animation: ns-scrim-in 180ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+
+.ns-ql-overlay[data-closed] {
+  animation: ns-scrim-out 130ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
 }
 
 .ns-ql-stage {
@@ -28,6 +33,20 @@
   color: var(--ui-ink);
   box-shadow: 0 20px 56px rgba(15, 23, 42, 0.28);
   outline: none;
+  animation: ns-dialog-in 210ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+
+.ns-ql-dialog[data-closed] {
+  animation: ns-dialog-out 140ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ns-ql-overlay,
+  .ns-ql-overlay[data-closed],
+  .ns-ql-dialog,
+  .ns-ql-dialog[data-closed] {
+    animation: none !important;
+  }
 }
 
 .ns-ql-header {

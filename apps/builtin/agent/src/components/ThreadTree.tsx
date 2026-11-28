@@ -2,7 +2,6 @@ import { For, Show } from "solid-js";
 import {
   ArchiveIcon,
   BranchIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
   Columns2Icon,
   EditIcon,
@@ -485,11 +484,10 @@ export function ThreadTree(props: ThreadTreeProps) {
                   props.onToggleExpanded(session.id, ev);
                 }}
               >
-                {isExpanded() ? (
-                  <ChevronDownIcon size={11} />
-                ) : (
-                  <ChevronRightIcon size={11} />
-                )}
+                <ChevronRightIcon
+                  size={11}
+                  class={`transition-transform duration-150 ${isExpanded() ? "rotate-90" : ""}`}
+                />
               </button>
             </Show>
             {renderRowBody(node, totalDesc, isExpanded)}
@@ -497,7 +495,7 @@ export function ThreadTree(props: ThreadTreeProps) {
         </div>
 
         <Show when={hasChildren && isExpanded()}>
-          <ul role="group" class="m-0 flex list-none flex-col p-0">
+          <ul role="group" class="ns-anim-slide-down m-0 flex list-none flex-col p-0">
             <For each={node.children}>
               {(child, idx) =>
                 renderTreeNode(child, idx, () => idx() === node.children.length - 1)

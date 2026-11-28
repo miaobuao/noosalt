@@ -72,11 +72,11 @@ export function PromptModal(props: PromptModalProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay class="ns-modal-backdrop fixed inset-0 z-999 bg-ui-scrim" />
+        <Dialog.Overlay class="ns-modal-backdrop ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim" />
         <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <Dialog.Content
             ref={contentRef}
-            class="ns-modal pointer-events-auto flex max-h-[calc(100dvh-1rem)] w-full max-w-[26rem] flex-col gap-4 overflow-y-auto rounded-ui-xl border border-ui-border bg-ui-surface-floating p-[clamp(1rem,4vw,1.5rem)] text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none"
+            class="ns-modal ns-anim-dialog pointer-events-auto flex max-h-[calc(100dvh-1rem)] w-full max-w-[26rem] flex-col gap-4 overflow-y-auto rounded-ui-xl border border-ui-border bg-ui-surface-floating p-[clamp(1rem,4vw,1.5rem)] text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               requestAnimationFrame(() => {

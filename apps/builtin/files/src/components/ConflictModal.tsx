@@ -32,7 +32,7 @@ export function ConflictModal(props: ConflictModalProps) {
       <Show when={props.conflict}>
         {(c) => (
           <Dialog.Portal>
-            <Dialog.Overlay class="fixed inset-0 z-999 bg-ui-scrim" />
+            <Dialog.Overlay class="ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim" />
             <div
               class="fixed inset-0 z-1000 flex items-center justify-center p-4"
               onClick={(e) => {
@@ -40,7 +40,7 @@ export function ConflictModal(props: ConflictModalProps) {
               }}
             >
               <Dialog.Content
-                class="flex max-h-[calc(100dvh-24px)] w-full max-w-[400px] flex-col gap-4 overflow-y-auto rounded-ui-xl bg-ui-surface-high p-[clamp(16px,4vw,24px)] text-ui-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
+                class="ns-anim-dialog flex max-h-[calc(100dvh-24px)] w-full max-w-[400px] flex-col gap-4 overflow-y-auto rounded-ui-xl bg-ui-surface-high p-[clamp(16px,4vw,24px)] text-ui-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
                 onOpenAutoFocus={(e) => {
                   e.preventDefault();
                   requestAnimationFrame(() => replaceBtnRef?.focus());

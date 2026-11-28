@@ -169,7 +169,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         }}
       >
         <div
-          class="wb-surface-card flex w-[min(92vw,40rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+          class="wb-surface-card ns-anim-dialog flex w-[min(92vw,40rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
           onKeyDown={(e) => {
             const list = items();
             if (e.key === "Escape") {

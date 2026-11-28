@@ -31,11 +31,11 @@ export function NsDialog(props: NsDialogProps) {
   return (
     <KobalteDialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <KobalteDialog.Portal>
-        <KobalteDialog.Overlay class="fixed inset-0 z-998 bg-ui-scrim backdrop-blur-[2px]" />
+        <KobalteDialog.Overlay class="ns-anim-scrim fixed inset-0 z-998 bg-ui-scrim backdrop-blur-[2px]" />
         <div class="pointer-events-none fixed inset-0 z-999 flex items-center justify-center p-[clamp(0.5rem,3vw,1rem)]">
           <KobalteDialog.Content
             class={cn(
-              "pointer-events-auto flex max-h-[min(88dvh,calc(100dvh-1rem))] w-full flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface-floating text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none",
+              "ns-anim-dialog pointer-events-auto flex max-h-[min(88dvh,calc(100dvh-1rem))] w-full flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface-floating text-ui-ink shadow-[var(--ui-shadow-lg)] outline-none",
               SIZE_CLASS[props.size ?? "md"],
               props.class,
             )}

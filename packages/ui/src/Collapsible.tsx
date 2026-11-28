@@ -21,5 +21,10 @@ export function NsCollapsibleTrigger(props: ComponentProps<typeof KobalteCollaps
 
 export function NsCollapsibleContent(props: ComponentProps<typeof KobalteCollapsible.Content>) {
   const [local, rest] = splitProps(props, ["class"]);
-  return <KobalteCollapsible.Content class={cn("overflow-hidden", local.class)} {...rest} />;
+  return (
+    <KobalteCollapsible.Content
+      class={cn("ns-anim-collapsible overflow-hidden", local.class)}
+      {...rest}
+    />
+  );
 }

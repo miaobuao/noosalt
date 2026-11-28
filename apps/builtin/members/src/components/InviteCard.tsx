@@ -51,7 +51,7 @@ export function InviteCard(props: InviteCardProps) {
 
   return (
     <section
-      class={props.visible ? "ns-card flex flex-col gap-3" : "hidden"}
+      class={props.visible ? "ns-card ns-anim-slide-down flex flex-col gap-3" : "hidden"}
       id="inviteCard"
     >
       <div class="text-[0.875rem] font-bold text-ui-ink" id="inviteTitle">
@@ -123,7 +123,7 @@ export function InviteCard(props: InviteCardProps) {
             {(targeted) => (
               <input
                 type="text"
-                class="ns-input ns-mono"
+                class="ns-input ns-mono ns-anim-slide-down"
                 id="expectedUserInput"
                 placeholder={props.dict.expectedPlaceholder}
                 autocomplete="off"
@@ -216,7 +216,7 @@ export function InviteCard(props: InviteCardProps) {
                       <input
                         type="number"
                         min="1"
-                        class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
+                        class="ns-input ns-anim-pop min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
                         id="customMaxUsesInput"
                         placeholder={props.dict.maxUsesPlaceholder}
                         value={custom().raw}
@@ -312,7 +312,7 @@ export function InviteCard(props: InviteCardProps) {
                 <input
                   type="number"
                   min="1"
-                  class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
+                  class="ns-input ns-anim-pop min-h-[30px] w-[84px] px-2.5 py-1 text-[0.7813rem]"
                   id="customExpiryInput"
                   placeholder={props.dict.expiryPlaceholder}
                   value={custom().raw}

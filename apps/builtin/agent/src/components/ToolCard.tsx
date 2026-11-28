@@ -13,7 +13,6 @@ import {
   ArrowRightIcon,
   BranchIcon,
   CheckIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
   CodeIcon,
   EditIcon,
@@ -1095,11 +1094,10 @@ export function ToolCallCard(props: {
                 </span>
               </Show>
               <span class="-ml-1 inline-flex w-0 shrink-0 items-center overflow-hidden text-ui-muted opacity-0 transition group-hover:ml-0 group-hover:w-3 group-hover:opacity-65 group-data-[expanded]:ml-0 group-data-[expanded]:w-3 group-data-[expanded]:opacity-65">
-                {shouldShowBody() ? (
-                  <ChevronDownIcon size={12} />
-                ) : (
-                  <ChevronRightIcon size={12} />
-                )}
+                <ChevronRightIcon
+                  size={12}
+                  class={`transition-transform duration-150 ${shouldShowBody() ? "rotate-90" : ""}`}
+                />
               </span>
             </NsCollapsibleTrigger>
 

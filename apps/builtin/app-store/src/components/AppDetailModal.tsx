@@ -123,7 +123,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
       <Show when={props.pkg}>
         {(item) => (
           <Dialog.Portal>
-            <Dialog.Overlay class="fixed inset-0 z-999 bg-ui-scrim backdrop-blur-[2px]" />
+            <Dialog.Overlay class="ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim backdrop-blur-[2px]" />
             <div
               class="fixed inset-0 z-1000 flex items-center justify-center p-4 sm:p-6"
               onClick={(e) => {
@@ -131,7 +131,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
               }}
             >
               <Dialog.Content
-                class="flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ui-border bg-ui-surface text-ui-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
+                class="ns-anim-dialog flex max-h-[min(700px,88dvh)] w-full max-w-[600px] flex-col overflow-hidden rounded-[22px] border border-ui-border bg-ui-surface text-ui-ink shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
                 aria-label={resolvedName()}
               >
                 {/* Hero Header */}

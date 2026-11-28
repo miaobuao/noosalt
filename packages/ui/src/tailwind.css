@@ -55,3 +55,334 @@
   --font-sans: var(--ui-font-sans);
   --font-mono: var(--ui-font-mono);
 }
+
+/* Shared Motion Primitives (Material 3 Expressive) */
+@keyframes ns-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ns-scrim-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ns-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ns-dialog-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.975);
+  }
+}
+
+@keyframes ns-popover-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes ns-popover-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96) translateY(-2px);
+  }
+}
+
+@keyframes ns-popover-up-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes ns-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes ns-tooltip-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes ns-collapsible-down {
+  from {
+    height: 0;
+    opacity: 0;
+  }
+  to {
+    height: var(--kb-collapsible-content-height);
+    opacity: 1;
+  }
+}
+
+@keyframes ns-collapsible-up {
+  from {
+    height: var(--kb-collapsible-content-height);
+    opacity: 1;
+  }
+  to {
+    height: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes ns-slide-left-in {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ns-slide-right-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ns-drawer-left-in {
+  from {
+    opacity: 0.7;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ns-drawer-right-in {
+  from {
+    opacity: 0.7;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ns-slide-down-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ns-slide-up-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ns-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ns-fade-pure-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ns-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ns-anim-scrim {
+  animation: ns-scrim-in 180ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+.ns-anim-scrim[data-closed] {
+  animation: ns-scrim-out 130ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
+}
+
+.ns-anim-dialog {
+  animation: ns-dialog-in 210ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-dialog[data-closed] {
+  animation: ns-dialog-out 140ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
+}
+
+.ns-anim-popover {
+  transform-origin: var(--kb-popper-content-transform-origin, center top);
+  animation: ns-popover-in 150ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-popover[data-closed] {
+  animation: ns-popover-out 110ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
+}
+
+.ns-anim-popover-up {
+  transform-origin: bottom left;
+  animation: ns-popover-up-in 160ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+
+.ns-anim-tooltip {
+  transform-origin: var(--kb-popper-content-transform-origin, center bottom);
+  animation: ns-tooltip-in 120ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+.ns-anim-tooltip[data-closed] {
+  animation: ns-tooltip-out 90ms var(--ui-ease-accelerate, cubic-bezier(0.3, 0, 0.8, 0.15)) both;
+}
+
+.ns-anim-collapsible[data-expanded] {
+  animation: ns-collapsible-down 200ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1));
+}
+.ns-anim-collapsible[data-closed] {
+  animation: ns-collapsible-up 150ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+
+.ns-anim-slide-left {
+  animation: ns-slide-left-in 200ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-slide-right {
+  animation: ns-slide-right-in 200ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-drawer-left {
+  animation: ns-drawer-left-in 220ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-drawer-right {
+  animation: ns-drawer-right-in 220ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-slide-down {
+  animation: ns-slide-down-in 160ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-slide-up {
+  animation: ns-slide-up-in 170ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+}
+.ns-anim-view {
+  animation: ns-view-in 160ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+.ns-anim-fade {
+  animation: ns-fade-pure-in 150ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
+}
+.ns-anim-pop {
+  animation: ns-pop-in 170ms var(--ui-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+/* Smooth CSS grid height reveal for stateful non-unmounting sections */
+.ns-collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 210ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)),
+    opacity 160ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+.ns-collapse-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.ns-collapse-grid > .ns-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ns-anim-scrim,
+  .ns-anim-scrim[data-closed],
+  .ns-anim-dialog,
+  .ns-anim-dialog[data-closed],
+  .ns-anim-popover,
+  .ns-anim-popover[data-closed],
+  .ns-anim-popover-up,
+  .ns-anim-tooltip,
+  .ns-anim-tooltip[data-closed],
+  .ns-anim-collapsible[data-expanded],
+  .ns-anim-collapsible[data-closed],
+  .ns-anim-slide-left,
+  .ns-anim-slide-right,
+  .ns-anim-drawer-left,
+  .ns-anim-drawer-right,
+  .ns-anim-slide-down,
+  .ns-anim-slide-up,
+  .ns-anim-view,
+  .ns-anim-fade,
+  .ns-anim-pop {
+    animation: none !important;
+  }
+  .ns-collapse-grid {
+    transition: none !important;
+  }
+}

@@ -179,6 +179,7 @@
   border-radius: 10px;
   background: #000;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  animation: ns-fade-pure-in 180ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
 }
 
 .mv-state-box {
@@ -218,6 +219,7 @@
   background: var(--ui-surface);
   border-left: 1px solid var(--ui-border);
   z-index: 12;
+  animation: ns-slide-right-in 200ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
 }
 
 .mv-inspector-header {
@@ -346,6 +348,10 @@
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.mv-histogram-svg path {
+  animation: ns-fade-pure-in 140ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
 }
 
 .mv-hist-grid {
@@ -565,6 +571,15 @@
     bottom: 0;
     width: min(304px, 100%);
     box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
+    animation: ns-drawer-right-in 220ms var(--ui-ease-emphasized, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mv-video,
+  .mv-inspector,
+  .mv-histogram-svg path {
+    animation: none !important;
   }
 }
 

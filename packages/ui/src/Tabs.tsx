@@ -37,5 +37,5 @@ export function NsTabsTrigger(props: ComponentProps<typeof KobalteTabs.Trigger>)
 
 export function NsTabsContent(props: ComponentProps<typeof KobalteTabs.Content>) {
   const [local, rest] = splitProps(props, ["class"]);
-  return <KobalteTabs.Content class={cn("outline-none", local.class)} {...rest} />;
+  return <KobalteTabs.Content class={cn("ns-anim-view outline-none", local.class)} {...rest} />;
 }

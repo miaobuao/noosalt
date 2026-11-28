@@ -1,4 +1,4 @@
-import { For } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 
 export interface SegmentedOption<T extends string> {
   id?: string;
@@ -17,13 +17,69 @@ export interface SegmentedControlProps<T extends string> {
 
 export function SegmentedControl<T extends string>(props: SegmentedControlProps<T>) {
   const mode = () => props.role || "tablist";
+  let containerEl: HTMLDivElement | undefined;
+  const buttonRefs = new Map<T, HTMLButtonElement>();
+  const [indicator, setIndicator] = createSignal<{ left: number; width: number } | null>(null);
+
+  const measureIndicator = () => {
+    const activeBtn = buttonRefs.get(props.value);
+    if (!activeBtn || activeBtn.offsetWidth <= 0) {
+      setIndicator(null);
+      return;
+    }
+    setIndicator({
+      left: activeBtn.offsetLeft,
+      width: activeBtn.offsetWidth,
+    });
+  };
+
+  createEffect(() => {
+    void props.value;
+    void props.options;
+    queueMicrotask(measureIndicator);
+  });
+
+  onMount(() => {
+    measureIndicator();
+    if (typeof ResizeObserver !== "undefined" && containerEl) {
+      const ro = new ResizeObserver(measureIndicator);
+      ro.observe(containerEl);
+      onCleanup(() => ro.disconnect());
+    }
+  });
+
   return (
-    <div id={props.id} class="ns-segmented" role={mode()}>
+    <div
+      ref={containerEl}
+      id={props.id}
+      class={`ns-segmented${indicator() ? " has-indicator" : ""}`}
+      role={mode()}
+    >
+      <Show when={indicator()}>
+        {(rect) => (
+          <span
+            aria-hidden="true"
+            class="ns-seg-indicator"
+            style={{
+              width: `${rect().width}px`,
+              transform: `translateX(${rect().left}px)`,
+            }}
+          />
+        )}
+      </Show>
       <For each={props.options}>
         {(opt) => {
           const active = () => props.value === opt.value;
           return (
             <button
+              ref={(el) => {
+                buttonRefs.set(opt.value, el);
+                onCleanup(() => {
+                  if (buttonRefs.get(opt.value) === el) {
+                    buttonRefs.delete(opt.value);
+                  }
+                });
+              }}
               id={opt.id}
               type="button"
               class={`ns-seg-btn${active() ? " active" : ""}`}

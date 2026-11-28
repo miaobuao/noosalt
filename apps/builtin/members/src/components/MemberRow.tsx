@@ -110,7 +110,9 @@ export function MemberRow(props: MemberRowProps) {
             when={props.copied}
             fallback={<CopyIcon size={15} strokeWidth={2} />}
           >
-            <CheckIcon size={15} strokeWidth={2.2} />
+            <span class="ns-anim-pop inline-flex text-ui-success">
+              <CheckIcon size={15} strokeWidth={2.2} />
+            </span>
           </Show>
         </NsIconButton>
       </div>

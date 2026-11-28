@@ -635,7 +635,11 @@ export function App() {
             aria-label={dict().refresh}
             onClick={() => void refreshAll()}
           >
-            <RefreshCwIcon size={14} strokeWidth={2} />
+            <RefreshCwIcon
+              size={14}
+              strokeWidth={2}
+              class={busy() ? "animate-spin" : undefined}
+            />
           </NsIconButton>
         </div>
       </div>
@@ -664,7 +668,7 @@ export function App() {
           <Show
             when={!isSearching()}
             fallback={
-              <section class="flex flex-col gap-3">
+              <section class="ns-anim-view flex flex-col gap-3">
                 <div class="flex items-center justify-between gap-3">
                   <div class="text-[0.8125rem] font-semibold text-ui-muted">
                     {dict().searchResults(searchResults().length, trimmedQuery())}
@@ -759,7 +763,7 @@ export function App() {
             <Show
               when={filter() === "all"}
               fallback={
-                <section class="flex flex-col gap-3">
+                <section class="ns-anim-view flex flex-col gap-3">
                   <Show
                     when={filteredPkgs().length > 0}
                     fallback={

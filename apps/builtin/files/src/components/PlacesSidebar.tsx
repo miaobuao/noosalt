@@ -48,10 +48,17 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
 
   return (
     <Show when={props.open}>
+      <Show when={props.onCloseMobile}>
+        <div
+          class="ns-anim-scrim fixed inset-0 z-25 hidden bg-ui-scrim max-[480px]:block"
+          aria-hidden="true"
+          onClick={() => props.onCloseMobile?.()}
+        />
+      </Show>
       <aside
         data-testid="files-places-sidebar"
         aria-label={props.dict.places}
-        class="flex h-full w-[clamp(11.5rem,17vw,15.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 max-[480px]:absolute max-[480px]:inset-y-0 max-[480px]:left-0 max-[480px]:z-30 max-[480px]:w-[min(228px,calc(100vw-40px))] max-[480px]:bg-ui-surface-low max-[480px]:shadow-xl"
+        class="files-sidebar-anim flex h-full w-[clamp(11.5rem,17vw,15.5rem)] shrink-0 flex-col border-r border-ui-border bg-ui-surface-low/80 max-[480px]:absolute max-[480px]:inset-y-0 max-[480px]:left-0 max-[480px]:z-30 max-[480px]:w-[min(228px,calc(100vw-40px))] max-[480px]:bg-ui-surface-low max-[480px]:shadow-xl"
       >
         <div class="flex-1 space-y-4 overflow-y-auto p-2.5">
           <section class="space-y-0.5">

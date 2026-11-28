@@ -1390,7 +1390,7 @@ export function App() {
             <div class="flex shrink-0 items-center gap-2 @max-[600px]:w-full @max-[600px]:gap-1.5">
               <Show when={canWrite() ? clipboard() : null}>
                 {(clip) => (
-                  <div class="inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[0.75rem] text-ui-on-primary-container">
+                  <div class="ns-anim-pop inline-flex shrink-0 items-center gap-1 rounded-[10px] border border-ui-primary/40 bg-ui-primary-container/50 px-2 py-1 text-[0.75rem] text-ui-on-primary-container">
                     <button
                       type="button"
                       data-testid="paste-clipboard-btn"

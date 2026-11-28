@@ -356,7 +356,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
       return (
         <div
           data-testid="bsp-drop-placeholder"
-          class="flex h-full w-full flex-col items-center justify-center gap-2 rounded-[10px] border-2 border-dashed border-[var(--ui-primary)]/65 bg-[var(--ui-primary-container)]/20 p-4 text-center transition-all duration-150"
+          class="ns-anim-fade flex h-full w-full flex-col items-center justify-center gap-2 rounded-[10px] border-2 border-dashed border-[var(--ui-primary)]/65 bg-[var(--ui-primary-container)]/20 p-4 text-center transition-all duration-150"
         >
           <Show when={draggedSid}>
             {(sid) => (
@@ -403,7 +403,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                   return (
                     <div
                       data-testid="tab-drop-placeholder"
-                      class="flex h-7 max-w-[14rem] shrink-0 items-center gap-1.5 rounded-[0.5rem] border border-dashed border-[var(--ui-primary)]/70 bg-[var(--ui-primary-container)]/30 px-2 text-xs font-medium text-[var(--ui-primary)]"
+                      class="ns-anim-pop flex h-7 max-w-[14rem] shrink-0 items-center gap-1.5 rounded-[0.5rem] border border-dashed border-[var(--ui-primary)]/70 bg-[var(--ui-primary-container)]/30 px-2 text-xs font-medium text-[var(--ui-primary)]"
                     >
                       <Show when={draggedSid}>
                         {(sid) => (
@@ -818,7 +818,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                         left: `${pt().x + 12}px`,
                         top: `${pt().y + 12}px`,
                       }}
-                      class="pointer-events-none fixed z-50 flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[9px] border border-[var(--ui-primary)]/45 bg-[var(--ui-surface)]/95 px-2.5 text-xs font-medium text-[var(--ui-ink)] shadow-lg backdrop-blur-sm"
+                      class="ns-anim-pop pointer-events-none fixed z-50 flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[9px] border border-[var(--ui-primary)]/45 bg-[var(--ui-surface)]/95 px-2.5 text-xs font-medium text-[var(--ui-ink)] shadow-lg backdrop-blur-sm"
                     >
                       <AppIcon
                         appId={inst()?.appId ?? "sys.workbench"}
