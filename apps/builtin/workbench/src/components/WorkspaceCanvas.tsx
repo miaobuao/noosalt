@@ -37,6 +37,8 @@ export interface DragPreviewTarget {
   zone: DropZone;
 }
 
+export type ChromeFlightPhase = "pending" | "flying";
+
 export interface WorkspaceCanvasProps {
   dict: WorkbenchDict;
   hasSpaces: boolean;
@@ -45,6 +47,7 @@ export interface WorkspaceCanvasProps {
   previewWorkspace?: SpaceWorkspaceState | null;
   spacesByHex: ReadonlyMap<string, SpaceStatusSummary>;
   instancesBySurface: Map<SurfaceId, InstanceRecord>;
+  chromeFlightBySurface?: ReadonlyMap<SurfaceId, ChromeFlightPhase>;
   activeSurfaceId: SurfaceId | null;
   compact: boolean;
   netRect: Rect;
@@ -379,14 +382,24 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
       );
     }
 
+    const leafFlightPhase = () =>
+      leaf.tabs.length === 1
+        ? props.chromeFlightBySurface?.get(leaf.activeTab)
+        : undefined;
+
     return (
       <div
         data-testid={`bsp-leaf-${leaf.id}`}
         class={cn(
-          "relative flex h-full w-full flex-col overflow-hidden bg-transparent transition-[border-color,box-shadow] duration-150",
-          hasMultipleLeaves() && "rounded-[10px] border border-[var(--ui-border)]",
+          "relative flex h-full w-full flex-col bg-transparent transition-[border-color,box-shadow] duration-150",
+          leafFlightPhase() ? "overflow-visible" : "overflow-hidden",
+          hasMultipleLeaves() &&
+            (leafFlightPhase()
+              ? "rounded-[10px] border border-transparent"
+              : "rounded-[10px] border border-[var(--ui-border)]"),
           isFocused() &&
             hasMultipleLeaves() &&
+            !leafFlightPhase() &&
             "ring-1 ring-[var(--ui-primary)]/40",
           hasPlaceholderTab() &&
             "rounded-[10px] border-2 border-dashed border-[var(--ui-primary)]/65",
@@ -394,7 +407,13 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
       >
         <div
           data-testid="window-tab-bar"
-          class="wb-chrome flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          data-chrome-surface-id={leaf.tabs.length === 1 ? leaf.activeTab : undefined}
+          data-chrome-flight={leafFlightPhase() ?? "idle"}
+          class={cn(
+            "wb-chrome flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+            leafFlightPhase() === "pending" && "wb-chrome-flight-pending",
+            leafFlightPhase() === "flying" && "wb-chrome-in-flight",
+          )}
         >
             <For each={leaf.tabs}>
               {(surfaceId) => {
@@ -591,16 +610,32 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
   }
 
   const projection = () => projectDesktopLayout(renderedWorkspace(), props.netRect);
+  const anyChromeInFlight = createMemo(
+    () => (props.chromeFlightBySurface?.size ?? 0) > 0,
+  );
+  const compactFlightPhase = createMemo(() => {
+    const sid = props.activeSurfaceId;
+    return sid ? props.chromeFlightBySurface?.get(sid) : undefined;
+  });
 
   return (
     <main
       data-testid="workbench-canvas"
-      class="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-transparent"
+      class={cn(
+        "flex h-full min-w-0 flex-1 flex-col bg-transparent",
+        anyChromeInFlight() ? "overflow-visible" : "overflow-hidden",
+      )}
     >
       <Show when={props.compact}>
         <header
           data-testid="compact-window-header"
-          class="wb-chrome grid h-11 shrink-0 grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 border-b px-2.5"
+          data-chrome-surface-id={props.activeSurfaceId ?? undefined}
+          data-chrome-flight={compactFlightPhase() ?? "idle"}
+          class={cn(
+            "wb-chrome grid h-11 shrink-0 grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 border-b px-2.5",
+            compactFlightPhase() === "pending" && "wb-chrome-flight-pending",
+            compactFlightPhase() === "flying" && "wb-chrome-in-flight",
+          )}
         >
           <button
             type="button"
@@ -708,7 +743,8 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
           props.onWorkspaceCanvasRef(el);
         }}
         class={cn(
-          "relative min-h-0 flex-1 overflow-hidden bg-transparent",
+          "relative min-h-0 flex-1 bg-transparent",
+          anyChromeInFlight() ? "overflow-visible" : "overflow-hidden",
           !props.compact && hasMultipleLeaves() && "p-1.5",
         )}
       >
