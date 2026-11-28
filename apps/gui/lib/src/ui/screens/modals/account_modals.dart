@@ -190,6 +190,15 @@ class _AccountSwitcherDialog extends StatelessWidget {
                                             size: 36,
                                             seedHex: userHex ?? acct.accountId,
                                             label: acct.label,
+                                            avatarBytes: isActive
+                                                ? ctrl.activeSelfAvatar?.bytes
+                                                : null,
+                                            animated:
+                                                isActive &&
+                                                (ctrl
+                                                        .activeSelfAvatar
+                                                        ?.animated ??
+                                                    false),
                                           ),
                                           const SizedBox(width: 12),
                                           Expanded(

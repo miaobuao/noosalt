@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
+  SLOT_WORKBENCH_BACKDROP,
   localizeError,
   spacekernel,
   type SpaceStatusSummary,
@@ -127,7 +128,7 @@ function parentPath(p: string, spaceRoot: string): string {
   return idx <= 0 ? "/" : p.slice(0, idx);
 }
 
-const VOLUME_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})$/;
+const VOLUME_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/files$/;
 
 export function App() {
   const locale = useLocale();
@@ -573,10 +574,14 @@ export function App() {
         const personalHex = liveSpaces.find((s) => s.isPersonal)?.spaceHex.toLowerCase();
         const preferred =
           (envSpaceHex
-            ? volMounts.find((m) => m.mountPoint.toLowerCase() === `/spaces/${envSpaceHex}`)
+            ? volMounts.find(
+                (m) => m.mountPoint.toLowerCase() === `/spaces/${envSpaceHex}/files`,
+              )
             : undefined) ??
           (personalHex
-            ? volMounts.find((m) => m.mountPoint.toLowerCase() === `/spaces/${personalHex}`)
+            ? volMounts.find(
+                (m) => m.mountPoint.toLowerCase() === `/spaces/${personalHex}/files`,
+              )
             : undefined) ??
           volMounts[0]!;
         setSpaceRoot(preferred.mountPoint);
@@ -609,7 +614,7 @@ export function App() {
   }
 
   async function selectPinnedPlace(pin: PinnedPlaceEntry) {
-    const root = `/spaces/${pin.spaceHex}`;
+    const root = `/spaces/${pin.spaceHex}/files`;
     const full = pin.relativePath === "/" ? root : `${root}${pin.relativePath}`;
     setSpaceRoot(root);
     await navigateToDir(full);
@@ -763,7 +768,10 @@ export function App() {
 
   async function setFileAsWallpaper(fullPath: string) {
     try {
-      const res = await spacekernel.sys.setWallpaper(fullPath);
+      const res = await spacekernel.sys.setHostAsset(
+        SLOT_WORKBENCH_BACKDROP,
+        fullPath,
+      );
       if (res.status === "applied") {
         setTransferStatus(dict().wallpaperUpdated);
         window.setTimeout(() => {

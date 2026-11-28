@@ -27,7 +27,7 @@ const SPACE_A = "a".repeat(64);
 const SPACE_B = "b".repeat(64);
 
 function createMultiTipMemoryVfs() {
-  const dirs = new Set([`/spaces/${SPACE_A}`, `/spaces/${SPACE_B}`, "/data"]);
+  const dirs = new Set([`/spaces/${SPACE_A}/files`, `/spaces/${SPACE_B}/files`, "/data"]);
   // path -> Map<versionHex, Uint8Array> (current active tips)
   const tipsByPath = new Map();
   let seq = 1;
@@ -251,14 +251,14 @@ test("placesStore deterministically merges concurrent multi-device tips via read
 
 test("crossSpaceTransfer streams nested directories across Space volumes and checks trust boundary", async () => {
   const vfs = createMultiTipMemoryVfs();
-  await vfs.mkdir(`/spaces/${SPACE_A}/project`);
-  await vfs.writeBytes(`/spaces/${SPACE_A}/project/report.bin`, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  await vfs.mkdir(`/spaces/${SPACE_A}/files/project`);
+  await vfs.writeBytes(`/spaces/${SPACE_A}/files/project/report.bin`, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
 
-  assert.deepEqual(parseVolumePath(`/spaces/${SPACE_A}/project/report.bin`), {
+  assert.deepEqual(parseVolumePath(`/spaces/${SPACE_A}/files/project/report.bin`), {
     spaceHex: SPACE_A,
-    mountRoot: `/spaces/${SPACE_A}`,
+    mountRoot: `/spaces/${SPACE_A}/files`,
     relativePath: "/project/report.bin",
-    canonicalPath: `/spaces/${SPACE_A}/project/report.bin`,
+    canonicalPath: `/spaces/${SPACE_A}/files/project/report.bin`,
   });
   assert.equal(shouldWarnTrustBoundary({ isPersonal: true }, { isPersonal: false }), true);
   assert.equal(shouldWarnTrustBoundary({ isPersonal: false }, { isPersonal: true }), false);
@@ -273,8 +273,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "copy",
-        sourcePath: `/spaces/${SPACE_A}/project`,
-        targetDir: `/spaces/${SPACE_B}`,
+        sourcePath: `/spaces/${SPACE_A}/files/project`,
+        targetDir: `/spaces/${SPACE_B}/files`,
         targetName: "../escape",
       }),
     /Invalid destination name/,
@@ -284,8 +284,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "copy",
-        sourcePath: `/spaces/${SPACE_A.toUpperCase()}/project/`,
-        targetDir: `/spaces/${SPACE_A}`,
+        sourcePath: `/spaces/${SPACE_A.toUpperCase()}/files/project/`,
+        targetDir: `/spaces/${SPACE_A}/files`,
       }),
     /into itself/,
   );
@@ -294,8 +294,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "move",
-        sourcePath: `/spaces/${SPACE_A}`,
-        targetDir: `/spaces/${SPACE_B}`,
+        sourcePath: `/spaces/${SPACE_A}/files`,
+        targetDir: `/spaces/${SPACE_B}/files`,
       }),
     /volume root/,
   );
@@ -304,39 +304,39 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
   const copyRes = await transferCrossSpaceEntry({
     vfs,
     mode: "copy",
-    sourcePath: `/spaces/${SPACE_A}/project`,
-    targetDir: `/spaces/${SPACE_B}`,
+    sourcePath: `/spaces/${SPACE_A}/files/project`,
+    targetDir: `/spaces/${SPACE_B}/files`,
   });
-  assert.equal(copyRes.destinationPath, `/spaces/${SPACE_B}/project`);
+  assert.equal(copyRes.destinationPath, `/spaces/${SPACE_B}/files/project`);
   assert.equal(copyRes.copiedFiles, 1);
   assert.equal(copyRes.transferredBytes, 9);
-  const dstTips = await vfs.readTips(`/spaces/${SPACE_B}/project/report.bin`);
+  const dstTips = await vfs.readTips(`/spaces/${SPACE_B}/files/project/report.bin`);
   assert.equal(dstTips.length, 1);
   const copiedBytes = await vfs.readVersionBytes(
-    `/spaces/${SPACE_B}/project/report.bin`,
+    `/spaces/${SPACE_B}/files/project/report.bin`,
     dstTips[0].versionHex,
   );
   assert.deepEqual(Array.from(copiedBytes), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   // Original remains intact after copy
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/project/report.bin`)).length, 1);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/files/project/report.bin`)).length, 1);
 
   // Cross-space streaming move removes source after verified commit
   await transferCrossSpaceEntry({
     vfs,
     mode: "move",
-    sourcePath: `/spaces/${SPACE_A}/project`,
-    targetDir: `/spaces/${SPACE_B}`,
+    sourcePath: `/spaces/${SPACE_A}/files/project`,
+    targetDir: `/spaces/${SPACE_B}/files`,
     targetName: "moved-project",
   });
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_B}/moved-project/report.bin`)).length, 1);
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/project/report.bin`)).length, 0);
-  assert.equal(vfs.dirs.has(`/spaces/${SPACE_A}/project`), false);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_B}/files/moved-project/report.bin`)).length, 1);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/files/project/report.bin`)).length, 0);
+  assert.equal(vfs.dirs.has(`/spaces/${SPACE_A}/files/project`), false);
 });
 
 test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / Save Both / Manual Merge", async () => {
   const vfs = createMultiTipMemoryVfs();
   const encoder = new TextEncoder();
-  const path = `/spaces/${SPACE_A}/notes.md`;
+  const path = `/spaces/${SPACE_A}/files/notes.md`;
 
   const v1 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device A\nline 3"));
   const v2 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device B\nline 3"));

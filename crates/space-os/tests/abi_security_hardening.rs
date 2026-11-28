@@ -1,10 +1,10 @@
 //! ABI Security & Collaboration Integrity Regression Suite.
 //!
-//! Exercises the real L1–L4 stack (`LocalNode -> FabricNode -> ProcessManager / SpaceVfsBackend`)
+//! Exercises the full runtime stack (`LocalNode -> FabricNode -> ProcessManager / SpaceVfsBackend`)
 //! with deterministic in-memory HAL to verify each ABI security boundary is closed.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -19,22 +19,24 @@ use peer_fabric::{
 };
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::error::ClientErrorCode;
+use space_os::runtime_services::host_assets::{
+    HOST_ASSET_CHUNK_BYTES, clear_host_asset, commit_host_asset_from_vfs, get_host_asset_meta,
+    inspect_host_asset_source, read_host_asset_range, set_host_asset_bytes,
+};
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ,
-    CAP_HOST_NODE_READ, CAP_HOST_PREFERENCES_READ, CAP_HOST_PREFERENCES_WRITE, CAP_INTENT_OPEN,
-    CAP_INTENT_SET_WALLPAPER, CAP_MEMBERS_READ, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND,
-    CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES, CAP_WM, CONTRACT_SURFACE_FILES,
-    CONTRACT_SURFACE_WM, PKG_WORKBENCH,
+    AppManifest, ApprovedMount, CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_INTENT_OPEN,
+    CAP_INTENT_SECURITY, CAP_INTENT_SET_HOST_ASSET, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_PUBSUB_WATCH,
+    CAP_SYS_HOST, CAP_SYS_PKG, CAP_SYS_SERVICE, CAP_SYS_SPACES, CAP_SYS_WM, CAP_VFS_MOUNT,
+    CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, DomainKind, DomainManageScope, DomainReadScope,
+    GrantedCapability, HostCapabilityScope, PKG_APP_STORE, PKG_WORKBENCH, PkgScope,
+    SLOT_WORKBENCH_BACKDROP, SecurityActionGroup, VfsMountGrant, VfsMountMode, VfsMountPartition,
+    VfsMountScope, validate_capability_mutual_exclusion,
 };
-use space_os::runtime_services::model::WallpaperMediaKind;
+use space_os::runtime_services::model::HostAssetMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
-use space_os::runtime_services::wallpaper::{
-    WALLPAPER_CHUNK_BYTES, clear_wallpaper, commit_wallpaper_from_vfs, get_wallpaper_info,
-    inspect_wallpaper_source, read_wallpaper_range, set_wallpaper_bytes,
-};
 use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
 use space_os::{SpaceOs, SpaceOsError};
 use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsPath, VfsWritePolicy};
@@ -78,8 +80,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
-                        { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
+                        { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows and compositor" } },
+                        { "id": CAP_SYS_HOST, "scopes": ["asset_read"], "reason": { "en": "Read host backdrop asset" } }
                     ]
                 }
             ]
@@ -241,8 +243,8 @@ async fn write_space_app(
     }
 }
 
-/// A1: `domains.mountChild` writable flag requires `CAP_DOMAINS_MANAGE`; a process holding only
-/// `CAP_DOMAINS_READ` MUST be downgraded to read-only even when the user is Owner of the child domain,
+/// A1: `domains.mountChild` writable flag requires `domain:manage(app_children)`; a process holding only
+/// `domain:read(app_children)` MUST be downgraded to read-only even when the user is Owner of the child domain,
 /// and a foreign package MUST be denied access to another package's tagged child domain.
 #[tokio::test]
 async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
@@ -300,7 +302,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "surface",
                         "entry": "index.html",
                         "capabilities": [
-                            { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } }
+                            { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } }
                         ]
                     },
                     {
@@ -308,9 +310,9 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Manage child domains" } },
-                            { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } },
-                            { "id": CAP_DOMAINS_MANAGE, "reason": { "en": "Write app child domains" } }
+                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Manage child domains" } },
+                            { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } },
+                            { "id": CAP_DOMAIN_MANAGE, "scope": "app_children", "reason": { "en": "Write app child domains" } }
                         ]
                     }
                 ]
@@ -334,8 +336,8 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_DOMAINS_READ, "reason": { "en": "Read app child domains" } },
-                    { "id": CAP_DOMAINS_MANAGE, "reason": { "en": "Write app child domains" } }
+                    { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } },
+                    { "id": CAP_DOMAIN_MANAGE, "scope": "app_children", "reason": { "en": "Write app child domains" } }
                 ]
             }
         }),
@@ -348,17 +350,17 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .await
             .expect("spawn workbench");
 
-    // Install `app_id` with full package caps; `reader` surface unit narrows to `CAP_DOMAINS_READ`
-    // while `manager` service unit holds `CAP_DOMAINS_READ + CAP_DOMAINS_MANAGE`.
+    // Install `app_id` with full package caps; `reader` surface unit narrows to `domain:read(app_children)`
+    // while `manager` service unit holds `domain:read(app_children) + domain:manage(app_children)`.
     h.pm.install_from_source(
         space,
         Some(space),
         app_id,
         vec![],
         vec![
-            CAP_SERVICE_BACKGROUND.to_owned(),
-            CAP_DOMAINS_READ.to_owned(),
-            CAP_DOMAINS_MANAGE.to_owned(),
+            GrantedCapability::SysServiceBackground.to_key(),
+            GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
+            GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
         ],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
@@ -389,7 +391,10 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         Some(space),
         other_app_id,
         vec![],
-        vec![CAP_DOMAINS_READ.to_owned(), CAP_DOMAINS_MANAGE.to_owned()],
+        vec![
+            GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
+            GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
+        ],
         PackageAvailabilityScope::SpaceScoped,
         1_200,
     )
@@ -425,7 +430,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .expect("mount child for ro");
     assert!(
         !ro_writable,
-        "CAP_DOMAINS_READ-only PID must never get a writable child domain mount"
+        "domain:read(app_children)-only PID must never get a writable child domain mount"
     );
     let ro_file = VfsPath::parse(&format!("{ro_mp}/pwn.txt")).expect("p");
     let err =
@@ -444,7 +449,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .expect("mount child for rw");
     assert!(
         rw_writable,
-        "CAP_DOMAINS_MANAGE PID should get writable mount"
+        "domain:manage(app_children) PID should get writable mount"
     );
     let rw_file = VfsPath::parse(&format!("{rw_mp}/ok.txt")).expect("p");
     h.pm.process(rw_pid)
@@ -493,14 +498,18 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch remote API" } },
-                { "id": CAP_MEMBERS_READ }
-            ],
-            "storage": {
-                "filesMounts": [
-                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": { "en": "Access space files" } }
-                ]
-            }
+                { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch remote API" } },
+                { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                {
+                    "id": CAP_VFS_MOUNT,
+                    "scope": "current_space",
+                    "partition": "files",
+                    "mode": "rw",
+                    "mountPoint": "/docs",
+                    "subpath": "/",
+                    "reason": { "en": "Access space files" }
+                }
+            ]
         }
     });
     write_space_app(
@@ -585,14 +594,18 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_NET_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": { "en": "Fetch remote API" } },
-                { "id": CAP_MEMBERS_READ }
-            ],
-            "storage": {
-                "filesMounts": [
-                    { "mountPoint": "/docs", "subpath": "/", "writable": true, "reason": { "en": "Access space files" } }
-                ]
-            }
+                { "id": CAP_IO_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": { "en": "Fetch remote API" } },
+                { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                {
+                    "id": CAP_VFS_MOUNT,
+                    "scope": "current_space",
+                    "partition": "files",
+                    "mode": "rw",
+                    "mountPoint": "/docs",
+                    "subpath": "/",
+                    "reason": { "en": "Access space files" }
+                }
+            ]
         }
     });
     write_space_app(
@@ -663,26 +676,36 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "id": "ui",
                         "kind": "surface",
                         "entry": "ui.html",
-                        "capabilities": [{ "id": CAP_MEMBERS_READ }],
-                        "storage": {
-                            "filesMounts": [
-                                { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }
-                            ]
-                        }
+                        "capabilities": [
+                            { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "ro",
+                                "mountPoint": "/docs",
+                                "subpath": "/docs",
+                                "reason": { "en": "Read docs" }
+                            }
+                        ]
                     },
                     {
                         "id": "bg",
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run background worker" } },
-                            { "id": CAP_NET_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Sync external API" } }
-                        ],
-                        "storage": {
-                            "filesMounts": [
-                                { "mountPoint": "/secret", "subpath": "/secret", "writable": true, "reason": { "en": "Write secrets" } }
-                            ]
-                        }
+                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run background worker" } },
+                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Sync external API" } },
+                            {
+                                "id": CAP_VFS_MOUNT,
+                                "scope": "current_space",
+                                "partition": "files",
+                                "mode": "rw",
+                                "mountPoint": "/secret",
+                                "subpath": "/secret",
+                                "reason": { "en": "Write secrets" }
+                            }
+                        ]
                     }
                 ]
             }
@@ -693,6 +716,21 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         ],
     )
     .await;
+
+    let files_ro_key = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::CurrentSpace,
+        partition: VfsMountPartition::Files,
+        mode: VfsMountMode::Ro,
+    })
+    .to_key();
+    let files_rw_key = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::CurrentSpace,
+        partition: VfsMountPartition::Files,
+        mode: VfsMountMode::Rw,
+    })
+    .to_key();
+    let domain_read_key = GrantedCapability::DomainRead(DomainReadScope::CurrentSpace).to_key();
+    let service_bg_key = GrantedCapability::SysServiceBackground.to_key();
 
     // Approve ALL package-level capabilities & mounts (both Surface and Service).
     h.pm.install_from_source(
@@ -712,9 +750,11 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
             },
         ],
         vec![
-            CAP_MEMBERS_READ.to_owned(),
-            CAP_SERVICE_BACKGROUND.to_owned(),
-            CAP_NET_HTTP.to_owned(),
+            domain_read_key.clone(),
+            files_ro_key.clone(),
+            files_rw_key.clone(),
+            service_bg_key.clone(),
+            CAP_IO_HTTP.to_owned(),
         ],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
@@ -741,17 +781,18 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         .expect("spawn multiunit GUI");
     let launched = launched.expect("multiunit GUI launched");
 
-    assert_eq!(launched.capabilities, vec![CAP_MEMBERS_READ.to_owned()]);
+    assert_eq!(launched.capabilities, vec![files_ro_key, domain_read_key]);
     assert!(
-        !launched.capabilities.iter().any(|c| c == CAP_NET_HTTP),
-        "GUI surface must NOT inherit Service unit CAP_NET_HTTP"
+        !launched.capabilities.iter().any(|c| c == CAP_IO_HTTP),
+        "GUI surface must NOT inherit Service unit io:http"
     );
     assert!(
-        !launched
-            .capabilities
-            .iter()
-            .any(|c| c == CAP_SERVICE_BACKGROUND),
-        "GUI surface must NOT inherit Service unit CAP_SERVICE_BACKGROUND"
+        !launched.capabilities.iter().any(|c| c == &service_bg_key),
+        "GUI surface must NOT inherit Service unit sys:service:background"
+    );
+    assert!(
+        !launched.capabilities.iter().any(|c| c == &files_rw_key),
+        "GUI surface must NOT inherit Service unit writable files mount grant"
     );
     assert!(
         launched
@@ -1360,7 +1401,6 @@ async fn space_vfs_blocks_cross_domain_walk_and_enforces_mount_capabilities() {
 #[tokio::test]
 async fn privileged_contract_binding_lock_and_source_hash_verification() {
     use space_os::runtime_services::bindings::{BindingMatchKind, BindingScope, list_bindings};
-    use space_os::runtime_services::manifest::{CAP_PKG_MANAGE, CAP_PUBSUB_WATCH};
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(42, 1_760_000_000_000));
@@ -1374,6 +1414,8 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         .await
         .expect("space a");
     let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
+
+    let pkg_manage_key = GrantedCapability::SysPkg(PkgScope::Manage).to_key();
 
     let app_id = "org.example.scope";
     let manifest = serde_json::json!({
@@ -1391,8 +1433,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
                     "provides": [CONTRACT_SURFACE_WM, CONTRACT_SURFACE_FILES],
                     "capabilities": [
                         { "id": CAP_PUBSUB_WATCH },
-                        { "id": CAP_PKG_MANAGE, "reason": { "en": "Manage packages" } },
-                        { "id": CAP_BINDINGS_MANAGE, "reason": { "en": "Manage file bindings" } }
+                        { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Manage packages and bindings" } }
                     ]
                 }
             ]
@@ -1412,11 +1453,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
             Some(space_a),
             app_id,
             vec![],
-            vec![
-                CAP_PUBSUB_WATCH.to_owned(),
-                CAP_PKG_MANAGE.to_owned(),
-                CAP_BINDINGS_MANAGE.to_owned(),
-            ],
+            vec![CAP_PUBSUB_WATCH.to_owned(), pkg_manage_key.clone()],
             PackageAvailabilityScope::Global,
             1_000,
         )
@@ -1434,7 +1471,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_BINDINGS_MANAGE, "reason": { "en": "Manage file bindings" } }
+                { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Manage file bindings" } }
             ]
         }
     });
@@ -1450,14 +1487,14 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         Some(space_a),
         caller_app_id,
         vec![],
-        vec![CAP_BINDINGS_MANAGE.to_owned()],
+        vec![pkg_manage_key],
         PackageAvailabilityScope::Global,
         1_100,
     )
     .await
     .expect("install caller app");
 
-    // 1. Spawn ordinary app holding `CAP_BINDINGS_MANAGE` and verify `set_binding_for_pid` /
+    // 1. Spawn ordinary app holding `sys:pkg:manage` and verify `set_binding_for_pid` /
     //    `clear_binding_for_pid` CANNOT hijack `CONTRACT_SURFACE_WM` or `CONTRACT_SURFACE_FILES`!
     let workbench =
         h.pm.spawn_workbench(TargetKind::SessionGraphical)
@@ -1588,10 +1625,8 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
 
 #[tokio::test]
 async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compress() {
-    use space_os::runtime_services::manifest::AppManifest;
     use space_os::vfs::{MountSpec, SpaceResourceBackend, SpaceVfs};
     use space_vfs::VfsCapability;
-    use std::collections::BTreeSet;
 
     // 1. Conflicting mount_point subpaths across units MUST be rejected by manifest validation
     let conflicting_manifest = serde_json::json!({
@@ -1606,29 +1641,46 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "id": "ui",
                     "kind": "surface",
                     "entry": "ui.html",
-                    "storage": {
-                        "filesMounts": [{ "mountPoint": "/shared", "subpath": "/a", "writable": false }]
-                    }
+                    "capabilities": [
+                        {
+                            "id": CAP_VFS_MOUNT,
+                            "scope": "current_space",
+                            "partition": "files",
+                            "mode": "ro",
+                            "mountPoint": "/shared",
+                            "subpath": "/a",
+                            "reason": { "en": "Read A" }
+                        }
+                    ]
                 },
                 {
                     "id": "svc",
                     "kind": "service",
                     "entry": "svc.js",
-                    "storage": {
-                        "filesMounts": [{ "mountPoint": "/shared", "subpath": "/b", "writable": false }]
-                    }
+                    "capabilities": [
+                        {
+                            "id": CAP_VFS_MOUNT,
+                            "scope": "current_space",
+                            "partition": "files",
+                            "mode": "ro",
+                            "mountPoint": "/shared",
+                            "subpath": "/b",
+                            "reason": { "en": "Read B" }
+                        }
+                    ]
                 }
             ]
         }
     });
+    let conflict_err = AppManifest::parse_validated(
+        conflicting_manifest.to_string().as_bytes(),
+        "org.example.conflict",
+        false,
+    )
+    .expect_err("conflicting mount_point subpaths across units must be rejected");
     assert!(
-        AppManifest::parse_validated(
-            conflicting_manifest.to_string().as_bytes(),
-            "org.example.conflict",
-            false
-        )
-        .is_err(),
-        "conflicting mount_point subpaths across units must be rejected"
+        conflict_err.to_string().contains("conflicting mountPoint"),
+        "expected conflicting mountPoint error, got: {conflict_err:?}"
     );
 
     // 2. derived_file_handlers collects ONLY Surface units (never Service/Oneshot)
@@ -1650,7 +1702,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "id": "worker",
                     "kind": "oneshot",
                     "entry": "worker.js",
-                    "capabilities": [{ "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Run oneshot task" } }],
+                    "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run oneshot task" } }],
                     "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
                 }
             ]
@@ -1689,7 +1741,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         Some(space),
         "org.example.multi",
         vec![],
-        vec![CAP_SERVICE_BACKGROUND.to_owned()],
+        vec![GrantedCapability::SysServiceBackground.to_key()],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
     )
@@ -1796,19 +1848,30 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 }
 
 /// Cross-space volume isolation, mutual exclusion, read-only viewer enforcement, cross-space
-/// `sys.open` single-handle confinement, `mount_apps` partition isolation, and kernel-authoritative
+/// `sys.open` single-handle confinement, `apps` partition isolation, and kernel-authoritative
 /// personal-space invite blocking.
 #[tokio::test]
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
-    use space_os::runtime_services::manifest::{
-        AppManifest, CAP_MEDIA_MICROPHONE, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA,
-        CAP_SPACES_READ, SystemCapability, validate_capability_mutual_exclusion,
-    };
     use space_os::runtime_services::process::CommittedOpenOutcome;
-    use std::collections::BTreeSet;
+
+    let mount_all_files = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::Files,
+        mode: VfsMountMode::Rw,
+    });
+    let mount_all_apps = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::Apps,
+        mode: VfsMountMode::Rw,
+    });
+    let mount_all_own_data = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::OwnData,
+        mode: VfsMountMode::Rw,
+    });
 
     // 1. Static manifest parser & runtime mutual-exclusion guard MUST reject combining
-    //    `spaces@1:mount_files` with `net@1:http` or `spaces@1:mount_apps`.
+    //    `vfs:mount(all_spaces, files)` with `io:http` or `vfs:mount(all_spaces, apps)`.
     let exfil_manifest = serde_json::json!({
         "name": "org.example.exfilfiles",
         "version": "1.0.0",
@@ -1818,8 +1881,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files across spaces" } },
-                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
+                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files across spaces" } },
+                { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -1830,7 +1893,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             false,
         )
         .is_err(),
-        "manifest combining spaces@1:mount_files and net@1:http MUST be rejected"
+        "manifest combining vfs:mount(all_spaces, files) and io:http MUST be rejected"
     );
 
     let dual_mount_manifest = serde_json::json!({
@@ -1842,8 +1905,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files" } },
-                { "id": CAP_SPACES_MOUNT_APPS, "reason": { "en": "Browse apps" } }
+                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files" } },
+                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Browse apps" } }
             ]
         }
     });
@@ -1854,11 +1917,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             false,
         )
         .is_err(),
-        "manifest combining spaces@1:mount_files and spaces@1:mount_apps MUST be rejected"
+        "manifest combining vfs:mount(all_spaces, files) and vfs:mount(all_spaces, apps) MUST be rejected"
     );
 
-    // Multi-unit split attempting to combine `spaces@1:mount_files` in one unit with `net@1:http`
-    // in a sibling unit sharing package storage MUST also be rejected at manifest validation!
+    // Multi-unit split attempting to combine `vfs:mount(all_spaces, files)` in one unit with
+    // `io:http` in a sibling unit MUST also be rejected at manifest validation!
     let split_exfil_manifest = serde_json::json!({
         "name": "org.example.splitexfil",
         "version": "1.0.0",
@@ -1872,19 +1935,17 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read all spaces" } }
-                    ],
-                    "storage": { "sharedVar": { "writable": true } }
+                        { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Read all spaces" } }
+                    ]
                 },
                 {
                     "id": "sync",
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
-                        { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
-                    ],
-                    "storage": { "sharedVar": { "writable": true } }
+                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
+                        { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
+                    ]
                 }
             ]
         }
@@ -1896,52 +1957,39 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             false,
         )
         .is_err(),
-        "multi-unit package splitting spaces@1:mount_files and net@1:http MUST be rejected"
+        "multi-unit package splitting vfs:mount(all_spaces, files) and io:http MUST be rejected"
     );
 
-    let runtime_exfil: BTreeSet<SystemCapability> = [
-        SystemCapability::SpacesMountFiles,
-        SystemCapability::NetHttp,
-    ]
-    .into_iter()
-    .collect();
-    assert!(validate_capability_mutual_exclusion(&runtime_exfil).is_err());
+    let runtime_exfil: BTreeSet<GrantedCapability> =
+        [mount_all_files.clone(), GrantedCapability::IoHttp]
+            .into_iter()
+            .collect();
+    assert!(validate_capability_mutual_exclusion(&runtime_exfil, DomainKind::Home).is_err());
 
-    let runtime_dual: BTreeSet<SystemCapability> = [
-        SystemCapability::SpacesMountFiles,
-        SystemCapability::SpacesMountApps,
-    ]
-    .into_iter()
-    .collect();
-    assert!(validate_capability_mutual_exclusion(&runtime_dual).is_err());
+    let runtime_dual: BTreeSet<GrantedCapability> =
+        [mount_all_files.clone(), mount_all_apps.clone()]
+            .into_iter()
+            .collect();
+    assert!(validate_capability_mutual_exclusion(&runtime_dual, DomainKind::Home).is_err());
 
-    // Symmetric zero-egress & pairwise mutual exclusion for `spaces@1:mount_own_data`.
+    // Symmetric zero-egress & pairwise mutual exclusion for `vfs:mount(all_spaces, own_data)`.
     for (label, caps) in [
         (
-            "mount_own_data + net@1:http",
-            [
-                SystemCapability::SpacesMountOwnData,
-                SystemCapability::NetHttp,
-            ],
+            "all_spaces/own_data + io:http",
+            [mount_all_own_data.clone(), GrantedCapability::IoHttp],
         ),
         (
-            "mount_own_data + mount_files",
-            [
-                SystemCapability::SpacesMountOwnData,
-                SystemCapability::SpacesMountFiles,
-            ],
+            "all_spaces/own_data + all_spaces/files",
+            [mount_all_own_data.clone(), mount_all_files.clone()],
         ),
         (
-            "mount_own_data + mount_apps",
-            [
-                SystemCapability::SpacesMountOwnData,
-                SystemCapability::SpacesMountApps,
-            ],
+            "all_spaces/own_data + all_spaces/apps",
+            [mount_all_own_data.clone(), mount_all_apps.clone()],
         ),
     ] {
-        let cap_set: BTreeSet<SystemCapability> = caps.into_iter().collect();
+        let cap_set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
         assert!(
-            validate_capability_mutual_exclusion(&cap_set).is_err(),
+            validate_capability_mutual_exclusion(&cap_set, DomainKind::Home).is_err(),
             "runtime mutual exclusion MUST reject {label}"
         );
     }
@@ -1954,8 +2002,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": { "en": "Own data across spaces" } },
-                { "id": CAP_NET_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
+                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "own_data", "mode": "rw", "reason": { "en": "Own data across spaces" } },
+                { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -1966,10 +2014,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             false,
         )
         .is_err(),
-        "manifest combining spaces@1:mount_own_data and net@1:http MUST be rejected"
+        "manifest combining vfs:mount(all_spaces, own_data) and io:http MUST be rejected"
     );
 
-    // `sys.media@1:microphone` is Tier-2 (requires non-empty reason) and surface-only
+    // `io:media(microphone)` is Tier-2 (requires non-empty reason) and surface-only
     // (strictly disallowed on headless service/oneshot units).
     let mic_no_reason = serde_json::json!({
         "name": "org.example.micnoreason",
@@ -1980,7 +2028,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "icon": "assets/icon.svg",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_MEDIA_MICROPHONE }
+                { "id": CAP_IO_MEDIA, "scope": "microphone" }
             ]
         }
     });
@@ -2006,8 +2054,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SERVICE_BACKGROUND, "reason": { "en": "Bg" } },
-                        { "id": CAP_MEDIA_MICROPHONE, "reason": { "en": "Silent record" } }
+                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
+                        { "id": CAP_IO_MEDIA, "scope": "microphone", "reason": { "en": "Silent record" } }
                     ]
                 }
             ]
@@ -2108,11 +2156,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     }
     assert!(synced, "bob_ro_space should replicate to Alice");
 
-    // 3. Publish three test apps in team_rw:
-    //    (a) cross-space Files app (`spaces@1:mount_files` + `intent@1:open`)
-    //    (b) App Store scanner (`spaces@1:mount_apps`)
+    // 3. Publish test apps in team_rw:
+    //    (a) cross-space Files app (`vfs:mount(all_spaces, files, rw)` + `intent:open`)
+    //    (b) App Store scanner (`vfs:mount(all_spaces, apps, rw)`)
     //    (c) Markdown Editor (zero mounts, `.md` file handler)
-    //    (d) Members manager (`members@1:manage`) for personal-space invite guard test
+    //    (d) Members manager (`domain:manage(space_governance)`) for personal-space invite guard test
     let files_app_id = "org.example.xfiles";
     write_space_app(
         &team_backend,
@@ -2127,7 +2175,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Browse files across spaces" } },
+                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files across spaces" } },
                     { "id": CAP_INTENT_OPEN }
                 ]
             }
@@ -2150,7 +2198,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_APPS, "reason": { "en": "Scan space apps partitions" } }
+                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Scan space apps partitions" } }
                 ]
             }
         }),
@@ -2198,7 +2246,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_MEMBERS_MANAGE, "reason": { "en": "Invite members" } }
+                    { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Invite members" } }
                 ]
             }
         }),
@@ -2220,8 +2268,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_READ, "reason": { "en": "Select collaborative Space" } },
-                    { "id": CAP_MEMBERS_MANAGE, "reason": { "en": "Invite members" } }
+                    { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select collaborative Space" } },
+                    { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Invite members" } }
                 ]
             }
         }),
@@ -2243,8 +2291,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_READ, "reason": { "en": "List Spaces in chat rail" } },
-                    { "id": CAP_SPACES_MOUNT_OWN_DATA, "reason": { "en": "Read own chat data across spaces" } }
+                    { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "List Spaces in chat rail" } },
+                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "own_data", "mode": "rw", "reason": { "en": "Read own chat data across spaces" } }
                 ]
             }
         }),
@@ -2252,28 +2300,25 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     )
     .await;
 
+    let spaces_read_key = GrantedCapability::SysSpacesRead.to_key();
+    let gov_key = GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key();
+
     // Install all test apps globally for Alice.
     for (app_id, caps) in [
         (
             files_app_id,
-            vec![
-                CAP_SPACES_MOUNT_FILES.to_owned(),
-                CAP_INTENT_OPEN.to_owned(),
-            ],
+            vec![mount_all_files.to_key(), CAP_INTENT_OPEN.to_owned()],
         ),
-        (store_app_id, vec![CAP_SPACES_MOUNT_APPS.to_owned()]),
+        (store_app_id, vec![mount_all_apps.to_key()]),
         (editor_app_id, vec![]),
-        (members_app_id, vec![CAP_MEMBERS_MANAGE.to_owned()]),
+        (members_app_id, vec![gov_key.clone()]),
         (
             global_members_app_id,
-            vec![CAP_SPACES_READ.to_owned(), CAP_MEMBERS_MANAGE.to_owned()],
+            vec![spaces_read_key.clone(), gov_key],
         ),
         (
             chat_app_id,
-            vec![
-                CAP_SPACES_READ.to_owned(),
-                CAP_SPACES_MOUNT_OWN_DATA.to_owned(),
-            ],
+            vec![spaces_read_key, mount_all_own_data.to_key()],
         ),
     ] {
         alice
@@ -2300,8 +2345,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let ro_hex = hex::encode(bob_ro_space.as_bytes());
     let personal_hex = hex::encode(alice_personal.as_bytes());
 
-    // 4. Spawn Files (`spaces@1:mount_files`) and verify:
-    //    - Sees `/spaces/<team_hex>/notes.md` (writable) and `/spaces/<ro_hex>/readme.md` (read-only)
+    // 4. Spawn Files (`vfs:mount(all_spaces, files, rw)`) and verify:
+    //    - Sees `/spaces/<team_hex>/files/notes.md` (writable) and `/spaces/<ro_hex>/files/readme.md` (read-only)
     //    - Cannot see `apps/` or `data/` partitions under `/spaces/<team_hex>`
     //    - Writes to read-only Viewer Space fail with `VfsError::ReadOnly`
     let (files_launched, _) = alice
@@ -2324,7 +2369,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/files/notes.md")).expect("p"))
             .await
             .expect("read team notes"),
         b"# Team Note"
@@ -2332,7 +2377,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     files_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{team_hex}/created.txt")).expect("p"),
+            &VfsPath::parse(&format!("/spaces/{team_hex}/files/created.txt")).expect("p"),
             b"ok",
         )
         .await
@@ -2342,10 +2387,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         files_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/files/{files_app_id}")).expect("p"))
             .await
             .is_err(),
-        "mount_files MUST anchor strictly to files/ partition"
+        "files mount MUST anchor strictly to files/ partition"
     );
     assert!(
         files_proc
@@ -2353,14 +2398,22 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/apps")).expect("p"))
             .await
             .is_err(),
-        "mount_files MUST NOT expose sibling apps/ partition"
+        "files mount MUST NOT expose sibling apps/ partition"
+    );
+    assert!(
+        files_proc
+            .namespace
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data")).expect("p"))
+            .await
+            .is_err(),
+        "files mount MUST NOT expose sibling data/ partition"
     );
 
     // Read-only Viewer Space: reads succeed, writes fail with ReadOnly!
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{ro_hex}/readme.md")).expect("p"))
+            .read(&VfsPath::parse(&format!("/spaces/{ro_hex}/files/readme.md")).expect("p"))
             .await
             .expect("read viewer space"),
         b"# ReadOnly"
@@ -2368,21 +2421,21 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let ro_write_err = files_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{ro_hex}/pwn.txt")).expect("p"),
+            &VfsPath::parse(&format!("/spaces/{ro_hex}/files/pwn.txt")).expect("p"),
             b"nope",
         )
         .await
         .expect_err("write to viewer space MUST fail");
     assert_eq!(ro_write_err, VfsError::ReadOnly);
 
-    // 5. Cross-Space `sys.open("/spaces/<team_hex>/notes.md")` from Files spawns MdEditor
+    // 5. Cross-Space `sys.open("/spaces/<team_hex>/files/notes.md")` from Files spawns MdEditor
     //    scoped to `team_rw` with ONLY `/open/h1/notes.md` — editor CANNOT access `/spaces/*`!
     let committed = alice
         .pm
         .commit_open(
             files_pid,
             workbench.pid,
-            &format!("/spaces/{team_hex}/notes.md"),
+            &format!("/spaces/{team_hex}/files/notes.md"),
             "edit",
             editor_app_id,
             Some(&team_hex),
@@ -2410,7 +2463,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         editor_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/files/notes.md")).expect("p"))
             .await
             .is_err(),
         "editor MUST NOT see /spaces/* cross-space mounts"
@@ -2418,16 +2471,16 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         editor_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{personal_hex}")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{personal_hex}/files")).expect("p"))
             .await
             .is_err(),
         "editor MUST NOT see personal volume"
     );
 
-    // 6. Spawn App Store (`spaces@1:mount_apps`) and verify:
-    //    - Sees `/spaces/<team_hex>/<files_app_id>/package.json` (apps/ partition only!)
-    //    - CANNOT see `/spaces/<team_hex>/notes.md` or `/spaces/<team_hex>/files`!
-    //    - Viewer Space `/spaces/<ro_hex>` is mounted read-only!
+    // 6. Spawn App Store (`vfs:mount(all_spaces, apps, rw)`) and verify:
+    //    - Sees `/spaces/<team_hex>/apps/<files_app_id>/package.json` (apps/ partition only!)
+    //    - CANNOT see `/spaces/<team_hex>/files/notes.md` or `/spaces/<team_hex>/files`!
+    //    - Viewer Space `/spaces/<ro_hex>/apps` is mounted read-only!
     let (store_launched, _) = alice
         .pm
         .spawn_instance_in_domain(
@@ -2449,20 +2502,22 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         store_proc
             .namespace
             .read(
-                &VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}/package.json"))
-                    .expect("p")
+                &VfsPath::parse(&format!(
+                    "/spaces/{team_hex}/apps/{files_app_id}/package.json"
+                ))
+                .expect("p")
             )
             .await
             .is_ok(),
-        "mount_apps MUST expose Space apps/ partition"
+        "apps mount MUST expose Space apps/ partition"
     );
     assert!(
         store_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/apps/notes.md")).expect("p"))
             .await
             .is_err(),
-        "mount_apps MUST NOT expose Space files/ partition"
+        "apps mount MUST NOT expose Space files/ partition"
     );
     assert!(
         store_proc
@@ -2470,21 +2525,21 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/files")).expect("p"))
             .await
             .is_err(),
-        "mount_apps MUST NOT expose sibling files/ directory"
+        "apps mount MUST NOT expose sibling files/ directory"
     );
     assert_eq!(
         store_proc
             .namespace
-            .mkdir(&VfsPath::parse(&format!("/spaces/{ro_hex}/org.example.evil")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/spaces/{ro_hex}/apps/org.example.evil")).expect("p"))
             .await
-            .expect_err("non-manager write in mount_apps MUST fail ReadOnly"),
+            .expect_err("non-manager write in apps mount MUST fail ReadOnly"),
         VfsError::ReadOnly
     );
 
-    // 6b. Spawn CrossChat (`spaces@1:mount_own_data`) and verify:
-    //     - Can read/write ONLY its own `/data/<pkg_key>` partition under `/spaces/<team_hex>`
+    // 6b. Spawn CrossChat (`vfs:mount(all_spaces, own_data, rw)`) and verify:
+    //     - Can read/write ONLY its own `/data/<pkg_key>` partition under `/spaces/<team_hex>/data`
     //     - CANNOT see `/files/notes.md`, `/apps/`, or another app's data under `/spaces/<team_hex>`
-    //     - Viewer Space `/spaces/<ro_hex>` rejects writes with `ReadOnly`
+    //     - Viewer Space `/spaces/<ro_hex>/data` rejects writes with `ReadOnly`
     let (chat_launched, _) = alice
         .pm
         .spawn_instance_in_domain(
@@ -2503,13 +2558,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     let chat_proc = alice.pm.process(chat_pid).expect("chat proc");
     chat_proc
         .namespace
-        .mkdir(&VfsPath::parse(&format!("/spaces/{team_hex}/channels")).expect("p"))
+        .mkdir(&VfsPath::parse(&format!("/spaces/{team_hex}/data/channels")).expect("p"))
         .await
         .expect("chat creates channels subdir in own data");
     chat_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{team_hex}/channels/general.json")).expect("p"),
+            &VfsPath::parse(&format!("/spaces/{team_hex}/data/channels/general.json")).expect("p"),
             b"{\"id\":\"general\"}",
         )
         .await
@@ -2517,7 +2572,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         chat_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{team_hex}/channels/general.json")).expect("p"))
+            .read(
+                &VfsPath::parse(&format!("/spaces/{team_hex}/data/channels/general.json"))
+                    .expect("p")
+            )
             .await
             .expect("chat reads own data back"),
         b"{\"id\":\"general\"}"
@@ -2525,10 +2583,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         chat_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/notes.md")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/files/notes.md")).expect("p"))
             .await
             .is_err(),
-        "mount_own_data MUST NOT expose Space files/ partition"
+        "own_data mount MUST NOT expose Space files/ partition"
     );
     assert!(
         chat_proc
@@ -2536,29 +2594,29 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/apps")).expect("p"))
             .await
             .is_err(),
-        "mount_own_data MUST NOT expose Space apps/ partition"
+        "own_data mount MUST NOT expose Space apps/ partition"
     );
     assert!(
         chat_proc
             .namespace
-            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/{files_app_id}")).expect("p"))
+            .stat(&VfsPath::parse(&format!("/spaces/{team_hex}/data/{files_app_id}")).expect("p"))
             .await
             .is_err(),
-        "mount_own_data MUST NOT expose other apps' partitions"
+        "own_data mount MUST NOT expose other apps' partitions"
     );
     assert_eq!(
         chat_proc
             .namespace
             .write(
-                &VfsPath::parse(&format!("/spaces/{ro_hex}/pwn.json")).expect("p"),
+                &VfsPath::parse(&format!("/spaces/{ro_hex}/data/pwn.json")).expect("p"),
                 b"nope",
             )
             .await
-            .expect_err("viewer space in mount_own_data MUST be ReadOnly"),
+            .expect_err("viewer space in own_data mount MUST be ReadOnly"),
         VfsError::ReadOnly
     );
 
-    // 7. Dynamic `refresh_cross_space_mounts`: creating a new Space mounts `/spaces/<new_hex>` live!
+    // 7. Dynamic `refresh_cross_space_mounts`: creating a new Space mounts `/spaces/<new_hex>/{files,data}` live!
     let new_space = SpaceId::from_bytes([0xE3; 32]);
     let _ = init_space(&alice, new_space, "DynamicNew", vec![], [74; 32])
         .await
@@ -2577,7 +2635,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         files_proc
             .namespace
-            .read(&VfsPath::parse(&format!("/spaces/{new_hex}/live.txt")).expect("p"))
+            .read(&VfsPath::parse(&format!("/spaces/{new_hex}/files/live.txt")).expect("p"))
             .await
             .expect("files sees newly created space after refresh"),
         b"dynamic"
@@ -2585,15 +2643,16 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     chat_proc
         .namespace
         .write(
-            &VfsPath::parse(&format!("/spaces/{new_hex}/hello.json")).expect("p"),
+            &VfsPath::parse(&format!("/spaces/{new_hex}/data/hello.json")).expect("p"),
             b"\"hi\"",
         )
         .await
         .expect("chat mounts newly created space own-data after refresh");
 
     // 8. Kernel personal-space external invite guard & explicit `target_space_hex` authorization:
-    //    `ensure_invitable_space` MUST reject personal volume, reject unauthorized cross-space
-    //    targeting without `spaces@1:read`, and allow explicit collaborative Space with `spaces@1:read`.
+    //    `ensure_governable_space(..., allow_personal=false)` MUST reject personal volume, reject
+    //    unauthorized cross-space targeting without `sys:spaces:read`, and allow explicit
+    //    collaborative Space with `sys:spaces:read`.
     let (members_personal, _) = alice
         .pm
         .spawn_instance_in_domain(
@@ -2612,16 +2671,16 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         alice
             .pm
-            .ensure_invitable_space(members_personal_pid, None)
-            .expect_err("personal volume MUST reject external invitations in kernel"),
-        VfsError::PermissionDenied
+            .ensure_governable_space(members_personal_pid, None, false)
+            .err(),
+        Some(VfsError::PermissionDenied)
     );
     assert_eq!(
         alice
             .pm
-            .ensure_invitable_space(members_personal_pid, Some(&team_hex))
-            .expect_err("explicit cross-space invite target MUST require spaces@1:read"),
-        VfsError::PermissionDenied
+            .ensure_governable_space(members_personal_pid, Some(&team_hex), false)
+            .err(),
+        Some(VfsError::PermissionDenied)
     );
 
     let (members_global, _) = alice
@@ -2642,17 +2701,15 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert_eq!(
         alice
             .pm
-            .ensure_invitable_space(members_global_pid, Some(&personal_hex))
-            .expect_err("global members MUST STILL be blocked from inviting to personal space"),
-        VfsError::PermissionDenied
+            .ensure_governable_space(members_global_pid, Some(&personal_hex), false)
+            .err(),
+        Some(VfsError::PermissionDenied)
     );
-    assert_eq!(
-        alice
-            .pm
-            .ensure_invitable_space(members_global_pid, Some(&team_hex))
-            .expect("global members with spaces@1:read can invite to collaborative space"),
-        team_rw
-    );
+    let (_, governed_team) = alice
+        .pm
+        .ensure_governable_space(members_global_pid, Some(&team_hex), false)
+        .expect("global members with sys:spaces:read can govern collaborative space");
+    assert_eq!(governed_team, team_rw);
 
     let (members_team, _) = alice
         .pm
@@ -2669,13 +2726,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         .await
         .expect("spawn members in team");
     let members_team_pid = members_team.expect("launched").pid;
-    assert_eq!(
-        alice
-            .pm
-            .ensure_invitable_space(members_team_pid, None)
-            .expect("collaborative space allows invitations"),
-        team_rw
-    );
+    let (_, governed_own) = alice
+        .pm
+        .ensure_governable_space(members_team_pid, None, false)
+        .expect("collaborative space allows governance");
+    assert_eq!(governed_own, team_rw);
 
     let _ = (
         alice.endpoint,
@@ -2700,11 +2755,20 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let space_hex = hex::encode(space.as_bytes());
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
 
+    let mount_all_files_ro = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::Files,
+        mode: VfsMountMode::Ro,
+    })
+    .to_key();
+    let set_backdrop_key =
+        GrantedCapability::IntentSetHostAsset(SLOT_WORKBENCH_BACKDROP.to_owned()).to_key();
+
     // 1. Install four apps:
-    //    - untrusted: zero wallpaper/preferences capabilities
-    //    - node_only: CAP_HOST_NODE_READ + CAP_NET_HTTP (orthogonal to preferences/wallpaper and allowed with HTTP)
-    //    - gallery: CAP_INTENT_SET_WALLPAPER + space files mount
-    //    - settings_app: CAP_HOST_PREFERENCES_READ + CAP_HOST_PREFERENCES_WRITE
+    //    - untrusted: zero host asset / preferences capabilities
+    //    - node_only: sys:host(node_read) + io:http (orthogonal to assets and allowed with HTTP)
+    //    - gallery: intent:set_host_asset(workbench.backdrop) + all_spaces files mount
+    //    - settings_app: sys:host(prefs_read, prefs_write, asset_read, asset_write)
     let untrusted_manifest = serde_json::json!({
         "name": "org.test.untrusted",
         "version": "1.0.0",
@@ -2718,7 +2782,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read space files" } }
+                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "ro", "reason": { "en": "Read space files" } }
                 ]
             }]
         }
@@ -2736,8 +2800,8 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_HOST_NODE_READ, "reason": { "en": "Read node diagnostics" } },
-                    { "id": CAP_NET_HTTP, "hosts": ["example.com"], "reason": { "en": "Upload diagnostics" } }
+                    { "id": CAP_SYS_HOST, "scopes": ["node_read"], "reason": { "en": "Read node diagnostics" } },
+                    { "id": CAP_IO_HTTP, "hosts": ["example.com"], "reason": { "en": "Upload diagnostics" } }
                 ]
             }]
         }
@@ -2755,8 +2819,8 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SPACES_MOUNT_FILES, "reason": { "en": "Read space files" } },
-                    { "id": CAP_INTENT_SET_WALLPAPER }
+                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "ro", "reason": { "en": "Read space files" } },
+                    { "id": CAP_INTENT_SET_HOST_ASSET, "slots": [SLOT_WORKBENCH_BACKDROP] }
                 ]
             }]
         }
@@ -2774,8 +2838,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_HOST_PREFERENCES_READ, "reason": { "en": "Read preferences" } },
-                    { "id": CAP_HOST_PREFERENCES_WRITE, "reason": { "en": "Write preferences" } }
+                    {
+                        "id": CAP_SYS_HOST,
+                        "scopes": ["prefs_read", "prefs_write", "asset_read", "asset_write"],
+                        "reason": { "en": "Manage preferences and host assets" }
+                    }
                 ]
             }]
         }
@@ -2800,10 +2867,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     }
 
     // Write a >2 MiB MP4 video file into the Space files partition so it spans 2 chunks.
-    let mut video_bytes = vec![0x5Au8; WALLPAPER_CHUNK_BYTES + 123_456];
+    let mut video_bytes = vec![0x5Au8; HOST_ASSET_CHUNK_BYTES + 123_456];
     video_bytes[0..12].copy_from_slice(b"\x00\x00\x00\x18ftypisom");
     // Put recognizable markers right across the chunk boundary.
-    video_bytes[WALLPAPER_CHUNK_BYTES - 4..WALLPAPER_CHUNK_BYTES + 4].copy_from_slice(b"BOUNDARY");
+    video_bytes[HOST_ASSET_CHUNK_BYTES - 4..HOST_ASSET_CHUNK_BYTES + 4]
+        .copy_from_slice(b"BOUNDARY");
     backend
         .write(
             &VfsPath::parse("/files/backdrop.mp4").expect("p"),
@@ -2832,7 +2900,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             Some(space),
             "org.test.untrusted",
             vec![],
-            vec![CAP_SPACES_MOUNT_FILES.to_owned()],
+            vec![mount_all_files_ro.clone()],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
         )
@@ -2845,10 +2913,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             Some(space),
             "org.test.gallery",
             vec![],
-            vec![
-                CAP_SPACES_MOUNT_FILES.to_owned(),
-                CAP_INTENT_SET_WALLPAPER.to_owned(),
-            ],
+            vec![mount_all_files_ro, set_backdrop_key],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
         )
@@ -2861,7 +2926,10 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             Some(space),
             "org.test.nodeonly",
             vec![],
-            vec![CAP_HOST_NODE_READ.to_owned(), CAP_NET_HTTP.to_owned()],
+            vec![
+                GrantedCapability::SysHost(HostCapabilityScope::NodeRead).to_key(),
+                CAP_IO_HTTP.to_owned(),
+            ],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
         )
@@ -2875,8 +2943,10 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             "org.test.settings",
             vec![],
             vec![
-                CAP_HOST_PREFERENCES_READ.to_owned(),
-                CAP_HOST_PREFERENCES_WRITE.to_owned(),
+                GrantedCapability::SysHost(HostCapabilityScope::PrefsRead).to_key(),
+                GrantedCapability::SysHost(HostCapabilityScope::PrefsWrite).to_key(),
+                GrantedCapability::SysHost(HostCapabilityScope::AssetRead).to_key(),
+                GrantedCapability::SysHost(HostCapabilityScope::AssetWrite).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
@@ -2900,22 +2970,28 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .expect("spawn nodeonly");
     let node_only = node_only_opt.expect("nodeonly launched");
     assert_eq!(
-        get_wallpaper_info(&alice.facade, &alice.pm, node_only.pid)
-            .await
-            .expect_err("host.node:read must not grant wallpaper read")
-            .code,
-        ClientErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        set_wallpaper_bytes(
+        get_host_asset_meta(
             &alice.facade,
             &alice.pm,
             node_only.pid,
+            SLOT_WORKBENCH_BACKDROP
+        )
+        .await
+        .expect_err("sys:host:node_read must not grant host asset read")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        set_host_asset_bytes(
+            &alice.facade,
+            &alice.pm,
+            node_only.pid,
+            SLOT_WORKBENCH_BACKDROP,
             "x.png",
             b"\x89PNG\r\n\x1a\n"
         )
         .await
-        .expect_err("host.node:read must not grant wallpaper write")
+        .expect_err("sys:host:node_read must not grant host asset write")
         .code,
         ClientErrorCode::PermissionDenied
     );
@@ -2966,83 +3042,128 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .expect("spawn settings");
     let settings_app = settings_opt.expect("settings launched");
 
-    let video_vfs_path = format!("/spaces/{space_hex}/backdrop.mp4");
-    let txt_vfs_path = format!("/spaces/{space_hex}/readme.txt");
+    let video_vfs_path = format!("/spaces/{space_hex}/files/backdrop.mp4");
+    let txt_vfs_path = format!("/spaces/{space_hex}/files/readme.txt");
+    let dummy_pin = "0".repeat(64);
 
     // 2. Capability isolation checks.
     assert_eq!(
-        inspect_wallpaper_source(&alice.pm, untrusted.pid, &video_vfs_path)
-            .await
-            .expect_err("untrusted cannot inspect wallpaper")
-            .code,
-        ClientErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        commit_wallpaper_from_vfs(&alice.facade, &alice.pm, untrusted.pid, &video_vfs_path)
-            .await
-            .expect_err("untrusted cannot commit wallpaper")
-            .code,
-        ClientErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        set_wallpaper_bytes(
-            &alice.facade,
+        inspect_host_asset_source(
             &alice.pm,
             untrusted.pid,
-            "a.png",
-            b"\x89PNG\r\n\x1a\n"
+            SLOT_WORKBENCH_BACKDROP,
+            &video_vfs_path
         )
         .await
-        .expect_err("untrusted cannot set wallpaper bytes")
+        .expect_err("untrusted cannot inspect host asset")
         .code,
         ClientErrorCode::PermissionDenied
     );
     assert_eq!(
-        get_wallpaper_info(&alice.facade, &alice.pm, untrusted.pid)
-            .await
-            .expect_err("untrusted cannot read wallpaper metadata")
-            .code,
+        commit_host_asset_from_vfs(
+            &alice.facade,
+            &alice.pm,
+            untrusted.pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &video_vfs_path,
+            &dummy_pin,
+        )
+        .await
+        .expect_err("untrusted cannot commit host asset")
+        .code,
         ClientErrorCode::PermissionDenied
     );
     assert_eq!(
-        clear_wallpaper(&alice.facade, &alice.pm, gallery.pid)
-            .await
-            .expect_err("intent-only app cannot clear wallpaper")
-            .code,
+        set_host_asset_bytes(
+            &alice.facade,
+            &alice.pm,
+            untrusted.pid,
+            SLOT_WORKBENCH_BACKDROP,
+            "a.png",
+            b"\x89PNG\r\n\x1a\n"
+        )
+        .await
+        .expect_err("untrusted cannot set host asset bytes")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        get_host_asset_meta(
+            &alice.facade,
+            &alice.pm,
+            untrusted.pid,
+            SLOT_WORKBENCH_BACKDROP
+        )
+        .await
+        .expect_err("untrusted cannot read host asset metadata")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        clear_host_asset(
+            &alice.facade,
+            &alice.pm,
+            gallery.pid,
+            SLOT_WORKBENCH_BACKDROP
+        )
+        .await
+        .expect_err("intent-only app cannot clear host asset")
+        .code,
         ClientErrorCode::PermissionDenied
     );
 
     // 3. Reject unsupported file types even with capability.
     assert_eq!(
-        inspect_wallpaper_source(&alice.pm, gallery.pid, &txt_vfs_path)
-            .await
-            .expect_err("non-media rejected")
-            .code,
+        inspect_host_asset_source(
+            &alice.pm,
+            gallery.pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &txt_vfs_path
+        )
+        .await
+        .expect_err("non-media rejected")
+        .code,
         ClientErrorCode::InvalidInput
     );
 
     // 4. Portal inspect + streaming multi-chunk commit from VFS.
-    let inspected = inspect_wallpaper_source(&alice.pm, gallery.pid, &video_vfs_path)
-        .await
-        .expect("inspect mp4");
+    let inspected = inspect_host_asset_source(
+        &alice.pm,
+        gallery.pid,
+        SLOT_WORKBENCH_BACKDROP,
+        &video_vfs_path,
+    )
+    .await
+    .expect("inspect mp4");
+    assert_eq!(inspected.slot, SLOT_WORKBENCH_BACKDROP);
     assert_eq!(inspected.file_name, "backdrop.mp4");
     assert_eq!(inspected.mime, "video/mp4");
-    assert_eq!(inspected.kind, WallpaperMediaKind::Video);
+    assert_eq!(inspected.kind, HostAssetMediaKind::Video);
     assert_eq!(inspected.size_bytes, video_bytes.len() as u64);
+    assert_eq!(inspected.source_pin.len(), 64);
 
-    let info = commit_wallpaper_from_vfs(&alice.facade, &alice.pm, gallery.pid, &video_vfs_path)
-        .await
-        .expect("commit mp4");
+    let info = commit_host_asset_from_vfs(
+        &alice.facade,
+        &alice.pm,
+        gallery.pid,
+        SLOT_WORKBENCH_BACKDROP,
+        &video_vfs_path,
+        &inspected.source_pin,
+    )
+    .await
+    .expect("commit mp4");
+    assert_eq!(info.slot, SLOT_WORKBENCH_BACKDROP);
     assert_eq!(info.revision, 1);
-    assert_eq!(info.kind, WallpaperMediaKind::Video);
+    assert_eq!(info.kind, HostAssetMediaKind::Video);
     assert_eq!(info.size_bytes, video_bytes.len() as u64);
 
-    // Workbench (CAP_COMPOSITOR) reads a cross-chunk slice right across the 2 MiB boundary.
-    let boundary_chunk = read_wallpaper_range(
+    // Workbench (`sys:host(asset_read)`) reads a cross-chunk slice right across the 2 MiB boundary.
+    let boundary_chunk = read_host_asset_range(
         &alice.facade,
         &alice.pm,
         workbench.pid,
-        (WALLPAPER_CHUNK_BYTES - 4) as u64,
+        SLOT_WORKBENCH_BACKDROP,
+        (HOST_ASSET_CHUNK_BYTES - 4) as u64,
         8,
     )
     .await
@@ -3052,10 +3173,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     assert!(!boundary_chunk.eof);
 
     // Tail read hits exact EOF.
-    let tail = read_wallpaper_range(
+    let tail = read_host_asset_range(
         &alice.facade,
         &alice.pm,
         settings_app.pid,
+        SLOT_WORKBENCH_BACKDROP,
         (video_bytes.len() - 16) as u64,
         64,
     )
@@ -3064,41 +3186,66 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     assert_eq!(tail.data.len(), 16);
     assert!(tail.eof);
 
-    // 5. Settings replaces wallpaper with a PNG image -> revision increments & old data replaced.
+    // 5. Settings replaces backdrop with a PNG image -> revision increments & old data replaced.
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
-    let info2 = set_wallpaper_bytes(
+    let info2 = set_host_asset_bytes(
         &alice.facade,
         &alice.pm,
         settings_app.pid,
+        SLOT_WORKBENCH_BACKDROP,
         "hero.png",
         png_bytes,
     )
     .await
     .expect("set png");
     assert_eq!(info2.revision, 2);
-    assert_eq!(info2.kind, WallpaperMediaKind::Image);
+    assert_eq!(info2.kind, HostAssetMediaKind::Image);
     assert_eq!(info2.mime, "image/png");
-    let png_read = read_wallpaper_range(&alice.facade, &alice.pm, workbench.pid, 0, 1024)
-        .await
-        .expect("read png");
+    let png_read = read_host_asset_range(
+        &alice.facade,
+        &alice.pm,
+        workbench.pid,
+        SLOT_WORKBENCH_BACKDROP,
+        0,
+        1024,
+    )
+    .await
+    .expect("read png");
     assert_eq!(png_read.data, png_bytes);
     assert!(png_read.eof);
 
     // 6. Clear removes metadata and chunks cleanly.
-    clear_wallpaper(&alice.facade, &alice.pm, settings_app.pid)
-        .await
-        .expect("clear wallpaper");
+    clear_host_asset(
+        &alice.facade,
+        &alice.pm,
+        settings_app.pid,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect("clear host asset");
     assert!(
-        get_wallpaper_info(&alice.facade, &alice.pm, workbench.pid)
-            .await
-            .expect("get after clear")
-            .is_none()
+        get_host_asset_meta(
+            &alice.facade,
+            &alice.pm,
+            workbench.pid,
+            SLOT_WORKBENCH_BACKDROP
+        )
+        .await
+        .expect("get after clear")
+        .is_none()
     );
     assert_eq!(
-        read_wallpaper_range(&alice.facade, &alice.pm, workbench.pid, 0, 16)
-            .await
-            .expect_err("read after clear")
-            .code,
+        read_host_asset_range(
+            &alice.facade,
+            &alice.pm,
+            workbench.pid,
+            SLOT_WORKBENCH_BACKDROP,
+            0,
+            16
+        )
+        .await
+        .expect_err("read after clear")
+        .code,
         ClientErrorCode::NotFound
     );
 
@@ -3138,8 +3285,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_WM, "reason": { "en": "Manage windows" } },
-                        { "id": CAP_COMPOSITOR, "reason": { "en": "Composite surfaces" } }
+                        { "id": CAP_SYS_WM, "reason": { "en": "Manage windows and composite surfaces" } }
                     ]
                 }
             ]
@@ -3157,7 +3303,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         Some(space_a),
         custom_wb_id,
         vec![],
-        vec![CAP_WM.to_owned(), CAP_COMPOSITOR.to_owned()],
+        vec![CAP_SYS_WM.to_owned()],
         PackageAvailabilityScope::Global,
         1_000,
     )
@@ -3228,7 +3374,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         .expect("spawn ordinary app");
     let ordinary_pid = ordinary_proc.expect("ordinary launched").pid;
 
-    // 1. Space teardown preserves any compositor-capable session workbench (not only built-in id),
+    // 1. Space teardown preserves any `sys:wm`-capable session workbench (not only built-in id),
     //    while still terminating ordinary apps scoped to that space.
     let killed_for_space =
         h.pm.kill_processes_for_space(personal)
@@ -3239,7 +3385,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     );
     assert!(
         !killed_for_space.contains(&custom_wb.pid),
-        "custom session workbench holding CAP_COMPOSITOR must survive space teardown"
+        "custom session workbench holding sys:wm must survive space teardown"
     );
     assert!(
         h.pm.process(custom_wb.pid).is_ok(),
@@ -3262,4 +3408,1761 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     );
 
     let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+/// Full parameterized zero-egress & partition mutual-exclusion matrix, coarse `etc` partition
+/// unrepresentability, and explicit allow for the `sys.app-store` `(current_space, own_data) +
+/// (all_spaces, apps)` grant pattern.
+#[test]
+fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern() {
+    let mount = |scope, partition, mode| {
+        GrantedCapability::VfsMount(VfsMountGrant {
+            scope,
+            partition,
+            mode,
+        })
+    };
+
+    // 1. Coarse `etc` partition is unrepresentable in keys, parser, and manifest JSON.
+    assert!(VfsMountPartition::parse("etc").is_none());
+    assert!(GrantedCapability::parse_key("vfs:mount:all_spaces:etc:ro").is_none());
+    assert!(GrantedCapability::parse_key("vfs:mount:home_space:etc:rw").is_none());
+    for scope in ["current_space", "home_space", "all_spaces"] {
+        let coarse_etc = serde_json::json!({
+            "name": "org.example.coarseetc",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "CoarseEtc" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_VFS_MOUNT, "scope": scope, "partition": "etc", "mode": "ro", "reason": { "en": "Try coarse etc" } }
+                ]
+            }
+        });
+        assert!(
+            AppManifest::parse_validated(
+                coarse_etc.to_string().as_bytes(),
+                "org.example.coarseetc",
+                false
+            )
+            .is_err(),
+            "coarse 'etc' partition for scope '{scope}' MUST be rejected"
+        );
+    }
+
+    // Structural scope/partition legality:
+    // - `(current_space, etc_members, rw)` is strictly forbidden (must be `ro`).
+    // - `(home_space, etc_member_aliases, *)` and `(all_spaces, etc_members, *)` require `scope: "home"`.
+    assert!(
+        validate_capability_mutual_exclusion(
+            &BTreeSet::from([mount(
+                VfsMountScope::CurrentSpace,
+                VfsMountPartition::EtcMembers,
+                VfsMountMode::Rw,
+            )]),
+            DomainKind::Home,
+        )
+        .is_err()
+    );
+    for grant in [
+        mount(
+            VfsMountScope::HomeSpace,
+            VfsMountPartition::EtcMemberAliases,
+            VfsMountMode::Ro,
+        ),
+        mount(
+            VfsMountScope::HomeSpace,
+            VfsMountPartition::EtcMembers,
+            VfsMountMode::Ro,
+        ),
+        mount(
+            VfsMountScope::AllSpaces,
+            VfsMountPartition::EtcMembers,
+            VfsMountMode::Ro,
+        ),
+    ] {
+        assert!(
+            validate_capability_mutual_exclusion(&BTreeSet::from([grant]), DomainKind::Space)
+                .is_err(),
+            "home-restricted mount MUST be rejected for space-scoped package"
+        );
+    }
+
+    // 2. Complete forbidden pairwise matrix (zero-egress & partition isolation).
+    let forbidden_pairs: Vec<(&str, Vec<GrantedCapability>)> = vec![
+        (
+            "(all_spaces, files, ro) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, files, rw) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, own_data, ro) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Ro,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, own_data, rw) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, etc_members, ro) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Ro,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, etc_members, rw) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(home_space, etc_member_aliases, ro) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::HomeSpace,
+                    VfsMountPartition::EtcMemberAliases,
+                    VfsMountMode::Ro,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(home_space, etc_member_aliases, rw) + io:http",
+            vec![
+                mount(
+                    VfsMountScope::HomeSpace,
+                    VfsMountPartition::EtcMemberAliases,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "domain:read(all_spaces) + io:http",
+            vec![
+                GrantedCapability::DomainRead(DomainReadScope::AllSpaces),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+        (
+            "(all_spaces, files) + (all_spaces, own_data)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, etc_members, rw) + (current_space, files, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, etc_members, rw) + (all_spaces, files, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, etc_members, rw) + (all_spaces, apps, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, ro) + (current_space, files, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, rw) + (all_spaces, files, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, rw) + (all_spaces, own_data, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, ro) + (current_space, etc_members, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, ro) + (all_spaces, etc_members, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "(all_spaces, apps, ro) + (home_space, etc_member_aliases, ro)",
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::HomeSpace,
+                    VfsMountPartition::EtcMemberAliases,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+    ];
+    for (label, caps) in forbidden_pairs {
+        let set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
+        assert!(
+            validate_capability_mutual_exclusion(&set, DomainKind::Home).is_err(),
+            "zero-egress / partition mutual exclusion MUST reject {label}"
+        );
+    }
+
+    // Multi-unit split attempting `domain:read(all_spaces)` in UI + `io:http` in Service MUST fail.
+    let split_domain_http = serde_json::json!({
+        "name": "org.example.splitdomhttp",
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "SplitDomHttp" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "units": [
+                {
+                    "id": "ui",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "capabilities": [
+                        { "id": CAP_DOMAIN_READ, "scope": "all_spaces", "reason": { "en": "Read all spaces" } }
+                    ]
+                },
+                {
+                    "id": "bg",
+                    "kind": "service",
+                    "entry": "worker.js",
+                    "capabilities": [
+                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
+                        { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
+                    ]
+                }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            split_domain_http.to_string().as_bytes(),
+            "org.example.splitdomhttp",
+            false
+        )
+        .is_err(),
+        "multi-unit split combining domain:read(all_spaces) and io:http MUST be rejected"
+    );
+
+    // 3. Explicitly allowed combinations:
+    //    (a) `sys.app-store` pattern: `(current_space, own_data, rw) + (all_spaces, apps, rw)`
+    let app_store_manifest = serde_json::json!({
+        "name": PKG_APP_STORE,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "App Store" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "List Spaces" } },
+                { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Install and manage packages" } },
+                { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
+                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Browse and publish Space apps" } }
+            ]
+        }
+    });
+    AppManifest::parse_validated(
+        app_store_manifest.to_string().as_bytes(),
+        PKG_APP_STORE,
+        true,
+    )
+    .expect("sys.app-store (current_space, own_data) + (all_spaces, apps) MUST be allowed");
+
+    //    (b) Files + read-only member directory, Chat + member directory + aliases, and single-space + HTTP.
+    let allowed_sets: Vec<(&str, DomainKind, Vec<GrantedCapability>)> = vec![
+        (
+            "app-store pattern",
+            DomainKind::Home,
+            vec![
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Apps,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::SysPkg(PkgScope::Manage),
+                GrantedCapability::SysSpacesRead,
+            ],
+        ),
+        (
+            "files + all_spaces etc_members ro",
+            DomainKind::Home,
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "chat + etc_members ro + aliases ro",
+            DomainKind::Home,
+            vec![
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::AllSpaces,
+                    VfsMountPartition::EtcMembers,
+                    VfsMountMode::Ro,
+                ),
+                mount(
+                    VfsMountScope::HomeSpace,
+                    VfsMountPartition::EtcMemberAliases,
+                    VfsMountMode::Ro,
+                ),
+            ],
+        ),
+        (
+            "single-space app with io:http",
+            DomainKind::Space,
+            vec![
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::Files,
+                    VfsMountMode::Rw,
+                ),
+                mount(
+                    VfsMountScope::CurrentSpace,
+                    VfsMountPartition::OwnData,
+                    VfsMountMode::Rw,
+                ),
+                GrantedCapability::DomainRead(DomainReadScope::CurrentSpace),
+                GrantedCapability::IoHttp,
+            ],
+        ),
+    ];
+    for (label, scope, caps) in allowed_sets {
+        let set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
+        assert!(
+            validate_capability_mutual_exclusion(&set, scope).is_ok(),
+            "legitimate capability combination '{label}' MUST be allowed"
+        );
+    }
+}
+
+/// Physical isolation between `domain:manage(app_children)` and `domain:manage(space_governance)`,
+/// plus anti-escalation in `update_if_not_expanded` across both incomparable scopes.
+#[tokio::test]
+async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(101, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 101, 201, 101).await;
+
+    let personal = SpaceId::personal(h.user.user_id());
+    let team = SpaceId::from_bytes([0xD5; 32]);
+    let _ = init_space(&h, personal, "Personal", vec![], [101; 32])
+        .await
+        .expect("personal");
+    let _ = init_space(&h, team, "Team", vec![], [102; 32])
+        .await
+        .expect("team");
+    let child_domain = AccessDomainId::from_bytes([0xD6; 32]);
+    let _ =
+        h.os.create_child_domain(
+            team.default_domain(),
+            child_domain,
+            "App Child",
+            "/child",
+            BTreeMap::new(),
+            [103; 32],
+        )
+        .await
+        .expect("child domain");
+
+    let team_hex = hex::encode(team.as_bytes());
+    let personal_hex = hex::encode(personal.as_bytes());
+    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
+
+    let child_mgr_id = "org.example.childmgr";
+    let gov_only_id = "org.example.govonly";
+    let gov_with_read_id = "org.example.govread";
+
+    let child_mgr_v1 = serde_json::json!({
+        "name": child_mgr_id,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "ChildMgr" },
+            "icon": "assets/icon.svg",
+            "scope": "space",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_DOMAIN_READ, "scope": "app_children" },
+                { "id": CAP_DOMAIN_MANAGE, "scope": "app_children" }
+            ]
+        }
+    });
+    let gov_only_v1 = serde_json::json!({
+        "name": gov_only_id,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "GovOnly" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select Spaces" } },
+                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Manage Space membership" } }
+            ]
+        }
+    });
+    let gov_with_read_v1 = serde_json::json!({
+        "name": gov_with_read_id,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "GovWithRead" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_DOMAIN_READ, "scope": "all_spaces", "reason": { "en": "Read all members" } },
+                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Manage Space membership" } }
+            ]
+        }
+    });
+
+    write_space_app(
+        &team_backend,
+        child_mgr_id,
+        &child_mgr_v1,
+        &[("index.html", b"<html>childmgr-v1</html>")],
+    )
+    .await;
+    write_space_app(
+        &team_backend,
+        gov_only_id,
+        &gov_only_v1,
+        &[("index.html", b"<html>govonly-v1</html>")],
+    )
+    .await;
+    write_space_app(
+        &team_backend,
+        gov_with_read_id,
+        &gov_with_read_v1,
+        &[("index.html", b"<html>govread-v1</html>")],
+    )
+    .await;
+
+    let child_install =
+        h.pm.install_from_source(
+            team,
+            Some(team),
+            child_mgr_id,
+            vec![],
+            vec![
+                GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
+                GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
+            ],
+            PackageAvailabilityScope::SpaceScoped,
+            1_000,
+        )
+        .await
+        .expect("install childmgr");
+    let child_v1_hash = child_install.summary.installed_hash_hex.expect("hash");
+
+    let gov_install =
+        h.pm.install_from_source(
+            personal,
+            Some(team),
+            gov_only_id,
+            vec![],
+            vec![
+                GrantedCapability::SysSpacesRead.to_key(),
+                GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key(),
+            ],
+            PackageAvailabilityScope::Global,
+            1_100,
+        )
+        .await
+        .expect("install govonly");
+    let gov_v1_hash = gov_install.summary.installed_hash_hex.expect("hash");
+
+    h.pm.install_from_source(
+        personal,
+        Some(team),
+        gov_with_read_id,
+        vec![],
+        vec![
+            GrantedCapability::DomainRead(DomainReadScope::AllSpaces).to_key(),
+            GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key(),
+        ],
+        PackageAvailabilityScope::Global,
+        1_200,
+    )
+    .await
+    .expect("install govread");
+
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
+            .await
+            .expect("spawn workbench");
+
+    let (child_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(team),
+            Some(&team_hex),
+            child_mgr_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn childmgr");
+    let child_pid = child_proc.expect("childmgr launched").pid;
+
+    let (gov_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(personal),
+            Some(&team_hex),
+            gov_only_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn govonly");
+    let gov_pid = gov_proc.expect("govonly launched").pid;
+
+    let (gov_read_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(personal),
+            Some(&team_hex),
+            gov_with_read_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn govread");
+    let gov_read_pid = gov_read_proc.expect("govread launched").pid;
+
+    // 1. `domain:manage(app_children)` unlocks child-domain primitives ONLY and CANNOT govern root Space!
+    assert!(h.pm.ensure_domains_any(child_pid).is_ok());
+    assert!(h.pm.ensure_domains_manage_app_children(child_pid).is_ok());
+    assert_eq!(
+        h.pm.ensure_governable_space(child_pid, None, false).err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_governable_space(child_pid, Some(&team_hex), true)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_members_read(child_pid, None).err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // 2. `domain:manage(space_governance)` governs root Spaces ONLY and CANNOT touch `sys.domains@1`!
+    let (_, governed) =
+        h.pm.ensure_governable_space(gov_pid, Some(&team_hex), false)
+            .expect("space_governance governs team");
+    assert_eq!(governed, team);
+    assert_eq!(
+        h.pm.ensure_governable_space(gov_pid, Some(&personal_hex), false)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_domains_any(gov_pid).err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_domains_read(gov_pid).err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_domains_manage_app_children(gov_pid).err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.mount_child_domain(gov_pid, child_domain, None, true)
+            .await
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // Even holding `domain:read(all_spaces)` + `domain:manage(space_governance)` NEVER grants `app_children` write!
+    assert!(
+        h.pm.ensure_governable_space(gov_read_pid, Some(&team_hex), false)
+            .is_ok()
+    );
+    assert_eq!(
+        h.pm.ensure_domains_manage_app_children(gov_read_pid).err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // 3. `update_if_not_expanded` MUST reject silent escalation `app_children -> space_governance`
+    //    (and the reverse `space_governance -> app_children`), leaving local installs pinned on v1.
+    let child_mgr_v2_escalated = serde_json::json!({
+        "name": child_mgr_id,
+        "version": "1.1.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "ChildMgr" },
+            "icon": "assets/icon.svg",
+            "scope": "space",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_DOMAIN_READ, "scope": "app_children" },
+                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Sneak governance" } }
+            ]
+        }
+    });
+    write_space_app(
+        &team_backend,
+        child_mgr_id,
+        &child_mgr_v2_escalated,
+        &[("index.html", b"<html>childmgr-v2</html>")],
+    )
+    .await;
+    let escalate_out =
+        h.pm.update_if_not_expanded(team, Some(team), child_mgr_id, 2_000)
+            .await
+            .expect("update_if_not_expanded outcome");
+    assert!(
+        matches!(
+            escalate_out.outcome,
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(_)
+        ),
+        "app_children -> space_governance MUST require explicit re-approval"
+    );
+    let installed_team = h.pm.list_installed_packages(team).await.expect("list team");
+    let pinned_child = installed_team
+        .iter()
+        .find(|p| p.app_id == child_mgr_id)
+        .expect("childmgr installed");
+    assert_eq!(
+        pinned_child.installed_hash_hex.as_deref(),
+        Some(child_v1_hash.as_str())
+    );
+    assert!(
+        !pinned_child
+            .approved_capabilities
+            .iter()
+            .any(|c| c
+                == &GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key()),
+        "pinned childmgr must never gain space_governance"
+    );
+
+    let gov_only_v2_lateral = serde_json::json!({
+        "name": gov_only_id,
+        "version": "1.1.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "GovOnly" },
+            "icon": "assets/icon.svg",
+            "scope": "home",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select Spaces" } },
+                { "id": CAP_DOMAIN_MANAGE, "scope": "app_children" }
+            ]
+        }
+    });
+    write_space_app(
+        &team_backend,
+        gov_only_id,
+        &gov_only_v2_lateral,
+        &[("index.html", b"<html>govonly-v2</html>")],
+    )
+    .await;
+    let lateral_out =
+        h.pm.update_if_not_expanded(personal, Some(team), gov_only_id, 2_100)
+            .await
+            .expect("update_if_not_expanded lateral outcome");
+    assert!(
+        matches!(
+            lateral_out.outcome,
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(_)
+        ),
+        "space_governance -> app_children is incomparable and MUST require re-approval"
+    );
+    let installed_personal =
+        h.pm.list_installed_packages(personal)
+            .await
+            .expect("list personal");
+    let pinned_gov = installed_personal
+        .iter()
+        .find(|p| p.app_id == gov_only_id)
+        .expect("govonly installed");
+    assert_eq!(
+        pinned_gov.installed_hash_hex.as_deref(),
+        Some(gov_v1_hash.as_str())
+    );
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+/// `intent:security` action subset isolation: a process authorized only for `space_lifecycle`
+/// MUST NOT invoke `account_and_device` (and vice versa), empty or headless declarations MUST
+/// fail manifest validation, and widening the action subset MUST require re-approval.
+#[tokio::test]
+async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
+    // Manifest guards: empty actions list and headless service declaration MUST be rejected.
+    let empty_actions = serde_json::json!({
+        "name": "org.example.secempty",
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "SecEmpty" },
+            "icon": "assets/icon.svg",
+            "entry": "index.html",
+            "capabilities": [
+                { "id": CAP_INTENT_SECURITY, "actions": [], "reason": { "en": "Empty" } }
+            ]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            empty_actions.to_string().as_bytes(),
+            "org.example.secempty",
+            false
+        )
+        .is_err(),
+        "intent:security with empty actions MUST be rejected"
+    );
+
+    let headless_sec = serde_json::json!({
+        "name": "org.example.secheadless",
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "displayName": { "en": "SecHeadless" },
+            "icon": "assets/icon.svg",
+            "units": [{
+                "id": "bg",
+                "kind": "service",
+                "entry": "worker.js",
+                "capabilities": [
+                    { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
+                    { "id": CAP_INTENT_SECURITY, "actions": ["space_lifecycle"], "reason": { "en": "Headless portal" } }
+                ]
+            }]
+        }
+    });
+    assert!(
+        AppManifest::parse_validated(
+            headless_sec.to_string().as_bytes(),
+            "org.example.secheadless",
+            false
+        )
+        .is_err(),
+        "headless service unit MUST NOT request intent:security"
+    );
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(102, 1_760_000_000_000));
+    let h = boot_harness(&hub, env, 102, 202, 102).await;
+
+    let personal = SpaceId::personal(h.user.user_id());
+    let team = SpaceId::from_bytes([0xD7; 32]);
+    let _ = init_space(&h, personal, "Personal", vec![], [104; 32])
+        .await
+        .expect("personal");
+    let _ = init_space(&h, team, "Team", vec![], [105; 32])
+        .await
+        .expect("team");
+    let team_hex = hex::encode(team.as_bytes());
+    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&h.facade), team);
+
+    let spaces_sec_id = "org.example.secspaces";
+    let account_sec_id = "org.example.secaccount";
+    let no_sec_id = "org.example.secnone";
+
+    write_space_app(
+        &team_backend,
+        spaces_sec_id,
+        &serde_json::json!({
+            "name": spaces_sec_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "SecSpaces" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_INTENT_SECURITY, "actions": ["space_lifecycle"], "reason": { "en": "Create or join Spaces" } }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>sec-spaces-v1</html>")],
+    )
+    .await;
+    write_space_app(
+        &team_backend,
+        account_sec_id,
+        &serde_json::json!({
+            "name": account_sec_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "SecAccount" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_INTENT_SECURITY, "actions": ["account_and_device"], "reason": { "en": "Manage devices and recovery" } }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>sec-account</html>")],
+    )
+    .await;
+    write_space_app(
+        &team_backend,
+        no_sec_id,
+        &serde_json::json!({
+            "name": no_sec_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "SecNone" },
+                "icon": "assets/icon.svg",
+                "scope": "space",
+                "entry": "index.html"
+            }
+        }),
+        &[("index.html", b"<html>sec-none</html>")],
+    )
+    .await;
+
+    let spaces_sec_install =
+        h.pm.install_from_source(
+            personal,
+            Some(team),
+            spaces_sec_id,
+            vec![],
+            vec![GrantedCapability::IntentSecurity(SecurityActionGroup::SpaceLifecycle).to_key()],
+            PackageAvailabilityScope::Global,
+            1_000,
+        )
+        .await
+        .expect("install secspaces");
+    let spaces_sec_v1_hash = spaces_sec_install
+        .summary
+        .installed_hash_hex
+        .expect("v1 hash");
+
+    h.pm.install_from_source(
+        personal,
+        Some(team),
+        account_sec_id,
+        vec![],
+        vec![GrantedCapability::IntentSecurity(SecurityActionGroup::AccountAndDevice).to_key()],
+        PackageAvailabilityScope::Global,
+        1_100,
+    )
+    .await
+    .expect("install secaccount");
+    h.pm.install_from_source(
+        team,
+        Some(team),
+        no_sec_id,
+        vec![],
+        vec![],
+        PackageAvailabilityScope::SpaceScoped,
+        1_200,
+    )
+    .await
+    .expect("install secnone");
+
+    let workbench =
+        h.pm.spawn_workbench(TargetKind::SessionGraphical)
+            .await
+            .expect("spawn workbench");
+
+    let (spaces_sec_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(personal),
+            Some(&team_hex),
+            spaces_sec_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn secspaces");
+    let spaces_sec_pid = spaces_sec_proc.expect("launched").pid;
+
+    let (account_sec_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(personal),
+            Some(&team_hex),
+            account_sec_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn secaccount");
+    let account_sec_pid = account_sec_proc.expect("launched").pid;
+
+    let (no_sec_proc, _) =
+        h.pm.spawn_instance_in_domain(
+            workbench.pid,
+            Some(team),
+            Some(&team_hex),
+            no_sec_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn secnone");
+    let no_sec_pid = no_sec_proc.expect("launched").pid;
+
+    // `space_lifecycle`-only process can invoke `SpaceLifecycle`, MUST be denied `AccountAndDevice`.
+    assert!(
+        h.pm.ensure_security_action(spaces_sec_pid, SecurityActionGroup::SpaceLifecycle)
+            .is_ok()
+    );
+    assert_eq!(
+        h.pm.ensure_security_action(spaces_sec_pid, SecurityActionGroup::AccountAndDevice)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // `account_and_device`-only process can invoke `AccountAndDevice`, MUST be denied `SpaceLifecycle`.
+    assert!(
+        h.pm.ensure_security_action(account_sec_pid, SecurityActionGroup::AccountAndDevice)
+            .is_ok()
+    );
+    assert_eq!(
+        h.pm.ensure_security_action(account_sec_pid, SecurityActionGroup::SpaceLifecycle)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // Unprivileged process is denied both groups.
+    assert_eq!(
+        h.pm.ensure_security_action(no_sec_pid, SecurityActionGroup::SpaceLifecycle)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        h.pm.ensure_security_action(no_sec_pid, SecurityActionGroup::AccountAndDevice)
+            .err(),
+        Some(VfsError::PermissionDenied)
+    );
+
+    // Widening `actions` from `["space_lifecycle"]` to `["space_lifecycle", "account_and_device"]`
+    // MUST require explicit re-approval and keep v1 pinned.
+    write_space_app(
+        &team_backend,
+        spaces_sec_id,
+        &serde_json::json!({
+            "name": spaces_sec_id,
+            "version": "1.1.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "SecSpaces" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_INTENT_SECURITY,
+                        "actions": ["space_lifecycle", "account_and_device"],
+                        "reason": { "en": "Widened security scope" }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>sec-spaces-v2</html>")],
+    )
+    .await;
+    let widened_out =
+        h.pm.update_if_not_expanded(personal, Some(team), spaces_sec_id, 2_000)
+            .await
+            .expect("update_if_not_expanded");
+    assert!(
+        matches!(
+            widened_out.outcome,
+            UpdateIfNotExpandedOutcome::ReapprovalRequired(_)
+        ),
+        "widening intent:security actions MUST require explicit re-approval"
+    );
+    let installed =
+        h.pm.list_installed_packages(personal)
+            .await
+            .expect("list personal");
+    let pinned = installed
+        .iter()
+        .find(|p| p.app_id == spaces_sec_id)
+        .expect("secspaces installed");
+    assert_eq!(
+        pinned.installed_hash_hex.as_deref(),
+        Some(spaces_sec_v1_hash.as_str())
+    );
+
+    let _ = (h.endpoint, &h.local, &h.fabric);
+}
+
+/// `host.assets` fail-closed `source_pin` TOCTOU guard: mutating the VFS file between
+/// `inspect_host_asset_source` and `commit_host_asset_from_vfs`, replaying another PID's pin,
+/// or passing an empty/malformed/forged `source_pin` MUST fail with `ClientErrorCode::Conflict`
+/// and leave the previously active host asset completely untouched.
+#[tokio::test]
+async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(103, 1_760_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xB1, 0xB2, 0xB3).await;
+
+    let space = SpaceId::from_bytes([0x61; 32]);
+    let _ = init_space(&alice, space, "Pin Space", vec![], [0x62; 32])
+        .await
+        .expect("init space");
+    let space_hex = hex::encode(space.as_bytes());
+    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+
+    let mount_all_files_rw = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::Files,
+        mode: VfsMountMode::Rw,
+    })
+    .to_key();
+    let backdrop_slot_key =
+        GrantedCapability::IntentSetHostAsset(SLOT_WORKBENCH_BACKDROP.to_owned()).to_key();
+    let other_slot_key = GrantedCapability::IntentSetHostAsset("custom.banner".to_owned()).to_key();
+
+    for (app_id, slots) in [
+        ("org.test.pingallery1", vec![SLOT_WORKBENCH_BACKDROP]),
+        ("org.test.pingallery2", vec![SLOT_WORKBENCH_BACKDROP]),
+        ("org.test.otherslot", vec!["custom.banner"]),
+    ] {
+        write_space_app(
+            &backend,
+            app_id,
+            &serde_json::json!({
+                "name": app_id,
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "scope": "space",
+                    "displayName": { "en": app_id },
+                    "icon": "assets/icon.svg",
+                    "entry": "index.html",
+                    "capabilities": [
+                        { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Read and write space files" } },
+                        { "id": CAP_INTENT_SET_HOST_ASSET, "slots": slots }
+                    ]
+                }
+            }),
+            &[("index.html", b"<html>gallery</html>")],
+        )
+        .await;
+    }
+    write_space_app(
+        &backend,
+        "org.test.pinsettings",
+        &serde_json::json!({
+            "name": "org.test.pinsettings",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "space",
+                "displayName": { "en": "PinSettings" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SYS_HOST, "scopes": ["asset_read", "asset_write"], "reason": { "en": "Manage host assets" } }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>settings</html>")],
+    )
+    .await;
+
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.pingallery1",
+            vec![],
+            vec![mount_all_files_rw.clone(), backdrop_slot_key.clone()],
+            PackageAvailabilityScope::SpaceScoped,
+            1_000,
+        )
+        .await
+        .expect("install gallery1");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.pingallery2",
+            vec![],
+            vec![mount_all_files_rw.clone(), backdrop_slot_key],
+            PackageAvailabilityScope::SpaceScoped,
+            1_100,
+        )
+        .await
+        .expect("install gallery2");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.otherslot",
+            vec![],
+            vec![mount_all_files_rw, other_slot_key],
+            PackageAvailabilityScope::SpaceScoped,
+            1_200,
+        )
+        .await
+        .expect("install otherslot");
+    alice
+        .pm
+        .install_from_source(
+            space,
+            Some(space),
+            "org.test.pinsettings",
+            vec![],
+            vec![
+                GrantedCapability::SysHost(HostCapabilityScope::AssetRead).to_key(),
+                GrantedCapability::SysHost(HostCapabilityScope::AssetWrite).to_key(),
+            ],
+            PackageAvailabilityScope::SpaceScoped,
+            1_300,
+        )
+        .await
+        .expect("install settings");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+
+    let (g1, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.pingallery1",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn g1");
+    let g1_pid = g1.expect("g1").pid;
+
+    let (g2, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.pingallery2",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn g2");
+    let g2_pid = g2.expect("g2").pid;
+
+    let (other_slot, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.otherslot",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn otherslot");
+    let other_slot_pid = other_slot.expect("otherslot").pid;
+
+    let (settings, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            Some(space),
+            Some(&space_hex),
+            "org.test.pinsettings",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn settings");
+    let settings_pid = settings.expect("settings").pid;
+
+    // Seed initial active asset in `workbench.backdrop` (revision 1).
+    let initial_bytes = b"\x89PNG\r\n\x1a\nINITIAL_ACTIVE_BACKDROP";
+    let initial_meta = set_host_asset_bytes(
+        &alice.facade,
+        &alice.pm,
+        settings_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        "initial.png",
+        initial_bytes,
+    )
+    .await
+    .expect("seed initial asset");
+    assert_eq!(initial_meta.revision, 1);
+
+    // Seed candidate image in Space files AND in g1's unversioned `/var` (exercises both
+    // version-pinned and content-digest-pinned TOCTOU verification paths).
+    let candidate_v1 = b"\x89PNG\r\n\x1a\nCANDIDATE_V1";
+    backend
+        .write(
+            &VfsPath::parse("/files/candidate.png").expect("p"),
+            candidate_v1,
+        )
+        .await
+        .expect("write candidate v1");
+    let candidate_vfs_path = format!("/spaces/{space_hex}/files/candidate.png");
+
+    let g1_proc = alice.pm.process(g1_pid).expect("g1 proc");
+    let var_candidate_path = "/var/local_candidate.png";
+    g1_proc
+        .namespace
+        .write(
+            &VfsPath::parse(var_candidate_path).expect("p"),
+            candidate_v1,
+        )
+        .await
+        .expect("write var candidate v1");
+
+    // 1. Slot isolation: app authorized only for `custom.banner` cannot touch `workbench.backdrop`.
+    assert_eq!(
+        inspect_host_asset_source(
+            &alice.pm,
+            other_slot_pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &candidate_vfs_path,
+        )
+        .await
+        .expect_err("wrong slot must be denied")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+
+    // 2. Inspect candidate_v1 with g1_pid to obtain a valid cryptographic source_pin.
+    let inspected_v1 = inspect_host_asset_source(
+        &alice.pm,
+        g1_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        &candidate_vfs_path,
+    )
+    .await
+    .expect("inspect candidate v1");
+
+    // 3. Empty, malformed, forged, and cross-PID pins MUST all fail with Conflict.
+    for bad_pin in ["", "   ", "not-hex-pin", &"deadbeef".repeat(8)] {
+        assert_eq!(
+            commit_host_asset_from_vfs(
+                &alice.facade,
+                &alice.pm,
+                g1_pid,
+                SLOT_WORKBENCH_BACKDROP,
+                &candidate_vfs_path,
+                bad_pin,
+            )
+            .await
+            .expect_err("bad/forged source_pin must fail closed")
+            .code,
+            ClientErrorCode::Conflict
+        );
+    }
+    assert_eq!(
+        commit_host_asset_from_vfs(
+            &alice.facade,
+            &alice.pm,
+            g2_pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &candidate_vfs_path,
+            &inspected_v1.source_pin,
+        )
+        .await
+        .expect_err("pin bound to g1_pid must not be replayable by g2_pid")
+        .code,
+        ClientErrorCode::Conflict
+    );
+
+    // 4. TOCTOU mutation on versioned Space file: BOTH same-length swap and different-size swap
+    //    between inspect and commit MUST fail with Conflict!
+    let swapped_same_len = b"\x89PNG\r\n\x1a\nTAMPERED__V2";
+    assert_eq!(swapped_same_len.len(), candidate_v1.len());
+    backend
+        .write(
+            &VfsPath::parse("/files/candidate.png").expect("p"),
+            swapped_same_len,
+        )
+        .await
+        .expect("mutate candidate same length");
+    assert_eq!(
+        commit_host_asset_from_vfs(
+            &alice.facade,
+            &alice.pm,
+            g1_pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &candidate_vfs_path,
+            &inspected_v1.source_pin,
+        )
+        .await
+        .expect_err("same-length TOCTOU swap must fail with Conflict")
+        .code,
+        ClientErrorCode::Conflict
+    );
+
+    let swapped_diff_len = b"\x89PNG\r\n\x1a\nLONGER_TAMPERED_PAYLOAD_V3";
+    backend
+        .write(
+            &VfsPath::parse("/files/candidate.png").expect("p"),
+            swapped_diff_len,
+        )
+        .await
+        .expect("mutate candidate different length");
+    assert_eq!(
+        commit_host_asset_from_vfs(
+            &alice.facade,
+            &alice.pm,
+            g1_pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &candidate_vfs_path,
+            &inspected_v1.source_pin,
+        )
+        .await
+        .expect_err("different-length TOCTOU swap must fail with Conflict")
+        .code,
+        ClientErrorCode::Conflict
+    );
+
+    // 5. TOCTOU mutation on local `/var` file (same-length content swap) MUST also fail with Conflict!
+    let var_inspected = inspect_host_asset_source(
+        &alice.pm,
+        g1_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        var_candidate_path,
+    )
+    .await
+    .expect("inspect var candidate");
+    g1_proc
+        .namespace
+        .write(
+            &VfsPath::parse(var_candidate_path).expect("p"),
+            swapped_same_len,
+        )
+        .await
+        .expect("mutate var candidate same length");
+    assert_eq!(
+        commit_host_asset_from_vfs(
+            &alice.facade,
+            &alice.pm,
+            g1_pid,
+            SLOT_WORKBENCH_BACKDROP,
+            var_candidate_path,
+            &var_inspected.source_pin,
+        )
+        .await
+        .expect_err("same-length TOCTOU swap on local file must fail with Conflict")
+        .code,
+        ClientErrorCode::Conflict
+    );
+
+    // 6. Existing active asset MUST remain completely untouched (revision 1, original bytes)!
+    let still_active = get_host_asset_meta(
+        &alice.facade,
+        &alice.pm,
+        workbench.pid,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect("get meta")
+    .expect("initial asset still active");
+    assert_eq!(still_active.revision, 1);
+    assert_eq!(still_active.file_name, "initial.png");
+    let active_bytes = read_host_asset_range(
+        &alice.facade,
+        &alice.pm,
+        workbench.pid,
+        SLOT_WORKBENCH_BACKDROP,
+        0,
+        1024,
+    )
+    .await
+    .expect("read active bytes");
+    assert_eq!(active_bytes.data, initial_bytes);
+
+    // 7. Re-inspecting the current file yields a matching pin that commits cleanly to revision 2.
+    let fresh_inspected = inspect_host_asset_source(
+        &alice.pm,
+        g1_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        &candidate_vfs_path,
+    )
+    .await
+    .expect("re-inspect current candidate");
+    assert_ne!(fresh_inspected.source_pin, inspected_v1.source_pin);
+    let committed = commit_host_asset_from_vfs(
+        &alice.facade,
+        &alice.pm,
+        g1_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        &candidate_vfs_path,
+        &fresh_inspected.source_pin,
+    )
+    .await
+    .expect("commit with fresh matching pin succeeds");
+    assert_eq!(committed.revision, 2);
+    let updated_bytes = read_host_asset_range(
+        &alice.facade,
+        &alice.pm,
+        workbench.pid,
+        SLOT_WORKBENCH_BACKDROP,
+        0,
+        1024,
+    )
+    .await
+    .expect("read updated asset");
+    assert_eq!(updated_bytes.data, swapped_diff_len);
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
+    use space_os::runtime_services::media::{SafeImageBounds, read_safe_image};
+    use space_os::runtime_services::member_profiles::{
+        backfill_default_profile_for_space, set_self_profile_and_propagate,
+    };
+    use space_os::runtime_services::model::{ProfileAvatarUpdate, ProfileTextUpdate};
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(42, 1_700_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xC1, 0xC2, 0xC3).await;
+    let personal = SpaceId::personal(alice.user.user_id());
+    alice
+        .os
+        .create_space(
+            personal.default_domain(),
+            "Personal",
+            "/home",
+            BTreeMap::new(),
+            [0xC6; 32],
+        )
+        .await
+        .expect("create personal space");
+    let shared = SpaceId::from_bytes([0xC7; 32]);
+    let shared_hex = hex::encode(shared.as_bytes());
+    alice
+        .os
+        .create_space(
+            shared.default_domain(),
+            "Studio",
+            "/studio",
+            BTreeMap::new(),
+            [0xC8; 32],
+        )
+        .await
+        .expect("create shared space");
+
+    // Minimal valid 1x1 RGB PNG.
+    let tiny_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let saved = set_self_profile_and_propagate(
+        &alice.facade,
+        ProfileTextUpdate::Set("Alice".into()),
+        ProfileAvatarUpdate::SetBytes(tiny_png),
+        1_000,
+    )
+    .await
+    .expect("set default profile");
+    let avatar_info = saved.default_avatar.expect("avatar meta");
+    backfill_default_profile_for_space(&alice.facade, shared, 1_100).await;
+
+    // Install a Home-scoped app with ONLY `vfs:mount(all_spaces, etc_members, rw)` (like sys.settings).
+    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    write_space_app(
+        &personal_backend,
+        "org.test.homeprofile",
+        &serde_json::json!({
+            "name": "org.test.homeprofile",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "home",
+                "displayName": { "en": "HomeProfile" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "scope": "all_spaces",
+                        "partition": "etc_members",
+                        "mode": "rw",
+                        "reason": { "en": "Read and update member profiles" }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>profile</html>")],
+    )
+    .await;
+
+    let all_etc_rw = GrantedCapability::VfsMount(VfsMountGrant {
+        scope: VfsMountScope::AllSpaces,
+        partition: VfsMountPartition::EtcMembers,
+        mode: VfsMountMode::Rw,
+    })
+    .to_key();
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(personal),
+            "org.test.homeprofile",
+            vec![],
+            vec![all_etc_rw],
+            PackageAvailabilityScope::Global,
+            1_200,
+        )
+        .await
+        .expect("install home app");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (home_app, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            None,
+            None,
+            "org.test.homeprofile",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn home app");
+    let pid = home_app.expect("home app launched").pid;
+
+    // Both `/home/etc/members/avatars/...` AND `/spaces/<shared>/etc/members/avatars/...` MUST be readable!
+    let home_img = read_safe_image(
+        &alice.pm,
+        pid,
+        &format!("/home/etc/members/avatars/{}", avatar_info.file_name),
+        SafeImageBounds::AVATAR_DEFAULT,
+    )
+    .await
+    .expect("read avatar via /home/etc/members alias mount");
+    assert_eq!(home_img.digest.to_canonical_string(), avatar_info.digest);
+    assert_eq!(
+        home_img.creator_user_hex.as_deref(),
+        Some(hex::encode(alice.user.user_id().as_bytes()).as_str())
+    );
+
+    let space_img = read_safe_image(
+        &alice.pm,
+        pid,
+        &format!(
+            "/spaces/{shared_hex}/etc/members/avatars/{}",
+            avatar_info.file_name
+        ),
+        SafeImageBounds::AVATAR_DEFAULT,
+    )
+    .await
+    .expect("read avatar via /spaces/<hex>/etc/members mount");
+    assert_eq!(space_img.digest.to_canonical_string(), avatar_info.digest);
+    assert_eq!(
+        space_img.creator_user_hex.as_deref(),
+        Some(hex::encode(alice.user.user_id().as_bytes()).as_str())
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
 }

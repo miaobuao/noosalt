@@ -679,7 +679,7 @@ export interface PublishPackageResult {
 
 /**
  * Publishes a Space application bundle by streaming its directory tree from
- * `/spaces/<sourceSpaceHex>/<dirName>` into `/spaces/<targetSpaceHex>/<dirName>`.
+ * `/spaces/<sourceSpaceHex>/apps/<dirName>` into `/spaces/<targetSpaceHex>/apps/<dirName>`.
  */
 export async function publishPackageBetweenSpaces(
   vfs: PublishVfsAdapter,
@@ -721,11 +721,11 @@ export async function publishPackageBetweenSpaces(
       Math.floor(input.maxTotalBytes ?? MAX_PUBLISH_TOTAL_BYTES),
     ),
   );
-  const srcRoot = `/spaces/${srcHex}/${dirName}`;
-  const dstRoot = `/spaces/${dstHex}/${dirName}`;
+  const srcRoot = `/spaces/${srcHex}/apps/${dirName}`;
+  const dstRoot = `/spaces/${dstHex}/apps/${dirName}`;
 
   if (!input.overwrite) {
-    const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}`, opts);
+    const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}/apps`, opts);
     if (existingTargetEntries.some((e) => e.name === dirName)) {
       throw new PublishPackageError(
         "already_exists",

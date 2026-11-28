@@ -2213,14 +2213,26 @@ abstract class AppLocalizations {
   /// No description provided for @capHostPreferencesRead.
   ///
   /// In en, this message translates to:
-  /// **'Read client appearance, language, and wallpaper preferences'**
+  /// **'Read client appearance and language preferences'**
   String get capHostPreferencesRead;
 
   /// No description provided for @capHostPreferencesWrite.
   ///
   /// In en, this message translates to:
-  /// **'Update client appearance, language, and wallpaper preferences'**
+  /// **'Update client appearance and language preferences'**
   String get capHostPreferencesWrite;
+
+  /// No description provided for @capHostAssetRead.
+  ///
+  /// In en, this message translates to:
+  /// **'Read device-local host media assets (such as backdrop)'**
+  String get capHostAssetRead;
+
+  /// No description provided for @capHostAssetWrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Update or clear device-local host media assets'**
+  String get capHostAssetWrite;
 
   /// No description provided for @capHostNodeRead.
   ///
@@ -2228,17 +2240,83 @@ abstract class AppLocalizations {
   /// **'Read local account summary, paired devices, and node details'**
   String get capHostNodeRead;
 
-  /// No description provided for @capHostSecurityAction.
+  /// No description provided for @capHostSecuritySpaceLifecycle.
   ///
   /// In en, this message translates to:
-  /// **'Open trusted host dialogs for spaces, devices, and accounts'**
-  String get capHostSecurityAction;
+  /// **'Open trusted host dialogs to create, join, or remove Spaces'**
+  String get capHostSecuritySpaceLifecycle;
 
-  /// No description provided for @capSpacesMountOwnData.
+  /// No description provided for @capHostSecurityAccountAndDevice.
+  ///
+  /// In en, this message translates to:
+  /// **'Open trusted host dialogs for accounts, devices, and locking'**
+  String get capHostSecurityAccountAndDevice;
+
+  /// No description provided for @capSpacesRead.
+  ///
+  /// In en, this message translates to:
+  /// **'List Spaces you belong to'**
+  String get capSpacesRead;
+
+  /// No description provided for @capActionsInvoke.
+  ///
+  /// In en, this message translates to:
+  /// **'Invoke declared actions in other apps'**
+  String get capActionsInvoke;
+
+  /// No description provided for @capVfsMountOwnDataCurrent.
+  ///
+  /// In en, this message translates to:
+  /// **'Access this app\'s own data in the current Space'**
+  String get capVfsMountOwnDataCurrent;
+
+  /// No description provided for @capVfsMountOwnDataAll.
   ///
   /// In en, this message translates to:
   /// **'Access this app\'s own data across your Spaces (offline only)'**
-  String get capSpacesMountOwnData;
+  String get capVfsMountOwnDataAll;
+
+  /// No description provided for @capVfsMountFilesCurrent.
+  ///
+  /// In en, this message translates to:
+  /// **'Access files in the current Space'**
+  String get capVfsMountFilesCurrent;
+
+  /// No description provided for @capVfsMountFilesAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Access files across your Spaces (offline only)'**
+  String get capVfsMountFilesAll;
+
+  /// No description provided for @capVfsMountAppsAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Access app packages across your Spaces'**
+  String get capVfsMountAppsAll;
+
+  /// No description provided for @capVfsMountMembersRead.
+  ///
+  /// In en, this message translates to:
+  /// **'View member profiles and avatars'**
+  String get capVfsMountMembersRead;
+
+  /// No description provided for @capVfsMountMembersWrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit your member profile and avatar'**
+  String get capVfsMountMembersWrite;
+
+  /// No description provided for @capVfsMountAliasesRead.
+  ///
+  /// In en, this message translates to:
+  /// **'View your private member aliases'**
+  String get capVfsMountAliasesRead;
+
+  /// No description provided for @capVfsMountAliasesWrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit your private member aliases'**
+  String get capVfsMountAliasesWrite;
 
   /// No description provided for @capMediaMicrophone.
   ///
@@ -2312,11 +2390,23 @@ abstract class AppLocalizations {
   /// **'Read encrypted sub-domains in this Space'**
   String get capDomainsRead;
 
+  /// No description provided for @capDomainsReadAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Read encrypted sub-domains across your Spaces (offline only)'**
+  String get capDomainsReadAll;
+
   /// No description provided for @capDomainsManage.
   ///
   /// In en, this message translates to:
-  /// **'Create and manage encrypted sub-domains in this Space'**
+  /// **'Create and manage this app\'s encrypted sub-domains'**
   String get capDomainsManage;
+
+  /// No description provided for @capDomainsManageGovernance.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage root Space invitations, roles, members, and ownership'**
+  String get capDomainsManageGovernance;
 
   /// No description provided for @capPubsubWatch.
   ///
@@ -2348,11 +2438,29 @@ abstract class AppLocalizations {
   /// **'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.'**
   String get removeSpaceConfirmBody;
 
-  /// No description provided for @capSysSetWallpaper.
+  /// No description provided for @capSysSetHostAsset.
   ///
   /// In en, this message translates to:
-  /// **'Request setting a media file as your desktop wallpaper'**
-  String get capSysSetWallpaper;
+  /// **'Request setting a media file as a device-local host asset'**
+  String get capSysSetHostAsset;
+
+  /// No description provided for @setHostAssetConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Set device media asset?'**
+  String get setHostAssetConfirmTitle;
+
+  /// No description provided for @setHostAssetConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'{app} wants to set \"{fileName}\" ({kind}, {size}) for slot \"{slot}\" on this device.'**
+  String setHostAssetConfirmBody(
+    String app,
+    String fileName,
+    String kind,
+    String size,
+    String slot,
+  );
 
   /// No description provided for @setWallpaperConfirmTitle.
   ///
@@ -2388,6 +2496,78 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Set wallpaper'**
   String get setWallpaperConfirmAction;
+
+  /// No description provided for @setHostAssetConfirmAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Apply asset'**
+  String get setHostAssetConfirmAction;
+
+  /// No description provided for @confirmRevokeGrantTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Revoke invitation?'**
+  String get confirmRevokeGrantTitle;
+
+  /// No description provided for @confirmRevokeGrantBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Revoke invitation #{grantShort} in \"{spaceName}\"? Anyone who has not yet redeemed it will no longer be able to join.'**
+  String confirmRevokeGrantBody(String grantShort, String spaceName);
+
+  /// No description provided for @confirmSetMemberRoleTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Change member role?'**
+  String get confirmSetMemberRoleTitle;
+
+  /// No description provided for @confirmSetMemberRoleBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Change {member} in \"{spaceName}\" to {role}?'**
+  String confirmSetMemberRoleBody(String member, String spaceName, String role);
+
+  /// No description provided for @confirmSetMemberRoleAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Update role'**
+  String get confirmSetMemberRoleAction;
+
+  /// No description provided for @confirmRemoveMemberTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove member from Space?'**
+  String get confirmRemoveMemberTitle;
+
+  /// No description provided for @confirmRemoveMemberBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove {member} from \"{spaceName}\"? They will lose access to future encrypted updates in this Space.'**
+  String confirmRemoveMemberBody(String member, String spaceName);
+
+  /// No description provided for @confirmRemoveMemberAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove member'**
+  String get confirmRemoveMemberAction;
+
+  /// No description provided for @confirmTransferOwnershipTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Transfer Space ownership?'**
+  String get confirmTransferOwnershipTitle;
+
+  /// No description provided for @confirmTransferOwnershipBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Transfer ownership of \"{spaceName}\" to {member}? You will become a Manager and this action cannot be undone without the new Owner\'s approval.'**
+  String confirmTransferOwnershipBody(String spaceName, String member);
+
+  /// No description provided for @confirmTransferOwnershipAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Transfer ownership'**
+  String get confirmTransferOwnershipAction;
 }
 
 class _AppLocalizationsDelegate

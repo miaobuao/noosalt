@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`, `try_from`
 
 class ApproverPairingDto {
   final String ceremonyHex;
@@ -156,13 +156,58 @@ class InvitationCreatedDto {
 
 enum InvitationPhaseDto { admitted, pendingHost, rejected }
 
+class MemberAvatarDto {
+  final String digest;
+  final String fileName;
+  final String mime;
+  final int width;
+  final int height;
+  final BigInt sizeBytes;
+  final bool animated;
+
+  const MemberAvatarDto({
+    required this.digest,
+    required this.fileName,
+    required this.mime,
+    required this.width,
+    required this.height,
+    required this.sizeBytes,
+    required this.animated,
+  });
+
+  @override
+  int get hashCode =>
+      digest.hashCode ^
+      fileName.hashCode ^
+      mime.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      sizeBytes.hashCode ^
+      animated.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MemberAvatarDto &&
+          runtimeType == other.runtimeType &&
+          digest == other.digest &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          width == other.width &&
+          height == other.height &&
+          sizeBytes == other.sizeBytes &&
+          animated == other.animated;
+}
+
 class MemberDto {
   final String userHex;
   final MemberRoleDto role;
   final String? displayName;
   final String? profileName;
   final String? localAlias;
-  final bool hasSpaceOverride;
+  final MemberAvatarDto? avatar;
+  final bool hasSpaceNameOverride;
+  final bool hasSpaceAvatarOverride;
 
   const MemberDto({
     required this.userHex,
@@ -170,7 +215,9 @@ class MemberDto {
     this.displayName,
     this.profileName,
     this.localAlias,
-    required this.hasSpaceOverride,
+    this.avatar,
+    required this.hasSpaceNameOverride,
+    required this.hasSpaceAvatarOverride,
   });
 
   @override
@@ -180,7 +227,9 @@ class MemberDto {
       displayName.hashCode ^
       profileName.hashCode ^
       localAlias.hashCode ^
-      hasSpaceOverride.hashCode;
+      avatar.hashCode ^
+      hasSpaceNameOverride.hashCode ^
+      hasSpaceAvatarOverride.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -192,7 +241,9 @@ class MemberDto {
           displayName == other.displayName &&
           profileName == other.profileName &&
           localAlias == other.localAlias &&
-          hasSpaceOverride == other.hasSpaceOverride;
+          avatar == other.avatar &&
+          hasSpaceNameOverride == other.hasSpaceNameOverride &&
+          hasSpaceAvatarOverride == other.hasSpaceAvatarOverride;
 }
 
 class PairingCandidateDto {
@@ -282,22 +333,73 @@ class PendingInvitationDto {
           inviterHex == other.inviterHex;
 }
 
+class ProfileAvatarUpdateDto {
+  final ProfileAvatarUpdateKindDto kind;
+  final Uint8List? bytes;
+
+  const ProfileAvatarUpdateDto({required this.kind, this.bytes});
+
+  @override
+  int get hashCode => kind.hashCode ^ bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProfileAvatarUpdateDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          bytes == other.bytes;
+}
+
+enum ProfileAvatarUpdateKindDto { keep, setBytes, clear }
+
+class ProfileTextUpdateDto {
+  final ProfileTextUpdateKindDto kind;
+  final String? value;
+
+  const ProfileTextUpdateDto({required this.kind, this.value});
+
+  @override
+  int get hashCode => kind.hashCode ^ value.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProfileTextUpdateDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          value == other.value;
+}
+
+enum ProfileTextUpdateKindDto { keep, set_, clear }
+
+enum SecurityActionGroupDto { spaceLifecycle, accountAndDevice }
+
 class SelfProfileDto {
   final String? defaultDisplayName;
+  final MemberAvatarDto? defaultAvatar;
   final String? spaceDisplayName;
-  final bool hasSpaceOverride;
+  final MemberAvatarDto? spaceAvatar;
+  final bool hasSpaceNameOverride;
+  final bool hasSpaceAvatarOverride;
 
   const SelfProfileDto({
     this.defaultDisplayName,
+    this.defaultAvatar,
     this.spaceDisplayName,
-    required this.hasSpaceOverride,
+    this.spaceAvatar,
+    required this.hasSpaceNameOverride,
+    required this.hasSpaceAvatarOverride,
   });
 
   @override
   int get hashCode =>
       defaultDisplayName.hashCode ^
+      defaultAvatar.hashCode ^
       spaceDisplayName.hashCode ^
-      hasSpaceOverride.hashCode;
+      spaceAvatar.hashCode ^
+      hasSpaceNameOverride.hashCode ^
+      hasSpaceAvatarOverride.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -305,8 +407,11 @@ class SelfProfileDto {
       other is SelfProfileDto &&
           runtimeType == other.runtimeType &&
           defaultDisplayName == other.defaultDisplayName &&
+          defaultAvatar == other.defaultAvatar &&
           spaceDisplayName == other.spaceDisplayName &&
-          hasSpaceOverride == other.hasSpaceOverride;
+          spaceAvatar == other.spaceAvatar &&
+          hasSpaceNameOverride == other.hasSpaceNameOverride &&
+          hasSpaceAvatarOverride == other.hasSpaceAvatarOverride;
 }
 
 class SpaceGrantDto {

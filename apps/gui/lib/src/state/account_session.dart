@@ -61,6 +61,7 @@ class AccountSession {
   List<PendingInvitationDto> pendingInvitations = const [];
   Map<String, DomainSyncProgressDto> domainSyncProgress = const {};
   SpaceSummaryDto? selectedSpace;
+  SafeRasterImageDto? selfAvatar;
   ClientErrorDto? error;
 
   bool syncingPulse = false;
@@ -221,6 +222,7 @@ class AccountSession {
 
   void dispose() {
     disposed = true;
+    selfAvatar = null;
     cancelTimersAndWatch();
   }
 }

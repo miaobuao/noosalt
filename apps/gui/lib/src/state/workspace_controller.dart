@@ -60,6 +60,8 @@ String shortHex(String hex, {int head = 8, int tail = 6}) {
   return '${hex.substring(0, head)}...${hex.substring(hex.length - tail)}';
 }
 
+const String kWorkbenchBackdropSlot = 'workbench.backdrop';
+
 abstract class _WorkspaceControllerBase extends ChangeNotifier {
   final ClientGateway gateway;
   final String dataDir;
@@ -84,7 +86,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     wallpaperFit: WallpaperFitDto.cover,
     wallpaperDimPct: 0,
   );
-  WallpaperInfoDto? _wallpaperInfo;
+  final Map<String, HostAssetInfoDto> _hostAssets = <String, HostAssetInfoDto>{};
   int _prefsEpoch = 0;
   Future<void> _prefsWriteQueue = Future<void>.value();
 
@@ -129,7 +131,27 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   int get wallpaperDimPct => _preferences.wallpaperDimPct;
 
-  WallpaperInfoDto? get wallpaperInfo => _wallpaperInfo;
+  HostAssetInfoDto? get workbenchBackdrop =>
+      _hostAssets[kWorkbenchBackdropSlot];
+
+  HostAssetInfoDto? cachedHostAsset(String slot) => _hostAssets[slot];
+
+  SafeRasterImageDto? get activeSelfAvatar {
+    final acct = activeAccount;
+    if (acct == null ||
+        acct.status?.identityState != NodeIdentityStateDto.unlocked) {
+      return null;
+    }
+    return acct.selfAvatar;
+  }
+
+  void clearActiveSelfAvatar() {
+    final acct = activeAccount;
+    if (acct != null && acct.selfAvatar != null) {
+      acct.selfAvatar = null;
+      _safeNotify();
+    }
+  }
 
   ThemeMode get themeMode => switch (_preferences.themeMode) {
         ClientThemeModeDto.system => ThemeMode.system,
@@ -359,6 +381,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
       session.domainSyncProgress = const {};
       session.pendingAutoSelectDomainHex = null;
       session.selectedSpace = null;
+      session.selfAvatar = null;
       session.pairings = const [];
       session.devices = const [];
       return;
@@ -406,8 +429,17 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
           session.label = normalized;
         }
       } catch (_) {
-        // Personal Space may not have synced self_profile.json yet.
+        // Personal Space may not have synced member profile yet.
       }
+    }
+
+    try {
+      final avatar = await gateway.getSelfAvatarBytes(nodeId: id);
+      if (!_disposed && !session.disposed && session.nodeId == id) {
+        session.selfAvatar = avatar;
+      }
+    } catch (_) {
+      // Personal Space avatar is optional or may still be syncing.
     }
 
     final nextDomainHexes = nextSpaces.map((s) => s.domainHex).toSet();

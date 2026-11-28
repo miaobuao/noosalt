@@ -523,11 +523,24 @@
   "standaloneSelectSpaceLabel": "目标空间",
   "standaloneNoMountableSpaces": "请先创建或加入一个协作空间。",
   "capNetHttp": "通过宿主代理发起外部 HTTP 请求",
-  "capHostPreferencesRead": "读取客户端外观、语言与壁纸偏好",
-  "capHostPreferencesWrite": "修改客户端外观、语言与壁纸偏好",
+  "capHostPreferencesRead": "读取客户端外观与语言偏好",
+  "capHostPreferencesWrite": "修改客户端外观与语言偏好",
+  "capHostAssetRead": "读取本机宿主媒体资源（如桌面背景）",
+  "capHostAssetWrite": "更新或清除本机宿主媒体资源",
   "capHostNodeRead": "读取本地账号概览、已配对设备与节点信息",
-  "capHostSecurityAction": "唤起空间、设备与账号的受信任宿主弹窗",
-  "capSpacesMountOwnData": "跨空间访问该应用自身的加密数据（禁止联网）",
+  "capHostSecuritySpaceLifecycle": "唤起创建、加入或移除空间的受信任宿主弹窗",
+  "capHostSecurityAccountAndDevice": "唤起账号、设备配对与锁屏的受信任宿主弹窗",
+  "capSpacesRead": "查看你所属的空间列表",
+  "capActionsInvoke": "调用其他应用声明的动作接口",
+  "capVfsMountOwnDataCurrent": "访问该应用在当前空间中的私有数据",
+  "capVfsMountOwnDataAll": "跨空间访问该应用自身的加密数据（禁止联网）",
+  "capVfsMountFilesCurrent": "访问当前空间中的文件",
+  "capVfsMountFilesAll": "跨空间访问协作文件（禁止联网）",
+  "capVfsMountAppsAll": "跨空间访问应用包目录",
+  "capVfsMountMembersRead": "查看成员资料与头像",
+  "capVfsMountMembersWrite": "修改你的成员资料与头像",
+  "capVfsMountAliasesRead": "查看你的私密成员备注",
+  "capVfsMountAliasesWrite": "编辑你的私密成员备注",
   "capMediaMicrophone": "使用麦克风录制语音",
   "httpHostApprovalTitle": "允许访问网络地址？",
   "httpHostApprovalSubtitle": "{app} 请求连接至 {endpoint}。",
@@ -557,7 +570,9 @@
   "standaloneMountCustomFolder": "挂载自定义子目录…",
   "standaloneSpaceCurrentBadge": "当前",
   "capDomainsRead": "读取当前空间下的加密子域",
-  "capDomainsManage": "创建并管理当前空间下的加密子域",
+  "capDomainsReadAll": "跨空间读取加密子域（禁止联网）",
+  "capDomainsManage": "创建并管理该应用的加密子域",
+  "capDomainsManageGovernance": "管理根空间邀请、角色、成员与所有权",
   "capPubsubWatch": "订阅空间与文件的实时变更通知",
   "capPubsubEphemeral": "收发实时端到端加密在线状态与协作信令",
   "removeSpaceAction": "移除空间",
@@ -570,7 +585,28 @@
     }
   },
   "removeSpaceConfirmBody": "此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。",
-  "capSysSetWallpaper": "请求将媒体文件设为本机桌面壁纸",
+  "capSysSetHostAsset": "请求将媒体文件设为本机宿主资源",
+  "setHostAssetConfirmTitle": "设为本机媒体资源？",
+  "setHostAssetConfirmBody": "「{app}」请求将「{fileName}」（{kind}，{size}）设为当前设备槽位「{slot}」的媒体资源。",
+  "@setHostAssetConfirmBody": {
+    "placeholders": {
+      "app": {
+        "type": "String"
+      },
+      "fileName": {
+        "type": "String"
+      },
+      "kind": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      },
+      "slot": {
+        "type": "String"
+      }
+    }
+  },
   "setWallpaperConfirmTitle": "设为桌面壁纸？",
   "setWallpaperConfirmBody": "「{app}」请求将「{fileName}」（{kind}，{size}）设为当前设备的桌面壁纸。",
   "@setWallpaperConfirmBody": {
@@ -591,5 +627,60 @@
   },
   "setWallpaperKindImage": "图片",
   "setWallpaperKindVideo": "视频",
-  "setWallpaperConfirmAction": "设为壁纸"
+  "setWallpaperConfirmAction": "设为壁纸",
+  "setHostAssetConfirmAction": "确认应用",
+  "confirmRevokeGrantTitle": "撤销空间邀请？",
+  "confirmRevokeGrantBody": "确定要撤销空间「{spaceName}」中的邀请 #{grantShort} 吗？撤销后未领取该邀请码的用户将无法加入。",
+  "@confirmRevokeGrantBody": {
+    "placeholders": {
+      "grantShort": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmSetMemberRoleTitle": "变更成员角色？",
+  "confirmSetMemberRoleBody": "确定将空间「{spaceName}」中的成员 {member} 的角色调整为「{role}」吗？",
+  "@confirmSetMemberRoleBody": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      },
+      "role": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmSetMemberRoleAction": "确认调整",
+  "confirmRemoveMemberTitle": "移出空间成员？",
+  "confirmRemoveMemberBody": "确定将 {member} 移出空间「{spaceName}」吗？移出后对方将失去该空间后续加密更新的访问权限。",
+  "@confirmRemoveMemberBody": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      },
+      "spaceName": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmRemoveMemberAction": "确认移出",
+  "confirmTransferOwnershipTitle": "转让空间所有权？",
+  "confirmTransferOwnershipBody": "确定将空间「{spaceName}」的所有权转让给 {member} 吗？转让后你将变为管理员，且未经新所有者同意无法撤销。",
+  "@confirmTransferOwnershipBody": {
+    "placeholders": {
+      "spaceName": {
+        "type": "String"
+      },
+      "member": {
+        "type": "String"
+      }
+    }
+  },
+  "confirmTransferOwnershipAction": "确认转让"
 }

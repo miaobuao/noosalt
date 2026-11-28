@@ -1,9 +1,12 @@
 import { Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   CONTRACT_SURFACE_WM,
+  SLOT_WORKBENCH_BACKDROP,
+  createAvatarLoader,
   getSpaceKernel,
+  homeAvatarPath,
   isSpaceKernelError,
-  resolveWallpaperMedia,
+  resolveHostAssetMedia,
   type CompositorEvent,
   type CompositorFrameCommit,
   type CompositorViewportInfo,
@@ -14,7 +17,8 @@ import {
   type InstanceWmEvent,
   type OverlaySession,
   type PackageSummary,
-  type ResolvedWallpaperMedia,
+  type ResolvedHostAssetMedia,
+  type SelfProfileInfo,
   type SpaceStatusSummary,
   type SurfaceFrameSpec,
   type SurfaceTransitionSpec,
@@ -161,16 +165,43 @@ export default function App() {
     "wm",
   );
   const [netRect, setNetRect] = createSignal<Rect>({ x: 0, y: 0, width: 1024, height: 720 });
-  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(null);
+  const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedHostAssetMedia | null>(null);
+  const [selfProfile, setSelfProfile] = createSignal<SelfProfileInfo | null>(null);
+  const [selfAvatarUrl, setSelfAvatarUrl] = createSignal<string | null>(null);
   const [visibleSurfaceRects, setVisibleSurfaceRects] = createSignal<Rect[]>([]);
   const [chromeFlightBySurface, setChromeFlightBySurface] = createSignal<
     Map<SurfaceId, ChromeFlightPhase>
   >(new Map());
   const [sdkReady, setSdkReady] = createSignal(false);
 
+  const avatarLoader = createAvatarLoader(api);
+  let profileRefreshSeq = 0;
   let wallpaperAbort: AbortController | null = null;
   let wallpaperLoadSeq = 0;
   let loadedWallpaperRevision: number | null = null;
+
+  async function refreshSelfProfile(): Promise<void> {
+    const seq = ++profileRefreshSeq;
+    try {
+      const profile = await api.members.getSelfProfile();
+      if (seq !== profileRefreshSeq) return;
+      setSelfProfile(profile);
+      const avatar = profile.defaultAvatar;
+      if (!avatar) {
+        setSelfAvatarUrl(null);
+        return;
+      }
+      const url = await avatarLoader.load({
+        path: homeAvatarPath(avatar.fileName),
+        avatar,
+        expectedUserHex: env().userHex ?? null,
+      });
+      if (seq !== profileRefreshSeq) return;
+      setSelfAvatarUrl(url);
+    } catch {
+      // Keep existing dock profile fallback on transient failure.
+    }
+  }
 
   let wmSeqWatermark = 0;
   let frameRevision = 0;
@@ -1400,6 +1431,7 @@ export default function App() {
     });
     const offSpaceChange = api.onSpaceChange(() => {
       void refreshWorkbenchPrefs();
+      void refreshSelfProfile();
     });
     const offPkgs = api.onPackagesChange(() => {
       void refreshPackagesForSpaces(rawSpaces());
@@ -1441,6 +1473,7 @@ export default function App() {
       resizeObserver?.disconnect();
       wallpaperAbort?.abort();
       wallpaperMedia()?.revoke();
+      avatarLoader.dispose();
       if (commitRaf !== null) window.cancelAnimationFrame(commitRaf);
       if (persistTimer !== null) window.clearTimeout(persistTimer);
       for (const anim of activeChromeAnims.values()) {
@@ -1481,6 +1514,7 @@ export default function App() {
 
     await refreshSpaces();
     await refreshWorkbenchPrefs();
+    void refreshSelfProfile();
 
     try {
       const snap = await api.wm.snapshot();
@@ -1619,7 +1653,7 @@ export default function App() {
 
   createEffect(() => {
     if (!sdkReady()) return;
-    const meta = env().wallpaper;
+    const meta = env().workbenchBackdrop;
     const rev = meta ? meta.revision : null;
     if (rev === loadedWallpaperRevision && (rev === null || wallpaperMedia() !== null)) {
       return;
@@ -1638,7 +1672,7 @@ export default function App() {
       return;
     }
 
-    void resolveWallpaperMedia(api, { signal: ac.signal })
+    void resolveHostAssetMedia(api, SLOT_WORKBENCH_BACKDROP, { signal: ac.signal })
       .then((resolved) => {
         if (seq !== wallpaperLoadSeq || ac.signal.aborted) {
           resolved?.revoke();
@@ -1730,6 +1764,9 @@ export default function App() {
           pinnedPaneCount={pinnedPane().tabs.length}
           pinnedPaneOpen={pinnedPane().open}
           menuOpen={dockMenuOpen()}
+          selfUserHex={env().userHex}
+          selfDisplayName={selfProfile()?.defaultDisplayName ?? null}
+          selfAvatarUrl={selfAvatarUrl()}
           onToggleDrawer={() => {
             setDockMenuOpen(false);
             setQuickSwitcherOpen(false);

@@ -163,20 +163,62 @@ pub struct SpaceInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberAvatarInfo {
+    pub digest: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub frames: u32,
+    pub animated: bool,
+    pub file_name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberInfo {
     pub user_hex: String,
     pub role: MemberRole,
     pub display_name: Option<String>,
     pub profile_name: Option<String>,
     pub local_alias: Option<String>,
-    pub has_space_override: bool,
+    pub avatar: Option<MemberAvatarInfo>,
+    pub has_space_name_override: bool,
+    pub has_space_avatar_override: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelfProfileInfo {
     pub default_display_name: Option<String>,
+    pub default_avatar: Option<MemberAvatarInfo>,
     pub space_display_name: Option<String>,
-    pub has_space_override: bool,
+    pub space_avatar: Option<MemberAvatarInfo>,
+    pub has_space_name_override: bool,
+    pub has_space_avatar_override: bool,
+}
+
+/// Explicit three-state text field patch so callers distinguish "leave unchanged",
+/// "set value", and "clear / reset to default".
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProfileTextUpdate {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// Explicit three-state avatar patch so callers distinguish "leave unchanged",
+/// "upload new raster bytes", and "clear / reset to default".
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProfileAvatarUpdate {
+    Keep,
+    SetBytes(Vec<u8>),
+    Clear,
+}
+
+/// Security portal action groups enforced under `intent:security`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecurityActionGroupKind {
+    SpaceLifecycle,
+    AccountAndDevice,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -382,6 +424,7 @@ pub struct VfsLogEventInfo {
     pub subkey_id_hex: String,
     pub author_user_hex: String,
     pub storage_epoch: u64,
+    pub latest_causal_height: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,
     pub content: VfsLogEventContentInfo,
@@ -966,25 +1009,28 @@ pub enum WallpaperFit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WallpaperMediaKind {
+pub enum HostAssetMediaKind {
     Image,
     Video,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WallpaperSourceInfo {
+pub struct HostAssetSourceInfo {
+    pub slot: String,
     pub file_name: String,
     pub mime: String,
-    pub kind: WallpaperMediaKind,
+    pub kind: HostAssetMediaKind,
     pub size_bytes: u64,
+    pub source_pin: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WallpaperInfo {
+pub struct HostAssetInfo {
+    pub slot: String,
     pub revision: u64,
     pub file_name: String,
     pub mime: String,
-    pub kind: WallpaperMediaKind,
+    pub kind: HostAssetMediaKind,
     pub size_bytes: u64,
 }
 
@@ -1047,4 +1093,26 @@ pub struct AccountsWorkspace {
     pub active_account_id: String,
     pub accounts: Vec<AccountSessionInfo>,
     pub preferences: ClientPreferences,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SafeImageBoundsInfo {
+    pub max_bytes: u64,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_frames: u32,
+    pub max_total_pixels: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SafeRasterImageInfo {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub digest: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub frames: u32,
+    pub animated: bool,
+    pub creator_user_hex: Option<String>,
 }

@@ -25,48 +25,62 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "sys.spaces@1:read",
+            "id": "sys:spaces",
+            "scope": "read",
             "reason": {
               "en": "List joined Spaces in the unified Chat sidebar",
               "zh": "在统一聊天侧边栏中列出已加入的空间"
             }
           },
           {
-            "id": "sys.spaces@1:mount_own_data",
+            "id": "vfs:mount",
+            "scope": "all_spaces",
+            "partition": "own_data",
+            "mode": "rw",
             "reason": {
               "en": "Access encrypted Chat channels and history across your joined Spaces",
               "zh": "访问已加入空间中的加密频道与消息历史"
             }
           },
           {
-            "id": "sys.domains@1:read",
-            "scope": "app"
+            "id": "vfs:mount",
+            "scope": "all_spaces",
+            "partition": "etc_members",
+            "mode": "ro"
           },
           {
-            "id": "sys.domains@1:manage",
-            "scope": "app",
+            "id": "vfs:mount",
+            "scope": "home_space",
+            "partition": "etc_member_aliases",
+            "mode": "ro"
+          },
+          {
+            "id": "domain:read",
+            "scope": "all_spaces",
             "reason": {
-              "en": "Create and manage private encrypted chat channel subdomains",
-              "zh": "创建并管理端到端加密私聊与私密群组子域"
+              "en": "Read member lists and private conversation subdomains across joined Spaces",
+              "zh": "读取已加入空间的成员列表与私密会话子域"
             }
           },
           {
-            "id": "sys.pubsub@1:watch"
+            "id": "domain:manage",
+            "scope": "app_children"
           },
           {
-            "id": "sys.pubsub@1:ephemeral"
+            "id": "pubsub:watch"
           },
           {
-            "id": "sys.members@1:read"
+            "id": "pubsub:ephemeral"
           },
           {
-            "id": "sys.intent@1:pick_files"
+            "id": "intent:pick_files"
           },
           {
-            "id": "sys.intent@1:save_as"
+            "id": "intent:save_as"
           },
           {
-            "id": "sys.media@1:microphone",
+            "id": "io:media",
+            "scope": "microphone",
             "reason": {
               "en": "Record voice messages saved as WAV attachments",
               "zh": "录制并发送 WAV 语音消息"

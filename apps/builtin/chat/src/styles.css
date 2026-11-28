@@ -1087,8 +1087,8 @@
 
 .modal-member-identity {
   display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   overflow: hidden;
 }

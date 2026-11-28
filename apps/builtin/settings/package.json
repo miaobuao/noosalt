@@ -32,42 +32,50 @@
         "exported": true,
         "capabilities": [
           {
-            "id": "sys.host.preferences@1:read",
-            "reason": {
-              "en": "Display client appearance, language, display scale, and wallpaper preferences",
-              "zh": "展示客户端外观、语言、缩放与壁纸偏好"
-            }
-          },
-          {
-            "id": "sys.host.preferences@1:write",
-            "reason": {
-              "en": "Update client appearance, language, display scale, and wallpaper preferences",
-              "zh": "更新客户端外观、语言、缩放与壁纸偏好"
-            }
-          },
-          {
-            "id": "sys.host.node@1:read",
-            "reason": {
-              "en": "Display account overview, paired devices, and local node details",
-              "zh": "展示账号概览、已配对设备与本地节点信息"
-            }
-          },
-          {
-            "id": "sys.host.security@1:invoke",
-            "reason": {
-              "en": "Open trusted host dialogs for pairing, spaces, and account management",
-              "zh": "打开受信任宿主弹窗以管理设备配对、空间与账号"
-            }
-          },
-          {
-            "id": "sys.spaces@1:read",
+            "id": "sys:spaces",
+            "scope": "read",
             "reason": {
               "en": "Display joined Spaces and trust boundaries",
               "zh": "展示已加入的空间及其信任边界"
             }
           },
           {
-            "id": "sys.intent@1:pick_files"
+            "id": "sys:host",
+            "scopes": [
+              "prefs_read",
+              "prefs_write",
+              "asset_read",
+              "asset_write",
+              "node_read"
+            ],
+            "reason": {
+              "en": "Read and update appearance preferences, workbench backdrop media, and local node status",
+              "zh": "读取和更新外观偏好、工作台背景媒体与本地节点状态"
+            }
+          },
+          {
+            "id": "vfs:mount",
+            "scope": "all_spaces",
+            "partition": "etc_members",
+            "mode": "rw",
+            "reason": {
+              "en": "Read and update your default personal display name and avatar across Spaces",
+              "zh": "跨空间读取并同步你的默认个人显示名称与头像"
+            }
+          },
+          {
+            "id": "intent:pick_files"
+          },
+          {
+            "id": "intent:security",
+            "actions": [
+              "space_lifecycle",
+              "account_and_device"
+            ],
+            "reason": {
+              "en": "Open trusted host dialogs for pairing, spaces, and account management",
+              "zh": "打开受信任宿主弹窗以管理设备配对、空间与账号"
+            }
           }
         ]
       }

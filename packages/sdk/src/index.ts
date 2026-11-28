@@ -1,4 +1,10 @@
-import type { SpaceKernelApi, SpaceKernelErrorCode } from "./types.ts";
+import type {
+  SpaceKernelApi,
+  SpaceKernelErrorCode,
+  VfsMountMode,
+  VfsMountPartition,
+  VfsMountScope,
+} from "./types.ts";
 
 export type * from "./types.ts";
 export * from "./errors.ts";
@@ -8,7 +14,8 @@ export * from "./pathUtil.ts";
 export * from "./transferables.ts";
 export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
-export * from "./wallpaper.ts";
+export * from "./hostAssets.ts";
+export * from "./avatarLoader.ts";
 
 export const PKG_WORKBENCH = "sys.workbench" as const;
 export const PKG_FILES = "sys.files" as const;
@@ -27,36 +34,76 @@ export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
 export const CONTRACT_BUILDER_STATIC = "sys.builder.static@1" as const;
 export const CONTRACT_BUILDER_TSX = "sys.builder.tsx@1" as const;
 
-export const CAP_WM = "sys.wm@1" as const;
-export const CAP_COMPOSITOR = "sys.compositor@1" as const;
-export const CAP_SPACES_READ = "sys.spaces@1:read" as const;
-export const CAP_SPACES_MOUNT_FILES = "sys.spaces@1:mount_files" as const;
-export const CAP_SPACES_MOUNT_APPS = "sys.spaces@1:mount_apps" as const;
-export const CAP_SPACES_MOUNT_OWN_DATA = "sys.spaces@1:mount_own_data" as const;
-export const CAP_ACTIONS_INVOKE = "sys.actions@1:invoke" as const;
-export const CAP_PKG_READ = "sys.pkg@1:read" as const;
-export const CAP_PKG_MANAGE = "sys.pkg@1:manage" as const;
-export const CAP_BINDINGS_MANAGE = "sys.bindings@1" as const;
-export const CAP_INTENT_OPEN = "sys.intent@1:open" as const;
-export const CAP_INTENT_SAVE_AS = "sys.intent@1:save_as" as const;
-export const CAP_INTENT_PICK_FILES = "sys.intent@1:pick_files" as const;
-export const CAP_INTENT_SET_WALLPAPER = "sys.intent@1:set_wallpaper" as const;
-export const CAP_SHELL_EXEC = "sys.shell@1" as const;
-export const CAP_SERVICE_BACKGROUND = "sys.service@1:background" as const;
-export const CAP_MEMBERS_READ = "sys.members@1:read" as const;
-export const CAP_MEMBERS_MANAGE = "sys.members@1:manage" as const;
-export const CAP_NET_HTTP = "sys.net@1:http" as const;
-export const CAP_MEDIA_MICROPHONE = "sys.media@1:microphone" as const;
-export const CAP_HOST_PREFERENCES_READ = "sys.host.preferences@1:read" as const;
-export const CAP_HOST_PREFERENCES_WRITE = "sys.host.preferences@1:write" as const;
-export const CAP_HOST_NODE_READ = "sys.host.node@1:read" as const;
-export const CAP_HOST_SECURITY_ACTION = "sys.host.security@1:invoke" as const;
 export const SRV_DOMAINS = "sys.domains@1" as const;
 export const SRV_PUBSUB = "sys.pubsub@1" as const;
-export const CAP_DOMAINS_READ = "sys.domains@1:read" as const;
-export const CAP_DOMAINS_MANAGE = "sys.domains@1:manage" as const;
-export const CAP_PUBSUB_WATCH = "sys.pubsub@1:watch" as const;
-export const CAP_PUBSUB_EPHEMERAL = "sys.pubsub@1:ephemeral" as const;
+
+export const SLOT_WORKBENCH_BACKDROP = "workbench.backdrop" as const;
+
+export const CAP_SYS_WM = "sys:wm" as const;
+export const CAP_SYS_PKG_READ = "sys:pkg:read" as const;
+export const CAP_SYS_PKG_MANAGE = "sys:pkg:manage" as const;
+export const CAP_SYS_SPACES_READ = "sys:spaces:read" as const;
+export const CAP_SYS_SERVICE_BACKGROUND = "sys:service:background" as const;
+
+export const CAP_SYS_HOST_PREFS_READ = "sys:host:prefs_read" as const;
+export const CAP_SYS_HOST_PREFS_WRITE = "sys:host:prefs_write" as const;
+export const CAP_SYS_HOST_ASSET_READ = "sys:host:asset_read" as const;
+export const CAP_SYS_HOST_ASSET_WRITE = "sys:host:asset_write" as const;
+export const CAP_SYS_HOST_NODE_READ = "sys:host:node_read" as const;
+
+export const CAP_ACTIONS_INVOKE = "actions:invoke" as const;
+
+export const CAP_DOMAIN_READ_APP_CHILDREN = "domain:read:app_children" as const;
+export const CAP_DOMAIN_READ_CURRENT_SPACE = "domain:read:current_space" as const;
+export const CAP_DOMAIN_READ_ALL_SPACES = "domain:read:all_spaces" as const;
+export const CAP_DOMAIN_MANAGE_APP_CHILDREN = "domain:manage:app_children" as const;
+export const CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE = "domain:manage:space_governance" as const;
+
+export const CAP_PUBSUB_WATCH = "pubsub:watch" as const;
+export const CAP_PUBSUB_EPHEMERAL = "pubsub:ephemeral" as const;
+
+export const CAP_IO_HTTP = "io:http" as const;
+export const CAP_IO_MEDIA_MICROPHONE = "io:media:microphone" as const;
+export const CAP_IO_SHELL = "io:shell" as const;
+
+export const CAP_INTENT_OPEN = "intent:open" as const;
+export const CAP_INTENT_PICK_FILES = "intent:pick_files" as const;
+export const CAP_INTENT_SAVE_AS = "intent:save_as" as const;
+export const CAP_INTENT_SET_HOST_ASSET_BACKDROP =
+  "intent:set_host_asset:workbench.backdrop" as const;
+export const CAP_INTENT_SECURITY_SPACE_LIFECYCLE =
+  "intent:security:space_lifecycle" as const;
+export const CAP_INTENT_SECURITY_ACCOUNT_AND_DEVICE =
+  "intent:security:account_and_device" as const;
+
+export function vfsMountCapKey<
+  S extends VfsMountScope,
+  P extends VfsMountPartition,
+  M extends VfsMountMode,
+>(scope: S, partition: P, mode: M): `vfs:mount:${S}:${P}:${M}` {
+  return `vfs:mount:${scope}:${partition}:${mode}`;
+}
+
+export const CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW =
+  "vfs:mount:current_space:own_data:rw" as const;
+export const CAP_VFS_MOUNT_CURRENT_ETC_MEMBERS_RO =
+  "vfs:mount:current_space:etc_members:ro" as const;
+export const CAP_VFS_MOUNT_ALL_FILES_RW = "vfs:mount:all_spaces:files:rw" as const;
+export const CAP_VFS_MOUNT_ALL_OWN_DATA_RW =
+  "vfs:mount:all_spaces:own_data:rw" as const;
+export const CAP_VFS_MOUNT_ALL_APPS_RW = "vfs:mount:all_spaces:apps:rw" as const;
+export const CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW =
+  "vfs:mount:all_spaces:etc_members:rw" as const;
+export const CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RO =
+  "vfs:mount:all_spaces:etc_members:ro" as const;
+export const CAP_VFS_MOUNT_HOME_ETC_MEMBERS_RO =
+  "vfs:mount:home_space:etc_members:ro" as const;
+export const CAP_VFS_MOUNT_HOME_ETC_MEMBERS_RW =
+  "vfs:mount:home_space:etc_members:rw" as const;
+export const CAP_VFS_MOUNT_HOME_ALIASES_RO =
+  "vfs:mount:home_space:etc_member_aliases:ro" as const;
+export const CAP_VFS_MOUNT_HOME_ALIASES_RW =
+  "vfs:mount:home_space:etc_member_aliases:rw" as const;
 
 export class SpaceKernelError extends Error {
   readonly code: SpaceKernelErrorCode;

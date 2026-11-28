@@ -85,14 +85,43 @@ class _NoopUiDelegate implements HostUiDelegate {
     required int port,
   }) async => null;
 
+  final List<String> openedSecurityActions = [];
+
   @override
-  Future<bool> showSetWallpaperConfirm({
+  Future<bool> showSetHostAssetConfirm({
     required String appName,
-    required WallpaperSourceInfoDto source,
+    required HostAssetSourceInfoDto source,
   }) async => false;
 
   @override
-  Future<void> openSecurityAction(String action, {String? spaceHex}) async {}
+  Future<bool> confirmRevokeGrant({
+    required String spaceName,
+    required String grantIdHex,
+  }) async => false;
+
+  @override
+  Future<bool> confirmSetMemberRole({
+    required String spaceName,
+    required String memberLabel,
+    required GrantableRoleDto role,
+  }) async => false;
+
+  @override
+  Future<bool> confirmRemoveMember({
+    required String spaceName,
+    required String memberLabel,
+  }) async => false;
+
+  @override
+  Future<bool> confirmTransferOwnership({
+    required String spaceName,
+    required String memberLabel,
+  }) async => false;
+
+  @override
+  Future<void> openSecurityAction(String action, {String? spaceHex}) async {
+    openedSecurityActions.add(action);
+  }
 }
 
 class _StandaloneTestGateway implements ClientGateway {
@@ -149,11 +178,36 @@ class _StandaloneTestGateway implements ClientGateway {
     }
   }
 
+  final Map<BigInt, List<String>> processCapsByPid = {};
+
   @override
-  Future<WallpaperInfoDto?> hostGetWallpaperInfo({
+  Future<HostAssetInfoDto?> hostGetAssetMeta({
     required BigInt nodeId,
     required BigInt callerPid,
+    required String slot,
   }) async => null;
+
+  @override
+  Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
+      null;
+
+  @override
+  Future<void> procCheckSecurityAction({
+    required BigInt nodeId,
+    required BigInt pid,
+    required SecurityActionGroupDto group,
+  }) async {
+    final caps = processCapsByPid[pid] ?? const <String>[];
+    final needed = group == SecurityActionGroupDto.spaceLifecycle
+        ? capIntentSecuritySpaceLifecycle
+        : capIntentSecurityAccountAndDevice;
+    if (!caps.contains(needed)) {
+      throw const ClientErrorDto(
+        code: ClientErrorCodeDto.permissionDenied,
+        message: 'missing security action capability',
+      );
+    }
+  }
 
   @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
@@ -344,7 +398,7 @@ class _StandaloneTestGateway implements ClientGateway {
 void main() {
   group('Capability-gated HTTP proxy & standalone Plan 9 RPCs', () {
     test(
-      'LocalOriginServer /_spacekernel/http/proxy enforces sys.net@1:http, rejects invalid schemes, and streams SSE',
+      'LocalOriginServer /_spacekernel/http/proxy enforces io:http, rejects invalid schemes, and streams SSE',
       () async {
         await HttpOverrides.runZoned(() async {
           String? seenAuthHeader;
@@ -442,7 +496,7 @@ void main() {
           final badRes = await badReq.close();
           expect(badRes.statusCode, HttpStatus.badRequest);
 
-          // 3. Process WITHOUT sys.net@1:http must receive 403 Forbidden.
+          // 3. Process WITHOUT io:http must receive 403 Forbidden.
           final unprivProc = LaunchedProcessDto(
             pid: BigInt.from(78),
             kind: ProcessKindDto.gui,
@@ -1011,10 +1065,11 @@ void main() {
         await controller.bootstrap();
         addTearDown(controller.dispose);
 
+        final uiDelegate = _NoopUiDelegate();
         final dispatcher = HostRpcDispatcher(
           controller: controller,
           nodeId: BigInt.one,
-          uiDelegate: _NoopUiDelegate(),
+          uiDelegate: uiDelegate,
           transportDelegate: _RecordingTransport(),
           useWebShell: false,
         );
@@ -1128,7 +1183,7 @@ void main() {
 
         for (final call in const [
           ('host.getPreferences', <String, dynamic>{}),
-          ('host.getWallpaper', <String, dynamic>{}),
+          ('host.getAssetMeta', <String, dynamic>{'slot': kWorkbenchBackdropSlot}),
           ('host.updatePreferences', <String, dynamic>{'themeMode': 'light'}),
         ]) {
           await expectLater(
@@ -1136,6 +1191,65 @@ void main() {
             throwsA(isA<HostRpcException>()),
           );
         }
+
+        // Narrowed intent:security action group enforcement:
+        // space_lifecycle only allows create_space/join_space/remove_space, NEVER account/device actions.
+        final spaceOnlyApp = makeProc(
+          pid: 904,
+          appId: 'org.example.space_switcher',
+          capabilities: const [capIntentSecuritySpaceLifecycle],
+        );
+        final acctOnlyApp = makeProc(
+          pid: 905,
+          appId: 'org.example.acct_settings',
+          capabilities: const [capIntentSecurityAccountAndDevice],
+        );
+        gateway.processCapsByPid[BigInt.from(904)] = spaceOnlyApp.capabilities;
+        gateway.processCapsByPid[BigInt.from(905)] = acctOnlyApp.capabilities;
+        dispatcher.registerChildProcess(spaceOnlyApp);
+        dispatcher.registerChildProcess(acctOnlyApp);
+
+        // Background window cannot open security action even with matching capability.
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(904),
+            'host.openSecurityAction',
+            const {'action': 'create_space'},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
+
+        dispatcher.syncFocusedPid(BigInt.from(904));
+        await dispatcher.dispatch(
+          BigInt.from(904),
+          'host.openSecurityAction',
+          const {'action': 'create_space'},
+        );
+        expect(uiDelegate.openedSecurityActions, contains('create_space'));
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(904),
+            'host.openSecurityAction',
+            const {'action': 'devices_pairing'},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
+
+        dispatcher.syncFocusedPid(BigInt.from(905));
+        await dispatcher.dispatch(
+          BigInt.from(905),
+          'host.openSecurityAction',
+          const {'action': 'devices_pairing'},
+        );
+        expect(uiDelegate.openedSecurityActions, contains('devices_pairing'));
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(905),
+            'host.openSecurityAction',
+            const {'action': 'create_space'},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
       },
     );
   });

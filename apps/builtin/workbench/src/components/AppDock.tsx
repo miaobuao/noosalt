@@ -10,6 +10,7 @@ import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   LayoutGridIcon,
+  MemberAvatar,
   PanelRightCloseIcon,
   PanelRightOpenIcon,
   PinIcon,
@@ -48,6 +49,9 @@ export interface AppDockProps {
   pinnedPaneCount: number;
   pinnedPaneOpen: boolean;
   menuOpen?: boolean;
+  selfUserHex?: string | null;
+  selfDisplayName?: string | null;
+  selfAvatarUrl?: string | null;
   onToggleDrawer: () => void;
   onOpenQuickSwitcher: () => void;
   onActivatePin: (pin: DockPinSpec, originRect?: Rect) => void;
@@ -407,12 +411,28 @@ export function AppDock(props: AppDockProps) {
         <button
           type="button"
           data-testid="host-action-accounts"
-          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center rounded-full bg-[var(--ui-surface-high)] text-[var(--ui-ink)] transition-colors hover:bg-[var(--ui-surface-highest)]"
-          title={props.dict.accounts}
+          class="flex h-[2.375rem] w-[2.375rem] items-center justify-center overflow-hidden rounded-full bg-[var(--ui-surface-high)] text-[var(--ui-ink)] ring-1 ring-[var(--ui-border)]/70 transition-all hover:bg-[var(--ui-surface-highest)] hover:ring-[var(--ui-primary)]/45"
+          title={
+            props.selfDisplayName
+              ? `${props.selfDisplayName} · ${props.dict.accounts}`
+              : props.dict.accounts
+          }
           aria-label={props.dict.accounts}
           onClick={() => props.onHostAction("accounts")}
         >
-          <UserIcon size={17} />
+          <Show
+            when={
+              props.selfUserHex && (props.selfAvatarUrl || props.selfDisplayName)
+            }
+            fallback={<UserIcon size={17} />}
+          >
+            <MemberAvatar
+              userHex={props.selfUserHex!}
+              name={props.selfDisplayName}
+              src={props.selfAvatarUrl}
+              size={34}
+            />
+          </Show>
         </button>
       </div>
 

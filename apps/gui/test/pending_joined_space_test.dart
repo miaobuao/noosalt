@@ -285,7 +285,7 @@ class _FakeClientGateway implements ClientGateway {
     entryHtml: '<!doctype html><html><head></head><body>Workbench</body></html>',
     appFiles: const [],
     mounts: const [],
-    capabilities: const ['sys.wm@1', 'sys.spaces@1:read'],
+    capabilities: const ['sys:wm', 'sys:spaces:read'],
     httpHosts: const [],
   );
 

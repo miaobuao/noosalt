@@ -12,6 +12,7 @@ import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/compositor/compositor_stage.dart';
 import 'package:gui/src/ui/theme/design_tokens.dart';
+import 'package:gui/src/ui/widgets/workspace_primitives.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -182,7 +183,7 @@ class _RegressionFakeGateway implements ClientGateway {
       entryHtml: '<html></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const ['sys.wm@1', 'sys.compositor@1'],
+      capabilities: const ['sys:wm', 'sys:spaces:read'],
       httpHosts: const [],
     );
   }
@@ -828,6 +829,80 @@ void main() {
 
         controller.dispose();
         await gateway.disposeStreams();
+      },
+    );
+  });
+
+  group('IdentityAvatar verified raster rendering & reduced-motion freeze', () {
+    // Minimal valid 1x1 transparent PNG.
+    final tinyPng = Uint8List.fromList(const <int>[
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+
+    testWidgets(
+      'renders verified avatar image when unlocked, freezes animated frame 0 under disableAnimations, and falls back to initials when bytes are absent',
+      (tester) async {
+        // 1. Without bytes (locked/inactive account), falls back to gradient initial.
+        const seedHex =
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: IdentityAvatar(size: 40, seedHex: seedHex, label: 'Alice'),
+            ),
+          ),
+        );
+        expect(find.text('A'), findsOneWidget);
+        expect(find.byType(Image), findsNothing);
+
+        // 2. With verified avatar bytes & normal motion -> renders Image.memory.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(disableAnimations: false),
+              child: Scaffold(
+                body: IdentityAvatar(
+                  size: 40,
+                  seedHex: 'aa' * 32,
+                  label: 'Alice',
+                  avatarBytes: tinyPng,
+                  animated: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(Image), findsOneWidget);
+
+        // 3. Under disableAnimations=true with animated=true -> freezes frame 0 directly into RawImage (no Image.memory).
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(disableAnimations: true),
+              child: Scaffold(
+                body: IdentityAvatar(
+                  size: 40,
+                  seedHex: seedHex,
+                  label: 'Alice',
+                  avatarBytes: tinyPng,
+                  animated: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        );
+        await tester.pump();
+        expect(find.byType(Image), findsNothing);
+        expect(find.byType(RawImage), findsOneWidget);
       },
     );
   });

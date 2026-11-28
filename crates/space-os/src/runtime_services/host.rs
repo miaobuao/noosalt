@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use peer_fabric::{
     AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, CLIENT_IDENTITY_PROFILE,
-    DeviceId, DeviceRef, DomainGenesisSpec, DomainSyncPhase, EncryptedRecoveryCard,
-    EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience, GrantableRole,
-    InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle, JoinGrantState,
-    NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
+    DeviceId, DeviceRef, DomainControlOp, DomainGenesisSpec, DomainSyncPhase,
+    EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience,
+    GrantableRole, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle,
+    JoinGrantState, NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
     RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId, UserDeviceStatus, UserId, WireValue,
 };
 use space_vfs::{
@@ -33,9 +33,12 @@ use super::accounts::{
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
+use super::host_assets;
 use super::manifest::{
-    ApprovedMount, DomainKind, LaunchType, SystemCapability, UnitActivation, UnitKind,
+    ApprovedMount, DomainKind, GrantedCapability, LaunchType, SecurityActionGroup, UnitActivation,
+    UnitKind,
 };
+use super::media::{self, SafeImageBounds, SafeRasterImage};
 use super::member_profiles;
 use super::model::*;
 use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
@@ -58,7 +61,6 @@ use super::streaming::{
     STREAMING_SESSION_IDLE_TIMEOUT_MS, SaveAsWriteSession, StreamingSessionRegistry,
     VfsWriteSession,
 };
-use super::wallpaper;
 use crate::projectors::SpaceName;
 use crate::vfs::SpaceVfsBackend;
 
@@ -469,6 +471,7 @@ fn map_log_event(ev: VfsLogEvent) -> VfsLogEventInfo {
         subkey_id_hex: ev.subkey_id_hex,
         author_user_hex: ev.author_user_hex,
         storage_epoch: ev.storage_epoch,
+        latest_causal_height: ev.latest_causal_height,
         latest_record_hex: ev.latest_record_hex,
         active_record_hexes: ev.active_record_hexes,
         content,
@@ -1553,7 +1556,8 @@ pub async fn initialize_node_identity_from_prepared(
         let personal = SpaceId::personal(subject.user);
         let _ = ensure_root_space_initialized(&fabric, personal, "Personal", subject.user).await?;
         if let Some(ref name) = initial_display_name {
-            member_profiles::write_self_profile_file(&fabric, Some(name), now_epoch_ms()).await?;
+            member_profiles::initialize_default_display_name(&fabric, Some(name), now_epoch_ms())
+                .await?;
         }
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
@@ -1615,15 +1619,20 @@ pub async fn recover_node_identity(
             .recover_identity_from_peer(recovery_card.user_identity(), assist)
             .await
             .map_err(|e| ClientError::from_fabric("recover identity", &e))?;
-        let existing_profile_name = member_profiles::read_self_profile_file(&fabric)
+        let existing_profile_name = member_profiles::read_default_display_name(&fabric)
             .await
             .ok()
-            .and_then(|p| p.display_name);
+            .flatten();
         if existing_profile_name.is_none()
             && let Some(ref name) = card_display_name
         {
             drop(
-                member_profiles::write_self_profile_file(&fabric, Some(name), now_epoch_ms()).await,
+                member_profiles::initialize_default_display_name(
+                    &fabric,
+                    Some(name),
+                    now_epoch_ms(),
+                )
+                .await,
             );
         }
         let resolved_display_name = existing_profile_name.or(card_display_name);
@@ -2046,6 +2055,7 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
             .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
         let space = SpaceId::from_bytes(rand_32()?);
         let _ = ensure_root_space_initialized(&fabric, space, trimmed, owner).await?;
+        member_profiles::backfill_default_profile_for_space(&fabric, space, now_epoch_ms()).await;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         let info = fabric
             .domain_info(space.default_domain())
@@ -2151,6 +2161,14 @@ pub async fn claim_invitation(
             .claim_invitation(bundle)
             .await
             .map_err(|e| ClientError::from_fabric("claim invitation", &e))?;
+        if status.phase == InvitationClaimPhase::Admitted {
+            member_profiles::backfill_default_profile_for_space(
+                &fabric,
+                SpaceId::from_domain(status.domain),
+                now_epoch_ms(),
+            )
+            .await;
+        }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         Ok(InvitationClaimed {
             invitation_hex: hex::encode(status.invitation_id.as_bytes()),
@@ -2248,18 +2266,15 @@ pub async fn members_list(
 ) -> Result<Vec<MemberInfo>, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_read(pid)
+        let (_, space, include_private_aliases, allow_default_backfill) = pm
+            .ensure_members_read(pid, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members list", &e))?;
-        let space = pm
-            .resolve_members_space(&proc_ref, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members list", &e))?;
-        let include_private_aliases = proc_ref.domain_kind == DomainKind::Home;
         member_profiles::list_resolved_space_members_with_scope(
             &fabric,
             space,
             now_epoch_ms(),
             include_private_aliases,
+            allow_default_backfill,
         )
         .await
     })
@@ -2285,15 +2300,35 @@ pub async fn get_self_profile(
     .await
 }
 
+pub async fn get_self_avatar_bytes(
+    node_id: u64,
+) -> Result<Option<SafeRasterImageInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("self avatar status", &e))?;
+        if !status.is_unlocked() {
+            return Ok(None);
+        }
+        let img = member_profiles::read_verified_self_avatar(&fabric).await?;
+        Ok(img.map(map_safe_raster))
+    })
+    .await
+}
+
 pub async fn set_self_profile(
     node_id: u64,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdate,
+    avatar_update: ProfileAvatarUpdate,
 ) -> Result<SelfProfileInfo, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
         member_profiles::set_self_profile_and_propagate(
             &fabric,
-            display_name.as_deref(),
+            name_update,
+            avatar_update,
             now_epoch_ms(),
         )
         .await
@@ -2308,23 +2343,13 @@ pub async fn members_get_self_profile(
 ) -> Result<SelfProfileInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_read(pid)
+        let (space, include_default) = pm
+            .ensure_etc_members_profile_read(pid, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members getSelfProfile", &e))?;
-        let space = match space_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(_) => Some(
-                pm.resolve_members_space(&proc_ref, space_hex.as_deref())
-                    .map_err(|e| ClientError::from_vfs("members getSelfProfile", &e))?,
-            ),
-            None => pm.resolve_members_space(&proc_ref, None).ok(),
-        };
         let mut info = member_profiles::get_self_profile_info(&fabric, space).await?;
-        if proc_ref.domain_kind != DomainKind::Home {
+        if !include_default {
             info.default_display_name = None;
+            info.default_avatar = None;
         }
         Ok(info)
     })
@@ -2334,16 +2359,18 @@ pub async fn members_get_self_profile(
 pub async fn members_set_self_profile(
     node_id: u64,
     pid: u64,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdate,
+    avatar_update: ProfileAvatarUpdate,
 ) -> Result<SelfProfileInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let _ = pm
-            .ensure_personal_members_manage(pid)
+            .ensure_personal_etc_members_write(pid)
             .map_err(|e| ClientError::from_vfs("members setSelfProfile", &e))?;
         member_profiles::set_self_profile_and_propagate(
             &fabric,
-            display_name.as_deref(),
+            name_update,
+            avatar_update,
             now_epoch_ms(),
         )
         .await
@@ -2355,31 +2382,25 @@ pub async fn members_set_space_profile(
     node_id: u64,
     pid: u64,
     space_hex: Option<String>,
-    display_name: Option<String>,
+    name_update: ProfileTextUpdate,
+    avatar_update: ProfileAvatarUpdate,
 ) -> Result<SelfProfileInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_manage(pid)
+        let (_, space, include_default) = pm
+            .ensure_space_etc_members_write(pid, space_hex.as_deref())
             .map_err(|e| ClientError::from_vfs("members setSpaceProfile", &e))?;
-        let space = pm
-            .resolve_members_space(&proc_ref, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members setSpaceProfile", &e))?;
-        if space == SpaceId::personal(proc_ref.actor) {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "cannot set a Space-specific nickname on Personal Space; update default profile instead",
-            ));
-        }
         let mut info = member_profiles::set_space_member_profile(
             &fabric,
             space,
-            display_name.as_deref(),
+            name_update,
+            avatar_update,
             now_epoch_ms(),
         )
         .await?;
-        if proc_ref.domain_kind != DomainKind::Home {
+        if !include_default {
             info.default_display_name = None;
+            info.default_avatar = None;
         }
         Ok(info)
     })
@@ -2395,7 +2416,7 @@ pub async fn members_set_alias(
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
         let _ = pm
-            .ensure_personal_members_manage(pid)
+            .ensure_member_aliases_write(pid)
             .map_err(|e| ClientError::from_vfs("members setAlias", &e))?;
         member_profiles::set_member_alias(
             &fabric,
@@ -2418,8 +2439,8 @@ pub async fn members_create_invitation(
 ) -> Result<InvitationCreated, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let space = pm
-            .ensure_invitable_space(pid, space_hex.as_deref())
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), false)
             .map_err(|e| ClientError::from_vfs("members invite", &e))?;
         let kernel_audience = match audience {
             GrantAudienceInfo::Targeted { user_hex } => {
@@ -2458,11 +2479,8 @@ pub async fn members_list_grants(
 ) -> Result<Vec<SpaceGrantInfo>, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_manage(pid)
-            .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
-        let space = pm
-            .resolve_members_space(&proc_ref, space_hex.as_deref())
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), true)
             .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
         let domain = space.default_domain();
         let grants = fabric
@@ -2486,13 +2504,10 @@ pub async fn members_revoke_grant(
 ) -> Result<ManagementActionResult, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        let proc_ref = pm
-            .ensure_members_manage(pid)
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), false)
             .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?;
-        let domain = pm
-            .resolve_members_space(&proc_ref, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?
-            .default_domain();
+        let domain = space.default_domain();
         let grant_id = InvitationId::from_bytes(parse_hex_32(&grant_id_hex, "grant_id")?);
         let cid = fabric
             .revoke_domain_grant(domain, grant_id)
@@ -2501,6 +2516,107 @@ pub async fn members_revoke_grant(
         Ok(ManagementActionResult {
             control_hex: hex::encode(cid.as_bytes()),
         })
+    })
+    .await
+}
+
+pub async fn members_set_role(
+    node_id: u64,
+    pid: u64,
+    user_hex: String,
+    role: GrantableRoleKind,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), false)
+            .map_err(|e| ClientError::from_vfs("members set role", &e))?;
+        let user = UserId::from_bytes(parse_hex_32(&user_hex, "user_hex")?);
+        let cid = fabric
+            .apply_domain_control(
+                space.default_domain(),
+                DomainControlOp::SetMemberRole {
+                    user,
+                    role: grantable_role_into_kernel(role),
+                },
+            )
+            .await
+            .map_err(|e| ClientError::from_fabric("members set role", &e))?;
+        Ok(ManagementActionResult {
+            control_hex: hex::encode(cid.as_bytes()),
+        })
+    })
+    .await
+}
+
+pub async fn members_remove_member(
+    node_id: u64,
+    pid: u64,
+    user_hex: String,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), false)
+            .map_err(|e| ClientError::from_vfs("members remove member", &e))?;
+        let user = UserId::from_bytes(parse_hex_32(&user_hex, "user_hex")?);
+        let cid = fabric
+            .apply_domain_control(
+                space.default_domain(),
+                DomainControlOp::RemoveMember { user },
+            )
+            .await
+            .map_err(|e| ClientError::from_fabric("members remove member", &e))?;
+        Ok(ManagementActionResult {
+            control_hex: hex::encode(cid.as_bytes()),
+        })
+    })
+    .await
+}
+
+pub async fn members_transfer_ownership(
+    node_id: u64,
+    pid: u64,
+    new_owner_hex: String,
+    space_hex: Option<String>,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (_, space) = pm
+            .ensure_governable_space(pid, space_hex.as_deref(), false)
+            .map_err(|e| ClientError::from_vfs("members transfer ownership", &e))?;
+        let new_owner = UserId::from_bytes(parse_hex_32(&new_owner_hex, "new_owner_hex")?);
+        let cid = fabric
+            .apply_domain_control(
+                space.default_domain(),
+                DomainControlOp::TransferOwnership { new_owner },
+            )
+            .await
+            .map_err(|e| ClientError::from_fabric("members transfer ownership", &e))?;
+        Ok(ManagementActionResult {
+            control_hex: hex::encode(cid.as_bytes()),
+        })
+    })
+    .await
+}
+
+pub async fn proc_check_security_action(
+    node_id: u64,
+    pid: u64,
+    group: SecurityActionGroupKind,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let core_group = match group {
+            SecurityActionGroupKind::SpaceLifecycle => SecurityActionGroup::SpaceLifecycle,
+            SecurityActionGroupKind::AccountAndDevice => SecurityActionGroup::AccountAndDevice,
+        };
+        let _ = pm
+            .ensure_security_action(pid, core_group)
+            .map_err(|e| ClientError::from_vfs("security action", &e))?;
+        Ok(())
     })
     .await
 }
@@ -3060,10 +3176,10 @@ pub async fn sys_write_save_as_chunk(
         let caller = pm
             .process(caller_pid)
             .map_err(|e| ClientError::from_vfs("save as chunk pid", &e))?;
-        if !caller.has_capability(SystemCapability::IntentSaveAs) {
+        if !caller.has_capability(&GrantedCapability::IntentSaveAs) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "permission denied: sys.intent@1:save_as required",
+                "permission denied: intent:save_as required",
             ));
         }
         let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
@@ -4313,71 +4429,139 @@ pub async fn vfs_read_log(
     .await
 }
 
-pub async fn sys_inspect_wallpaper_source(
+pub async fn sys_inspect_host_asset_source(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     path: String,
-) -> Result<WallpaperSourceInfo, ClientError> {
+) -> Result<HostAssetSourceInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        wallpaper::inspect_wallpaper_source(&pm, caller_pid, &path).await
+        host_assets::inspect_host_asset_source(&pm, caller_pid, &slot, &path).await
     })
     .await
 }
 
-pub async fn sys_commit_wallpaper_from_vfs(
+pub async fn sys_commit_host_asset_from_vfs(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     path: String,
-) -> Result<WallpaperInfo, ClientError> {
+    expected_source_pin: String,
+) -> Result<HostAssetInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        wallpaper::commit_wallpaper_from_vfs(&fabric, &pm, caller_pid, &path).await
+        host_assets::commit_host_asset_from_vfs(
+            &fabric,
+            &pm,
+            caller_pid,
+            &slot,
+            &path,
+            &expected_source_pin,
+        )
+        .await
     })
     .await
 }
 
-pub async fn host_set_wallpaper_bytes(
+pub async fn host_set_asset_bytes(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
     file_name: String,
     bytes: Vec<u8>,
-) -> Result<WallpaperInfo, ClientError> {
+) -> Result<HostAssetInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        wallpaper::set_wallpaper_bytes(&fabric, &pm, caller_pid, &file_name, &bytes).await
+        host_assets::set_host_asset_bytes(&fabric, &pm, caller_pid, &slot, &file_name, &bytes).await
     })
     .await
 }
 
-pub async fn host_clear_wallpaper(node_id: u64, caller_pid: u64) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        wallpaper::clear_wallpaper(&fabric, &pm, caller_pid).await
-    })
-    .await
-}
-
-pub async fn host_get_wallpaper_info(
+pub async fn host_clear_asset(
     node_id: u64,
     caller_pid: u64,
-) -> Result<Option<WallpaperInfo>, ClientError> {
+    slot: String,
+) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        wallpaper::get_wallpaper_info(&fabric, &pm, caller_pid).await
+        host_assets::clear_host_asset(&fabric, &pm, caller_pid, &slot).await
     })
     .await
 }
 
-pub async fn host_read_wallpaper_range(
+pub async fn host_get_asset_meta(
     node_id: u64,
     caller_pid: u64,
+    slot: String,
+) -> Result<Option<HostAssetInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        host_assets::get_host_asset_meta(&fabric, &pm, caller_pid, &slot).await
+    })
+    .await
+}
+
+pub async fn host_read_asset_range(
+    node_id: u64,
+    caller_pid: u64,
+    slot: String,
     offset: u64,
     len: u64,
 ) -> Result<VfsReadChunkInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm) = get_node_vfs(node_id)?;
-        wallpaper::read_wallpaper_range(&fabric, &pm, caller_pid, offset, len).await
+        host_assets::read_host_asset_range(&fabric, &pm, caller_pid, &slot, offset, len).await
+    })
+    .await
+}
+
+fn map_image_bounds(bounds: Option<SafeImageBoundsInfo>) -> SafeImageBounds {
+    match bounds {
+        Some(b) => SafeImageBounds {
+            max_bytes: b.max_bytes,
+            max_width: b.max_width,
+            max_height: b.max_height,
+            max_frames: b.max_frames,
+            max_total_pixels: b.max_total_pixels,
+        }
+        .clamped(),
+        None => SafeImageBounds::AVATAR_DEFAULT,
+    }
+}
+
+fn map_safe_raster(img: SafeRasterImage) -> SafeRasterImageInfo {
+    SafeRasterImageInfo {
+        bytes: img.bytes,
+        mime: img.mime.as_str().to_owned(),
+        digest: img.digest.to_canonical_string(),
+        width: img.width,
+        height: img.height,
+        size_bytes: img.size_bytes,
+        frames: img.frames,
+        animated: img.animated,
+        creator_user_hex: img.creator_user_hex,
+    }
+}
+
+pub async fn media_sanitize_raster(
+    bytes: Vec<u8>,
+    bounds: Option<SafeImageBoundsInfo>,
+) -> Result<SafeRasterImageInfo, ClientError> {
+    let img = media::sanitize_raster(&bytes, map_image_bounds(bounds))?;
+    Ok(map_safe_raster(img))
+}
+
+pub async fn media_read_safe_image(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+    bounds: Option<SafeImageBoundsInfo>,
+) -> Result<SafeRasterImageInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let img = media::read_safe_image(&pm, caller_pid, &path, map_image_bounds(bounds)).await?;
+        Ok(map_safe_raster(img))
     })
     .await
 }

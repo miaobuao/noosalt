@@ -319,51 +319,57 @@ impl From<WallpaperFitDto> for model::WallpaperFit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WallpaperMediaKindDto {
+pub enum HostAssetMediaKindDto {
     Image,
     Video,
 }
 
-impl From<model::WallpaperMediaKind> for WallpaperMediaKindDto {
-    fn from(v: model::WallpaperMediaKind) -> Self {
+impl From<model::HostAssetMediaKind> for HostAssetMediaKindDto {
+    fn from(v: model::HostAssetMediaKind) -> Self {
         match v {
-            model::WallpaperMediaKind::Image => Self::Image,
-            model::WallpaperMediaKind::Video => Self::Video,
+            model::HostAssetMediaKind::Image => Self::Image,
+            model::HostAssetMediaKind::Video => Self::Video,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WallpaperSourceInfoDto {
+pub struct HostAssetSourceInfoDto {
+    pub slot: String,
     pub file_name: String,
     pub mime: String,
-    pub kind: WallpaperMediaKindDto,
+    pub kind: HostAssetMediaKindDto,
     pub size_bytes: u64,
+    pub source_pin: String,
 }
 
-impl From<model::WallpaperSourceInfo> for WallpaperSourceInfoDto {
-    fn from(v: model::WallpaperSourceInfo) -> Self {
+impl From<model::HostAssetSourceInfo> for HostAssetSourceInfoDto {
+    fn from(v: model::HostAssetSourceInfo) -> Self {
         Self {
+            slot: v.slot,
             file_name: v.file_name,
             mime: v.mime,
             kind: v.kind.into(),
             size_bytes: v.size_bytes,
+            source_pin: v.source_pin,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WallpaperInfoDto {
+pub struct HostAssetInfoDto {
+    pub slot: String,
     pub revision: u64,
     pub file_name: String,
     pub mime: String,
-    pub kind: WallpaperMediaKindDto,
+    pub kind: HostAssetMediaKindDto,
     pub size_bytes: u64,
 }
 
-impl From<model::WallpaperInfo> for WallpaperInfoDto {
-    fn from(v: model::WallpaperInfo) -> Self {
+impl From<model::HostAssetInfo> for HostAssetInfoDto {
+    fn from(v: model::HostAssetInfo) -> Self {
         Self {
+            slot: v.slot,
             revision: v.revision,
             file_name: v.file_name,
             mime: v.mime,

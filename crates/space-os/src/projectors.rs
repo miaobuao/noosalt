@@ -19,9 +19,9 @@ use std::ops::Deref;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobRef, CanonicalSet, DecodeError, Decoder, DeviceId,
-    Encoder, ObjectFlags, ObjectGenesisV1, ObjectId, OpenedRecord, RecordBodyV1, RecordId,
-    RecordPayloadV1, RefScope, RetentionRef, SchemaVersion, StorageEpoch, SubkeyClaimV1, SubkeyId,
-    UserId, WireValue, WritePolicy,
+    DomainControlId, Encoder, ObjectFlags, ObjectGenesisV1, ObjectId, OpenedRecord, RecordBodyV1,
+    RecordId, RecordPayloadV1, RefScope, RetentionRef, SchemaVersion, StorageEpoch, SubkeyClaimV1,
+    SubkeyId, UserId, WireValue, WritePolicy,
 };
 
 pub const TYPE_CORE_FILE: &str = "core.file@1";
@@ -394,8 +394,14 @@ impl FileVersionView {
 }
 
 pub fn extract_object_genesis(records: &[OpenedRecord]) -> Option<ObjectGenesisV1> {
+    extract_object_genesis_with_phase(records).map(|(spec, _)| spec)
+}
+
+pub fn extract_object_genesis_with_phase(
+    records: &[OpenedRecord],
+) -> Option<(ObjectGenesisV1, DomainControlId)> {
     records.iter().find_map(|rec| match rec.plaintext.body() {
-        RecordBodyV1::Genesis { spec, .. } => Some(spec.clone()),
+        RecordBodyV1::Genesis { spec, .. } => Some((spec.clone(), rec.signed.context.policy_phase)),
         RecordBodyV1::Append { .. } => None,
     })
 }
@@ -670,6 +676,7 @@ pub struct DirEntryView {
     pub flags: NodeFlags,
     pub origin_causal_height: u64,
     pub origin_record_id: RecordId,
+    pub origin_policy_phase: DomainControlId,
     pub active_records: CanonicalSet<RecordId>,
     /// True when multiple concurrent un-superseded renames exist for this entry.
     pub has_conflict: bool,
@@ -699,6 +706,7 @@ pub fn project_dir(
         flags: NodeFlags,
         origin_causal_height: u64,
         origin_rid: RecordId,
+        origin_policy_phase: DomainControlId,
     }
 
     struct DirVersion {
@@ -794,6 +802,7 @@ pub fn project_dir(
                     flags,
                     origin_causal_height: h,
                     origin_rid: rec.record_id,
+                    origin_policy_phase: rec.signed.context.policy_phase,
                 };
                 meta_by_subkey
                     .entry(sid)
@@ -809,6 +818,7 @@ pub fn project_dir(
                                 flags: candidate.flags,
                                 origin_causal_height: candidate.origin_causal_height,
                                 origin_rid: candidate.origin_rid,
+                                origin_policy_phase: candidate.origin_policy_phase,
                             };
                         }
                     })
@@ -890,6 +900,7 @@ pub fn project_dir(
             flags: meta.flags,
             origin_causal_height: meta.origin_causal_height,
             origin_record_id: meta.origin_rid,
+            origin_policy_phase: meta.origin_policy_phase,
             active_records,
             has_conflict,
         });

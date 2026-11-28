@@ -94,7 +94,7 @@ export interface TransferParams {
 }
 
 const DEFAULT_CHUNK_BYTES = 1024 * 1024;
-const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:(\/.*))?$/;
+const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})\/files(?:(\/.*))?$/;
 
 export function isSafeSegment(name: string): boolean {
   if (!name || name === "." || name === "..") return false;
@@ -124,7 +124,7 @@ export function parseVolumePath(fullPath: string): ParsedVolumePath | null {
   if (!m) return null;
   const spaceHex = m[1]!.toLowerCase();
   const rel = m[2] && m[2].length > 0 ? m[2] : "/";
-  const mountRoot = `/spaces/${spaceHex}`;
+  const mountRoot = `/spaces/${spaceHex}/files`;
   return {
     spaceHex,
     mountRoot,

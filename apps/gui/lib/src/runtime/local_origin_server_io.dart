@@ -11,10 +11,11 @@ import 'host_http_proxy.dart';
 import 'host_http_proxy_stub.dart';
 
 const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
-const String _capNetHttp = 'sys.net@1:http';
-const String _capCompositor = 'sys.compositor@1';
-const String _capHostPreferencesRead = 'sys.host.preferences@1:read';
-const int _wallpaperHttpChunkBytes = 1024 * 1024;
+const String _capNetHttp = 'io:http';
+const String _capHostAssetRead = 'sys:host:asset_read';
+const String _capHostAssetWrite = 'sys:host:asset_write';
+const int _hostAssetHttpChunkBytes = 1024 * 1024;
+const String _hostAssetRoutePrefix = '/_spacekernel/host-asset/';
 const String _bootEntryPrefix = '/_spacekernel_boot_';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
@@ -635,8 +636,8 @@ class LocalOriginServer {
         return;
       }
 
-      if (path.startsWith('/_spacekernel/wallpaper/')) {
-        await _handleWallpaperMedia(req);
+      if (path.startsWith(_hostAssetRoutePrefix)) {
+        await _handleHostAssetMedia(req, path);
         return;
       }
 
@@ -786,7 +787,7 @@ class LocalOriginServer {
     await req.response.close();
   }
 
-  Future<void> _handleWallpaperMedia(HttpRequest req) async {
+  Future<void> _handleHostAssetMedia(HttpRequest req, String path) async {
     final secFetchDest =
         (req.headers.value('sec-fetch-dest') ?? '').trim().toLowerCase();
     if (secFetchDest == 'document' ||
@@ -797,25 +798,34 @@ class LocalOriginServer {
       await _sendStatus(
         req.response,
         HttpStatus.forbidden,
-        'navigation to wallpaper asset is forbidden',
+        'navigation to host asset is forbidden',
       );
       return;
     }
-    if (!process.capabilities.contains(_capCompositor) &&
-        !process.capabilities.contains(_capHostPreferencesRead)) {
+    if (!process.capabilities.contains(_capHostAssetRead) &&
+        !process.capabilities.contains(_capHostAssetWrite)) {
       await _sendStatus(req.response, HttpStatus.forbidden, 'permission denied');
       return;
     }
-    final rawMeta = await _onRpc(pid, 'host.getWallpaper', const <String, dynamic>{});
-    if (rawMeta is! Map || rawMeta['wallpaper'] is! Map) {
-      await _sendStatus(req.response, HttpStatus.notFound, 'no wallpaper');
+    final rest = path.substring(_hostAssetRoutePrefix.length);
+    final segments = rest.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.length != 2) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'invalid asset route');
       return;
     }
-    final wp = rawMeta['wallpaper'] as Map;
-    final totalSize = (wp['sizeBytes'] as num?)?.toInt() ?? 0;
-    final mime = wp['mime']?.toString() ?? 'application/octet-stream';
+    final slot = Uri.decodeComponent(segments[0]);
+    final rawMeta = await _onRpc(pid, 'host.getAssetMeta', <String, dynamic>{
+      'slot': slot,
+    });
+    if (rawMeta is! Map || rawMeta['asset'] is! Map) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'no host asset');
+      return;
+    }
+    final asset = rawMeta['asset'] as Map;
+    final totalSize = (asset['sizeBytes'] as num?)?.toInt() ?? 0;
+    final mime = asset['mime']?.toString() ?? 'application/octet-stream';
     if (totalSize <= 0) {
-      await _sendStatus(req.response, HttpStatus.notFound, 'empty wallpaper');
+      await _sendStatus(req.response, HttpStatus.notFound, 'empty host asset');
       return;
     }
 
@@ -886,13 +896,13 @@ class LocalOriginServer {
     var cursor = start;
     while (cursor <= end && !_closed) {
       final remaining = end - cursor + 1;
-      final want = remaining < _wallpaperHttpChunkBytes
+      final want = remaining < _hostAssetHttpChunkBytes
           ? remaining
-          : _wallpaperHttpChunkBytes;
+          : _hostAssetHttpChunkBytes;
       final chunkRes = await _onRpc(
         pid,
-        'host.readWallpaperRange',
-        <String, dynamic>{'offset': cursor, 'len': want},
+        'host.readAssetRange',
+        <String, dynamic>{'slot': slot, 'offset': cursor, 'len': want},
       );
       if (chunkRes is! Map) break;
       final rawBytes = chunkRes['data'];

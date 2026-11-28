@@ -251,16 +251,15 @@ export function App() {
     writableHexes: string[];
   }> {
     const mounts = await spacekernel.vfs.mounts();
-    const spaceMounts = (mounts || []).filter((m) =>
-      m.mountPoint.startsWith("/spaces/"),
-    );
+    const APP_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/apps$/;
     const discovered: PackageSummary[] = [];
     const writableHexes: string[] = [];
-    for (const mount of spaceMounts) {
-      const sourceSpaceHex = mount.mountPoint.slice("/spaces/".length);
-      if (!sourceSpaceHex || sourceSpaceHex.includes("/")) continue;
+    for (const mount of mounts || []) {
+      const match = APP_MOUNT_RE.exec(mount.mountPoint);
+      if (!match) continue;
+      const sourceSpaceHex = match[1]!.toLowerCase();
       if (mount.writable) {
-        writableHexes.push(sourceSpaceHex.toLowerCase());
+        writableHexes.push(sourceSpaceHex);
       }
       let entries: VfsDirEntry[] = [];
       try {
@@ -276,7 +275,7 @@ export function App() {
           });
           discovered.push(summary);
         } catch {
-          // Ignore non-package or invalid directories under /spaces/<spaceHex>.
+          // Ignore non-package or invalid directories under /spaces/<spaceHex>/apps.
         }
       }
     }

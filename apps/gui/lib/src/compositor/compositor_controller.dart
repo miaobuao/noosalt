@@ -4,10 +4,11 @@ import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
 import 'surface_frame_spec.dart';
 
-const String _capWm = 'sys.wm@1';
-const String _capCompositor = 'sys.compositor@1';
-const String _capSpacesRead = 'sys.spaces@1:read';
-const String _capMediaMicrophone = 'sys.media@1:microphone';
+const String _capWm = 'sys:wm';
+const String _capSpacesRead = 'sys:spaces:read';
+const String _capMediaMicrophone = 'io:media:microphone';
+const String _capHostAssetRead = 'sys:host:asset_read';
+const String _capHostAssetWrite = 'sys:host:asset_write';
 
 /// Platform-agnostic Stage transport hooks implemented by
 /// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
@@ -99,6 +100,12 @@ class CompositorController {
     'sys.saveAs',
     'sys.beginSaveAs',
     'sys.open',
+    'sys.setHostAsset',
+    'members.createInvite',
+    'members.revokeGrant',
+    'members.setRole',
+    'members.removeMember',
+    'members.transferOwnership',
   };
 
   static const Set<String> _modalHostOpMethods = <String>{
@@ -109,6 +116,12 @@ class CompositorController {
     'sys.pickFiles',
     'sys.saveAs',
     'sys.beginSaveAs',
+    'sys.setHostAsset',
+    'members.createInvite',
+    'members.revokeGrant',
+    'members.setRole',
+    'members.removeMember',
+    'members.transferOwnership',
   };
 
   HostLaunchedProcess? _workbenchProc;
@@ -192,12 +205,19 @@ class CompositorController {
     HostLaunchedProcess? proc,
   }) {
     final hasSpacesRead = proc != null && proc.capabilities.contains(_capSpacesRead);
+    final hasAssetRead = proc != null &&
+        (proc.capabilities.contains(_capHostAssetRead) ||
+            proc.capabilities.contains(_capHostAssetWrite));
     final mountedSpaces = _mountedSpaceHexes(proc);
     final domainId = surfaceId != null ? _domainIdBySurfaceId[surfaceId] : null;
     final lowerDomain = domainId?.toLowerCase();
     final next = Map<String, Object?>.of(baseEnv);
 
-    // Enforce `sys.spaces@1:read` capability boundary on `env.availableSpaces`:
+    if (!hasAssetRead) {
+      next.remove('workbenchBackdrop');
+    }
+
+    // Enforce `sys:spaces:read` capability boundary on `env.availableSpaces`:
     // processes lacking the capability may only see summaries for spaces already mounted
     // in their VFS namespace (or their own bound context domain), never unrelated Spaces.
     if (!hasSpacesRead) {
@@ -346,12 +366,14 @@ class CompositorController {
         if (_disposed) return;
         backend.updateDesignTokens(gateway.currentTokens, isDark: gateway.isDark);
         final rawEnv = meta['env'];
-        for (final pid in _processesByPid.keys) {
+        for (final entry in _processesByPid.entries) {
+          final pid = entry.key;
+          final proc = entry.value;
           final surfaceId = _surfaceIdByPid[pid];
           final perSurfaceMeta = rawEnv is Map<String, Object?>
               ? <String, Object?>{
                   ...meta,
-                  'env': _envForSurface(surfaceId, rawEnv),
+                  'env': _envForSurface(surfaceId, rawEnv, proc: proc),
                 }
               : meta;
           backend.pushProcessEvent(pid, 'host-update', <String, Object?>{
@@ -750,15 +772,15 @@ class CompositorController {
 
     switch (method) {
       case 'compositor.getViewport':
-        _ensureWorkbenchCapability(callerPid, _capCompositor);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         return currentViewportWire();
 
       case 'compositor.commitFrame':
-        _ensureWorkbenchCapability(callerPid, _capCompositor);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         return _handleCommitFrame(params);
 
       case 'compositor.registerGlobalShortcuts':
-        _ensureWorkbenchCapability(callerPid, _capCompositor);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         final raw = params['shortcuts'];
         final list = <Map<String, Object?>>[
           const <String, Object?>{'id': 'escape', 'key': 'Escape'},
@@ -774,7 +796,7 @@ class CompositorController {
         return null;
 
       case 'compositor.setCanHandleBack':
-        _ensureWorkbenchCapability(callerPid, _capCompositor);
+        _ensureWorkbenchCapability(callerPid, _capWm);
         state.setWmCanHandleBack(params['canHandle'] == true);
         return null;
 

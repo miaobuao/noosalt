@@ -155,13 +155,125 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberAvatarDto {
+    pub digest: String,
+    pub file_name: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub animated: bool,
+}
+
+impl From<model::MemberAvatarInfo> for MemberAvatarDto {
+    fn from(v: model::MemberAvatarInfo) -> Self {
+        Self {
+            digest: v.digest,
+            file_name: v.file_name,
+            mime: v.mime,
+            width: v.width,
+            height: v.height,
+            size_bytes: v.size_bytes,
+            animated: v.animated,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileTextUpdateKindDto {
+    Keep,
+    Set,
+    Clear,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileTextUpdateDto {
+    pub kind: ProfileTextUpdateKindDto,
+    pub value: Option<String>,
+}
+
+impl TryFrom<ProfileTextUpdateDto> for model::ProfileTextUpdate {
+    type Error = ClientErrorDto;
+
+    fn try_from(v: ProfileTextUpdateDto) -> Result<Self, Self::Error> {
+        let invalid = |message: &str| ClientErrorDto {
+            code: ClientErrorCodeDto::InvalidInput,
+            message: message.to_owned(),
+        };
+        match (v.kind, v.value) {
+            (ProfileTextUpdateKindDto::Keep, None) => Ok(Self::Keep),
+            (ProfileTextUpdateKindDto::Clear, None) => Ok(Self::Clear),
+            (ProfileTextUpdateKindDto::Set, Some(text)) => Ok(Self::Set(text)),
+            (ProfileTextUpdateKindDto::Set, None) => {
+                Err(invalid("value is required for Set profile text update"))
+            }
+            (ProfileTextUpdateKindDto::Keep | ProfileTextUpdateKindDto::Clear, Some(_)) => Err(
+                invalid("value is not allowed for Keep/Clear profile text update"),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileAvatarUpdateKindDto {
+    Keep,
+    SetBytes,
+    Clear,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileAvatarUpdateDto {
+    pub kind: ProfileAvatarUpdateKindDto,
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl TryFrom<ProfileAvatarUpdateDto> for model::ProfileAvatarUpdate {
+    type Error = ClientErrorDto;
+
+    fn try_from(v: ProfileAvatarUpdateDto) -> Result<Self, Self::Error> {
+        let invalid = |message: &str| ClientErrorDto {
+            code: ClientErrorCodeDto::InvalidInput,
+            message: message.to_owned(),
+        };
+        match (v.kind, v.bytes) {
+            (ProfileAvatarUpdateKindDto::Keep, None) => Ok(Self::Keep),
+            (ProfileAvatarUpdateKindDto::Clear, None) => Ok(Self::Clear),
+            (ProfileAvatarUpdateKindDto::SetBytes, Some(bytes)) => Ok(Self::SetBytes(bytes)),
+            (ProfileAvatarUpdateKindDto::SetBytes, None) => Err(invalid(
+                "bytes is required for SetBytes profile avatar update",
+            )),
+            (ProfileAvatarUpdateKindDto::Keep | ProfileAvatarUpdateKindDto::Clear, Some(_)) => Err(
+                invalid("bytes is not allowed for Keep/Clear profile avatar update"),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecurityActionGroupDto {
+    SpaceLifecycle,
+    AccountAndDevice,
+}
+
+impl From<SecurityActionGroupDto> for model::SecurityActionGroupKind {
+    fn from(v: SecurityActionGroupDto) -> Self {
+        match v {
+            SecurityActionGroupDto::SpaceLifecycle => Self::SpaceLifecycle,
+            SecurityActionGroupDto::AccountAndDevice => Self::AccountAndDevice,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberDto {
     pub user_hex: String,
     pub role: MemberRoleDto,
     pub display_name: Option<String>,
     pub profile_name: Option<String>,
     pub local_alias: Option<String>,
-    pub has_space_override: bool,
+    pub avatar: Option<MemberAvatarDto>,
+    pub has_space_name_override: bool,
+    pub has_space_avatar_override: bool,
 }
 
 impl From<model::MemberInfo> for MemberDto {
@@ -172,7 +284,9 @@ impl From<model::MemberInfo> for MemberDto {
             display_name: v.display_name,
             profile_name: v.profile_name,
             local_alias: v.local_alias,
-            has_space_override: v.has_space_override,
+            avatar: v.avatar.map(Into::into),
+            has_space_name_override: v.has_space_name_override,
+            has_space_avatar_override: v.has_space_avatar_override,
         }
     }
 }
@@ -180,16 +294,22 @@ impl From<model::MemberInfo> for MemberDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelfProfileDto {
     pub default_display_name: Option<String>,
+    pub default_avatar: Option<MemberAvatarDto>,
     pub space_display_name: Option<String>,
-    pub has_space_override: bool,
+    pub space_avatar: Option<MemberAvatarDto>,
+    pub has_space_name_override: bool,
+    pub has_space_avatar_override: bool,
 }
 
 impl From<model::SelfProfileInfo> for SelfProfileDto {
     fn from(v: model::SelfProfileInfo) -> Self {
         Self {
             default_display_name: v.default_display_name,
+            default_avatar: v.default_avatar.map(Into::into),
             space_display_name: v.space_display_name,
-            has_space_override: v.has_space_override,
+            space_avatar: v.space_avatar.map(Into::into),
+            has_space_name_override: v.has_space_name_override,
+            has_space_avatar_override: v.has_space_avatar_override,
         }
     }
 }

@@ -185,7 +185,7 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
               <For each={props.pinnedPlaces}>
                 {(pin) => {
                   const targetPath = () => {
-                    const base = `/spaces/${pin.spaceHex}`;
+                    const base = `/spaces/${pin.spaceHex}/files`;
                     return pin.relativePath === "/" ? base : `${base}${pin.relativePath}`;
                   };
                   const active = () => props.cwd === targetPath();

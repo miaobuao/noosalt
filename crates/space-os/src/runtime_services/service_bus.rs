@@ -17,7 +17,8 @@ use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::manifest::{
-    SRV_DOMAINS, SRV_PUBSUB, SystemCapability, topic_pattern_matches, validate_event_topic,
+    DomainReadScope, GrantedCapability, SRV_DOMAINS, SRV_PUBSUB, VfsMountPartition, VfsMountScope,
+    topic_pattern_matches, validate_event_topic,
 };
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
@@ -717,12 +718,12 @@ pub async fn srv_connect(
                 let p = pm
                     .process(pid)
                     .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
-                if !(p.has_capability(SystemCapability::PubsubWatch)
-                    || p.has_capability(SystemCapability::PubsubEphemeral))
+                if !(p.has_capability(&GrantedCapability::PubsubWatch)
+                    || p.has_capability(&GrantedCapability::PubsubEphemeral))
                 {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
-                        "process lacks sys.pubsub@1 capability",
+                        "process lacks pubsub capability",
                     ));
                 }
                 p
@@ -814,9 +815,10 @@ fn resolve_domains_parent(
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
-    if !proc_ref.has_capability(SystemCapability::SpacesMountOwnData)
-        || !proc_ref.has_domain_mount(target_domain, false)
-    {
+    let cross_space_allowed = proc_ref.has_domain_read_scope(DomainReadScope::AllSpaces)
+        || (proc_ref.has_vfs_mount(VfsMountScope::AllSpaces, VfsMountPartition::OwnData, false)
+            && proc_ref.has_domain_mount(target_domain, false));
+    if !cross_space_allowed {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
             "spaceHex is outside process domain scope",
@@ -853,7 +855,7 @@ async fn handle_domains_call(
         }
         "createChild" => {
             let proc_ref = pm
-                .ensure_domains_manage(conn.pid)
+                .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.createChild", &e))?;
             let label = opt_str(params, "label")?;
             let member_hexes = opt_str_vec(params, "memberUserHexes")?;
@@ -1040,7 +1042,7 @@ async fn handle_domains_call(
         }
         "inviteMembers" => {
             let proc_ref = pm
-                .ensure_domains_manage(conn.pid)
+                .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
@@ -1096,7 +1098,7 @@ async fn handle_domains_call(
         }
         "removeMember" => {
             let proc_ref = pm
-                .ensure_domains_manage(conn.pid)
+                .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
@@ -1124,7 +1126,7 @@ async fn handle_domains_call(
         }
         "advanceParentAnchor" => {
             let proc_ref = pm
-                .ensure_domains_manage(conn.pid)
+                .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
             let domain_hex = req_str(params, "domainHex")?;
@@ -1198,7 +1200,8 @@ async fn validate_authorized_domain(
             "local user is not an active member of this domain",
         ));
     }
-    let is_cross_space = proc_ref.has_capability(SystemCapability::SpacesMountOwnData);
+    let is_cross_space =
+        proc_ref.has_vfs_mount(VfsMountScope::AllSpaces, VfsMountPartition::OwnData, false);
     if domain != own_domain {
         let mounted_root = is_cross_space
             && info.parent_domain.is_none()
@@ -1624,7 +1627,7 @@ mod tests {
     use super::*;
     use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
-        ApprovedMount, CAP_COMPOSITOR, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_WM,
+        ApprovedMount, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SYS_WM, CAP_VFS_MOUNT,
         CONTRACT_SURFACE_WM, PKG_WORKBENCH,
     };
     use crate::runtime_services::package::PackageAvailabilityScope;
@@ -1722,8 +1725,7 @@ mod tests {
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
-                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
+                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workbench surfaces" } }
                         ]
                     }
                 })
@@ -1792,10 +1794,19 @@ mod tests {
                 )
                 .await
                 .expect("write icon");
-            let cap_specs: Vec<serde_json::Value> = caps
+            let mut cap_specs: Vec<serde_json::Value> = caps
                 .iter()
                 .map(|c| serde_json::json!({ "id": c }))
                 .collect();
+            cap_specs.push(serde_json::json!({
+                "id": CAP_VFS_MOUNT,
+                "scope": "current_space",
+                "partition": "files",
+                "mode": "ro",
+                "mountPoint": "/docs",
+                "subpath": "/docs",
+                "reason": { "en": "Read docs" }
+            }));
             space_backend
                 .write(
                     &root.join_segment("package.json").expect("p"),
@@ -1807,12 +1818,7 @@ mod tests {
                             "displayName": { "en": app_id },
                             "icon": "assets/icon.svg",
                             "entry": "index.html",
-                            "capabilities": cap_specs,
-                            "storage": {
-                                "filesMounts": [
-                                    { "mountPoint": "/docs", "subpath": "/docs", "writable": false, "reason": { "en": "Read docs" } }
-                                ]
-                            }
+                            "capabilities": cap_specs
                         }
                     })
                     .to_string()
@@ -1827,6 +1833,8 @@ mod tests {
                 )
                 .await
                 .expect("write html");
+            let mut approved_caps: Vec<String> = caps.into_iter().map(str::to_owned).collect();
+            approved_caps.push("vfs:mount:current_space:files:ro".to_owned());
             pm.install_from_source(
                 space,
                 Some(space),
@@ -1836,7 +1844,7 @@ mod tests {
                     space_subpath: "/docs".to_owned(),
                     writable: false,
                 }],
-                caps.into_iter().map(str::to_owned).collect(),
+                approved_caps,
                 PackageAvailabilityScope::SpaceScoped,
                 1_000,
             )
@@ -2051,7 +2059,7 @@ mod tests {
         let _space_handle = os
             .create_space(
                 space.default_domain(),
-                "EditDeltaWave4D",
+                "EditDeltaPolicy",
                 "/space",
                 BTreeMap::new(),
                 [19; 32],
@@ -2082,8 +2090,7 @@ mod tests {
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": { "en": "Manage workbench surfaces" } },
-                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
+                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workbench surfaces" } }
                         ]
                     }
                 })
@@ -2139,16 +2146,14 @@ mod tests {
             "version": "1.0.0",
             "spaceApp": {
                 "schemaVersion": 1,
-                "displayName": { "en": "Wave4DEphem" },
+                "displayName": { "en": "EphemPolicy" },
                 "icon": "assets/icon.svg",
                 "entry": "index.html",
-                "capabilities": [{ "id": CAP_PUBSUB_EPHEMERAL }],
-                "storage": {
-                    "filesMounts": [
-                        { "mountPoint": "/docs", "subpath": "/docs", "writable": true, "reason": { "en": "Edit docs" } },
-                        { "mountPoint": "/extra", "subpath": "/extra", "writable": true, "reason": { "en": "Edit extra" } }
-                    ]
-                }
+                "capabilities": [
+                    { "id": CAP_PUBSUB_EPHEMERAL },
+                    { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "files", "mode": "rw", "mountPoint": "/docs", "subpath": "/docs", "reason": { "en": "Edit docs" } },
+                    { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "files", "mode": "rw", "mountPoint": "/extra", "subpath": "/extra", "reason": { "en": "Edit extra" } }
+                ]
             }
         });
         let app_dir = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
@@ -2205,7 +2210,10 @@ mod tests {
                     writable: true,
                 },
             ],
-            vec![CAP_PUBSUB_EPHEMERAL.to_owned()],
+            vec![
+                CAP_PUBSUB_EPHEMERAL.to_owned(),
+                "vfs:mount:current_space:files:rw".to_owned(),
+            ],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
         )
@@ -2442,8 +2450,7 @@ mod tests {
 
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
-            CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM, CONTRACT_SURFACE_WM,
-            PKG_WORKBENCH,
+            CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_SYS_WM, CONTRACT_SURFACE_WM, PKG_WORKBENCH,
         };
         use crate::runtime_services::package::PackageAvailabilityScope;
         use crate::runtime_services::process::TargetKind;
@@ -2531,8 +2538,7 @@ mod tests {
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_WM, "reason": { "en": "Manage workspace windows" } },
-                            { "id": CAP_COMPOSITOR, "reason": { "en": "Manage compositor layout" } }
+                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows" } }
                         ]
                     }]
                 }
@@ -2560,7 +2566,7 @@ mod tests {
             pm: &ProcessManager,
             space: SpaceId,
             app_id: &str,
-            caps: &[&str],
+            caps: &[(&str, &str)],
         ) {
             let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
             backend
@@ -2583,7 +2589,13 @@ mod tests {
                 .expect("icon");
             let cap_objs: Vec<Value> = caps
                 .iter()
-                .map(|c| serde_json::json!({ "id": c, "reason": { "en": "Child domain access" } }))
+                .map(|(id, scope)| {
+                    serde_json::json!({
+                        "id": id,
+                        "scope": scope,
+                        "reason": { "en": "Child domain access" }
+                    })
+                })
                 .collect();
             backend
                 .write(
@@ -2616,7 +2628,9 @@ mod tests {
                 Some(space),
                 app_id,
                 vec![],
-                caps.iter().map(|s| (*s).to_owned()).collect(),
+                caps.iter()
+                    .map(|(id, scope)| format!("{id}:{scope}"))
+                    .collect(),
                 PackageAvailabilityScope::SpaceScoped,
                 1_000,
             )
@@ -2629,7 +2643,7 @@ mod tests {
             &pm,
             space,
             "org.example.manageonly",
-            &[CAP_DOMAINS_MANAGE],
+            &[(CAP_DOMAIN_MANAGE, "app_children")],
         )
         .await;
         install_domain_app(
@@ -2637,7 +2651,10 @@ mod tests {
             &pm,
             space,
             "org.example.appalpha",
-            &[CAP_DOMAINS_READ, CAP_DOMAINS_MANAGE],
+            &[
+                (CAP_DOMAIN_READ, "app_children"),
+                (CAP_DOMAIN_MANAGE, "app_children"),
+            ],
         )
         .await;
         install_domain_app(
@@ -2645,7 +2662,10 @@ mod tests {
             &pm,
             space,
             "org.example.appbeta",
-            &[CAP_DOMAINS_READ, CAP_DOMAINS_MANAGE],
+            &[
+                (CAP_DOMAIN_READ, "app_children"),
+                (CAP_DOMAIN_MANAGE, "app_children"),
+            ],
         )
         .await;
 

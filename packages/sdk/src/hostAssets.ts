@@ -1,30 +1,31 @@
-import type { CallOptions, HostWallpaperInfo, SpaceKernelApi } from "./types.ts";
+import type { CallOptions, HostAssetInfo, SpaceKernelApi } from "./types.ts";
 
-export interface ResolvedWallpaperMedia {
-  info: HostWallpaperInfo;
+export interface ResolvedHostAssetMedia {
+  info: HostAssetInfo;
   url: string;
   revoke: () => void;
 }
 
-const WALLPAPER_READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const HOST_ASSET_READ_CHUNK_BYTES = 2 * 1024 * 1024;
 
 /**
- * Resolves a playable/renderable URL for the active device-local wallpaper.
+ * Resolves a playable/renderable URL for a device-local host asset slot.
  *
  * - On Native hosts, uses the same-origin HTTP 206 Range streaming endpoint (`mediaUrl`)
  *   so large videos stream directly with constant memory.
- * - On Web hosts (opaque `srcdoc` iframes), streams chunks via `host.readWallpaperRange`
+ * - On Web hosts (opaque `srcdoc` iframes), streams chunks via `host.readAssetRange`
  *   into a revocable `Blob` URL.
  */
-export async function resolveWallpaperMedia(
+export async function resolveHostAssetMedia(
   api: SpaceKernelApi,
+  slot: string,
   opts?: CallOptions,
-): Promise<ResolvedWallpaperMedia | null> {
-  const snap = await api.host.getWallpaper(opts);
-  if (!snap.wallpaper) return null;
+): Promise<ResolvedHostAssetMedia | null> {
+  const snap = await api.host.getAssetMeta(slot, opts);
+  if (!snap.asset) return null;
   if (snap.mediaUrl) {
     return {
-      info: snap.wallpaper,
+      info: snap.asset,
       url: snap.mediaUrl,
       revoke: () => {},
     };
@@ -32,9 +33,10 @@ export async function resolveWallpaperMedia(
   const chunks: Uint8Array[] = [];
   let offset = 0;
   while (!opts?.signal?.aborted) {
-    const part = await api.host.readWallpaperRange(
+    const part = await api.host.readAssetRange(
+      slot,
       offset,
-      WALLPAPER_READ_CHUNK_BYTES,
+      HOST_ASSET_READ_CHUNK_BYTES,
       opts,
     );
     if (part.data.byteLength > 0) {
@@ -53,11 +55,11 @@ export async function resolveWallpaperMedia(
     pos += c.byteLength;
   }
   const blob = new Blob([merged.buffer], {
-    type: snap.wallpaper.mime || "application/octet-stream",
+    type: snap.asset.mime || "application/octet-stream",
   });
   const url = URL.createObjectURL(blob);
   return {
-    info: snap.wallpaper,
+    info: snap.asset,
     url,
     revoke: () => {
       try {

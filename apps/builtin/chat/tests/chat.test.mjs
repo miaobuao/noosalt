@@ -585,7 +585,7 @@ test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 D
   assert.equal(dmSpaces[0].conversationId, `dm-space:${dmSpaceHex}`);
   assert.equal(dmSpaces[0].kind, "Dm");
   assert.equal(dmSpaces[0].domainHex, dmSpaceHex);
-  assert.equal(dmSpaces[0].rootPath, `/spaces/${dmSpaceHex}/channels/general`);
+  assert.equal(dmSpaces[0].rootPath, `/spaces/${dmSpaceHex}/data/channels/general`);
   assert.equal(dmSpaces[0].parentAccessBlocked, false);
   assert.deepEqual(dmSpaces[0].participantUserHexes, [alice, bob]);
 });
@@ -1327,7 +1327,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
     kind: "custom",
     id: "party-parrot",
     label: ":party-parrot:",
-    assetPath: "/spaces/1111/emojis/party-parrot.webp",
+    assetPath: "/spaces/1111/data/emojis/party-parrot.webp",
   };
   const r1 = await upsertConversationReaction(vfs, conv, {
     targetMessage: oldMsg,

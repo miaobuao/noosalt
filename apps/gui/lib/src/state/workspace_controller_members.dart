@@ -86,14 +86,16 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
 
   Future<SelfProfileDto> membersSetSelfProfile(
     BigInt pid, {
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
     BigInt? nodeId,
   }) async {
     final targetNodeId = nodeId ?? _requireActiveNodeId();
     final updated = await gateway.membersSetSelfProfile(
       nodeId: targetNodeId,
       pid: pid,
-      displayName: displayName,
+      nameUpdate: nameUpdate,
+      avatarUpdate: avatarUpdate,
     );
     final session = sessionForNode(targetNodeId);
     if (session != null) {
@@ -107,6 +109,17 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
           session.label = normalized;
         } catch (_) {}
       }
+      if (avatarUpdate.kind != ProfileAvatarUpdateKindDto.keep) {
+        try {
+          session.selfAvatar = await gateway.getSelfAvatarBytes(
+            nodeId: targetNodeId,
+          );
+        } catch (_) {
+          if (avatarUpdate.kind == ProfileAvatarUpdateKindDto.clear) {
+            session.selfAvatar = null;
+          }
+        }
+      }
       session.spaceEventSeq++;
       _safeNotify();
     }
@@ -116,7 +129,8 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
   Future<SelfProfileDto> membersSetSpaceProfile(
     BigInt pid, {
     String? spaceHex,
-    String? displayName,
+    required ProfileTextUpdateDto nameUpdate,
+    required ProfileAvatarUpdateDto avatarUpdate,
     BigInt? nodeId,
   }) async {
     final targetNodeId = nodeId ?? _requireActiveNodeId();
@@ -124,7 +138,8 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
       nodeId: targetNodeId,
       pid: pid,
       spaceHex: spaceHex,
-      displayName: displayName,
+      nameUpdate: nameUpdate,
+      avatarUpdate: avatarUpdate,
     );
     final session = sessionForNode(targetNodeId);
     if (session != null) {
@@ -195,4 +210,69 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
         grantIdHex: grantIdHex,
         spaceHex: spaceHex,
       );
+
+  Future<ManagementActionResultDto> membersSetRole(
+    BigInt pid, {
+    required String userHex,
+    required GrantableRoleDto role,
+    String? spaceHex,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final res = await gateway.membersSetRole(
+      nodeId: targetNodeId,
+      pid: pid,
+      userHex: userHex,
+      role: role,
+      spaceHex: spaceHex,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return res;
+  }
+
+  Future<ManagementActionResultDto> membersRemoveMember(
+    BigInt pid, {
+    required String userHex,
+    String? spaceHex,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final res = await gateway.membersRemoveMember(
+      nodeId: targetNodeId,
+      pid: pid,
+      userHex: userHex,
+      spaceHex: spaceHex,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return res;
+  }
+
+  Future<ManagementActionResultDto> membersTransferOwnership(
+    BigInt pid, {
+    required String newOwnerHex,
+    String? spaceHex,
+    BigInt? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _requireActiveNodeId();
+    final res = await gateway.membersTransferOwnership(
+      nodeId: targetNodeId,
+      pid: pid,
+      newOwnerHex: newOwnerHex,
+      spaceHex: spaceHex,
+    );
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+    return res;
+  }
 }

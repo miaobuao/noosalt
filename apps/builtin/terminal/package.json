@@ -25,24 +25,28 @@
         "launchType": "multiton",
         "capabilities": [
           {
-            "id": "sys.shell@1",
+            "id": "io:shell",
             "reason": {
               "en": "Execute interactive sandboxed shell commands across mounted Space volumes",
               "zh": "在已挂载的空间卷中执行交互式沙箱命令"
             }
           },
           {
-            "id": "sys.spaces@1:read",
+            "id": "sys:spaces",
+            "scope": "read",
             "reason": {
               "en": "List joined Spaces for quick volume navigation",
               "zh": "列出已加入的空间以快速切换目录"
             }
           },
           {
-            "id": "sys.spaces@1:mount_files",
+            "id": "vfs:mount",
+            "scope": "all_spaces",
+            "partition": "files",
+            "mode": "rw",
             "reason": {
-              "en": "Mount joined Space file volumes under /spaces/<spaceHex>",
-              "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>"
+              "en": "Mount joined Space file volumes under /spaces/<spaceHex>/files",
+              "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>/files"
             }
           }
         ]

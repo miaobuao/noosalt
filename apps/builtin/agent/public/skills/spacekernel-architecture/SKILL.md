@@ -34,7 +34,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 - Strict CSP (`connect-src 'none'`, no `'unsafe-eval'`) blocks direct outbound `fetch()` or `eval()` from sandboxed apps.
 - Communication with the Flutter Host flows exclusively over a single bound `MessagePort` (`window.spacekernel` / `@spacekernel/sdk`).
 - **General `/srv` capability services**: Apps build domain-specific protocols (chat, collaborative CRDT bundles, presence) purely in user-space over `api.vfs` (`File`, `Directory`, `AppendLog`), `sys.domains@1` (child encrypted domains), and `sys.pubsub@1` (VFS watch & ephemeral gossip).
-- **Host-managed HTTP boundary**: Outbound HTTP requests flow through the capability-gated `sys.net@1:http` Host proxy (`api.http`).
+- **Host-managed HTTP boundary**: Outbound HTTP requests flow through the capability-gated `io:http` Host proxy (`api.http`).
 
 ## 4. Repository Directory Map
 
@@ -46,12 +46,12 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 - `crates/sys-apps` — Embedded `/sys` assets crate (`build.rs` embeds `dist/**` into the client binary/WASM).
 - `packages/` — Shared TypeScript/JS workspace packages (`@spacekernel/sdk`, `@spacekernel/sdk-solid`, `@spacekernel/ui`, `@spacekernel/editor-core`, `@spacekernel/board`).
 - `apps/builtin/<slug>` — Built-in system micro-frontends (`workbench`, `files`, `text-editor`, `markdown`, `members`, `app-store`, `terminal`, `agent`, `chat`, `settings`), each declaring its runtime package ID via `package.json#name` and built via Vite (`@spacekernel/sdk/vite`).
-- `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ui-*`), generic Host HTTP proxy (`sys.net@1:http`), standalone app container, and trusted mount grant dialogs.
+- `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ui-*`), generic Host HTTP proxy (`io:http`), standalone app container, and trusted mount grant dialogs.
 
 ## 5. Creating or Packaging a Space Kernel App
 
 Each app directory contains:
-- `package.json` (`name`, `version`, `spaceApp: { schemaVersion: 1, displayName, description, icon, scope, units / entry, uiKit, capabilities, storage }`)
+- `package.json` (`name`, `version`, `spaceApp: { schemaVersion: 1, displayName, description, icon, scope, units / entry, uiKit, capabilities }`)
 - `vite.config.mjs` using `defineSpaceAppConfig()` from `@spacekernel/sdk/vite`
 - `index.html` + compiled JS/CSS assets (`assets/main.js`, `assets/style.css`, `assets/icon.svg`)
 - Consume Host design tokens via CSS variables (`--ui-surface`, `--ui-ink`, `--ui-primary`, `--ui-border`, `--ui-font-mono`) so Light/Dark themes stay synchronized automatically.

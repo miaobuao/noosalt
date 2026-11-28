@@ -61,12 +61,6 @@ enum LocalFsPartition {
         package_id: String,
         unit_id: String,
     },
-    PackageSharedVar {
-        actor: UserId,
-        context_domain: AccessDomainId,
-        source_domain: Option<AccessDomainId>,
-        package_id: String,
-    },
     Custom(String),
 }
 
@@ -94,27 +88,6 @@ impl LocalFsPartition {
                 unit_id,
             } => format!(
                 "spacekernel-var-v1:{}:{}:builtin:{package_id}:{unit_id}",
-                hex::encode(actor.as_bytes()),
-                hex::encode(context_domain.as_bytes()),
-            ),
-            Self::PackageSharedVar {
-                actor,
-                context_domain,
-                source_domain: Some(src),
-                package_id,
-            } => format!(
-                "spacekernel-shared-var-v1:{}:{}:origin:{}:{package_id}",
-                hex::encode(actor.as_bytes()),
-                hex::encode(context_domain.as_bytes()),
-                hex::encode(src.as_bytes()),
-            ),
-            Self::PackageSharedVar {
-                actor,
-                context_domain,
-                source_domain: None,
-                package_id,
-            } => format!(
-                "spacekernel-shared-var-v1:{}:{}:builtin:{package_id}",
                 hex::encode(actor.as_bytes()),
                 hex::encode(context_domain.as_bytes()),
             ),
@@ -164,24 +137,6 @@ impl LocalFsBackend {
                 source_domain,
                 package_id: package_id.as_ref().to_owned(),
                 unit_id: unit_id.as_ref().to_owned(),
-            },
-        )
-    }
-
-    pub fn for_package_shared_var(
-        fabric: Arc<dyn FabricFacade>,
-        actor: UserId,
-        context_domain: AccessDomainId,
-        source_domain: Option<AccessDomainId>,
-        package_id: impl AsRef<str>,
-    ) -> Self {
-        Self::from_partition(
-            fabric,
-            LocalFsPartition::PackageSharedVar {
-                actor,
-                context_domain,
-                source_domain,
-                package_id: package_id.as_ref().to_owned(),
             },
         )
     }

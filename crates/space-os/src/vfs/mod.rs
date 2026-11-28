@@ -7,16 +7,19 @@ pub mod local_fs;
 pub mod partitions;
 
 pub use backends::{
-    MultiSpaceBackend, ResolvedObjectRef, SpaceResourceBackend, SpaceStreamingWriteTarget,
-    SpaceVfsBackend, base_policy_to_vfs, map_fabric_err, node_kind_to_vfs, vfs_policy_to_base,
+    MultiSpaceBackend, QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef,
+    SpaceResourceBackend, SpaceStreamingWriteTarget, SpaceVfsBackend, base_policy_to_vfs,
+    map_fabric_err, node_kind_to_vfs, vfs_policy_to_base,
 };
 pub use local_fs::LocalFsBackend;
 pub use partitions::{
     AppDataDirResolution, AppDataMergeOutcome, DOMAIN_PARTITIONS, DomainPartitions,
-    MEMBER_PROFILES_LOG_NAME, PARTITION_APPS, PARTITION_DATA, PARTITION_ETC, PARTITION_FILES,
-    PARTITION_SHARE, anchor_files_subpath, ensure_app_data_dir, ensure_domain_five_partitions,
+    ETC_MEMBERS_DIR_NAME, MEMBER_AVATARS_DIR_NAME, MEMBER_PROFILES_LOG_NAME, PARTITION_APPS,
+    PARTITION_DATA, PARTITION_ETC, PARTITION_FILES, PARTITION_SHARE, anchor_files_subpath,
+    ensure_app_data_dir, ensure_domain_five_partitions, ensure_etc_members_layout,
     ensure_managers_only_dir, ensure_member_profiles_log, merge_app_data_conflicts,
-    resolve_app_data_dir, resolve_data_partition_dir, resolve_member_profiles_log,
+    resolve_app_data_dir, resolve_data_partition_dir, resolve_etc_members_dir,
+    resolve_member_avatars_dir, resolve_member_profiles_log,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -463,43 +466,120 @@ impl SpaceVfs {
             let cur_policy = crate::projectors::extract_object_genesis(&recs)
                 .map(|g| crate::projectors::extract_base_write_policy(g.write_policy));
             let proj = project_dir(cur_domain, cur_obj, &recs);
-            let matches: Vec<DirEntryView> =
-                proj.entries.into_iter().filter(|e| e.name == seg).collect();
-            if matches.is_empty() {
-                return Err(VfsError::NotFound);
+            let mut matched: Option<DirEntryView> = None;
+            for entry in proj.entries {
+                if entry.name != seg {
+                    continue;
+                }
+                if entry.target_domain != mount.domain {
+                    return Err(VfsError::PermissionDenied);
+                }
+                if visited.contains(&entry.target_object)
+                    || domain_roots.contains(&entry.target_object)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                let target_recs = match self
+                    .fabric
+                    .list_object_records(entry.target_domain, entry.target_object)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(FabricError::Rejected(peer_fabric::KernelError::UnknownObject)) => {
+                        continue;
+                    }
+                    Err(err) => return Err(Self::map_err(err)),
+                };
+                let Some((target_genesis, genesis_phase)) =
+                    crate::projectors::extract_object_genesis_with_phase(&target_recs)
+                else {
+                    // Fail closed on missing genesis on partial replicas.
+                    continue;
+                };
+                let expected_type = match entry.kind {
+                    NodeKind::File => crate::projectors::TYPE_CORE_FILE,
+                    NodeKind::Dir => crate::projectors::TYPE_CORE_DIR,
+                    NodeKind::AppendLog => crate::projectors::TYPE_CORE_LOG,
+                };
+                if target_genesis.type_id.as_str() != expected_type {
+                    if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors) {
+                        continue;
+                    }
+                    return Err(VfsError::PermissionDenied);
+                }
+                let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
+                if is_container
+                    && !matches!(
+                        target_genesis.write_policy,
+                        WritePolicy::SubkeyAuthorOnly { .. }
+                    )
+                {
+                    if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors) {
+                        continue;
+                    }
+                    return Err(VfsError::PermissionDenied);
+                }
+                let target_policy =
+                    crate::projectors::extract_base_write_policy(target_genesis.write_policy);
+                if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors) {
+                    if is_container && target_policy != peer_fabric::BaseWritePolicy::DomainEditors
+                    {
+                        let creator_role = self
+                            .fabric
+                            .effective_role_at_phase(
+                                entry.target_domain,
+                                target_genesis.creator_user,
+                                genesis_phase,
+                            )
+                            .await
+                            .map_err(Self::map_err)?;
+                        let linker_role = self
+                            .fabric
+                            .effective_role_at_phase(
+                                mount.domain,
+                                entry.entry_subkey.owner_user,
+                                entry.origin_policy_phase,
+                            )
+                            .await
+                            .map_err(Self::map_err)?;
+                        if !(backends::allows_container_write_policy(
+                            cur_policy,
+                            target_policy,
+                            creator_role,
+                        ) && backends::allows_container_write_policy(
+                            cur_policy,
+                            target_policy,
+                            linker_role,
+                        )) {
+                            continue;
+                        }
+                    } else if entry.kind == NodeKind::File
+                        && target_policy == peer_fabric::BaseWritePolicy::ManagersOnly
+                    {
+                        let linker_role = self
+                            .fabric
+                            .effective_role_at_phase(
+                                mount.domain,
+                                entry.entry_subkey.owner_user,
+                                entry.origin_policy_phase,
+                            )
+                            .await
+                            .map_err(Self::map_err)?;
+                        if !matches!(
+                            linker_role,
+                            Some(peer_fabric::Role::Owner | peer_fabric::Role::Manager)
+                        ) {
+                            return Err(VfsError::PermissionDenied);
+                        }
+                    }
+                }
+                if matched.is_some() {
+                    return Err(VfsError::Conflict);
+                }
+                matched = Some(entry);
             }
-            if matches.len() > 1 {
-                return Err(VfsError::Conflict);
-            }
-            let entry = matches[0].clone();
-            if entry.target_domain != mount.domain {
-                return Err(VfsError::PermissionDenied);
-            }
-            if !visited.insert(entry.target_object) || domain_roots.contains(&entry.target_object) {
-                return Err(VfsError::PermissionDenied);
-            }
-            let target_recs = self
-                .fabric
-                .list_object_records(entry.target_domain, entry.target_object)
-                .await
-                .map_err(Self::map_err)?;
-            let Some(target_genesis) = crate::projectors::extract_object_genesis(&target_recs)
-            else {
-                return Err(VfsError::NotFound);
-            };
-            let expected_type = match entry.kind {
-                NodeKind::File => crate::projectors::TYPE_CORE_FILE,
-                NodeKind::Dir => crate::projectors::TYPE_CORE_DIR,
-                NodeKind::AppendLog => crate::projectors::TYPE_CORE_LOG,
-            };
-            if target_genesis.type_id.as_str() != expected_type {
-                return Err(VfsError::PermissionDenied);
-            }
-            let target_policy =
-                crate::projectors::extract_base_write_policy(target_genesis.write_policy);
-            if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors)
-                && target_policy == peer_fabric::BaseWritePolicy::ManagersOnly
-            {
+            let entry = matched.ok_or(VfsError::NotFound)?;
+            if !visited.insert(entry.target_object) {
                 return Err(VfsError::PermissionDenied);
             }
             parent_info = Some((cur_domain, cur_obj, entry.clone()));
@@ -663,7 +743,102 @@ impl SpaceVfs {
             .list_object_records(stat.domain, stat.object)
             .await
             .map_err(Self::map_err)?;
-        Ok(project_dir(stat.domain, stat.object, &recs).entries)
+        let cur_policy = crate::projectors::extract_object_genesis(&recs)
+            .map(|g| crate::projectors::extract_base_write_policy(g.write_policy));
+        let entries = project_dir(stat.domain, stat.object, &recs).entries;
+        let mut visible = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.target_domain != stat.domain {
+                visible.push(entry);
+                continue;
+            }
+            let target_recs = match self
+                .fabric
+                .list_object_records(entry.target_domain, entry.target_object)
+                .await
+            {
+                Ok(r) => r,
+                Err(FabricError::Rejected(peer_fabric::KernelError::UnknownObject)) => continue,
+                Err(err) => return Err(Self::map_err(err)),
+            };
+            let Some((target_genesis, genesis_phase)) =
+                crate::projectors::extract_object_genesis_with_phase(&target_recs)
+            else {
+                continue;
+            };
+            let expected_type = match entry.kind {
+                NodeKind::File => crate::projectors::TYPE_CORE_FILE,
+                NodeKind::Dir => crate::projectors::TYPE_CORE_DIR,
+                NodeKind::AppendLog => crate::projectors::TYPE_CORE_LOG,
+            };
+            if target_genesis.type_id.as_str() != expected_type {
+                continue;
+            }
+            let is_container = matches!(entry.kind, NodeKind::Dir | NodeKind::AppendLog);
+            if is_container
+                && !matches!(
+                    target_genesis.write_policy,
+                    WritePolicy::SubkeyAuthorOnly { .. }
+                )
+            {
+                continue;
+            }
+            let target_policy =
+                crate::projectors::extract_base_write_policy(target_genesis.write_policy);
+            if cur_policy == Some(peer_fabric::BaseWritePolicy::DomainEditors) {
+                if is_container && target_policy != peer_fabric::BaseWritePolicy::DomainEditors {
+                    let creator_role = self
+                        .fabric
+                        .effective_role_at_phase(
+                            entry.target_domain,
+                            target_genesis.creator_user,
+                            genesis_phase,
+                        )
+                        .await
+                        .map_err(Self::map_err)?;
+                    let linker_role = self
+                        .fabric
+                        .effective_role_at_phase(
+                            stat.domain,
+                            entry.entry_subkey.owner_user,
+                            entry.origin_policy_phase,
+                        )
+                        .await
+                        .map_err(Self::map_err)?;
+                    if !(backends::allows_container_write_policy(
+                        cur_policy,
+                        target_policy,
+                        creator_role,
+                    ) && backends::allows_container_write_policy(
+                        cur_policy,
+                        target_policy,
+                        linker_role,
+                    )) {
+                        continue;
+                    }
+                } else if entry.kind == NodeKind::File
+                    && target_policy == peer_fabric::BaseWritePolicy::ManagersOnly
+                {
+                    let linker_role = self
+                        .fabric
+                        .effective_role_at_phase(
+                            stat.domain,
+                            entry.entry_subkey.owner_user,
+                            entry.origin_policy_phase,
+                        )
+                        .await
+                        .map_err(Self::map_err)?;
+                    if !matches!(
+                        linker_role,
+                        Some(peer_fabric::Role::Owner | peer_fabric::Role::Manager)
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            visible.push(entry);
+        }
+        Ok(visible)
     }
 
     pub async fn mkdir(&self, path: &VfsPath, flags: NodeFlags) -> Result<ObjectId, VfsError> {
