@@ -16,8 +16,9 @@ use replica_kernel::{
 };
 
 use crate::gc::{LeaseId, ObjectLease};
-use crate::hal::HalError;
+use crate::hal::{HalError, KvWriteOp};
 use crate::lifecycle::{LocalNode, NodeError, NodeLifecycle};
+use crate::store_schema::{META_KEY_PHYSICAL_QUOTA_BYTES, NS_META, encode_u64_meta};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BlobWriteSessionId(pub u64);
@@ -210,6 +211,14 @@ impl ChunkQuotaLedger {
         self.physical_quota_bytes
     }
 
+    pub(crate) fn chunk_size(&self, id: &BlobChunkId) -> Option<u64> {
+        self.chunk_physical_sizes.get(id).copied()
+    }
+
+    pub(crate) fn iter_chunk_sizes(&self) -> impl Iterator<Item = (&BlobChunkId, &u64)> {
+        self.chunk_physical_sizes.iter()
+    }
+
     pub(crate) fn contains(&self, id: &BlobChunkId) -> bool {
         self.chunk_physical_sizes.contains_key(id)
     }
@@ -316,6 +325,41 @@ impl LocalNode {
     pub fn set_physical_quota_bytes(&self, quota: Option<u64>) -> Result<(), NodeError> {
         let mut guard = self.lock_inner()?;
         guard.quota.set_quota(quota);
+        Ok(())
+    }
+
+    pub fn physical_quota_bytes(&self) -> Result<Option<u64>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.quota.physical_quota_bytes())
+    }
+
+    /// Durably updates the local node's physical blob storage quota in `NS_META` and
+    /// applies it immediately to the in-memory `ChunkQuotaLedger`.
+    pub async fn set_persisted_physical_quota_bytes(
+        &self,
+        quota: Option<u64>,
+    ) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        let op = match quota {
+            Some(limit) => KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_PHYSICAL_QUOTA_BYTES.to_vec(),
+                value: encode_u64_meta(limit),
+            },
+            None => KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_PHYSICAL_QUOTA_BYTES.to_vec(),
+            },
+        };
+        self.persist_batch_durable(vec![op]).await?;
+        let mut guard = self.lock_inner()?;
+        guard.quota.set_quota(quota);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(())
     }
 

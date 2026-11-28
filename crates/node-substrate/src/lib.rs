@@ -27,8 +27,9 @@ pub mod store_schema;
 
 pub use blob_store::{BlobStorageStats, BlobWriteSessionId};
 pub use gc::{
-    GcMarkState, GcStepOutcome, LeaseId, ObjectLease, RetentionPin, RetentionPinReceipt,
-    RetentionPinRequest, merge_retention_pin_ttl,
+    DomainStorageAccounting, GcMarkState, GcStepOutcome, LeaseId, NodeStorageAccounting,
+    ObjectLease, RetentionPin, RetentionPinReceipt, RetentionPinRequest, StorageReclaimReport,
+    merge_retention_pin_ttl,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,

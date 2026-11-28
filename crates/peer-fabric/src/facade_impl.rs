@@ -11,12 +11,12 @@ use node_substrate::{
     DomainRosterPage, DomainTopology, EndpointId, FabricKvOp, GrantAudience, GrantableRole,
     HistorySealV1, InvitationBundleV1, InvitationId, JoinGrantState,
     KEY_DIST_INLINE_MAX_RECIPIENTS, KernelError, LeaseId, MAX_INLINE_SEAL_RECORDS,
-    MAX_RETAINED_REFS_PER_RECORD, NodeLifecycleStatus, ObjectGenesisV1, ObjectId, ObjectLease,
-    ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, PhaseSecret, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1, RetentionRef, Role,
-    RosterPageQuery, SealChunkCoord, SealChunkCount, SpaceId, StorageEpoch, TipsQuery,
-    UserControlOp, UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
-    derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
+    MAX_RETAINED_REFS_PER_RECORD, NodeLifecycleStatus, NodeStorageAccounting, ObjectGenesisV1,
+    ObjectId, ObjectLease, ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, PhaseSecret,
+    RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1,
+    RetentionRef, Role, RosterPageQuery, SealChunkCoord, SealChunkCount, SpaceId, StorageEpoch,
+    StorageReclaimReport, TipsQuery, UserControlOp, UserControlRecordV1, UserDeviceSummary, UserId,
+    UserIdentity, derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
     seal_sharded_key_distribution,
 };
 use tokio::sync::broadcast;
@@ -1448,5 +1448,25 @@ impl FabricFacade for FabricNode {
             }
             Ok(())
         })
+    }
+
+    fn storage_accounting(&self) -> FabricFuture<'_, Result<NodeStorageAccounting, FabricError>> {
+        Box::pin(async move { Ok(self.node.inspect_storage_accounting(32_768).await?) })
+    }
+
+    fn set_physical_quota_bytes(
+        &self,
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.node
+                .set_persisted_physical_quota_bytes(quota_bytes)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>> {
+        Box::pin(async move { Ok(self.node.reclaim_storage(256, 512).await?) })
     }
 }

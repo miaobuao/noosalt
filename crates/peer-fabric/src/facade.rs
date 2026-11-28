@@ -10,12 +10,12 @@ use node_substrate::{
     AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
     DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, EndpointId,
     GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId,
-    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, NodeStorageAccounting, ObjectGenesisV1,
+    ObjectId, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
     PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
     RecoveryAssistBundleV1, RefScope, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
-    SignedRecordV1, SpaceId, SubkeyClaimV1, TipsQuery, UserControlRecordV1, UserDeviceSummary,
-    UserId, UserIdentity,
+    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, TipsQuery, UserControlRecordV1,
+    UserDeviceSummary, UserId, UserIdentity,
 };
 use tokio::sync::broadcast;
 
@@ -570,4 +570,10 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
     ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>>;
     fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn storage_accounting(&self) -> FabricFuture<'_, Result<NodeStorageAccounting, FabricError>>;
+    fn set_physical_quota_bytes(
+        &self,
+        quota_bytes: Option<u64>,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>>;
 }

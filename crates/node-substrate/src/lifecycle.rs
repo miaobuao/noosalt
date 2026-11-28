@@ -28,10 +28,10 @@ use crate::hal::{
 };
 use crate::store_schema::{
     BoundedLruCache, CachePolicy, META_KEY_BOOT_EPOCH, META_KEY_KERNEL_STORE_VERSION,
-    META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_KEY_SHARDS,
-    NS_LOCAL_WORKS, NS_META, NS_OBJECTS, NS_PENDING_DEPS, NS_PHASE_RECORDS, NS_PHASE_SECRETS,
-    NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_USERS, StoredPendingDepV1,
-    StoredRecordRowV1, decode_local_work, decode_u64_meta, domain_control_key,
+    META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
+    NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECTS, NS_PENDING_DEPS,
+    NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_USERS,
+    StoredPendingDepV1, StoredRecordRowV1, decode_local_work, decode_u64_meta, domain_control_key,
     encode_retention_pin, encode_u64_meta, object_head_key, phase_secret_key, record_row_key,
     seal_device_identity, seal_phase_secret_row, unseal_device_identity, unseal_object_head_row,
     unseal_phase_secret_row, user_control_key,
@@ -367,9 +367,15 @@ impl LocalNode {
         store.commit_batch(boot_ops).await?;
         store.flush_durable().await?;
 
-        // 4. Reconstruct physical chunk accounting (metadata-only scan, zero payload reads).
+        // 4. Reconstruct physical chunk accounting & persisted quota (metadata-only scan, zero payload reads).
         let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> =
             store.list_blob_chunk_sizes().await?.into_iter().collect();
+        let persisted_quota = match store.get(NS_META, META_KEY_PHYSICAL_QUOTA_BYTES).await? {
+            Some(bytes) => Some(decode_u64_meta(&bytes)?),
+            None => None,
+        };
+        let mut quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
+        quota.set_quota(persisted_quota);
 
         let cache_policy = CachePolicy::default();
         let lifecycle = match local_device {
@@ -402,7 +408,7 @@ impl LocalNode {
                 local_works: hot.local_works,
                 gc,
                 snapshot_rev: 1,
-                quota: ChunkQuotaLedger::from_existing(chunk_physical_sizes),
+                quota,
             }),
         }))
     }
@@ -661,8 +667,16 @@ impl LocalNode {
             .await?
             .into_iter()
             .collect();
+        let effective_quota = match self
+            .store
+            .get(NS_META, META_KEY_PHYSICAL_QUOTA_BYTES)
+            .await?
+        {
+            Some(bytes) => Some(decode_u64_meta(&bytes)?),
+            None => prev_quota_limit,
+        };
         let mut rebuilt_quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
-        rebuilt_quota.set_quota(prev_quota_limit);
+        rebuilt_quota.set_quota(effective_quota);
 
         {
             let mut guard = self.lock_inner()?;
