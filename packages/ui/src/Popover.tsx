@@ -14,7 +14,7 @@ export function NsPopoverContent(props: ComponentProps<typeof KobaltePopover.Con
     <KobaltePopover.Portal>
       <KobaltePopover.Content
         class={cn(
-          "z-950 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-3 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
+          "ns-anim-popover z-950 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-ui-md border border-ui-border bg-ui-surface-floating p-3 text-ui-ink shadow-[var(--ui-shadow-md)] outline-none",
           local.class,
         )}
         {...rest}

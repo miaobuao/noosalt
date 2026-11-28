@@ -24,30 +24,32 @@ export function App() {
       <Show
         when={!s.settingsOpen()}
         fallback={
-          <AgentSettingsView
-            api={s.api}
-            t={t}
-            isZh={s.isZhLocale}
-            initialTab={s.settingsInitialTab}
-            providers={s.providers}
-            mcpServers={s.mcpServers}
-            modelsCatalog={s.modelsCatalog}
-            providerLogos={s.providerLogos}
-            isRefreshingCatalog={s.isRefreshingCatalog}
-            onRefreshCatalog={() => void s.refreshModelsCatalog(true)}
-            onSaveProvider={s.handleSaveProviderProfile}
-            onDeleteProvider={s.handleDeleteProviderProfile}
-            onSaveMcpServer={s.handleSaveMcpProfile}
-            onDeleteMcpServer={s.handleDeleteMcpProfile}
-            onTestMcpServer={s.handleTestMcpServer}
-            onClose={() => s.setSettingsOpen(false)}
-          />
+          <div class="ns-anim-view flex min-h-0 flex-1 flex-col">
+            <AgentSettingsView
+              api={s.api}
+              t={t}
+              isZh={s.isZhLocale}
+              initialTab={s.settingsInitialTab}
+              providers={s.providers}
+              mcpServers={s.mcpServers}
+              modelsCatalog={s.modelsCatalog}
+              providerLogos={s.providerLogos}
+              isRefreshingCatalog={s.isRefreshingCatalog}
+              onRefreshCatalog={() => void s.refreshModelsCatalog(true)}
+              onSaveProvider={s.handleSaveProviderProfile}
+              onDeleteProvider={s.handleDeleteProviderProfile}
+              onSaveMcpServer={s.handleSaveMcpProfile}
+              onDeleteMcpServer={s.handleDeleteMcpProfile}
+              onTestMcpServer={s.handleTestMcpServer}
+              onClose={() => s.setSettingsOpen(false)}
+            />
+          </div>
         }
       >
         <div class="relative flex min-h-0 flex-1 overflow-hidden">
           <Show when={s.effectiveSidebarOpen()}>
             <aside
-              class="z-[25] flex min-h-0 w-[clamp(12.5rem,19vw,18rem)] max-w-[calc(100vw-40px)] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
+              class="ns-anim-slide-left z-[25] flex min-h-0 w-[clamp(12.5rem,19vw,18rem)] max-w-[calc(100vw-40px)] shrink-0 flex-col border-r border-ag-rim bg-ag-canvas"
               data-testid="agent-thread-sidebar"
             >
               <ThreadList
@@ -159,24 +161,26 @@ export function App() {
 
       <Show when={!s.effectiveSidebarOpen() ? s.undoToast() : null}>
         {(toast) => (
-          <div
-            class="fixed bottom-[22px] left-1/2 z-[65] inline-flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[0.75rem] text-ui-ink shadow-[var(--ag-shadow-lg)]"
-            data-testid="thread-undo-toast"
-          >
-            <span>
-              {toast().action === "delete"
-                ? t().threadDeletedToast
-                : t().threadArchivedToast}
-            </span>
-            <button
-              type="button"
-              class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[0.6875rem] font-semibold text-ui-primary transition hover:bg-ui-primary/18"
-              data-testid="thread-undo-btn"
-              onClick={() => void s.triggerUndo()}
+          <div class="fixed bottom-[22px] left-1/2 z-[65] max-w-[calc(100vw-24px)] -translate-x-1/2">
+            <div
+              class="ns-anim-slide-up inline-flex items-center gap-2.5 rounded-full border border-ag-rim-strong bg-ag-floating py-[7px] pr-2.5 pl-3.5 text-[0.75rem] text-ui-ink shadow-[var(--ag-shadow-lg)]"
+              data-testid="thread-undo-toast"
             >
-              <UndoIcon size={11} />
-              <span>{t().undoAction}</span>
-            </button>
+              <span>
+                {toast().action === "delete"
+                  ? t().threadDeletedToast
+                  : t().threadArchivedToast}
+              </span>
+              <button
+                type="button"
+                class="inline-flex h-[22px] shrink-0 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2 font-[inherit] text-[0.6875rem] font-semibold text-ui-primary transition hover:bg-ui-primary/18"
+                data-testid="thread-undo-btn"
+                onClick={() => void s.triggerUndo()}
+              >
+                <UndoIcon size={11} />
+                <span>{t().undoAction}</span>
+              </button>
+            </div>
           </div>
         )}
       </Show>
@@ -190,13 +194,13 @@ export function App() {
         <Show when={s.lightboxImage()}>
           {(img) => (
             <Dialog.Portal>
-              <Dialog.Overlay class="fixed inset-0 z-[90] bg-[rgba(10,12,18,0.78)]" />
+              <Dialog.Overlay class="ns-anim-scrim fixed inset-0 z-[90] bg-[rgba(10,12,18,0.78)]" />
               <div
                 class="fixed inset-0 z-[91] flex cursor-zoom-out items-center justify-center p-6"
                 data-testid="agent-image-lightbox"
                 onClick={() => s.setLightboxImage(null)}
               >
-                <Dialog.Content class="outline-none">
+                <Dialog.Content class="ns-anim-dialog outline-none">
                   <Dialog.Title class="sr-only">{img().alt || "Image preview"}</Dialog.Title>
                   <img
                     class="max-h-[88vh] max-w-[92vw] rounded-xl bg-ag-card shadow-[0_18px_48px_rgba(0,0,0,0.45)]"

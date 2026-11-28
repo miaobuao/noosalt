@@ -56,7 +56,7 @@ export function HistoryList(props: HistoryListProps) {
     <div
       class={
         props.visible
-          ? "flex min-h-0 flex-1 flex-col items-center gap-2 overflow-y-auto px-6 py-5"
+          ? "ns-anim-view flex min-h-0 flex-1 flex-col items-center gap-2 overflow-y-auto px-6 py-5"
           : "hidden"
       }
       id="historyView"

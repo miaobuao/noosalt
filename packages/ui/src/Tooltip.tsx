@@ -25,7 +25,7 @@ export function NsTooltip(props: NsTooltipProps) {
       <KobalteTooltip.Portal>
         <KobalteTooltip.Content
           class={cn(
-            "z-1050 max-w-xs rounded-ui-xs border border-ui-border bg-ui-surface-highest px-2 py-1 text-[0.75rem] font-medium text-ui-ink shadow-md outline-none",
+            "ns-anim-tooltip z-1050 max-w-xs rounded-ui-xs border border-ui-border bg-ui-surface-highest px-2 py-1 text-[0.75rem] font-medium text-ui-ink shadow-md outline-none",
             props.class,
           )}
         >

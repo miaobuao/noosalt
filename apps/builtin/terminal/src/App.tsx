@@ -485,7 +485,7 @@ export function App() {
                     }
                   }}
                   class={cn(
-                    "group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[0.75rem] transition-colors duration-100 select-none",
+                    "ns-anim-fade group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[0.75rem] transition-colors duration-100 select-none",
                     isSelected()
                       ? "border-ui-border bg-ui-surface font-semibold text-ui-ink shadow-2xs"
                       : "border-transparent bg-transparent font-medium text-ui-muted hover:bg-ui-surface-high/65 hover:text-ui-ink",

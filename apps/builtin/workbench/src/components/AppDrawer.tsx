@@ -10,7 +10,6 @@ import {
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
   LockIcon,
   PinIcon,
@@ -477,10 +476,14 @@ export function AppDrawer(props: AppDrawerProps) {
                       {section.space.name}
                     </span>
                     {renderTrustPill(section.space)}
-                    <span class="text-[var(--ui-muted)]">
-                      <Show when={expanded()} fallback={<ChevronRightIcon size={13} />}>
-                        <ChevronDownIcon size={13} />
-                      </Show>
+                    <span class="inline-flex text-[var(--ui-muted)]">
+                      <ChevronRightIcon
+                        size={13}
+                        class={cn(
+                          "transition-transform duration-150",
+                          expanded() && "rotate-90",
+                        )}
+                      />
                     </span>
                   </button>
 
@@ -527,7 +530,7 @@ export function AppDrawer(props: AppDrawerProps) {
 
                 <Show when={isEditing()}>
                   <form
-                    class="flex items-center gap-1.5 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-low)] p-1.5"
+                    class="ns-anim-slide-down flex items-center gap-1.5 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-low)] p-1.5"
                     onSubmit={(e) => {
                       e.preventDefault();
                       props.onSetSpaceAlias(
@@ -569,7 +572,7 @@ export function AppDrawer(props: AppDrawerProps) {
                 </Show>
 
                 <Show when={expanded()}>
-                  <div class="grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7">
+                  <div class="ns-anim-slide-down grid grid-cols-2 gap-1.5 min-[260px]:grid-cols-3 min-[340px]:grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7">
                     <For each={section.apps}>
                       {(app) => renderAppTile(app, section.space)}
                     </For>
@@ -628,7 +631,7 @@ export function AppDrawer(props: AppDrawerProps) {
           }}
         >
           <div
-            class="wb-surface-card flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
+            class="wb-surface-card ns-anim-dialog flex max-h-[min(82dvh,47.5rem)] w-[min(92vw,52.5rem)] flex-col overflow-hidden rounded-2xl border shadow-2xl"
           >
             <div class="flex items-center justify-between gap-2 border-b border-[var(--ui-border)] px-4 py-2.5">
               <span class="text-[0.875rem] font-semibold text-[var(--ui-ink)]">

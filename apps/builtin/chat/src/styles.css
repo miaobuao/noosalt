@@ -235,6 +235,7 @@
   gap: 5px;
   max-width: min(38rem, 80%);
   min-width: 0;
+  animation: ns-slide-up-in 160ms var(--ui-ease-emphasized) both;
 }
 
 .msg-row.own {
@@ -336,11 +337,14 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transform-origin: top left;
+  animation: ns-popover-in 150ms var(--ui-ease-emphasized) both;
 }
 
 .msg-row.own .emoji-popover {
   left: auto;
   right: 0;
+  transform-origin: top right;
 }
 
 .emoji-popover-label {
@@ -402,6 +406,7 @@
   font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
+  animation: ns-pop-in 170ms var(--ui-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
   transition:
     background-color 120ms ease,
     border-color 120ms ease,
@@ -951,6 +956,8 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transform-origin: bottom left;
+  animation: ns-popover-up-in 160ms var(--ui-ease-emphasized) both;
 }
 
 .composer-insert-item {
@@ -1088,6 +1095,7 @@
   height: 100%;
   object-fit: contain;
   object-position: center;
+  animation: ns-fade-pure-in 160ms var(--ui-ease-standard) both;
   transition: transform 180ms ease;
 }
 
@@ -1536,6 +1544,7 @@
   color: var(--ui-primary);
   font-weight: 600;
   flex-shrink: 0;
+  animation: ns-slide-up-in 150ms var(--ui-ease-emphasized) both;
 }
 
 .composer-wrap {
@@ -1554,12 +1563,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  animation: ns-slide-up-in 160ms var(--ui-ease-emphasized) both;
 }
 
 .voice-preview-tray {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  animation: ns-slide-up-in 160ms var(--ui-ease-emphasized) both;
 }
 
 .voice-preview-label {
@@ -1595,6 +1606,7 @@
 .composer-bar.recording {
   border-color: color-mix(in srgb, var(--ui-error) 55%, var(--ui-border));
   background: color-mix(in srgb, var(--ui-error-container) 75%, var(--ui-surface));
+  animation: ns-fade-pure-in 150ms var(--ui-ease-standard) both;
 }
 
 .composer-stop-btn {
@@ -1848,10 +1860,14 @@
     flex: 1;
     width: auto;
     border-right: 0;
+    animation: ns-slide-left-in 180ms var(--ui-ease-emphasized) both;
   }
   .chat-shell[data-mobile-pane="thread"] .chat-space-rail,
   .chat-shell[data-mobile-pane="thread"] .chat-sidebar {
     display: none;
+  }
+  .chat-shell[data-mobile-pane="thread"] .chat-thread {
+    animation: ns-slide-right-in 180ms var(--ui-ease-emphasized) both;
   }
   .chat-thread > .ns-bar {
     height: 40px;
@@ -1892,4 +1908,20 @@
 
 .hidden {
   display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-row,
+  .emoji-popover,
+  .reaction-pill,
+  .composer-insert-menu,
+  .image-card-img,
+  .typing-strip,
+  .pending-att-bar,
+  .voice-preview-tray,
+  .composer-bar.recording,
+  .chat-shell[data-mobile-pane="list"] .chat-sidebar,
+  .chat-shell[data-mobile-pane="thread"] .chat-thread {
+    animation: none !important;
+  }
 }

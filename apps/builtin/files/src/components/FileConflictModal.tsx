@@ -145,7 +145,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
       <Show when={props.target}>
         {(t) => (
           <Dialog.Portal>
-            <Dialog.Overlay class="fixed inset-0 z-999 bg-ui-scrim" />
+            <Dialog.Overlay class="ns-anim-scrim fixed inset-0 z-999 bg-ui-scrim" />
             <div
               class="fixed inset-0 z-1000 flex items-center justify-center p-4"
               onClick={(e) => {
@@ -154,7 +154,7 @@ export function FileConflictModal(props: FileConflictModalProps) {
             >
               <Dialog.Content
                 data-testid="file-conflict-modal"
-                class="flex max-h-[min(640px,92vh)] w-[min(760px,100%)] flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface text-ui-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
+                class="ns-anim-dialog flex max-h-[min(640px,92vh)] w-[min(760px,100%)] flex-col overflow-hidden rounded-ui-xl border border-ui-border bg-ui-surface text-ui-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
               >
                 <header class="flex shrink-0 items-center justify-between gap-3 border-b border-ui-border bg-ui-surface-low px-4 py-3">
                   <div class="flex min-w-0 items-center gap-2.5">

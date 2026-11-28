@@ -49,7 +49,7 @@ export function GoToLineBar(props: GoToLineBarProps) {
 
   return (
     <Show when={props.open}>
-      <div class="flex shrink-0 flex-row items-center gap-2 border-b border-ui-border bg-ui-surface-low px-3.5 py-2">
+      <div class="ns-anim-slide-down flex shrink-0 flex-row items-center gap-2 border-b border-ui-border bg-ui-surface-low px-3.5 py-2">
         <span class="text-[0.6875rem] font-semibold whitespace-nowrap text-ui-muted">
           {props.dict.gotoTitle}
         </span>

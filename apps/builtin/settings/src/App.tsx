@@ -542,7 +542,7 @@ export function App() {
               }
             >
               {(s) => (
-                <section class="space-y-5">
+                <section class="ns-anim-view space-y-5">
                     <div class="space-y-2.5">
                       <h2 class="text-[0.75rem] font-semibold tracking-wide text-ui-muted uppercase">
                         {dict().themeLabel}
@@ -787,7 +787,7 @@ export function App() {
                                   {(err) => (
                                     <div
                                       data-testid="wallpaper-error-banner"
-                                      class="mt-2.5 rounded-lg bg-ui-error-container px-3 py-2 text-[0.75rem] font-medium text-ui-on-error-container"
+                                      class="ns-anim-slide-down mt-2.5 rounded-lg bg-ui-error-container px-3 py-2 text-[0.75rem] font-medium text-ui-on-error-container"
                                     >
                                       {err()}
                                     </div>
@@ -796,7 +796,7 @@ export function App() {
                               </div>
 
                               <Show when={s().wallpaper}>
-                                <div class="divide-y divide-ui-border/60 border-t border-ui-border/60">
+                                <div class="ns-anim-slide-down divide-y divide-ui-border/60 border-t border-ui-border/60">
                                   {/* Fit mode */}
                                   <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                                     <span class="text-[0.8125rem] font-medium text-ui-ink">
@@ -1191,7 +1191,7 @@ export function App() {
               }
             >
               {(s) => (
-                <section class="space-y-4">
+                <section class="ns-anim-view space-y-4">
                     <div class="flex items-center gap-4 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ui-primary-container text-base font-bold text-ui-on-primary-container">
                         {monogram(s().accountLabel, s().userHex)}
@@ -1289,7 +1289,7 @@ export function App() {
               }
             >
               {(s) => (
-                <section class="space-y-4">
+                <section class="ns-anim-view space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ui-border bg-ui-surface-low/60 p-4">
                       <div class="min-w-0 flex-1 space-y-1">
                         <div class="flex items-center gap-2">
@@ -1366,7 +1366,7 @@ export function App() {
 
           {/* 4. Spaces */}
           <Show when={section() === "spaces"}>
-            <section class="space-y-4">
+            <section class="ns-anim-view space-y-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
                       <h2 class="text-[0.9063rem] font-semibold text-ui-ink">
                         {dict().spacesTitle}
@@ -1479,7 +1479,7 @@ export function App() {
               }
             >
               {(s) => (
-                <section class="space-y-4">
+                <section class="ns-anim-view space-y-4">
                     <div class="divide-y divide-ui-border/60 rounded-2xl border border-ui-border bg-ui-surface-low/50">
                       <div class="flex items-start justify-between gap-3 px-4 py-3">
                         <div class="min-w-0 flex-1">

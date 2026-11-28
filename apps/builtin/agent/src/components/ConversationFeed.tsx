@@ -1458,8 +1458,8 @@ export function ConversationFeed(props: ConversationFeedProps) {
 
   const streamingPill = () => (
     <Show when={props.showStreamingPill?.() ?? (props.isRunning() && !props.streamingMessage())}>
-      <div class="mt-1 inline-flex items-center gap-[7px] rounded-full bg-ui-surface-low px-[11px] py-1.5 text-[0.75rem] text-ui-muted">
-        <span class="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ui-primary opacity-55" />
+      <div class="ag-fade-up mt-1 inline-flex items-center gap-[7px] rounded-full bg-ui-surface-low px-[11px] py-1.5 text-[0.75rem] text-ui-muted">
+        <span class="ag-pulse inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-ui-primary" />
         <span class="leading-[1.2]">{props.t().streaming}</span>
       </div>
     </Show>

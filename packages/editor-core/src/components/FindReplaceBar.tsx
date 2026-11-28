@@ -100,7 +100,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
   return (
     <Show when={props.open}>
       <div
-        class="flex shrink-0 flex-col gap-1.5 border-b border-ui-border bg-ui-surface-low px-3.5 py-2"
+        class="ns-anim-slide-down flex shrink-0 flex-col gap-1.5 border-b border-ui-border bg-ui-surface-low px-3.5 py-2"
         role="search"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -273,7 +273,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
         </div>
 
         <Show when={props.showReplace && !props.readOnly}>
-          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+          <div class="ns-anim-slide-down flex min-w-0 flex-wrap items-center gap-1.5">
             <span class="w-7 shrink-0" aria-hidden="true" />
             <div class={`${INPUT_WRAP_BASE} border-ui-border`}>
               <input

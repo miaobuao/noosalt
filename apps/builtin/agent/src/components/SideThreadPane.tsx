@@ -106,7 +106,7 @@ export function SideThreadPane(props: {
 
   return (
     <aside
-      class="@container/pane z-[25] flex min-h-0 w-[clamp(320px,38%,460px)] shrink-0 flex-col border-l border-ag-rim bg-ag-chat"
+      class="@container/pane ns-anim-slide-right z-[25] flex min-h-0 w-[clamp(320px,38%,460px)] shrink-0 flex-col border-l border-ag-rim bg-ag-chat"
       data-testid="agent-side-thread-pane"
       aria-label={props.thread.title}
     >
@@ -229,7 +229,7 @@ export function SideThreadPane(props: {
 
       <div class="flex shrink-0 flex-col gap-2 border-t border-ag-rim bg-ag-canvas px-2.5 py-2">
         <Show when={replyOpen()}>
-          <div class="flex flex-col gap-1.5 rounded-[10px] border border-ag-rim-strong bg-ag-card px-2.5 py-2">
+          <div class="ns-anim-slide-up flex flex-col gap-1.5 rounded-[10px] border border-ag-rim-strong bg-ag-card px-2.5 py-2">
             <textarea
               ref={textareaEl}
               class="side-mini-textarea w-full resize-none border-none bg-transparent font-[inherit] text-[0.7813rem] leading-[1.45] text-ui-ink outline-none"

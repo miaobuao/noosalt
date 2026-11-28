@@ -382,7 +382,7 @@ export function AppDock(props: AppDockProps) {
               <PanelRightCloseIcon size={17} />
             </Show>
             <Show when={!props.pinnedPaneOpen && props.pinnedPaneCount > 0}>
-              <span class="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 text-[0.625rem] font-bold text-[var(--ui-on-primary)]">
+              <span class="ns-anim-pop absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--ui-primary)] px-1 text-[0.625rem] font-bold text-[var(--ui-on-primary)]">
                 {props.pinnedPaneCount}
               </span>
             </Show>
@@ -417,7 +417,7 @@ export function AppDock(props: AppDockProps) {
               role="menu"
               data-testid="dock-context-menu"
               style={{ top: `${menuY()}px`, left: "3.75rem" }}
-              class="fixed z-50 w-48 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)]"
+              class="ns-anim-popover fixed z-50 w-48 origin-top-left rounded-xl border border-[var(--ui-border)] bg-[var(--ui-surface-floating)] p-1.5 text-[0.8125rem] text-[var(--ui-ink)] shadow-[var(--ui-shadow-md)]"
             >
               <div class="truncate px-2 py-1 text-[0.6875rem] font-semibold text-[var(--ui-muted)]">
                 {labelForPin(target().pin)}

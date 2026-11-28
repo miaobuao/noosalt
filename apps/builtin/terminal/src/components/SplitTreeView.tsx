@@ -118,7 +118,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
       <Show when={showHeader()}>
         <div
           class={cn(
-            "flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 select-none transition-colors duration-100",
+            "ns-anim-slide-down flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 select-none transition-colors duration-100",
             isActive()
               ? "bg-ui-primary-container/25 text-ui-ink"
               : "bg-ui-surface-low/80 text-ui-muted",
@@ -132,7 +132,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
               {props.session?.title() || props.dict.paneLabel(props.paneNumber)}
             </span>
             <Show when={props.isZoomed}>
-              <span class="rounded bg-ui-primary-container px-1.5 py-px text-[0.625rem] font-bold text-ui-on-primary-container">
+              <span class="ns-anim-pop rounded bg-ui-primary-container px-1.5 py-px text-[0.625rem] font-bold text-ui-on-primary-container">
                 {props.dict.zoomedBadge}
               </span>
             </Show>
@@ -229,7 +229,7 @@ function PaneLeafView(props: PaneLeafViewProps) {
 
       <Show when={bannerError()}>
         {(msg) => (
-          <div class="border-b border-ui-border bg-ui-error-container/35 px-3 py-1.5 text-[0.75rem] text-ui-error">
+          <div class="ns-anim-slide-down border-b border-ui-border bg-ui-error-container/35 px-3 py-1.5 text-[0.75rem] text-ui-error">
             {msg()}
           </div>
         )}

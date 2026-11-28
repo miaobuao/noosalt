@@ -147,7 +147,7 @@ export function ComposerBannerStack(props: {
 
         <Show when={props.runningSubagents.length > 0}>
           <div
-            class="flex flex-col gap-[5px] rounded-xl border border-ag-rim bg-ag-card/92 px-[9px] py-1.5 shadow-[var(--ag-shadow-xs)] backdrop-blur-[10px]"
+            class="ns-anim-slide-up flex flex-col gap-[5px] rounded-xl border border-ag-rim bg-ag-card/92 px-[9px] py-1.5 shadow-[var(--ag-shadow-xs)] backdrop-blur-[10px]"
             data-testid="active-subagents-strip"
           >
             <div class="flex items-center justify-between gap-2">
@@ -244,7 +244,7 @@ export function ComposerBannerStack(props: {
         </Show>
 
         <Show when={props.hasHiddenMainApproval && props.mainPendingApproval}>
-          <div class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-ui-primary/42 bg-ui-primary/10 px-2.5 py-1.5 font-[inherit] text-[0.75rem] font-semibold text-ui-primary shadow-[var(--ag-shadow-xs)]">
+          <div class="ns-anim-slide-up flex w-full items-center justify-between gap-2 rounded-[10px] border border-ui-primary/42 bg-ui-primary/10 px-2.5 py-1.5 font-[inherit] text-[0.75rem] font-semibold text-ui-primary shadow-[var(--ag-shadow-xs)]">
             <span>
               {props.t().pendingApprovalJump}:{" "}
               <strong>{mainToolName()}</strong>

@@ -44,6 +44,24 @@
   animation: ns-indeterminate 1.2s var(--ui-ease-emphasized) infinite;
 }
 
+.files-sidebar-anim {
+  animation: ns-slide-left-in 200ms var(--ui-ease-emphasized) both;
+}
+
+@media (max-width: 480px) {
+  .files-sidebar-anim {
+    animation: ns-drawer-left-in 220ms var(--ui-ease-emphasized) both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .files-fade-in,
+  .files-indeterminate,
+  .files-sidebar-anim {
+    animation: none !important;
+  }
+}
+
 :root[data-pointer="coarse"] .tile-corner-actions {
   opacity: 1;
 }

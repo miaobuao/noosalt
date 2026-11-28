@@ -80,6 +80,8 @@
 
   --ui-ease-standard: cubic-bezier(0.2, 0.0, 0.0, 1.0);
   --ui-ease-emphasized: cubic-bezier(0.05, 0.7, 0.1, 1.0);
+  --ui-ease-accelerate: cubic-bezier(0.3, 0.0, 0.8, 0.15);
+  --ui-ease-spring: cubic-bezier(0.22, 1.0, 0.36, 1.0);
   --ui-duration-fast: 140ms;
   --ui-duration-medium: 240ms;
 }
@@ -451,6 +453,7 @@ body {
 }
 
 .ns-segmented {
+  position: relative;
   display: inline-flex;
   align-items: center;
   padding: 0.1875rem;
@@ -460,7 +463,25 @@ body {
   gap: 0.125rem;
 }
 
+.ns-seg-indicator {
+  position: absolute;
+  top: 0.1875rem;
+  bottom: 0.1875rem;
+  left: 0;
+  border-radius: calc(var(--ui-control-radius) - 2px);
+  background: var(--ui-surface-elevated);
+  box-shadow: var(--ui-shadow-xs);
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform var(--ui-duration-medium) var(--ui-ease-emphasized),
+    width var(--ui-duration-medium) var(--ui-ease-emphasized),
+    opacity var(--ui-duration-fast) var(--ui-ease-standard);
+}
+
 .ns-seg-btn {
+  position: relative;
+  z-index: 1;
   border: 0;
   border-radius: calc(var(--ui-control-radius) - 2px);
   background: transparent;
@@ -480,6 +501,11 @@ body {
   background: var(--ui-surface-elevated);
   color: var(--ui-ink);
   box-shadow: var(--ui-shadow-xs);
+}
+
+.ns-segmented.has-indicator .ns-seg-btn.active {
+  background: transparent;
+  box-shadow: none;
 }
 
 .ns-pill {
@@ -557,6 +583,7 @@ body {
   color: var(--ui-on-primary-container);
   font-size: var(--ui-text-sm);
   border-bottom: 1px solid var(--ui-border);
+  animation: ns-sdk-banner-in var(--ui-duration-fast) var(--ui-ease-emphasized) both;
 }
 
 .ns-banner.warn {
@@ -571,6 +598,7 @@ body {
   background: var(--ui-primary);
   display: inline-block;
   flex-shrink: 0;
+  animation: ns-sdk-pop-in var(--ui-duration-fast) var(--ui-ease-spring) both;
 }
 
 .ns-modal-backdrop {
@@ -582,6 +610,7 @@ body {
   justify-content: center;
   padding: clamp(0.5rem, 3vw, var(--ui-space-4));
   z-index: 999;
+  animation: ns-sdk-scrim-in 180ms var(--ui-ease-standard) both;
 }
 
 .ns-modal {
@@ -598,6 +627,61 @@ body {
   flex-direction: column;
   gap: var(--ui-space-4);
   box-shadow: var(--ui-shadow-lg);
+  animation: ns-sdk-dialog-in 210ms var(--ui-ease-emphasized) both;
+}
+
+@keyframes ns-sdk-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ns-sdk-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ns-sdk-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ns-sdk-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ns-banner,
+  .ns-dot-unsaved,
+  .ns-modal-backdrop,
+  .ns-modal {
+    animation: none !important;
+  }
+  .ns-seg-indicator {
+    transition: none !important;
+  }
 }
 
 .ns-modal-title {

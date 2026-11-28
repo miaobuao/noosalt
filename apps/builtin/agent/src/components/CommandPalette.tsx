@@ -278,7 +278,7 @@ export function CommandPalette(props: {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay class="fixed inset-0 z-80 bg-[rgba(10,12,18,0.42)] backdrop-blur-xs" />
+        <Dialog.Overlay class="ns-anim-scrim fixed inset-0 z-80 bg-[rgba(10,12,18,0.42)] backdrop-blur-xs" />
         <div
           class="fixed inset-0 z-81 flex items-start justify-center px-4 pt-16 pb-6"
           data-testid="agent-command-palette-backdrop"
@@ -287,7 +287,7 @@ export function CommandPalette(props: {
           }}
         >
           <Dialog.Content
-            class="ag-fade-up flex max-h-[min(480px,80dvh)] w-full max-w-[560px] flex-col overflow-hidden rounded-[14px] border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-shadow-lg)] outline-none"
+            class="ns-anim-dialog flex max-h-[min(480px,80dvh)] w-full max-w-[560px] flex-col overflow-hidden rounded-[14px] border border-ag-rim-strong bg-ag-floating shadow-[var(--ag-shadow-lg)] outline-none"
             data-testid="agent-command-palette"
             onOpenAutoFocus={(e) => {
               e.preventDefault();
