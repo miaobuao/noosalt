@@ -134,6 +134,7 @@
   "errKeyHostUnavailable": "System key storage is unavailable or locked.",
   "errStorageBusy": "Workspace storage is already open in another window.",
   "errStorageCorrupt": "Local storage integrity check failed.",
+  "errStorageVersionTooNew": "Local workspace data was created by a newer version. Please update the app.",
   "errStorageError": "Local storage operation failed.",
   "errMissingObject": "Encrypted file blocks are still syncing.",
   "errNetworkError": "Peer connection or transfer failed.",

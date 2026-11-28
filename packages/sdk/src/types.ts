@@ -131,6 +131,7 @@ export type SpaceKernelErrorCode =
   | "KeyHostUnavailable"
   | "StorageBusy"
   | "StorageCorrupt"
+  | "StorageVersionTooNew"
   | "StorageError"
   | "MissingObject"
   | "NetworkError"

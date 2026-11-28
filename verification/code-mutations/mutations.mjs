@@ -382,16 +382,8 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'L2',
     invariant: 'SqliteRawStore::open MUST refuse bootstrapping non-empty foreign SQLite databases',
     file: 'crates/driver-storage/src/sqlite.rs',
-    before: `        if existing_objects != 0 {
-            return Err(HalError::Store(
-                "refusing to bootstrap non-empty foreign SQLite database".into(),
-            ));
-        }`,
-    after: `        if false && existing_objects != 0 {
-            return Err(HalError::Store(
-                "refusing to bootstrap non-empty foreign SQLite database".into(),
-            ));
-        }`,
+    before: `        let is_empty = existing_objects == 0;`,
+    after: `        let is_empty = true || existing_objects == 0;`,
     cargoArgs: [
       'test',
       '-p',
@@ -408,12 +400,12 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'Checkpoint recovery MUST verify active slot ciphertext hash before unsealing',
     file: 'crates/node-substrate/src/engine.rs',
     before: `            if observed_hash != ptr.ciphertext_hash {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "checkpoint ciphertext hash mismatch".into(),
                 )));
             }`,
     after: `            if false && observed_hash != ptr.ciphertext_hash {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "checkpoint ciphertext hash mismatch".into(),
                 )));
             }`,
@@ -803,12 +795,12 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'ColdRecordEntryV1 reads MUST verify constant-time MAC against master_key and store_id',
     file: 'crates/node-substrate/src/engine.rs',
     before: `        if !ct_eq_32(&self.auth_tag, &expected_tag) {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record mac mismatch".into(),
             )));
         }`,
     after: `        if false && !ct_eq_32(&self.auth_tag, &expected_tag) {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record mac mismatch".into(),
             )));
         }`,
@@ -830,12 +822,12 @@ export const CODE_SECURITY_MUTATIONS = [
     before: `        if observed_cold_count != expected_cold_count
             || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "cold record set digest mismatch (missing or injected cold row)".into(),
             )));
         }`,
     after: `        if false && observed_cold_count != expected_cold_count {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "cold record set digest mismatch (missing or injected cold row)".into(),
             )));
         }`,
@@ -857,12 +849,12 @@ export const CODE_SECURITY_MUTATIONS = [
     before: `        if observed_cold_count != expected_cold_count
             || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "cold record set digest mismatch (missing or injected cold row)".into(),
             )));
         }`,
     after: `        if observed_cold_count != expected_cold_count {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "cold record set digest mismatch (missing or injected cold row)".into(),
             )));
         }`,
@@ -882,12 +874,12 @@ export const CODE_SECURITY_MUTATIONS = [
     invariant: 'load_verified_cold_rows_for_object MUST bind every cold row KV key to (domain, object, entry.meta.record_id)',
     file: 'crates/node-substrate/src/engine.rs',
     before: `            if key != cold_record_key(domain, object, entry.meta.record_id) {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "corrupt cold record key mismatch".into(),
                 )));
             }`,
     after: `            if false && key != cold_record_key(domain, object, entry.meta.record_id) {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "corrupt cold record key mismatch".into(),
                 )));
             }`,

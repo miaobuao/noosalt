@@ -188,8 +188,6 @@ impl InstalledPackageRecord {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct PackageRegistryDoc {
     #[serde(default)]
-    schema_version: SchemaVersionV1,
-    #[serde(default)]
     packages: Vec<InstalledPackageRecord>,
 }
 
@@ -332,21 +330,16 @@ fn pkg_materialized_root(rec: &InstalledPackageRecord) -> Result<VfsPath, VfsErr
 }
 
 async fn load_registry(local_fs: &LocalFsBackend) -> Result<PackageRegistryDoc, VfsError> {
-    match local_fs.read(&registry_path()?).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| VfsError::Backend(format!("corrupt package registry: {e}"))),
-        Err(VfsError::NotFound) => Ok(PackageRegistryDoc::default()),
-        Err(e) => Err(e),
-    }
+    local_fs
+        .read_versioned_json(&registry_path()?, "corrupt package registry")
+        .await
 }
 
 async fn save_registry(
     local_fs: &LocalFsBackend,
     doc: &PackageRegistryDoc,
 ) -> Result<(), VfsError> {
-    local_fs.ensure_dir_all(&VfsPath::parse("/apps")?).await?;
-    let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
-    local_fs.write(&registry_path()?, &bytes).await
+    local_fs.write_versioned_json(&registry_path()?, doc).await
 }
 
 fn unit_summaries(manifest: &AppManifest) -> Vec<UnitSummary> {
@@ -982,13 +975,19 @@ pub(crate) async fn install_from_source(
         validate_and_clamp_approved_mounts(&manifest.requested_mounts, approved_mounts)?;
 
     let declared_caps: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
-    let granted_cap_set: BTreeSet<String> = approved_capabilities
-        .into_iter()
-        .filter(|c| declared_caps.contains(c.as_str()))
-        .collect();
+    let granted_cap_set = super::manifest::parse_capability_set(
+        approved_capabilities
+            .iter()
+            .map(String::as_str)
+            .filter(|c| declared_caps.contains(c)),
+    )
+    .map_err(|_| VfsError::PermissionDenied)?;
     validate_capability_mutual_exclusion(&granted_cap_set)
         .map_err(|_| VfsError::PermissionDenied)?;
-    let granted_caps: Vec<String> = granted_cap_set.into_iter().collect();
+    let granted_caps: Vec<String> = granted_cap_set
+        .into_iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
 
     let base_root = pkg_install_root_hex(&source_hex, &app_id)?;
     let stage_dir_name = make_unique_stage_dir_name(fabric, &source_hash)?;
@@ -1134,15 +1133,20 @@ pub(crate) async fn update_if_not_expanded(
     let (out_mem, _) = build_app_sandboxed(src_mem, &VfsPath::root(), &manifest).await?;
 
     let declared_caps: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
-    let granted_cap_set: BTreeSet<String> = existing
-        .approved_capabilities
-        .iter()
-        .filter(|c| declared_caps.contains(c.as_str()))
-        .cloned()
-        .collect();
+    let granted_cap_set = super::manifest::parse_capability_set(
+        existing
+            .approved_capabilities
+            .iter()
+            .map(String::as_str)
+            .filter(|c| declared_caps.contains(c)),
+    )
+    .map_err(|_| VfsError::PermissionDenied)?;
     validate_capability_mutual_exclusion(&granted_cap_set)
         .map_err(|_| VfsError::PermissionDenied)?;
-    let granted_caps: Vec<String> = granted_cap_set.into_iter().collect();
+    let granted_caps: Vec<String> = granted_cap_set
+        .into_iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
     let clamped_source_mounts =
         validate_and_clamp_approved_mounts(&manifest.requested_mounts, existing.approved_mounts)?;
     let mut clamped_space_mounts = BTreeMap::new();

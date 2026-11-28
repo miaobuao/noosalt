@@ -887,6 +887,69 @@ pub const DEFAULT_WINDOW_BLUR_PX: u8 = 20;
 pub const MAX_WALLPAPER_DIM_PCT: u8 = 60;
 pub const DEFAULT_WALLPAPER_DIM_PCT: u8 = 0;
 
+/// Inclusive range-checked `u8` value (`MIN <= value <= MAX`), making out-of-range preference
+/// values unrepresentable across CBOR decoding, runtime updates, and IPC conversion.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BoundedU8<const MIN: u8, const MAX: u8>(u8);
+
+impl<const MIN: u8, const MAX: u8> BoundedU8<MIN, MAX> {
+    pub const fn new_const(value: u8) -> Self {
+        assert!(MIN <= MAX, "BoundedU8 requires MIN <= MAX");
+        assert!(value >= MIN && value <= MAX, "BoundedU8 value out of range");
+        Self(value)
+    }
+
+    pub fn try_new(value: u8, field_name: &str) -> Result<Self, ClientError> {
+        if (MIN..=MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(ClientError::invalid_input(format!(
+                "{field_name} must be between {MIN} and {MAX}"
+            )))
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Inclusive range-checked `u16` value (`MIN <= value <= MAX`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BoundedU16<const MIN: u16, const MAX: u16>(u16);
+
+impl<const MIN: u16, const MAX: u16> BoundedU16<MIN, MAX> {
+    pub const fn new_const(value: u16) -> Self {
+        assert!(MIN <= MAX, "BoundedU16 requires MIN <= MAX");
+        assert!(
+            value >= MIN && value <= MAX,
+            "BoundedU16 value out of range"
+        );
+        Self(value)
+    }
+
+    pub fn try_new(value: u16, field_name: &str) -> Result<Self, ClientError> {
+        if (MIN..=MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(ClientError::invalid_input(format!(
+                "{field_name} must be between {MIN} and {MAX}"
+            )))
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+pub type UiScalePct = BoundedU16<MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT>;
+pub type DockOpacityPct = BoundedU8<MIN_DOCK_OPACITY_PCT, MAX_DOCK_OPACITY_PCT>;
+pub type DockBlurPx = BoundedU8<0, MAX_DOCK_BLUR_PX>;
+pub type WindowOpacityPct = BoundedU8<MIN_WINDOW_OPACITY_PCT, MAX_WINDOW_OPACITY_PCT>;
+pub type WindowBlurPx = BoundedU8<0, MAX_WINDOW_BLUR_PX>;
+pub type WallpaperDimPct = BoundedU8<0, MAX_WALLPAPER_DIM_PCT>;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClientUiScaleMode {
     #[default]
@@ -930,13 +993,13 @@ pub struct ClientPreferences {
     pub theme_mode: ClientThemeMode,
     pub locale: ClientLocale,
     pub ui_scale_mode: ClientUiScaleMode,
-    pub ui_scale_pct: u16,
-    pub dock_opacity_pct: u8,
-    pub dock_blur_px: u8,
-    pub window_opacity_pct: u8,
-    pub window_blur_px: u8,
+    pub ui_scale_pct: UiScalePct,
+    pub dock_opacity_pct: DockOpacityPct,
+    pub dock_blur_px: DockBlurPx,
+    pub window_opacity_pct: WindowOpacityPct,
+    pub window_blur_px: WindowBlurPx,
     pub wallpaper_fit: WallpaperFit,
-    pub wallpaper_dim_pct: u8,
+    pub wallpaper_dim_pct: WallpaperDimPct,
 }
 
 impl Default for ClientPreferences {
@@ -945,13 +1008,13 @@ impl Default for ClientPreferences {
             theme_mode: ClientThemeMode::default(),
             locale: ClientLocale::default(),
             ui_scale_mode: ClientUiScaleMode::Auto,
-            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
-            dock_opacity_pct: DEFAULT_DOCK_OPACITY_PCT,
-            dock_blur_px: DEFAULT_DOCK_BLUR_PX,
-            window_opacity_pct: DEFAULT_WINDOW_OPACITY_PCT,
-            window_blur_px: DEFAULT_WINDOW_BLUR_PX,
+            ui_scale_pct: UiScalePct::new_const(DEFAULT_UI_SCALE_PCT),
+            dock_opacity_pct: DockOpacityPct::new_const(DEFAULT_DOCK_OPACITY_PCT),
+            dock_blur_px: DockBlurPx::new_const(DEFAULT_DOCK_BLUR_PX),
+            window_opacity_pct: WindowOpacityPct::new_const(DEFAULT_WINDOW_OPACITY_PCT),
+            window_blur_px: WindowBlurPx::new_const(DEFAULT_WINDOW_BLUR_PX),
             wallpaper_fit: WallpaperFit::default(),
-            wallpaper_dim_pct: DEFAULT_WALLPAPER_DIM_PCT,
+            wallpaper_dim_pct: WallpaperDimPct::new_const(DEFAULT_WALLPAPER_DIM_PCT),
         }
     }
 }

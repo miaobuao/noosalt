@@ -17,8 +17,7 @@ use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::manifest::{
-    CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SPACES_MOUNT_OWN_DATA, SRV_DOMAINS, SRV_PUBSUB,
-    topic_pattern_matches, validate_event_topic,
+    SRV_DOMAINS, SRV_PUBSUB, SystemCapability, topic_pattern_matches, validate_event_topic,
 };
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
 use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
@@ -719,7 +718,9 @@ pub async fn srv_connect(
                 let p = pm
                     .process(pid)
                     .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
-                if !(p.has_capability(CAP_PUBSUB_WATCH) || p.has_capability(CAP_PUBSUB_EPHEMERAL)) {
+                if !(p.has_capability(SystemCapability::PubsubWatch)
+                    || p.has_capability(SystemCapability::PubsubEphemeral))
+                {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
                         "process lacks sys.pubsub@1 capability",
@@ -814,7 +815,7 @@ fn resolve_domains_parent(
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
-    if !proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA)
+    if !proc_ref.has_capability(SystemCapability::SpacesMountOwnData)
         || !proc_ref.has_domain_mount(target_domain, false)
     {
         return Err(ClientError::new(
@@ -1199,7 +1200,7 @@ async fn validate_authorized_domain(
             "local user is not an active member of this domain",
         ));
     }
-    let is_cross_space = proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA);
+    let is_cross_space = proc_ref.has_capability(SystemCapability::SpacesMountOwnData);
     if domain != own_domain {
         let mounted_root = is_cross_space
             && info.parent_domain.is_none()
@@ -1627,7 +1628,8 @@ mod tests {
     use super::*;
     use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
-        ApprovedMount, CAP_COMPOSITOR, CAP_WM, CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
+        ApprovedMount, CAP_COMPOSITOR, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_WM,
+        CONTRACT_SURFACE_WORKBENCH, PKG_WORKBENCH,
     };
     use crate::runtime_services::package::PackageAvailabilityScope;
     use crate::runtime_services::process::TargetKind;

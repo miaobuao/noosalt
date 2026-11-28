@@ -209,7 +209,7 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
                 &store,
                 &kp,
                 &env,
-                KvNamespace::Fabric(9),
+                KvNamespace::TransportSecret,
                 b"endpoint_secret_v1",
             )
             .await

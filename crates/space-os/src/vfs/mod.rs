@@ -30,8 +30,10 @@ use peer_fabric::{
     BoundedCanonicalSet, DagPolicy, FabricError, FabricFacade, InlinePayload,
     MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ObjectGenesisV1, ObjectId, RecordId, RecordPayloadV1, RecordSummaryPage, RetentionRef,
-    SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, WireValue, WritePolicy,
+    STORAGE_VERSION_V1, StorageGateAction, StorageGateError, SubkeyClaimV1, TipsPageLimit,
+    TipsQuery, TypeId, WireValue, WritePolicy, evaluate_numeric_storage_gate,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 
@@ -66,6 +68,97 @@ impl<'de> Deserialize<'de> for SchemaVersionV1 {
             )));
         }
         Ok(Self)
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonSchemaVersionProbe {
+    #[serde(default, alias = "schemaVersion")]
+    schema_version: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct VersionedJsonEncodeEnvelope<'a, T: Serialize> {
+    schema_version: SchemaVersionV1,
+    #[serde(flatten)]
+    body: &'a T,
+}
+
+#[derive(Deserialize)]
+struct VersionedJsonDecodeEnvelope<T> {
+    #[serde(default, alias = "schemaVersion")]
+    #[expect(
+        dead_code,
+        reason = "consumes schema_version/schemaVersion so flattened payload structs stay version-agnostic"
+    )]
+    schema_version: SchemaVersionV1,
+    #[serde(flatten)]
+    body: T,
+}
+
+/// Sealed version-gated JSON persistence envelope (`schema_version = 1`).
+///
+/// Serializes flat as `{"schema_version": 1, ...}` so persisted payload structs never repeat or
+/// omit `schema_version`, and decoding always runs [`evaluate_numeric_storage_gate`] before
+/// deserializing `T` (distinguishing `VfsError::VersionTooNew` from malformed/corrupt JSON).
+pub struct VersionedJson<T>(std::marker::PhantomData<T>);
+
+impl<T> VersionedJson<T> {
+    pub fn encode_v1(body: &T) -> Result<Vec<u8>, VfsError>
+    where
+        T: Serialize,
+    {
+        serde_json::to_vec(&VersionedJsonEncodeEnvelope {
+            schema_version: SchemaVersionV1,
+            body,
+        })
+        .map_err(|e| VfsError::Backend(e.to_string()))
+    }
+
+    pub fn encode_pretty_v1(body: &T) -> Result<Vec<u8>, VfsError>
+    where
+        T: Serialize,
+    {
+        serde_json::to_vec_pretty(&VersionedJsonEncodeEnvelope {
+            schema_version: SchemaVersionV1,
+            body,
+        })
+        .map_err(|e| VfsError::Backend(e.to_string()))
+    }
+
+    pub fn decode_v1(bytes: &[u8], context: &str) -> Result<T, VfsError>
+    where
+        T: DeserializeOwned,
+    {
+        if let Ok(probe) = serde_json::from_slice::<JsonSchemaVersionProbe>(bytes)
+            && let Some(raw_ver) = probe.schema_version
+        {
+            match evaluate_numeric_storage_gate(Some(raw_ver), false, STORAGE_VERSION_V1) {
+                Ok(StorageGateAction::Ready) => {}
+                Ok(StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. }) => {
+                    return Err(VfsError::Backend(format!(
+                        "{context}: unsupported schema_version {raw_ver} (expected {STORAGE_VERSION_V1})"
+                    )));
+                }
+                Err(StorageGateError::TooNew { found, supported }) => {
+                    return Err(VfsError::VersionTooNew {
+                        found: Some(found),
+                        supported,
+                    });
+                }
+                Err(
+                    StorageGateError::MissingVersionOnNonEmptyStore
+                    | StorageGateError::CorruptVersionHeader,
+                ) => {
+                    return Err(VfsError::Backend(format!(
+                        "{context}: unsupported schema_version {raw_ver} (expected {STORAGE_VERSION_V1})"
+                    )));
+                }
+            }
+        }
+        let env: VersionedJsonDecodeEnvelope<T> = serde_json::from_slice(bytes)
+            .map_err(|e| VfsError::Backend(format!("{context}: {e}")))?;
+        Ok(env.body)
     }
 }
 
@@ -995,5 +1088,102 @@ impl SpaceVfs {
             .await
             .map_err(Self::map_err)?;
         Ok(project_log(stat.domain, stat.object, &recs).events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+    struct SampleSnakeDoc {
+        name: String,
+    }
+
+    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SampleCamelDoc {
+        count: u32,
+    }
+
+    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+    struct SampleExtraDoc {
+        icon: Option<String>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    }
+
+    #[test]
+    fn versioned_json_envelope_roundtrips_and_distinguishes_too_new_from_corrupt() {
+        let encoded = VersionedJson::encode_v1(&SampleSnakeDoc {
+            name: "ok".to_owned(),
+        })
+        .expect("encode");
+        let raw_val: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
+        assert_eq!(raw_val["schema_version"], 1);
+        assert_eq!(raw_val["name"], "ok");
+
+        let ok_snake: SampleSnakeDoc =
+            VersionedJson::decode_v1(&encoded, "test").expect("v1 roundtrip");
+        assert_eq!(ok_snake.name, "ok");
+
+        let ok_camel: SampleCamelDoc =
+            VersionedJson::decode_v1(br#"{"schemaVersion":1,"count":7}"#, "test")
+                .expect("v1 camel");
+        assert_eq!(ok_camel.count, 7);
+
+        // `schema_version` must be consumed by the envelope and never leak into `extra`.
+        let ok_extra: SampleExtraDoc = VersionedJson::decode_v1(
+            br#"{"schema_version":1,"icon":"/share/icons/logo.svg","theme":"cobalt"}"#,
+            "test",
+        )
+        .expect("v1 extra");
+        assert_eq!(ok_extra.icon.as_deref(), Some("/share/icons/logo.svg"));
+        assert!(!ok_extra.extra.contains_key("schema_version"));
+        assert_eq!(ok_extra.extra["theme"], "cobalt");
+
+        let v2 = NonZeroU64::new(2).expect("nz");
+        // Future v2 payloads may radically change field shapes; version probe still triggers TooNew.
+        let err_snake = VersionedJson::<SampleSnakeDoc>::decode_v1(
+            br#"{"schema_version":2,"redesigned":[1,2,3]}"#,
+            "test",
+        )
+        .expect_err("v2 snake");
+        assert_eq!(
+            err_snake,
+            VfsError::VersionTooNew {
+                found: Some(v2),
+                supported: STORAGE_VERSION_V1,
+            }
+        );
+
+        let err_camel = VersionedJson::<SampleCamelDoc>::decode_v1(
+            br#"{"schemaVersion":2,"newShape":{"nested":true}}"#,
+            "test",
+        )
+        .expect_err("v2 camel");
+        assert_eq!(
+            err_camel,
+            VfsError::VersionTooNew {
+                found: Some(v2),
+                supported: STORAGE_VERSION_V1,
+            }
+        );
+
+        // Version 0 and invalid JSON fail as Backend (corrupt), not VersionTooNew.
+        let err_zero = VersionedJson::<SampleSnakeDoc>::decode_v1(
+            br#"{"schema_version":0,"name":"bad"}"#,
+            "test",
+        )
+        .expect_err("v0");
+        assert!(matches!(err_zero, VfsError::Backend(_)));
+
+        let err_garbage = VersionedJson::<SampleSnakeDoc>::decode_v1(b"{not valid json", "test")
+            .expect_err("bad");
+        assert!(matches!(err_garbage, VfsError::Backend(_)));
     }
 }

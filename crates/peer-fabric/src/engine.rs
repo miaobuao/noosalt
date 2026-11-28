@@ -21,18 +21,19 @@ use node_substrate::{
     BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet, CanonicalSet,
     ContentHash, Decoder, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
     DomainGenesisV1, DomainTopology, Ed25519Signature, Encoder, EndpointId, FabricKvOp,
-    GcStepOutcome, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1,
+    GcStepOutcome, GrantableRole, HalError, HandshakeAuth, HandshakeHello, HistorySealV1,
     KEY_DIST_INLINE_MAX_RECIPIENTS, KernelError, KeyDistributionPayloadV1,
     KeyShardInclusionProofV1, LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason,
     MAX_INLINE_SEAL_RECORDS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MeshEvent,
     NodeError, ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce, PhaseSecret, ReconcileIndex,
     RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
-    RetentionPinRequest, RetentionRef, Role, SchemaVersion, SealChunkCoord, SealChunkCount,
-    SignedRecordV1, StorageEpoch, SymmetricKey, TipsQuery, TopicId, UserId, WireValue,
-    aead_decrypt, aead_encrypt, derive_content_hash, derive_history_seal_root,
-    derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal,
-    open_grant_phase_access_envelope, open_key_distribution_shard, reconcile_step,
-    seal_grant_phase_access_envelope, seal_sharded_key_distribution,
+    RetentionPinRequest, RetentionRef, Role, STORAGE_VERSION_V1, SchemaVersion, SealChunkCoord,
+    SealChunkCount, SignedRecordV1, StorageEpoch, StorageGateAction, SymmetricKey, TipsQuery,
+    TopicId, UserId, WireValue, aead_decrypt, aead_encrypt, derive_content_hash,
+    derive_history_seal_root, derive_phase_secret_commit, derive_topic_keys, domain_separated_hash,
+    encode_storage_version, evaluate_storage_gate, hpke_seal, open_grant_phase_access_envelope,
+    open_key_distribution_shard, reconcile_step, seal_grant_phase_access_envelope,
+    seal_sharded_key_distribution, storage_gate_error_to_hal,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Semaphore;
@@ -58,6 +59,7 @@ use crate::wire::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum FabricBucket {
+    Meta = 0,
     Obligations = 1,
     DropItems = 2,
     DropSeq = 3,
@@ -66,6 +68,8 @@ pub(crate) enum FabricBucket {
     OfflineObl = 6,
     DropGapSync = 7,
 }
+
+const FABRIC_META_KEY_STORE_VERSION: &[u8] = b"fabric_store_version";
 
 const SCAN_PAGE_LIMIT: NonZeroU32 = match NonZeroU32::new(256) {
     Some(v) => v,
@@ -450,8 +454,64 @@ impl FabricNode {
         let (events_tx, _) = broadcast::channel(512);
         let mut st = FabricRuntimeState::default();
 
-        // Recover durable SyncObligations from FabricKv
+        // 0. Check monotonic fabric-layer storage format version BEFORE scanning buckets.
         let kv = node.fabric_kv();
+        let stored_fabric_ver = kv
+            .get(FabricBucket::Meta as u8, FABRIC_META_KEY_STORE_VERSION)
+            .await?;
+        let is_fabric_store_empty = if stored_fabric_ver.is_none() {
+            let one = NonZeroU32::MIN;
+            let mut empty = true;
+            for bucket in [
+                FabricBucket::Obligations,
+                FabricBucket::DropItems,
+                FabricBucket::DropSeq,
+                FabricBucket::DropCursors,
+                FabricBucket::PendingDeps,
+                FabricBucket::OfflineObl,
+                FabricBucket::DropGapSync,
+            ] {
+                let (entries, _) = kv
+                    .scan_prefix(bucket as u8, Vec::new(), None, one)
+                    .await?
+                    .into_parts();
+                if !entries.is_empty() {
+                    empty = false;
+                    break;
+                }
+            }
+            empty
+        } else {
+            false
+        };
+        match evaluate_storage_gate(
+            stored_fabric_ver.as_deref(),
+            is_fabric_store_empty,
+            STORAGE_VERSION_V1,
+        )
+        .map_err(|err| {
+            FabricError::Node(NodeError::Hal(storage_gate_error_to_hal(
+                "fabric store",
+                err,
+            )))
+        })? {
+            StorageGateAction::Bootstrap(ver) => {
+                kv.commit(vec![FabricKvOp::Put {
+                    bucket: FabricBucket::Meta as u8,
+                    key: FABRIC_META_KEY_STORE_VERSION.to_vec(),
+                    value: Bytes::copy_from_slice(&encode_storage_version(ver)),
+                }])
+                .await?;
+            }
+            StorageGateAction::Ready => {}
+            StorageGateAction::Upgrade { from, to } => {
+                return Err(FabricError::Node(NodeError::Hal(HalError::Store(format!(
+                    "unsupported fabric store version {from} (expected {to})"
+                )))));
+            }
+        }
+
+        // Recover durable SyncObligations from FabricKv
         let mut cursor = None;
         loop {
             let (entries, next_cursor) = kv
@@ -4963,5 +5023,123 @@ impl FabricFacade for FabricNode {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use node_substrate::hal::{
+        EnvPort, KeyPort, KvNamespace, KvWriteOp, RawStorePort, decode_storage_version,
+    };
+    use node_substrate::mem_hal::{
+        DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn fabric_store_version_stamps_v1_and_rejects_newer_or_corrupt() {
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(2, 1_700_000_000_000));
+        let store = Arc::new(InMemoryRawStore::new());
+        let key_port = Arc::new(InMemoryKey::from_seed([0x51; 32]));
+        let ep = EndpointId::from_bytes([0x52; 32]);
+
+        let local = LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("open local");
+
+        let fab = FabricNode::boot(Arc::clone(&local), PeerCaps::default())
+            .await
+            .expect("fresh fabric boot");
+        drop(fab);
+
+        let stamped = store
+            .get(
+                KvNamespace::Fabric(FabricBucket::Meta as u8),
+                FABRIC_META_KEY_STORE_VERSION,
+            )
+            .await
+            .expect("get fabric version")
+            .expect("fabric_store_version must be stamped on boot");
+        assert_eq!(decode_storage_version(&stamped), Some(STORAGE_VERSION_V1));
+
+        // Reboot at v1 succeeds.
+        let fab2 = FabricNode::boot(Arc::clone(&local), PeerCaps::default())
+            .await
+            .expect("reboot fabric v1");
+        drop(fab2);
+
+        // Simulate newer fabric store version = 2.
+        let v2 = NonZeroU64::new(2).expect("nz");
+        store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: KvNamespace::Fabric(FabricBucket::Meta as u8),
+                key: FABRIC_META_KEY_STORE_VERSION.to_vec(),
+                value: Bytes::copy_from_slice(&encode_storage_version(v2)),
+            }])
+            .await
+            .expect("bump fabric_store_version");
+
+        let err = match FabricNode::boot(Arc::clone(&local), PeerCaps::default()).await {
+            Ok(_) => panic!("fabric_store_version=2 must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            FabricError::Node(NodeError::Hal(HalError::VersionTooNew {
+                found: Some(v2),
+                supported: STORAGE_VERSION_V1,
+            }))
+        );
+
+        // Corrupt bytes fail closed as Store error.
+        store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: KvNamespace::Fabric(FabricBucket::Meta as u8),
+                key: FABRIC_META_KEY_STORE_VERSION.to_vec(),
+                value: Bytes::from_static(&[0u8; 8]),
+            }])
+            .await
+            .expect("write corrupt fabric_store_version");
+        let corrupt_err = match FabricNode::boot(Arc::clone(&local), PeerCaps::default()).await {
+            Ok(_) => panic!("corrupt fabric_store_version must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            corrupt_err,
+            FabricError::Node(NodeError::Hal(HalError::Corrupt(_)))
+        ));
+
+        // Missing fabric_store_version when a fabric bucket already has rows must fail closed.
+        store
+            .commit_batch(vec![
+                KvWriteOp::Delete {
+                    ns: KvNamespace::Fabric(FabricBucket::Meta as u8),
+                    key: FABRIC_META_KEY_STORE_VERSION.to_vec(),
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Fabric(FabricBucket::Obligations as u8),
+                    key: b"existing-obligation".to_vec(),
+                    value: Bytes::from_static(b"data"),
+                },
+            ])
+            .await
+            .expect("seed non-empty fabric without version");
+        let missing_err = match FabricNode::boot(Arc::clone(&local), PeerCaps::default()).await {
+            Ok(_) => panic!("missing fabric_store_version on non-empty store must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            missing_err,
+            FabricError::Node(NodeError::Hal(HalError::Corrupt(_)))
+        ));
     }
 }

@@ -1,18 +1,19 @@
 //! Encrypted device-local VFS backend (`/local` and `/var`) stored via L3 `FabricFacade`
-//! local AEAD-sealed KV (`KvNamespace::Fabric(8)`). Strictly isolated from `runtime_services`.
+//! local AEAD-sealed KV (`NS_SEALED_LOCAL_KV`). Strictly isolated from `runtime_services`.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
 };
 use tokio::sync::Mutex;
 
-use crate::vfs::SchemaVersionV1;
+use crate::vfs::{VersionedJson, map_fabric_err};
 
 /// Closed node metadata for local VFS entries: makes non-zero directory sizes and
 /// unsupported `AppendLog` entries unrepresentable.
@@ -45,7 +46,6 @@ impl LocalEntryMeta {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct LocalIndexDoc {
-    schema_version: SchemaVersionV1,
     entries: BTreeMap<VfsPath, LocalEntryMeta>,
 }
 
@@ -218,12 +218,11 @@ impl LocalFsBackend {
             .fabric
             .local_kv_get(&key)
             .await
-            .map_err(|e| VfsError::Backend(e.to_string()))?;
+            .map_err(map_fabric_err)?;
         let Some(bytes) = raw else {
             return Ok(LocalIndexDoc::default());
         };
-        let doc: LocalIndexDoc =
-            serde_json::from_slice(&bytes).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let doc: LocalIndexDoc = VersionedJson::decode_v1(&bytes, "corrupt local fs index")?;
         if doc.entries.contains_key(&VfsPath::root()) {
             return Err(VfsError::Backend(
                 "corrupt local fs index contains root entry".into(),
@@ -233,12 +232,40 @@ impl LocalFsBackend {
     }
 
     async fn save_index(&self, doc: &LocalIndexDoc) -> Result<(), VfsError> {
-        let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
+        let bytes = VersionedJson::encode_v1(doc)?;
         let key = self.index_record_key();
         self.fabric
             .local_kv_put(&key, &bytes)
             .await
-            .map_err(|e| VfsError::Backend(e.to_string()))
+            .map_err(map_fabric_err)
+    }
+
+    /// Reads a version-gated JSON document from this local VFS, returning `T::default()` if absent
+    /// and propagating [`VfsError::VersionTooNew`] when written by a newer runtime.
+    pub async fn read_versioned_json<T: DeserializeOwned + Default>(
+        &self,
+        path: &VfsPath,
+        context: &str,
+    ) -> Result<T, VfsError> {
+        match self.read(path).await {
+            Ok(bytes) => VersionedJson::decode_v1(&bytes, context),
+            Err(VfsError::NotFound) => Ok(T::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Encodes and writes a version-gated JSON document (`schema_version = 1`), creating parent
+    /// directories as needed.
+    pub async fn write_versioned_json<T: Serialize>(
+        &self,
+        path: &VfsPath,
+        doc: &T,
+    ) -> Result<(), VfsError> {
+        if let Some(parent) = path.parent() {
+            self.ensure_dir_all(&parent).await?;
+        }
+        let bytes = VersionedJson::encode_v1(doc)?;
+        self.write(path, &bytes).await
     }
 
     /// Create `dir` and any missing parent directories atomically under `write_guard`.
@@ -302,7 +329,7 @@ impl LocalFsBackend {
                 self.fabric
                     .local_kv_delete(&key)
                     .await
-                    .map_err(|e| VfsError::Backend(e.to_string()))?;
+                    .map_err(map_fabric_err)?;
             }
             index.entries.remove(&entry_path);
         }
@@ -412,7 +439,7 @@ impl VfsBackend for LocalFsBackend {
                 .fabric
                 .local_kv_get(&key)
                 .await
-                .map_err(|e| VfsError::Backend(e.to_string()))?;
+                .map_err(map_fabric_err)?;
             raw.ok_or(VfsError::NotFound)
         })
     }
@@ -473,7 +500,7 @@ impl VfsBackend for LocalFsBackend {
             self.fabric
                 .local_kv_put(&key, data)
                 .await
-                .map_err(|e| VfsError::Backend(e.to_string()))?;
+                .map_err(map_fabric_err)?;
             if prev_meta == Some(next_meta) {
                 return Ok(());
             }
@@ -529,7 +556,7 @@ impl VfsBackend for LocalFsBackend {
                 self.fabric
                     .local_kv_delete(&key)
                     .await
-                    .map_err(|e| VfsError::Backend(e.to_string()))?;
+                    .map_err(map_fabric_err)?;
             }
             index.entries.remove(path);
             self.save_index(&index).await
@@ -581,18 +608,18 @@ impl VfsBackend for LocalFsBackend {
                         .fabric
                         .local_kv_get(&old_key)
                         .await
-                        .map_err(|e| VfsError::Backend(e.to_string()))?
+                        .map_err(map_fabric_err)?
                     {
                         let new_key = self.entry_record_key(new_p);
                         self.fabric
                             .local_kv_put(&new_key, &bytes)
                             .await
-                            .map_err(|e| VfsError::Backend(e.to_string()))?;
+                            .map_err(map_fabric_err)?;
                     }
                     self.fabric
                         .local_kv_delete(&old_key)
                         .await
-                        .map_err(|e| VfsError::Backend(e.to_string()))?;
+                        .map_err(map_fabric_err)?;
                 }
                 index.entries.remove(old_p);
             }

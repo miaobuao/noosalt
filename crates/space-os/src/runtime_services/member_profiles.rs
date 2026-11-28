@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use peer_fabric::{AccessDomainId, FabricFacade, Role, SpaceId};
+use peer_fabric::{AccessDomainId, FabricFacade, Role, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     VfsBackend, VfsError, VfsLogEvent, VfsLogMutationOp, VfsLogReadDirection, VfsPath,
@@ -11,7 +11,8 @@ use space_vfs::{
 use super::error::{ClientError, ClientErrorCode};
 use super::model::{MemberInfo, MemberRole, SelfProfileInfo};
 use crate::vfs::{
-    SchemaVersionV1, SpaceVfsBackend, ensure_member_profiles_log, resolve_member_profiles_log,
+    SchemaVersionV1, SpaceVfsBackend, VersionedJson, ensure_member_profiles_log,
+    resolve_member_profiles_log,
 };
 
 pub const SELF_PROFILE_PATH: &str = "/etc/self_profile.json";
@@ -24,14 +25,21 @@ const PROFILE_LOG_PAGE_LIMIT: u32 = 200;
 const MAX_PROFILE_LOG_PAGES: usize = 100;
 
 /// User's default profile stored in their Personal Space at `/etc/self_profile.json`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Deliberately does NOT derive `Deserialize` directly so callers cannot bypass
+/// [`VersionedJson::decode_v1`] via raw `serde_json::from_slice`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SelfProfileFile {
-    #[serde(default)]
-    pub schema_version: SchemaVersionV1,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SelfProfileWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -42,12 +50,18 @@ pub struct MemberAliasEntry {
 }
 
 /// Private local member remarks stored in the user's Personal Space at `/etc/member_aliases.json`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Keyed by strongly typed [`UserId`] and deliberately does NOT derive `Deserialize` directly so
+/// callers cannot bypass [`VersionedJson::decode_v1`] or inject malformed hex user keys.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MemberAliasesFile {
+    pub aliases: BTreeMap<UserId, MemberAliasEntry>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct MemberAliasesWire {
     #[serde(default)]
-    pub schema_version: SchemaVersionV1,
-    #[serde(default)]
-    pub aliases: BTreeMap<String, MemberAliasEntry>,
+    aliases: BTreeMap<String, MemberAliasEntry>,
 }
 
 /// Author-owned Space member profile record stored in `/etc/member_profiles` (`SubkeyAuthorOnly`).
@@ -107,14 +121,24 @@ pub fn normalize_member_name(raw: Option<&str>) -> Result<Option<String>, Client
     Ok(Some(trimmed.to_owned()))
 }
 
-pub fn normalize_user_hex(raw: &str) -> Result<String, ClientError> {
+pub fn parse_user_id_hex(raw: &str) -> Result<UserId, ClientError> {
     let clean = raw.trim().to_ascii_lowercase();
     if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ClientError::invalid_input(
             "target user id must be a 64-character hex string",
         ));
     }
-    Ok(clean)
+    let decoded = hex::decode(&clean).map_err(|_| {
+        ClientError::invalid_input("target user id must be a 64-character hex string")
+    })?;
+    let bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+        ClientError::invalid_input("target user id must be a 64-character hex string")
+    })?;
+    Ok(UserId::from_bytes(bytes))
+}
+
+pub fn normalize_user_hex(raw: &str) -> Result<String, ClientError> {
+    Ok(hex::encode(parse_user_id_hex(raw)?.as_bytes()))
 }
 
 fn map_role(role: Role) -> MemberRole {
@@ -164,9 +188,23 @@ pub async fn read_self_profile_file(
         .map_err(|e| ClientError::from_vfs("parse self_profile path", &e))?;
     match backend.read(&path).await {
         Ok(bytes) => {
-            let mut file: SelfProfileFile = serde_json::from_slice(&bytes).unwrap_or_default();
-            file.display_name = normalize_member_name(file.display_name.as_deref()).unwrap_or(None);
-            Ok(file)
+            let wire = match VersionedJson::<SelfProfileWire>::decode_v1(
+                &bytes,
+                "decode self_profile.json",
+            ) {
+                Ok(parsed) => parsed,
+                Err(err @ VfsError::VersionTooNew { .. }) => {
+                    return Err(ClientError::from_vfs("read self_profile.json", &err));
+                }
+                Err(_) => SelfProfileWire {
+                    display_name: None,
+                    updated_at_ms: 0,
+                },
+            };
+            Ok(SelfProfileFile {
+                display_name: normalize_member_name(wire.display_name.as_deref()).unwrap_or(None),
+                updated_at_ms: wire.updated_at_ms,
+            })
         }
         Err(VfsError::NotFound) => Ok(SelfProfileFile::default()),
         Err(err) => Err(ClientError::from_vfs("read self_profile.json", &err)),
@@ -184,13 +222,18 @@ pub async fn write_self_profile_file(
         .ok_or_else(|| ClientError::not_found("personal space is not initialized"))?;
     let path = VfsPath::parse(SELF_PROFILE_PATH)
         .map_err(|e| ClientError::from_vfs("parse self_profile path", &e))?;
+    // Guard against silently overwriting a newer schema_version written by an upgraded device.
+    let _ = read_self_profile_file(fabric).await?;
     let file = SelfProfileFile {
-        schema_version: SchemaVersionV1,
         display_name: normalized,
         updated_at_ms: now_ms,
     };
-    let bytes = serde_json::to_vec_pretty(&file)
-        .map_err(|e| ClientError::internal(format!("serialize self_profile.json: {e}")))?;
+    let wire = SelfProfileWire {
+        display_name: file.display_name.clone(),
+        updated_at_ms: file.updated_at_ms,
+    };
+    let bytes = VersionedJson::encode_pretty_v1(&wire)
+        .map_err(|e| ClientError::from_vfs("serialize self_profile.json", &e))?;
     backend
         .write_with_policy(&path, &bytes, VfsWritePolicy::ManagersOnly)
         .await
@@ -208,14 +251,23 @@ pub async fn read_member_aliases_file(
         .map_err(|e| ClientError::from_vfs("parse member_aliases path", &e))?;
     match backend.read(&path).await {
         Ok(bytes) => {
-            let parsed: MemberAliasesFile = serde_json::from_slice(&bytes).unwrap_or_default();
+            let parsed = match VersionedJson::<MemberAliasesWire>::decode_v1(
+                &bytes,
+                "decode member_aliases.json",
+            ) {
+                Ok(doc) => doc,
+                Err(err @ VfsError::VersionTooNew { .. }) => {
+                    return Err(ClientError::from_vfs("read member_aliases.json", &err));
+                }
+                Err(_) => MemberAliasesWire::default(),
+            };
             let mut clean = BTreeMap::new();
             for (raw_hex, entry) in parsed.aliases {
-                if let Ok(hex_key) = normalize_user_hex(&raw_hex)
+                if let Ok(user_id) = parse_user_id_hex(&raw_hex)
                     && let Ok(Some(alias)) = normalize_member_name(Some(&entry.alias))
                 {
                     clean.insert(
-                        hex_key,
+                        user_id,
                         MemberAliasEntry {
                             alias,
                             updated_at_ms: entry.updated_at_ms,
@@ -223,10 +275,7 @@ pub async fn read_member_aliases_file(
                     );
                 }
             }
-            Ok(MemberAliasesFile {
-                schema_version: SchemaVersionV1,
-                aliases: clean,
-            })
+            Ok(MemberAliasesFile { aliases: clean })
         }
         Err(VfsError::NotFound) => Ok(MemberAliasesFile::default()),
         Err(err) => Err(ClientError::from_vfs("read member_aliases.json", &err)),
@@ -239,13 +288,12 @@ pub async fn set_member_alias(
     alias: Option<&str>,
     now_ms: u64,
 ) -> Result<Option<String>, ClientError> {
-    let target_hex = normalize_user_hex(target_user_hex)?;
+    let target_user = parse_user_id_hex(target_user_hex)?;
     let local_user = fabric
         .local_user()
         .await
         .map_err(|e| ClientError::from_fabric("set_member_alias local_user", &e))?;
-    let self_hex = hex::encode(local_user.as_bytes());
-    if target_hex == self_hex {
+    if target_user == local_user {
         return Err(ClientError::invalid_input(
             "cannot set a local alias on your own identity; edit your profile instead",
         ));
@@ -258,7 +306,7 @@ pub async fn set_member_alias(
     match &normalized {
         Some(value) => {
             file.aliases.insert(
-                target_hex,
+                target_user,
                 MemberAliasEntry {
                     alias: value.clone(),
                     updated_at_ms: now_ms,
@@ -266,13 +314,20 @@ pub async fn set_member_alias(
             );
         }
         None => {
-            file.aliases.remove(&target_hex);
+            file.aliases.remove(&target_user);
         }
     }
     let path = VfsPath::parse(MEMBER_ALIASES_PATH)
         .map_err(|e| ClientError::from_vfs("parse member_aliases path", &e))?;
-    let bytes = serde_json::to_vec_pretty(&file)
-        .map_err(|e| ClientError::internal(format!("serialize member_aliases.json: {e}")))?;
+    let wire = MemberAliasesWire {
+        aliases: file
+            .aliases
+            .into_iter()
+            .map(|(uid, entry)| (hex::encode(uid.as_bytes()), entry))
+            .collect(),
+    };
+    let bytes = VersionedJson::encode_pretty_v1(&wire)
+        .map_err(|e| ClientError::from_vfs("serialize member_aliases.json", &e))?;
     backend
         .write_with_policy(&path, &bytes, VfsWritePolicy::ManagersOnly)
         .await
@@ -667,10 +722,10 @@ pub async fn list_resolved_space_members_with_scope(
             if user_hex == self_hex && profile_name.is_none() && !has_space_override {
                 profile_name = self_profile.display_name.clone();
             }
-            let local_alias = if !include_private_aliases || user_hex == self_hex {
+            let local_alias = if !include_private_aliases || user == local_user {
                 None
             } else {
-                aliases.aliases.get(&user_hex).map(|a| a.alias.clone())
+                aliases.aliases.get(&user).map(|a| a.alias.clone())
             };
             let display_name = local_alias.clone().or_else(|| profile_name.clone());
             MemberInfo {

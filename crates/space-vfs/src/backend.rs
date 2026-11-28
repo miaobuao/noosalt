@@ -1,5 +1,6 @@
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
@@ -311,6 +312,10 @@ pub enum VfsError {
     InvalidInput(String),
     SessionInvalidated,
     MissingObject,
+    VersionTooNew {
+        found: Option<NonZeroU64>,
+        supported: NonZeroU64,
+    },
     Backend(String),
 }
 
@@ -330,6 +335,16 @@ impl fmt::Display for VfsError {
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::SessionInvalidated => f.write_str("vfs session invalidated"),
             Self::MissingObject => f.write_str("encrypted file blocks are still syncing"),
+            Self::VersionTooNew { found, supported } => match found {
+                Some(v) => write!(
+                    f,
+                    "storage version {v} is newer than supported version {supported}"
+                ),
+                None => write!(
+                    f,
+                    "storage version is newer than supported version {supported}"
+                ),
+            },
             Self::Backend(msg) => write!(f, "vfs backend error: {msg}"),
         }
     }

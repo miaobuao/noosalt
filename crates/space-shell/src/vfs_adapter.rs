@@ -60,7 +60,9 @@ fn map_vfs_err(err: VfsError) -> bashkit::Error {
         }
         VfsError::Conflict => IoError::other("version conflict").into(),
         VfsError::Cancelled => IoError::new(ErrorKind::Interrupted, err.to_string()).into(),
-        VfsError::Unsupported => IoError::new(ErrorKind::Unsupported, err.to_string()).into(),
+        VfsError::Unsupported | VfsError::VersionTooNew { .. } => {
+            IoError::new(ErrorKind::Unsupported, err.to_string()).into()
+        }
         VfsError::MissingObject | VfsError::Backend(_) => IoError::other(err.to_string()).into(),
     }
 }

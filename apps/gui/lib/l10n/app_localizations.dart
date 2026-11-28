@@ -650,6 +650,12 @@ abstract class AppLocalizations {
   /// **'Local storage integrity check failed.'**
   String get errStorageCorrupt;
 
+  /// No description provided for @errStorageVersionTooNew.
+  ///
+  /// In en, this message translates to:
+  /// **'Local workspace data was created by a newer version. Please update the app.'**
+  String get errStorageVersionTooNew;
+
   /// No description provided for @errStorageError.
   ///
   /// In en, this message translates to:
@@ -2255,7 +2261,7 @@ abstract class AppLocalizations {
   /// No description provided for @httpHostApprovalAllowOnce.
   ///
   /// In en, this message translates to:
-  /// **'Allow once'**
+  /// **'Allow for session'**
   String get httpHostApprovalAllowOnce;
 
   /// No description provided for @httpHostApprovalAlwaysAllow.

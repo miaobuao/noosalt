@@ -117,6 +117,7 @@ String clientErrorCodeWire(ClientErrorCodeDto code) => switch (code) {
   ClientErrorCodeDto.keyHostUnavailable => 'KeyHostUnavailable',
   ClientErrorCodeDto.storageBusy => 'StorageBusy',
   ClientErrorCodeDto.storageCorrupt => 'StorageCorrupt',
+  ClientErrorCodeDto.storageVersionTooNew => 'StorageVersionTooNew',
   ClientErrorCodeDto.storageError => 'StorageError',
   ClientErrorCodeDto.missingObject => 'MissingObject',
   ClientErrorCodeDto.networkError => 'NetworkError',

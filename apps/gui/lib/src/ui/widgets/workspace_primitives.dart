@@ -616,6 +616,7 @@ String localizeClientError(
     ClientErrorCodeDto.keyHostUnavailable => l10n.errKeyHostUnavailable,
     ClientErrorCodeDto.storageBusy => l10n.errStorageBusy,
     ClientErrorCodeDto.storageCorrupt => l10n.errStorageCorrupt,
+    ClientErrorCodeDto.storageVersionTooNew => l10n.errStorageVersionTooNew,
     ClientErrorCodeDto.storageError => l10n.errStorageError,
     ClientErrorCodeDto.missingObject => l10n.errMissingObject,
     ClientErrorCodeDto.networkError => l10n.errNetworkError,

@@ -1802,7 +1802,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
     use space_os::runtime_services::manifest::{
         AppManifest, CAP_MEDIA_MICROPHONE, CAP_MEMBERS_MANAGE, CAP_SPACES_MOUNT_OWN_DATA,
-        CAP_SPACES_READ, validate_capability_mutual_exclusion,
+        CAP_SPACES_READ, SystemCapability, validate_capability_mutual_exclusion,
     };
     use space_os::runtime_services::process::CommittedOpenOutcome;
     use std::collections::BTreeSet;
@@ -1899,15 +1899,17 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "multi-unit package splitting spaces@1:mount_files and net@1:http MUST be rejected"
     );
 
-    let runtime_exfil: BTreeSet<String> =
-        [CAP_SPACES_MOUNT_FILES.to_owned(), CAP_NET_HTTP.to_owned()]
-            .into_iter()
-            .collect();
+    let runtime_exfil: BTreeSet<SystemCapability> = [
+        SystemCapability::SpacesMountFiles,
+        SystemCapability::NetHttp,
+    ]
+    .into_iter()
+    .collect();
     assert!(validate_capability_mutual_exclusion(&runtime_exfil).is_err());
 
-    let runtime_dual: BTreeSet<String> = [
-        CAP_SPACES_MOUNT_FILES.to_owned(),
-        CAP_SPACES_MOUNT_APPS.to_owned(),
+    let runtime_dual: BTreeSet<SystemCapability> = [
+        SystemCapability::SpacesMountFiles,
+        SystemCapability::SpacesMountApps,
     ]
     .into_iter()
     .collect();
@@ -1917,18 +1919,27 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     for (label, caps) in [
         (
             "mount_own_data + net@1:http",
-            [CAP_SPACES_MOUNT_OWN_DATA, CAP_NET_HTTP],
+            [
+                SystemCapability::SpacesMountOwnData,
+                SystemCapability::NetHttp,
+            ],
         ),
         (
             "mount_own_data + mount_files",
-            [CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_MOUNT_FILES],
+            [
+                SystemCapability::SpacesMountOwnData,
+                SystemCapability::SpacesMountFiles,
+            ],
         ),
         (
             "mount_own_data + mount_apps",
-            [CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_MOUNT_APPS],
+            [
+                SystemCapability::SpacesMountOwnData,
+                SystemCapability::SpacesMountApps,
+            ],
         ),
     ] {
-        let cap_set: BTreeSet<String> = caps.into_iter().map(str::to_owned).collect();
+        let cap_set: BTreeSet<SystemCapability> = caps.into_iter().collect();
         assert!(
             validate_capability_mutual_exclusion(&cap_set).is_err(),
             "runtime mutual exclusion MUST reject {label}"

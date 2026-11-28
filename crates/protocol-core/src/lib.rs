@@ -20,6 +20,7 @@ pub mod ids;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod reconcile;
+pub mod version;
 
 pub use blob_compression::{
     BLOB_MIN_COMPRESS_BYTES, BLOB_MIN_SAVINGS_BYTES, BLOB_PROBE_MAX_RATIO_PERCENT,
@@ -53,4 +54,9 @@ pub use reconcile::{
     RangeFingerprint, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
     ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, add_u256_mod, reconcile_step,
     record_id_to_u256, sub_u256_mod,
+};
+pub use version::{
+    STORAGE_VERSION_V1, StorageGateAction, StorageGateError, StorageVersionDecision,
+    check_storage_version, decode_storage_version, encode_storage_version,
+    evaluate_numeric_storage_gate, evaluate_storage_gate,
 };

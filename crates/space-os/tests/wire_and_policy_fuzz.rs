@@ -7,13 +7,13 @@ use std::collections::BTreeSet;
 use peer_fabric::WireValue;
 use proptest::prelude::*;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_NET_HTTP, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
-    CAP_SPACES_MOUNT_OWN_DATA, http_host_matches_pattern, topic_pattern_matches,
+    AppManifest, SystemCapability, http_host_matches_pattern, topic_pattern_matches,
     validate_app_mount_point, validate_capability_mutual_exclusion, validate_event_topic,
     validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use space_os::runtime_services::model::{
-    ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, WallpaperFit,
+    ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, DockBlurPx,
+    DockOpacityPct, UiScalePct, WallpaperDimPct, WallpaperFit, WindowBlurPx, WindowOpacityPct,
 };
 use space_os::runtime_services::process::is_loopback_or_private_literal;
 use space_os::runtime_services::space_meta::{
@@ -186,13 +186,13 @@ fn projector_and_preferences_wire_malleability_fuzz() {
         theme_mode: ClientThemeMode::Dark,
         locale: ClientLocale::ZhCn,
         ui_scale_mode: ClientUiScaleMode::Manual,
-        ui_scale_pct: 125,
-        dock_opacity_pct: 80,
-        dock_blur_px: 24,
-        window_opacity_pct: 90,
-        window_blur_px: 16,
+        ui_scale_pct: UiScalePct::new_const(125),
+        dock_opacity_pct: DockOpacityPct::new_const(80),
+        dock_blur_px: DockBlurPx::new_const(24),
+        window_opacity_pct: WindowOpacityPct::new_const(90),
+        window_blur_px: WindowBlurPx::new_const(16),
         wallpaper_fit: WallpaperFit::Cover,
-        wallpaper_dim_pct: 20,
+        wallpaper_dim_pct: WallpaperDimPct::new_const(20),
     };
     mutate_and_check_canonical(&prefs, &mut rng);
 }
@@ -200,27 +200,27 @@ fn projector_and_preferences_wire_malleability_fuzz() {
 #[test]
 fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     let all_caps = [
-        CAP_NET_HTTP,
-        CAP_SPACES_MOUNT_FILES,
-        CAP_SPACES_MOUNT_APPS,
-        CAP_SPACES_MOUNT_OWN_DATA,
-        "sys.wm@1",
+        SystemCapability::NetHttp,
+        SystemCapability::SpacesMountFiles,
+        SystemCapability::SpacesMountApps,
+        SystemCapability::SpacesMountOwnData,
+        SystemCapability::Wm,
     ];
     for mask in 0u8..(1u8 << all_caps.len()) {
         let mut set = BTreeSet::new();
         for (bit, cap) in all_caps.iter().enumerate() {
             if (mask & (1u8 << bit)) != 0 {
-                set.insert((*cap).to_owned());
+                set.insert(*cap);
             }
         }
-        let has_http = set.contains(CAP_NET_HTTP);
-        let mount_count = usize::from(set.contains(CAP_SPACES_MOUNT_FILES))
-            + usize::from(set.contains(CAP_SPACES_MOUNT_APPS))
-            + usize::from(set.contains(CAP_SPACES_MOUNT_OWN_DATA));
+        let has_http = set.contains(&SystemCapability::NetHttp);
+        let mount_count = usize::from(set.contains(&SystemCapability::SpacesMountFiles))
+            + usize::from(set.contains(&SystemCapability::SpacesMountApps))
+            + usize::from(set.contains(&SystemCapability::SpacesMountOwnData));
         let expected_ok = mount_count <= 1
             && !(has_http
-                && (set.contains(CAP_SPACES_MOUNT_FILES)
-                    || set.contains(CAP_SPACES_MOUNT_OWN_DATA)));
+                && (set.contains(&SystemCapability::SpacesMountFiles)
+                    || set.contains(&SystemCapability::SpacesMountOwnData)));
         assert_eq!(
             validate_capability_mutual_exclusion(&set).is_ok(),
             expected_ok,

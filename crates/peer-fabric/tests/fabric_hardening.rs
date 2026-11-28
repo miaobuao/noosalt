@@ -538,13 +538,13 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         &seed_store,
         &kp1,
         env.as_ref(),
-        KvNamespace::Fabric(9),
+        KvNamespace::TransportSecret,
         b"endpoint_secret_v1",
     )
     .await
     .expect("create sealed seed");
     let raw = seed_store
-        .get(KvNamespace::Fabric(9), b"endpoint_secret_v1")
+        .get(KvNamespace::TransportSecret, b"endpoint_secret_v1")
         .await
         .expect("get")
         .expect("stored");
@@ -553,7 +553,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         &seed_store,
         &kp1,
         env.as_ref(),
-        KvNamespace::Fabric(9),
+        KvNamespace::TransportSecret,
         b"endpoint_secret_v1",
     )
     .await
@@ -564,7 +564,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
             &seed_store,
             &kp2,
             env.as_ref(),
-            KvNamespace::Fabric(9),
+            KvNamespace::TransportSecret,
             b"endpoint_secret_v1",
         )
         .await

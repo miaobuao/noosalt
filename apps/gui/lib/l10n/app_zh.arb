@@ -134,6 +134,7 @@
   "errKeyHostUnavailable": "系统密钥存储不可用或未解锁。",
   "errStorageBusy": "工作区存储正在被其他窗口或进程占用。",
   "errStorageCorrupt": "本地存储完整性校验失败。",
+  "errStorageVersionTooNew": "本地工作区数据由更新版本创建，请升级应用后再试。",
   "errStorageError": "本地存储操作失败。",
   "errMissingObject": "文件密文块仍在同步中，请稍候。",
   "errNetworkError": "对等网络连接或传输失败。",

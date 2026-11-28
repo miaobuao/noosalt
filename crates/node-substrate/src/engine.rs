@@ -36,19 +36,33 @@ use zeroize::Zeroizing;
 
 use crate::hal::{
     EnvPort, HalError, KeyPort, KeyRange, KvNamespace, KvWriteOp, PageCursor, RawNetPort,
-    RawStorePort,
+    RawStorePort, STORAGE_VERSION_V1, StorageGateAction, encode_storage_version,
+    evaluate_storage_gate, storage_gate_error_to_hal,
 };
 
-const NS_META: KvNamespace = KvNamespace::Kernel(0);
-const NS_KERNEL_LOG: KvNamespace = KvNamespace::Kernel(1);
-const NS_RETENTION_PIN: KvNamespace = KvNamespace::Kernel(2);
-const NS_SEALED_LOCAL_KV: KvNamespace = KvNamespace::Kernel(3);
-const NS_CHECKPOINT_SLOT: KvNamespace = KvNamespace::Kernel(4);
-const NS_COLD_RECORDS: KvNamespace = KvNamespace::Kernel(5);
-const NS_KEY_SHARDS: KvNamespace = KvNamespace::Kernel(6);
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KernelBucket {
+    Meta = 0,
+    KernelLog = 1,
+    RetentionPin = 2,
+    SealedLocalKv = 3,
+    CheckpointSlot = 4,
+    ColdRecords = 5,
+    KeyShards = 6,
+}
+
+const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
+const NS_KERNEL_LOG: KvNamespace = KvNamespace::Kernel(KernelBucket::KernelLog as u8);
+const NS_RETENTION_PIN: KvNamespace = KvNamespace::Kernel(KernelBucket::RetentionPin as u8);
+const NS_SEALED_LOCAL_KV: KvNamespace = KvNamespace::Kernel(KernelBucket::SealedLocalKv as u8);
+const NS_CHECKPOINT_SLOT: KvNamespace = KvNamespace::Kernel(KernelBucket::CheckpointSlot as u8);
+const NS_COLD_RECORDS: KvNamespace = KvNamespace::Kernel(KernelBucket::ColdRecords as u8);
+const NS_KEY_SHARDS: KvNamespace = KvNamespace::Kernel(KernelBucket::KeyShards as u8);
 
 const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
+const META_KEY_KERNEL_STORE_VERSION: &[u8] = b"kernel_store_version";
 const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
 const META_KEY_CHECKPOINT_POINTER: &[u8] = b"checkpoint_ptr_v1";
 const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
@@ -1055,21 +1069,21 @@ impl ColdRecordEntryV1 {
             || self.meta.author != self.signed.context.author
             || self.meta.policy_phase != self.signed.context.policy_phase
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record binding mismatch".into(),
             )));
         }
         if let Some(obj) = expected_object
             && self.signed.context.object != obj
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record object mismatch".into(),
             )));
         }
         if let Some(rid) = expected_rid
             && actual_rid != rid
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record id mismatch".into(),
             )));
         }
@@ -1083,7 +1097,7 @@ impl ColdRecordEntryV1 {
             &self.meta,
         );
         if !ct_eq_32(&self.auth_tag, &expected_tag) {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "corrupt cold record mac mismatch".into(),
             )));
         }
@@ -1320,6 +1334,40 @@ impl LocalNode {
     ) -> Result<Arc<Self>, NodeError> {
         let master_key = key_port.load_or_create_master_key().await?;
 
+        // 0. Check monotonic kernel-layer storage format version BEFORE replaying WAL/checkpoint.
+        let stored_kernel_ver = store.get(NS_META, META_KEY_KERNEL_STORE_VERSION).await?;
+        let is_kernel_store_empty = if stored_kernel_ver.is_none() {
+            let one = NonZeroU32::MIN;
+            let meta_empty = store
+                .scan_range(NS_META, KeyRange { prefix: Vec::new() }, None, one)
+                .await?
+                .entries()
+                .is_empty();
+            let wal_empty = store
+                .scan_range(NS_KERNEL_LOG, KeyRange { prefix: Vec::new() }, None, one)
+                .await?
+                .entries()
+                .is_empty();
+            meta_empty && wal_empty
+        } else {
+            false
+        };
+        let kernel_store_version_to_stamp = match evaluate_storage_gate(
+            stored_kernel_ver.as_deref(),
+            is_kernel_store_empty,
+            STORAGE_VERSION_V1,
+        )
+        .map_err(|err| NodeError::Hal(storage_gate_error_to_hal("kernel store", err)))?
+        {
+            StorageGateAction::Bootstrap(ver) => Some(ver),
+            StorageGateAction::Ready => None,
+            StorageGateAction::Upgrade { from, to } => {
+                return Err(NodeError::Hal(HalError::Store(format!(
+                    "unsupported kernel store version {from} (expected {to})"
+                ))));
+            }
+        };
+
         // 1. Advance monotonic boot_epoch & ensure durable store_id FIRST (fail closed on corrupt store_id!)
         let prev_boot = match store.get(NS_META, META_KEY_BOOT_EPOCH).await? {
             Some(bytes) => decode_u64_meta(&bytes)?,
@@ -1330,7 +1378,7 @@ impl LocalNode {
         let (store_id, store_id_is_new) = match store.get(NS_META, META_KEY_STORE_ID).await? {
             Some(bytes) => {
                 let arr: [u8; 32] = bytes.as_ref().try_into().map_err(|_| {
-                    HalError::Store(format!(
+                    HalError::Corrupt(format!(
                         "corrupt META_KEY_STORE_ID length {} (expected 32)",
                         bytes.len()
                     ))
@@ -1369,6 +1417,13 @@ impl LocalNode {
                 ns: NS_META,
                 key: META_KEY_STORE_ID.to_vec(),
                 value: Bytes::copy_from_slice(&store_id),
+            });
+        }
+        if let Some(ver) = kernel_store_version_to_stamp {
+            boot_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_KERNEL_STORE_VERSION.to_vec(),
+                value: Bytes::copy_from_slice(&encode_storage_version(ver)),
             });
         }
         for (key, val) in Self::scan_all_ns(&store, NS_RETENTION_PIN).await? {
@@ -1453,7 +1508,7 @@ impl LocalNode {
         for (key, raw) in rows {
             let entry = ColdRecordEntryV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
             if key != cold_record_key(domain, object, entry.meta.record_id) {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "corrupt cold record key mismatch".into(),
                 )));
             }
@@ -1477,7 +1532,7 @@ impl LocalNode {
         if observed_cold_count != expected_cold_count
             || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
         {
-            return Err(NodeError::Hal(HalError::Store(
+            return Err(NodeError::Hal(HalError::Corrupt(
                 "cold record set digest mismatch (missing or injected cold row)".into(),
             )));
         }
@@ -1577,11 +1632,11 @@ impl LocalNode {
                 .get(NS_CHECKPOINT_SLOT, &[ptr.active_slot])
                 .await?
                 .ok_or_else(|| {
-                    NodeError::Hal(HalError::Store("missing active checkpoint slot".into()))
+                    NodeError::Hal(HalError::Corrupt("missing active checkpoint slot".into()))
                 })?;
             let observed_hash = derive_content_hash(&slot_raw);
             if observed_hash != ptr.ciphertext_hash {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "checkpoint ciphertext hash mismatch".into(),
                 )));
             }
@@ -1596,7 +1651,7 @@ impl LocalNode {
                 .map_err(KernelError::from)?;
             if !verify_checkpoint_pointer_match(ptr, observed_hash, envelope.checkpoint.commit_seq)
             {
-                return Err(NodeError::Hal(HalError::Store(
+                return Err(NodeError::Hal(HalError::Corrupt(
                     "checkpoint pointer/commit_seq mismatch".into(),
                 )));
             }
@@ -6450,5 +6505,121 @@ mod persistence_codec_fuzz_tests {
             mutated[pos] ^= 0x01;
             assert_wire_canonical_or_err::<ColdRecordEntryV1>(&mutated);
         }
+    }
+
+    #[tokio::test]
+    async fn kernel_store_version_stamps_v1_and_rejects_newer_or_corrupt() {
+        use crate::hal::decode_storage_version;
+        use crate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
+        use replica_kernel::EndpointId;
+
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(1, 1_700_000_000_000));
+        let store = Arc::new(InMemoryRawStore::new());
+        let key_port = Arc::new(InMemoryKey::from_seed([0x33; 32]));
+        let ep = EndpointId::from_bytes([0x44; 32]);
+
+        let node = LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("fresh open_store");
+        drop(node);
+
+        let stamped = store
+            .get(NS_META, META_KEY_KERNEL_STORE_VERSION)
+            .await
+            .expect("get version")
+            .expect("kernel_store_version must be stamped on boot");
+        assert_eq!(decode_storage_version(&stamped), Some(STORAGE_VERSION_V1));
+
+        // Reopen at current version succeeds.
+        let reopened = LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("reopen v1");
+        drop(reopened);
+
+        // Simulate a newer runtime writing version = 2.
+        let v2 = NonZeroU64::new(2).expect("nz");
+        store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_KERNEL_STORE_VERSION.to_vec(),
+                value: Bytes::copy_from_slice(&encode_storage_version(v2)),
+            }])
+            .await
+            .expect("bump kernel_store_version");
+
+        let err = match LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        {
+            Ok(_) => panic!("kernel_store_version=2 must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            NodeError::Hal(HalError::VersionTooNew {
+                found: Some(v2),
+                supported: STORAGE_VERSION_V1,
+            })
+        );
+
+        // Corrupt zero/truncated bytes fail closed as Store error.
+        for bad in [&[0u8; 8][..], &[1u8, 2, 3][..]] {
+            store
+                .commit_batch(vec![KvWriteOp::Put {
+                    ns: NS_META,
+                    key: META_KEY_KERNEL_STORE_VERSION.to_vec(),
+                    value: Bytes::copy_from_slice(bad),
+                }])
+                .await
+                .expect("write corrupt version");
+            let corrupt_err = match LocalNode::open_store(
+                hub.register_endpoint(ep),
+                Arc::clone(&store) as Arc<dyn RawStorePort>,
+                Arc::clone(&key_port) as Arc<dyn KeyPort>,
+                Arc::clone(&env) as Arc<dyn EnvPort>,
+            )
+            .await
+            {
+                Ok(_) => panic!("corrupt kernel_store_version must fail closed"),
+                Err(e) => e,
+            };
+            assert!(matches!(corrupt_err, NodeError::Hal(HalError::Corrupt(_))));
+        }
+
+        // Deleting kernel_store_version on a NON-EMPTY store must fail closed (never re-stamp v1).
+        store
+            .commit_batch(vec![KvWriteOp::Delete {
+                ns: NS_META,
+                key: META_KEY_KERNEL_STORE_VERSION.to_vec(),
+            }])
+            .await
+            .expect("delete kernel_store_version");
+        let missing_err = match LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        {
+            Ok(_) => panic!("missing kernel_store_version on non-empty store must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(missing_err, NodeError::Hal(HalError::Corrupt(_))));
     }
 }

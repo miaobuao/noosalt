@@ -278,33 +278,171 @@ pub enum CapabilityTier {
     Tier2,
 }
 
-pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
-    match id {
-        CAP_INTENT_OPEN | CAP_INTENT_PICK_FILES | CAP_INTENT_SAVE_AS | CAP_INTENT_SET_WALLPAPER => {
-            Some(CapabilityTier::Tier0)
+/// Closed set of kernel-recognized runtime capabilities.
+///
+/// Manifest JSON strings are parsed once at the validation boundary (`SystemCapability::parse`)
+/// so internal process tables, capability checks, and mutual-exclusion rules cannot accept typos
+/// or accidentally mix service IDs (`SRV_*`) with capabilities (`CAP_*`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SystemCapability {
+    Wm,
+    Compositor,
+    SpacesRead,
+    SpacesMountFiles,
+    SpacesMountApps,
+    SpacesMountOwnData,
+    PkgRead,
+    PkgManage,
+    BindingsManage,
+    IntentOpen,
+    IntentSaveAs,
+    IntentPickFiles,
+    IntentSetWallpaper,
+    ShellExec,
+    ServiceBackground,
+    MembersRead,
+    MembersManage,
+    NetHttp,
+    MediaMicrophone,
+    ActionsInvoke,
+    HostPreferencesRead,
+    HostPreferencesWrite,
+    HostNodeRead,
+    HostSecurityAction,
+    DomainsRead,
+    DomainsManage,
+    PubsubWatch,
+    PubsubEphemeral,
+}
+
+impl SystemCapability {
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            CAP_WM => Some(Self::Wm),
+            CAP_COMPOSITOR => Some(Self::Compositor),
+            CAP_SPACES_READ => Some(Self::SpacesRead),
+            CAP_SPACES_MOUNT_FILES => Some(Self::SpacesMountFiles),
+            CAP_SPACES_MOUNT_APPS => Some(Self::SpacesMountApps),
+            CAP_SPACES_MOUNT_OWN_DATA => Some(Self::SpacesMountOwnData),
+            CAP_PKG_READ => Some(Self::PkgRead),
+            CAP_PKG_MANAGE => Some(Self::PkgManage),
+            CAP_BINDINGS_MANAGE => Some(Self::BindingsManage),
+            CAP_INTENT_OPEN => Some(Self::IntentOpen),
+            CAP_INTENT_SAVE_AS => Some(Self::IntentSaveAs),
+            CAP_INTENT_PICK_FILES => Some(Self::IntentPickFiles),
+            CAP_INTENT_SET_WALLPAPER => Some(Self::IntentSetWallpaper),
+            CAP_SHELL_EXEC => Some(Self::ShellExec),
+            CAP_SERVICE_BACKGROUND => Some(Self::ServiceBackground),
+            CAP_MEMBERS_READ => Some(Self::MembersRead),
+            CAP_MEMBERS_MANAGE => Some(Self::MembersManage),
+            CAP_NET_HTTP => Some(Self::NetHttp),
+            CAP_MEDIA_MICROPHONE => Some(Self::MediaMicrophone),
+            CAP_ACTIONS_INVOKE => Some(Self::ActionsInvoke),
+            CAP_HOST_PREFERENCES_READ => Some(Self::HostPreferencesRead),
+            CAP_HOST_PREFERENCES_WRITE => Some(Self::HostPreferencesWrite),
+            CAP_HOST_NODE_READ => Some(Self::HostNodeRead),
+            CAP_HOST_SECURITY_ACTION => Some(Self::HostSecurityAction),
+            CAP_DOMAINS_READ => Some(Self::DomainsRead),
+            CAP_DOMAINS_MANAGE => Some(Self::DomainsManage),
+            CAP_PUBSUB_WATCH => Some(Self::PubsubWatch),
+            CAP_PUBSUB_EPHEMERAL => Some(Self::PubsubEphemeral),
+            _ => None,
         }
-        CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE | CAP_PUBSUB_WATCH | CAP_PUBSUB_EPHEMERAL
-        | CAP_MEMBERS_READ | CAP_PKG_READ => Some(CapabilityTier::Tier1),
-        CAP_NET_HTTP
-        | CAP_MEDIA_MICROPHONE
-        | CAP_SHELL_EXEC
-        | CAP_MEMBERS_MANAGE
-        | CAP_PKG_MANAGE
-        | CAP_BINDINGS_MANAGE
-        | CAP_WM
-        | CAP_COMPOSITOR
-        | CAP_SPACES_READ
-        | CAP_SPACES_MOUNT_FILES
-        | CAP_SPACES_MOUNT_APPS
-        | CAP_SPACES_MOUNT_OWN_DATA
-        | CAP_ACTIONS_INVOKE
-        | CAP_HOST_PREFERENCES_READ
-        | CAP_HOST_PREFERENCES_WRITE
-        | CAP_HOST_NODE_READ
-        | CAP_HOST_SECURITY_ACTION
-        | CAP_SERVICE_BACKGROUND => Some(CapabilityTier::Tier2),
-        _ => None,
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wm => CAP_WM,
+            Self::Compositor => CAP_COMPOSITOR,
+            Self::SpacesRead => CAP_SPACES_READ,
+            Self::SpacesMountFiles => CAP_SPACES_MOUNT_FILES,
+            Self::SpacesMountApps => CAP_SPACES_MOUNT_APPS,
+            Self::SpacesMountOwnData => CAP_SPACES_MOUNT_OWN_DATA,
+            Self::PkgRead => CAP_PKG_READ,
+            Self::PkgManage => CAP_PKG_MANAGE,
+            Self::BindingsManage => CAP_BINDINGS_MANAGE,
+            Self::IntentOpen => CAP_INTENT_OPEN,
+            Self::IntentSaveAs => CAP_INTENT_SAVE_AS,
+            Self::IntentPickFiles => CAP_INTENT_PICK_FILES,
+            Self::IntentSetWallpaper => CAP_INTENT_SET_WALLPAPER,
+            Self::ShellExec => CAP_SHELL_EXEC,
+            Self::ServiceBackground => CAP_SERVICE_BACKGROUND,
+            Self::MembersRead => CAP_MEMBERS_READ,
+            Self::MembersManage => CAP_MEMBERS_MANAGE,
+            Self::NetHttp => CAP_NET_HTTP,
+            Self::MediaMicrophone => CAP_MEDIA_MICROPHONE,
+            Self::ActionsInvoke => CAP_ACTIONS_INVOKE,
+            Self::HostPreferencesRead => CAP_HOST_PREFERENCES_READ,
+            Self::HostPreferencesWrite => CAP_HOST_PREFERENCES_WRITE,
+            Self::HostNodeRead => CAP_HOST_NODE_READ,
+            Self::HostSecurityAction => CAP_HOST_SECURITY_ACTION,
+            Self::DomainsRead => CAP_DOMAINS_READ,
+            Self::DomainsManage => CAP_DOMAINS_MANAGE,
+            Self::PubsubWatch => CAP_PUBSUB_WATCH,
+            Self::PubsubEphemeral => CAP_PUBSUB_EPHEMERAL,
+        }
+    }
+
+    pub const fn tier(self) -> CapabilityTier {
+        match self {
+            Self::IntentOpen
+            | Self::IntentPickFiles
+            | Self::IntentSaveAs
+            | Self::IntentSetWallpaper => CapabilityTier::Tier0,
+            Self::DomainsRead
+            | Self::DomainsManage
+            | Self::PubsubWatch
+            | Self::PubsubEphemeral
+            | Self::MembersRead
+            | Self::PkgRead => CapabilityTier::Tier1,
+            Self::NetHttp
+            | Self::MediaMicrophone
+            | Self::ShellExec
+            | Self::MembersManage
+            | Self::PkgManage
+            | Self::BindingsManage
+            | Self::Wm
+            | Self::Compositor
+            | Self::SpacesRead
+            | Self::SpacesMountFiles
+            | Self::SpacesMountApps
+            | Self::SpacesMountOwnData
+            | Self::ActionsInvoke
+            | Self::HostPreferencesRead
+            | Self::HostPreferencesWrite
+            | Self::HostNodeRead
+            | Self::HostSecurityAction
+            | Self::ServiceBackground => CapabilityTier::Tier2,
+        }
+    }
+
+    pub const fn is_ui_or_control_plane(self) -> bool {
+        matches!(
+            self,
+            Self::Wm
+                | Self::Compositor
+                | Self::SpacesRead
+                | Self::IntentOpen
+                | Self::IntentPickFiles
+                | Self::IntentSaveAs
+                | Self::IntentSetWallpaper
+                | Self::MediaMicrophone
+                | Self::HostPreferencesRead
+                | Self::HostPreferencesWrite
+                | Self::HostNodeRead
+                | Self::HostSecurityAction
+        )
+    }
+}
+
+impl std::fmt::Display for SystemCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
+    SystemCapability::parse(id).map(SystemCapability::tier)
 }
 
 /// Enforces hard capability mutual-exclusion invariants shared across manifest validation
@@ -312,25 +450,31 @@ pub fn capability_tier(id: &str) -> Option<CapabilityTier> {
 /// - `spaces@1:mount_files` and `spaces@1:mount_own_data` MUST NEVER coexist with `net@1:http`.
 /// - `spaces@1:mount_files`, `spaces@1:mount_apps`, and `spaces@1:mount_own_data` are pairwise
 ///   mutually exclusive (each exclusively owns the `/spaces/*` mount root).
-pub fn validate_capability_mutual_exclusion(cap_ids: &BTreeSet<String>) -> Result<(), VfsError> {
-    if cap_ids.contains(CAP_SPACES_MOUNT_FILES) && cap_ids.contains(CAP_NET_HTTP) {
+pub fn validate_capability_mutual_exclusion(
+    caps: &BTreeSet<SystemCapability>,
+) -> Result<(), VfsError> {
+    if caps.contains(&SystemCapability::SpacesMountFiles)
+        && caps.contains(&SystemCapability::NetHttp)
+    {
         return Err(VfsError::InvalidInput(format!(
             "cannot combine '{CAP_SPACES_MOUNT_FILES}' with '{CAP_NET_HTTP}'"
         )));
     }
-    if cap_ids.contains(CAP_SPACES_MOUNT_OWN_DATA) && cap_ids.contains(CAP_NET_HTTP) {
+    if caps.contains(&SystemCapability::SpacesMountOwnData)
+        && caps.contains(&SystemCapability::NetHttp)
+    {
         return Err(VfsError::InvalidInput(format!(
             "cannot combine '{CAP_SPACES_MOUNT_OWN_DATA}' with '{CAP_NET_HTTP}'"
         )));
     }
     let mount_roots = [
-        CAP_SPACES_MOUNT_FILES,
-        CAP_SPACES_MOUNT_APPS,
-        CAP_SPACES_MOUNT_OWN_DATA,
+        SystemCapability::SpacesMountFiles,
+        SystemCapability::SpacesMountApps,
+        SystemCapability::SpacesMountOwnData,
     ];
-    let present: Vec<&str> = mount_roots
+    let present: Vec<SystemCapability> = mount_roots
         .into_iter()
-        .filter(|cap| cap_ids.contains(*cap))
+        .filter(|cap| caps.contains(cap))
         .collect();
     if present.len() > 1 {
         return Err(VfsError::InvalidInput(format!(
@@ -341,22 +485,19 @@ pub fn validate_capability_mutual_exclusion(cap_ids: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
-fn is_ui_or_control_plane_capability(id: &str) -> bool {
-    matches!(
-        id,
-        CAP_WM
-            | CAP_COMPOSITOR
-            | CAP_SPACES_READ
-            | CAP_INTENT_OPEN
-            | CAP_INTENT_PICK_FILES
-            | CAP_INTENT_SAVE_AS
-            | CAP_INTENT_SET_WALLPAPER
-            | CAP_MEDIA_MICROPHONE
-            | CAP_HOST_PREFERENCES_READ
-            | CAP_HOST_PREFERENCES_WRITE
-            | CAP_HOST_NODE_READ
-            | CAP_HOST_SECURITY_ACTION
-    )
+/// Parses a set of wire capability strings into strongly typed [`SystemCapability`] values,
+/// failing closed on any unknown capability string.
+pub fn parse_capability_set<'a>(
+    raw_caps: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<SystemCapability>, VfsError> {
+    let mut parsed = BTreeSet::new();
+    for raw in raw_caps {
+        let cap = SystemCapability::parse(raw).ok_or_else(|| {
+            VfsError::InvalidInput(format!("unknown or disallowed capability '{raw}'"))
+        })?;
+        parsed.insert(cap);
+    }
+    Ok(parsed)
 }
 
 pub fn validate_event_topic(topic: &str, allow_wildcard: bool) -> Result<(), VfsError> {
@@ -1083,15 +1224,16 @@ fn validate_and_normalize_capability(
     cap: &mut CapabilityGrantSpec,
     unit_kind: UnitKind,
     unit_id: &str,
-) -> Result<(), VfsError> {
+) -> Result<SystemCapability, VfsError> {
     cap.id = cap.id.trim().to_owned();
-    let Some(tier) = capability_tier(&cap.id) else {
+    let Some(parsed) = SystemCapability::parse(&cap.id) else {
         return Err(VfsError::InvalidInput(format!(
             "unit '{unit_id}' declares unknown or disallowed capability '{}'",
             cap.id
         )));
     };
-    if unit_kind != UnitKind::Surface && is_ui_or_control_plane_capability(&cap.id) {
+    let tier = parsed.tier();
+    if unit_kind != UnitKind::Surface && parsed.is_ui_or_control_plane() {
         return Err(VfsError::InvalidInput(format!(
             "headless unit '{unit_id}' cannot request UI/control-plane capability '{}'",
             cap.id
@@ -1110,7 +1252,7 @@ fn validate_and_normalize_capability(
             cap.id
         )));
     }
-    if cap.id == CAP_NET_HTTP {
+    if parsed == SystemCapability::NetHttp {
         if cap.hosts.is_empty() {
             return Err(VfsError::InvalidInput(format!(
                 "unit '{unit_id}' capability '{CAP_NET_HTTP}' requires a non-empty hosts allowlist"
@@ -1127,7 +1269,10 @@ fn validate_and_normalize_capability(
             cap.id
         )));
     }
-    if matches!(cap.id.as_str(), CAP_DOMAINS_READ | CAP_DOMAINS_MANAGE) {
+    if matches!(
+        parsed,
+        SystemCapability::DomainsRead | SystemCapability::DomainsManage
+    ) {
         match cap.scope.as_deref().map(str::trim) {
             None | Some("") | Some("app") => {
                 cap.scope = Some("app".to_owned());
@@ -1145,7 +1290,7 @@ fn validate_and_normalize_capability(
             cap.id
         )));
     }
-    Ok(())
+    Ok(parsed)
 }
 
 impl AppManifest {
@@ -1435,8 +1580,8 @@ impl AppManifest {
             // Validate capabilities:
             let mut seen_caps = BTreeSet::new();
             for cap in &mut unit.capabilities {
-                validate_and_normalize_capability(cap, unit.kind, &unit.id)?;
-                if !seen_caps.insert(cap.id.clone()) {
+                let parsed = validate_and_normalize_capability(cap, unit.kind, &unit.id)?;
+                if !seen_caps.insert(parsed) {
                     return Err(VfsError::InvalidInput(format!(
                         "unit '{}' declares duplicate capability '{}'",
                         unit.id, cap.id
@@ -1542,7 +1687,7 @@ impl AppManifest {
             self.launch_type = self.units[0].launch_type;
         }
         self.capabilities = self.all_capabilities();
-        let pkg_cap_set: BTreeSet<String> = self.capabilities.iter().cloned().collect();
+        let pkg_cap_set = parse_capability_set(self.capabilities.iter().map(String::as_str))?;
         validate_capability_mutual_exclusion(&pkg_cap_set)?;
         self.requested_mounts = self.all_requested_mounts();
         self.file_handlers = self.derived_file_handlers();
