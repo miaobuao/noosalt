@@ -24,7 +24,12 @@ import { AppDrawer } from "./components/AppDrawer";
 import { PinnedPane } from "./components/PinnedPane";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { WallpaperLayer } from "./components/WallpaperLayer";
-import { WorkspaceCanvas, type DragPreviewTarget } from "./components/WorkspaceCanvas";
+import {
+  WorkspaceCanvas,
+  type ChromeFlightPhase,
+  type DragPreviewTarget,
+} from "./components/WorkspaceCanvas";
+import { playChromeParabolicOpen } from "./layout/chromeProjection";
 import {
   DROP_PLACEHOLDER_SURFACE_ID,
   closeSurface,
@@ -152,6 +157,9 @@ export default function App() {
   const [netRect, setNetRect] = createSignal<Rect>({ x: 0, y: 0, width: 1024, height: 720 });
   const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(null);
   const [visibleSurfaceRects, setVisibleSurfaceRects] = createSignal<Rect[]>([]);
+  const [chromeFlightBySurface, setChromeFlightBySurface] = createSignal<
+    Map<SurfaceId, ChromeFlightPhase>
+  >(new Map());
   const [sdkReady, setSdkReady] = createSignal(false);
 
   let wallpaperAbort: AbortController | null = null;
@@ -175,6 +183,8 @@ export default function App() {
   const pinnedSlotElements = new Map<SurfaceId, HTMLDivElement>();
   const pendingOriginRects = new Map<SurfaceId, Rect>();
   const lastOriginRectBySurface = new Map<SurfaceId, Rect>();
+  const activeChromeAnims = new Map<SurfaceId, Animation>();
+  let prevVisibleSurfaces = new Set<SurfaceId>();
   let pendingLaunchOrigin: {
     appId: string;
     spaceHex: string | null;
@@ -569,14 +579,43 @@ export default function App() {
     const nextVisibleRects = surfaces
       .filter((s) => s.visible && s.rect.width > 0 && s.rect.height > 0)
       .map((s) => s.rect);
+    const flightSnapshot = chromeFlightBySurface();
+    const pendingChromeLaunches: Array<{
+      surfaceId: SurfaceId;
+      rect: Rect;
+      originRect: Rect | undefined;
+    }> = [];
+    for (const spec of surfaces) {
+      if (!spec.visible || spec.rect.width <= 0 || spec.rect.height <= 0) continue;
+      if (prevVisibleSurfaces.has(spec.surfaceId)) continue;
+      if (flightSnapshot.get(spec.surfaceId) !== "pending") continue;
+      pendingChromeLaunches.push({
+        surfaceId: spec.surfaceId,
+        rect: spec.rect,
+        originRect: spec.originRect,
+      });
+    }
+    prevVisibleSurfaces = new Set(
+      surfaces
+        .filter((s) => s.visible && s.rect.width > 0 && s.rect.height > 0)
+        .map((s) => s.surfaceId),
+    );
     setVisibleSurfaceRects(nextVisibleRects);
 
     let resolvedActiveTarget: SurfaceId | "workbench" | "host" | null = null;
+    const commitSentAt = performance.now();
     try {
       const ack = await api.compositor.commitFrame(commit);
+      const halfRttMs = Math.max(0, Math.min(40, (performance.now() - commitSentAt) * 0.5));
+      for (const item of pendingChromeLaunches) {
+        launchSurfaceChromeFlight(item.surfaceId, item.rect, item.originRect, halfRttMs);
+      }
       resolvedActiveTarget = ack.activeTarget;
       setActiveTarget(ack.activeTarget);
     } catch (err) {
+      for (const item of pendingChromeLaunches) {
+        clearSurfaceChromeFlight(item.surfaceId);
+      }
       if (overlaySession) {
         activeOverlaySession = null;
       }
@@ -760,6 +799,89 @@ export default function App() {
     pendingActiveWindowInst = inst;
   }
 
+  function clearSurfaceChromeFlight(surfaceId: SurfaceId): void {
+    const prevAnim = activeChromeAnims.get(surfaceId);
+    if (prevAnim) {
+      activeChromeAnims.delete(surfaceId);
+      try {
+        prevAnim.cancel();
+      } catch {
+        // Ignore already-finished animations.
+      }
+    }
+    setChromeFlightBySurface((prev) => {
+      if (!prev.has(surfaceId)) return prev;
+      const next = new Map(prev);
+      next.delete(surfaceId);
+      return next;
+    });
+  }
+
+  function markSurfaceChromeFlight(surfaceId: SurfaceId): void {
+    if (restoringSession || prevVisibleSurfaces.has(surfaceId)) return;
+    // On mobile, only fly the header in when opening from Mobile Home.
+    if (compact() && !showMobileHome()) return;
+    const prevAnim = activeChromeAnims.get(surfaceId);
+    if (prevAnim) {
+      activeChromeAnims.delete(surfaceId);
+      try {
+        prevAnim.cancel();
+      } catch {
+        // Ignore.
+      }
+    }
+    setChromeFlightBySurface((prev) => {
+      if (prev.get(surfaceId) === "pending") return prev;
+      const next = new Map(prev);
+      next.set(surfaceId, "pending");
+      return next;
+    });
+  }
+
+  function launchSurfaceChromeFlight(
+    surfaceId: SurfaceId,
+    targetRect: Rect,
+    originRect: Rect | undefined,
+    initialTimeMs = 0,
+  ): void {
+    if (typeof document === "undefined") {
+      clearSurfaceChromeFlight(surfaceId);
+      return;
+    }
+    const chromeEl = document.querySelector<HTMLElement>(
+      `[data-chrome-surface-id="${CSS.escape(surfaceId)}"]`,
+    );
+    if (!chromeEl) {
+      clearSurfaceChromeFlight(surfaceId);
+      return;
+    }
+    setChromeFlightBySurface((prev) => {
+      const next = new Map(prev);
+      next.set(surfaceId, "flying");
+      return next;
+    });
+    let animRef: Animation | null = null;
+    animRef = playChromeParabolicOpen(
+      chromeEl,
+      targetRect,
+      originRect,
+      () => {
+        if (animRef && activeChromeAnims.get(surfaceId) !== animRef) return;
+        activeChromeAnims.delete(surfaceId);
+        setChromeFlightBySurface((prev) => {
+          if (!prev.has(surfaceId)) return prev;
+          const next = new Map(prev);
+          next.delete(surfaceId);
+          return next;
+        });
+      },
+      initialTimeMs,
+    );
+    if (animRef) {
+      activeChromeAnims.set(surfaceId, animRef);
+    }
+  }
+
   function applyInstanceUpsert(
     inst: InstanceRecord,
     grantId?: string | null,
@@ -802,6 +924,7 @@ export default function App() {
       const dockRect = lookupDockOriginRect(inst);
       if (dockRect) pendingOriginRects.set(inst.surfaceId, dockRect);
     }
+    markSurfaceChromeFlight(inst.surfaceId);
     syncActiveWindow(inst);
 
     if (!compact() && (opts?.pin || isSurfacePinned(pinnedPane(), inst.surfaceId))) {
@@ -845,6 +968,7 @@ export default function App() {
   }
 
   function applyInstanceClosed(instanceId: string, surfaceId: SurfaceId): void {
+    clearSurfaceChromeFlight(surfaceId);
     setInstancesById((prev) => {
       const next = new Map(prev);
       next.delete(instanceId);
@@ -927,6 +1051,7 @@ export default function App() {
       if (!compact() && isSurfacePinned(pinnedPane(), ev.surfaceId)) {
         setPinnedPane((prev) => focusPinnedSurface(prev, ev.surfaceId));
       } else {
+        markSurfaceChromeFlight(ev.surfaceId);
         updateWorkspace((ws) => {
           const srcLeaf =
             ev.origin.kind === "derived_open"
@@ -1118,6 +1243,7 @@ export default function App() {
       flushFrameCommitSoon();
       return;
     }
+    markSurfaceChromeFlight(surfaceId);
     updateWorkspace((ws) =>
       findLeafContainingSurface(ws.root, surfaceId)
         ? focusSurface(ws, surfaceId)
@@ -1267,6 +1393,14 @@ export default function App() {
       wallpaperMedia()?.revoke();
       if (commitRaf !== null) window.cancelAnimationFrame(commitRaf);
       if (persistTimer !== null) window.clearTimeout(persistTimer);
+      for (const anim of activeChromeAnims.values()) {
+        try {
+          anim.cancel();
+        } catch {
+          // Ignore.
+        }
+      }
+      activeChromeAnims.clear();
     });
 
     await api.ready();
@@ -1619,6 +1753,7 @@ export default function App() {
           previewWorkspace={displayWorkspace() !== workspace() ? displayWorkspace() : null}
           spacesByHex={spacesByHex()}
           instancesBySurface={instancesBySurface()}
+          chromeFlightBySurface={chromeFlightBySurface()}
           activeSurfaceId={activeSurfaceId()}
           compact={compact()}
           netRect={netRect()}

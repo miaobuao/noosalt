@@ -154,6 +154,17 @@ body,
   animation: ns-scrim-in 180ms var(--ui-ease-standard, cubic-bezier(0.2, 0, 0, 1)) both;
 }
 
+.wb-chrome-flight-pending {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.wb-chrome-in-flight {
+  position: relative;
+  z-index: 30;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wb-overlay-backdrop {
     animation: none !important;
