@@ -125,6 +125,42 @@ pub struct RetentionPinReceipt {
     pub remaining_ttl_ms: u64,
 }
 
+/// Per-domain live physical blob storage breakdown (domain-agnostic substrate primitive).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainStorageAccounting {
+    pub domain: AccessDomainId,
+    pub parent_domain: Option<AccessDomainId>,
+    pub app_tag: Option<String>,
+    pub live_blob_bytes: u64,
+    pub live_object_count: u64,
+}
+
+/// Metadata-only local node storage accounting derived from `ChunkQuotaLedger` and
+/// conservative GC reachability roots (zero chunk payload reads).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeStorageAccounting {
+    pub total_physical_blob_bytes: u64,
+    pub quota_bytes: Option<u64>,
+    pub available_disk_bytes: Option<u64>,
+    pub live_blob_bytes: u64,
+    pub history_blob_bytes: u64,
+    pub protected_other_blob_bytes: u64,
+    pub reclaimable_blob_bytes: u64,
+    pub reclaimable_chunk_count: u64,
+    pub truncated: bool,
+    pub pending_deps_blocking_gc: bool,
+    pub domains: Vec<DomainStorageAccounting>,
+}
+
+/// Outcome of an explicit conservative storage reclamation pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageReclaimReport {
+    pub freed_bytes: u64,
+    pub freed_chunks: u64,
+    pub remaining_physical_bytes: u64,
+    pub aborted_pending_deps: bool,
+}
+
 /// Single-node in-memory GC root tracker owned by `LocalNode`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalGcState {
@@ -992,6 +1028,348 @@ impl LocalNode {
         match mark_out {
             GcStepOutcome::Complete { reclaimable, .. } => self.finish_gc_sweep(&reclaimable).await,
             other => Ok(other),
+        }
+    }
+
+    /// Computes metadata-only physical blob accounting broken down by domain and protection class
+    /// (live, history-retained, pinned/in-flight, and reclaimable) without reading blob payloads.
+    pub async fn inspect_storage_accounting(
+        &self,
+        max_object_visits: usize,
+    ) -> Result<NodeStorageAccounting, NodeError> {
+        self.check_commit_healthy()?;
+        let max_visits = max_object_visits.max(1);
+
+        struct DomainMetaRow {
+            domain: AccessDomainId,
+            parent_domain: Option<AccessDomainId>,
+            app_tag: Option<String>,
+            explicit_roots: Vec<ObjectId>,
+        }
+
+        let (domain_metas, leased_objects, pending_deps_blocking_gc) = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            let mut metas = Vec::with_capacity(guard.domains.len());
+            for (&dom_id, dom) in &guard.domains {
+                metas.push(DomainMetaRow {
+                    domain: dom_id,
+                    parent_domain: dom.genesis().parent_domain(),
+                    app_tag: dom.app_tag().map(str::to_owned),
+                    explicit_roots: dom.domain_roots().iter().copied().collect(),
+                });
+            }
+            let mut leased = Vec::new();
+            for lease in guard.gc.object_leases.values() {
+                leased.extend(lease.objects.iter().copied());
+            }
+            (metas, leased, !guard.pending_deps.is_empty())
+        };
+
+        let mut worklist: Vec<(AccessDomainId, ObjectId, bool)> = Vec::new();
+        for meta in &domain_metas {
+            if meta.explicit_roots.is_empty() {
+                let objs = self.list_domain_object_ids_from_store(meta.domain).await?;
+                for oid in objs {
+                    worklist.push((meta.domain, oid, true));
+                }
+            } else {
+                for &oid in &meta.explicit_roots {
+                    worklist.push((meta.domain, oid, true));
+                }
+            }
+        }
+        for (dom_id, oid) in leased_objects {
+            worklist.push((dom_id, oid, false));
+        }
+
+        let mut visited_objects: BTreeSet<(AccessDomainId, ObjectId)> = BTreeSet::new();
+        let mut all_live_chunks: BTreeSet<BlobChunkId> = BTreeSet::new();
+        let mut domain_live_chunks: BTreeMap<AccessDomainId, BTreeSet<BlobChunkId>> =
+            BTreeMap::new();
+        let mut domain_object_counts: BTreeMap<AccessDomainId, u64> = BTreeMap::new();
+        let mut domain_manifest_roots: BTreeMap<
+            AccessDomainId,
+            BTreeMap<BlobChunkId, ManifestBranchRef>,
+        > = BTreeMap::new();
+        let mut lease_only_chunks: BTreeSet<BlobChunkId> = BTreeSet::new();
+        let mut lease_only_manifest_roots: BTreeMap<BlobChunkId, ManifestBranchRef> =
+            BTreeMap::new();
+
+        let mut visited_count = 0usize;
+        let mut truncated = false;
+        while let Some((dom_id, obj_id, belongs_to_domain_root)) = worklist.pop() {
+            if !visited_objects.insert((dom_id, obj_id)) {
+                continue;
+            }
+            if visited_count >= max_visits {
+                truncated = true;
+                break;
+            }
+            visited_count = visited_count.saturating_add(1);
+            if let Some(head) = self.load_object_head_cached(dom_id, obj_id).await? {
+                let live_chunks = head.live_blob_chunks();
+                let live_roots = head.live_manifest_roots();
+                let live_objs = head.live_same_domain_objects();
+                if belongs_to_domain_root {
+                    let count = domain_object_counts.entry(dom_id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    all_live_chunks.extend(live_chunks.iter().copied());
+                    domain_live_chunks
+                        .entry(dom_id)
+                        .or_default()
+                        .extend(live_chunks);
+                    let root_map = domain_manifest_roots.entry(dom_id).or_default();
+                    for r in live_roots {
+                        root_map.entry(r.chunk_id()).or_insert(r);
+                    }
+                } else {
+                    lease_only_chunks.extend(live_chunks);
+                    for r in live_roots {
+                        lease_only_manifest_roots.entry(r.chunk_id()).or_insert(r);
+                    }
+                }
+                for child_oid in live_objs {
+                    if !visited_objects.contains(&(dom_id, child_oid)) {
+                        worklist.push((dom_id, child_oid, belongs_to_domain_root));
+                    }
+                }
+            }
+        }
+
+        let mut manifest_incomplete = false;
+        for (dom_id, root_map) in domain_manifest_roots {
+            if root_map.is_empty() {
+                continue;
+            }
+            let roots: Vec<ManifestBranchRef> = root_map.into_values().collect();
+            match self.expand_manifest_roots_for_gc(&roots).await? {
+                Some(tree_chunks) => {
+                    all_live_chunks.extend(tree_chunks.iter().copied());
+                    domain_live_chunks
+                        .entry(dom_id)
+                        .or_default()
+                        .extend(tree_chunks);
+                }
+                None => {
+                    manifest_incomplete = true;
+                }
+            }
+        }
+        if !lease_only_manifest_roots.is_empty() {
+            let roots: Vec<ManifestBranchRef> = lease_only_manifest_roots.into_values().collect();
+            match self.expand_manifest_roots_for_gc(&roots).await? {
+                Some(tree_chunks) => {
+                    lease_only_chunks.extend(tree_chunks);
+                }
+                None => {
+                    manifest_incomplete = true;
+                }
+            }
+        }
+
+        let mut other_protected_chunks = lease_only_chunks;
+        match self.collect_local_work_protection()? {
+            Some((lw_chunks, lw_roots)) => {
+                other_protected_chunks.extend(lw_chunks);
+                if !lw_roots.is_empty() {
+                    match self.expand_manifest_roots_for_gc(&lw_roots).await? {
+                        Some(tree_chunks) => other_protected_chunks.extend(tree_chunks),
+                        None => manifest_incomplete = true,
+                    }
+                }
+            }
+            None => {
+                manifest_incomplete = true;
+            }
+        }
+
+        let (
+            total_physical_blob_bytes,
+            quota_bytes,
+            live_blob_bytes,
+            history_blob_bytes,
+            protected_other_blob_bytes,
+            reclaimable_blob_bytes,
+            reclaimable_chunk_count,
+            domains,
+        ) = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            let mono_ms = self.env.monotonic_ms();
+
+            for pin in guard.gc.retention_pins.values() {
+                if pin.is_active(guard.boot_epoch, mono_ms) {
+                    other_protected_chunks.extend(pin.protected_chunks.iter().copied());
+                }
+            }
+            for lease in guard.gc.object_leases.values() {
+                other_protected_chunks.extend(lease.chunks.iter().copied());
+            }
+
+            let sum_chunks = |chunks: &BTreeSet<BlobChunkId>| -> u64 {
+                chunks
+                    .iter()
+                    .filter_map(|cid| guard.quota.chunk_size(cid))
+                    .fold(0u64, u64::saturating_add)
+            };
+
+            let live_bytes = sum_chunks(&all_live_chunks);
+            let history_bytes = guard
+                .gc
+                .history_retained_chunks
+                .iter()
+                .filter(|cid| !all_live_chunks.contains(cid))
+                .filter_map(|cid| guard.quota.chunk_size(cid))
+                .fold(0u64, u64::saturating_add);
+            let other_protected_bytes = other_protected_chunks
+                .iter()
+                .filter(|cid| {
+                    !all_live_chunks.contains(cid)
+                        && !guard.gc.history_retained_chunks.contains(cid)
+                })
+                .filter_map(|cid| guard.quota.chunk_size(cid))
+                .fold(0u64, u64::saturating_add);
+
+            let (reclaimable_bytes, reclaimable_count) =
+                if pending_deps_blocking_gc || truncated || manifest_incomplete {
+                    (0u64, 0u64)
+                } else {
+                    let mut bytes = 0u64;
+                    let mut count = 0u64;
+                    for (cid, &sz) in guard.quota.iter_chunk_sizes() {
+                        if !all_live_chunks.contains(cid)
+                            && !guard.gc.history_retained_chunks.contains(cid)
+                            && !other_protected_chunks.contains(cid)
+                        {
+                            bytes = bytes.saturating_add(sz);
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    (bytes, count)
+                };
+
+            let domains_out: Vec<DomainStorageAccounting> = domain_metas
+                .into_iter()
+                .map(|meta| {
+                    let dom_bytes = domain_live_chunks
+                        .get(&meta.domain)
+                        .map_or(0u64, sum_chunks);
+                    let dom_objs = domain_object_counts.get(&meta.domain).copied().unwrap_or(0);
+                    DomainStorageAccounting {
+                        domain: meta.domain,
+                        parent_domain: meta.parent_domain,
+                        app_tag: meta.app_tag,
+                        live_blob_bytes: dom_bytes,
+                        live_object_count: dom_objs,
+                    }
+                })
+                .collect();
+
+            (
+                guard.quota.stats().physical_bytes,
+                guard.quota.physical_quota_bytes(),
+                live_bytes,
+                history_bytes,
+                other_protected_bytes,
+                reclaimable_bytes,
+                reclaimable_count,
+                domains_out,
+            )
+        };
+
+        let available_disk_bytes = self.store.available_storage_bytes().await;
+        Ok(NodeStorageAccounting {
+            total_physical_blob_bytes,
+            quota_bytes,
+            available_disk_bytes,
+            live_blob_bytes,
+            history_blob_bytes,
+            protected_other_blob_bytes,
+            reclaimable_blob_bytes,
+            reclaimable_chunk_count,
+            truncated,
+            pending_deps_blocking_gc,
+            domains,
+        })
+    }
+
+    /// Runs a bounded conservative GC mark-and-sweep cycle and reports exact freed bytes & chunks.
+    pub async fn reclaim_storage(
+        &self,
+        step_budget_per_iter: usize,
+        max_iters: usize,
+    ) -> Result<StorageReclaimReport, NodeError> {
+        let budget = step_budget_per_iter.max(1);
+        let limit = max_iters.max(1);
+        let mut mark_candidates: Option<Vec<BlobChunkId>> = None;
+        for _ in 0..limit {
+            match self.step_gc_mark_only(budget).await? {
+                GcStepOutcome::BudgetPaused { .. } => continue,
+                GcStepOutcome::ConservativeAbortPendingDeps => {
+                    return Ok(StorageReclaimReport {
+                        freed_bytes: 0,
+                        freed_chunks: 0,
+                        remaining_physical_bytes: self.storage_stats()?.physical_bytes,
+                        aborted_pending_deps: true,
+                    });
+                }
+                GcStepOutcome::Complete { reclaimable, .. } => {
+                    mark_candidates = Some(reclaimable);
+                    break;
+                }
+            }
+        }
+        let Some(candidates) = mark_candidates else {
+            return Ok(StorageReclaimReport {
+                freed_bytes: 0,
+                freed_chunks: 0,
+                remaining_physical_bytes: self.storage_stats()?.physical_bytes,
+                aborted_pending_deps: false,
+            });
+        };
+        if candidates.is_empty() {
+            return Ok(StorageReclaimReport {
+                freed_bytes: 0,
+                freed_chunks: 0,
+                remaining_physical_bytes: self.storage_stats()?.physical_bytes,
+                aborted_pending_deps: false,
+            });
+        }
+        let candidate_sizes: BTreeMap<BlobChunkId, u64> = {
+            let guard = self.lock_inner()?;
+            candidates
+                .iter()
+                .filter_map(|cid| guard.quota.chunk_size(cid).map(|sz| (*cid, sz)))
+                .collect()
+        };
+        let sweep_out = self.finish_gc_sweep(&candidates).await?;
+        let remaining_physical_bytes = self.storage_stats()?.physical_bytes;
+        match sweep_out {
+            GcStepOutcome::ConservativeAbortPendingDeps => Ok(StorageReclaimReport {
+                freed_bytes: 0,
+                freed_chunks: 0,
+                remaining_physical_bytes,
+                aborted_pending_deps: true,
+            }),
+            GcStepOutcome::Complete { reclaimable, .. } => {
+                let freed_bytes = reclaimable
+                    .iter()
+                    .filter_map(|cid| candidate_sizes.get(cid).copied())
+                    .fold(0u64, u64::saturating_add);
+                Ok(StorageReclaimReport {
+                    freed_bytes,
+                    freed_chunks: reclaimable.len() as u64,
+                    remaining_physical_bytes,
+                    aborted_pending_deps: false,
+                })
+            }
+            GcStepOutcome::BudgetPaused { .. } => Ok(StorageReclaimReport {
+                freed_bytes: 0,
+                freed_chunks: 0,
+                remaining_physical_bytes,
+                aborted_pending_deps: false,
+            }),
         }
     }
 }

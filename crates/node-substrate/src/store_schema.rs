@@ -69,6 +69,7 @@ pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 pub(crate) const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
 pub(crate) const META_KEY_KERNEL_STORE_VERSION: &[u8] = b"kernel_store_version";
 pub(crate) const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
+pub(crate) const META_KEY_PHYSICAL_QUOTA_BYTES: &[u8] = b"physical_quota_bytes_v1";
 
 const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
 const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
