@@ -21,6 +21,7 @@ export const chatZh: ChatDict = {
   noConversations: "选择一段会话",
   noMessages: "暂无消息。",
   loadOlderMessages: "加载更早消息",
+  loadingOlderMessages: "正在加载…",
   composerPlaceholder: "输入消息…",
   viewerReadOnly: "只读成员：当前空间频道不可发送消息。",
   parentBlockedBanner: "发送已暂停：参与者已离开父空间。本机既有消息历史仍可离线阅读。",

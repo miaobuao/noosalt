@@ -2,6 +2,7 @@ import {
   For,
   Show,
   Suspense,
+  batch,
   createMemo,
   createSignal,
   lazy,
@@ -14,7 +15,6 @@ import type {
   BoardSyncAdapter,
 } from "@spacekernel/board";
 import { createSpaceKernelBoardAdapter } from "@spacekernel/board/adapters/spacekernel";
-import { BoardPreviewCard } from "@spacekernel/board/solid";
 import {
   extensionForImageMime,
   isImageFileName,
@@ -42,10 +42,6 @@ import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import { EmptyState, PromptModal } from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
-  MAX_MESSAGE_PAGE_LIMIT,
-  PICKER_REACTION_TOKENS,
-  QUICK_REACTION_TOKENS,
-  clampMessageLimit,
   conversationDomainHex,
   findExistingUnblockedDm,
   findLatestPeerMessage,
@@ -56,14 +52,13 @@ import {
   groupConversations,
   isConversationBlocked,
   mergeConversationMessage,
+  mergeConversationMessages,
+  mergeReactionEventsForMessages,
   pruneExpiredTyping,
-  reactionDisplayLabel,
   reactionTokenKey,
   reduceMessageReactions,
   resolveConversationDisplayTitle,
-  resolveEffectiveDeliveryStatus,
   shortHex,
-  sortMessagesChronologically,
   type AggregatedReaction,
   type BoardMessageContent,
   type ConversationAttachmentRef,
@@ -79,12 +74,16 @@ import {
   createPrivateConversation,
   createSpaceChannel,
   listAllConversations,
-  listConversationMessages,
+  listConversationMessagesPage,
   listReactionsForMessages,
   readConversationReceipts,
   upsertConversationReaction,
   writeConversationReadReceipt,
 } from "./chatStore";
+import {
+  MessageThread,
+  type MessageThreadHandle,
+} from "./MessageThread";
 import {
   streamReadAttachmentBytes,
   streamSaveAttachment,
@@ -193,7 +192,15 @@ export function App() {
   const [draftsByConv, setDraftsByConv] = createSignal<
     Record<string, ConversationDraft>
   >({});
-  const [limitByConv, setLimitByConv] = createSignal<Record<string, number>>({});
+  const [olderCursorByConv, setOlderCursorByConv] = createSignal<
+    Record<string, string | null>
+  >({});
+  const [loadedOlderByConv, setLoadedOlderByConv] = createSignal<
+    Record<string, boolean>
+  >({});
+  const [loadingOlderByConv, setLoadingOlderByConv] = createSignal<
+    Record<string, boolean>
+  >({});
   const [sending, setSending] = createSignal(false);
   const [loading, setLoading] = createSignal(true);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
@@ -218,7 +225,7 @@ export function App() {
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null;
-  let messagesScrollEl: HTMLDivElement | undefined;
+  let threadApi: MessageThreadHandle | null = null;
   let lastTypingSentAt = 0;
   let lastTypingConvId = "";
   const lastMarkedReadByConv = new Map<string, { sentAtMs: number; messageId: string }>();
@@ -439,9 +446,20 @@ export function App() {
       bgPlain: d.boardBgPlain,
     };
   });
-  const activeMessageLimit = createMemo(() => {
+  const activeHasOlderMessages = createMemo(() => {
     const id = activeId();
-    return clampMessageLimit(id ? limitByConv()[id] : undefined);
+    if (!id) return false;
+    const cursor = olderCursorByConv()[id];
+    return typeof cursor === "string" && cursor.length > 0;
+  });
+  const activeLoadingOlderMessages = createMemo(() => {
+    const id = activeId();
+    return Boolean(id && loadingOlderByConv()[id]);
+  });
+  const activeThreadMountKey = createMemo(() => {
+    const conv = activeConv();
+    if (!conv) return "";
+    return `${activeSpaceHex().trim().toLowerCase()}:${conv.conversationId}`;
   });
   const activeFailedDrafts = createMemo(() => {
     const id = activeId();
@@ -593,12 +611,8 @@ export function App() {
     );
   }
 
-  function scrollToBottom() {
-    requestAnimationFrame(() => {
-      if (messagesScrollEl) {
-        messagesScrollEl.scrollTop = messagesScrollEl.scrollHeight;
-      }
-    });
+  function scrollToBottom(force = false) {
+    threadApi?.scrollToBottom(force);
   }
 
   function maybeMarkConversationRead(
@@ -634,7 +648,10 @@ export function App() {
 
   async function refreshMessages(
     conversationId: string,
-    opts?: { scroll?: boolean; limitOverride?: number; convOverride?: ConversationSummary },
+    opts?: {
+      scroll?: "force" | "follow" | "none";
+      convOverride?: ConversationSummary;
+    },
   ) {
     if (disposed) return;
     const conv =
@@ -642,34 +659,77 @@ export function App() {
       conversations().find((c) => c.conversationId === conversationId);
     if (!conv) return;
     const isPrivate = conv.kind !== "SpaceChannel";
-    const limit = clampMessageLimit(
-      opts?.limitOverride ?? limitByConv()[conversationId],
-    );
-    const [list, receiptRes] = await Promise.all([
-      listConversationMessages(spacekernel.vfs, conv, limit, selfHex()),
+    const [page, receiptRes] = await Promise.all([
+      listConversationMessagesPage(spacekernel.vfs, conv, {
+        limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+        selfUserHex: selfHex(),
+      }),
       isPrivate
         ? readConversationReceipts(spacekernel.vfs, conv).catch(() => null)
         : Promise.resolve(null),
     ]);
     if (disposed) return;
-    const items = sortMessagesChronologically(Array.isArray(list) ? list : []);
+    const freshItems = page.messages;
     const reactionEvents = await listReactionsForMessages(
       spacekernel.vfs,
       conv,
-      items,
+      freshItems,
     ).catch(() => [] as ConversationReactionEvent[]);
     if (disposed) return;
-    setMessagesByConv((prev) => ({
-      ...prev,
-      [conversationId]: items,
-    }));
-    setReactionsByConv((prev) => ({
-      ...prev,
-      [conversationId]: Array.isArray(reactionEvents) ? reactionEvents : [],
-    }));
+
+    const hasLoadedOlder = Boolean(loadedOlderByConv()[conversationId]);
+    const isDetachedActive =
+      activeId() === conversationId &&
+      threadApi !== null &&
+      !threadApi.isStickingToBottom();
+    const preserveLoadedHistory = hasLoadedOlder || isDetachedActive;
+    const refreshedIds = new Set(freshItems.map((m) => m.messageId));
+    let mergedItems: ConversationMessage[] = freshItems;
+
+    batch(() => {
+      setMessagesByConv((prev) => {
+        const existing = prev[conversationId] || [];
+        mergedItems = preserveLoadedHistory
+          ? mergeConversationMessages(existing, freshItems)
+          : freshItems;
+        return {
+          ...prev,
+          [conversationId]: mergedItems,
+        };
+      });
+      setOlderCursorByConv((prev) => {
+        if (preserveLoadedHistory && conversationId in prev) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [conversationId]: page.nextCursor,
+        };
+      });
+      setReactionsByConv((prev) => {
+        const nextReactions = preserveLoadedHistory
+          ? mergeReactionEventsForMessages(
+              prev[conversationId] || [],
+              reactionEvents,
+              refreshedIds,
+            )
+          : reactionEvents;
+        return {
+          ...prev,
+          [conversationId]: nextReactions,
+        };
+      });
+      if (receiptRes) {
+        setReceiptsByConv((prev) => ({
+          ...prev,
+          [conversationId]: receiptRes,
+        }));
+      }
+    });
+
     const self = selfHex();
     const committedOwnIds = new Set(
-      items
+      mergedItems
         .filter(
           (m) =>
             !self ||
@@ -695,32 +755,78 @@ export function App() {
         }
       }
     }
-    if (receiptRes) {
-      setReceiptsByConv((prev) => ({
-        ...prev,
-        [conversationId]: receiptRes,
-      }));
-    }
     if (activeId() === conversationId) {
-      maybeMarkConversationRead(conv, items);
-      if (opts?.scroll !== false) {
-        scrollToBottom();
+      maybeMarkConversationRead(conv, mergedItems);
+      if (opts?.scroll === "force") {
+        scrollToBottom(true);
+      } else if (opts?.scroll !== "none") {
+        scrollToBottom(false);
       }
     }
   }
 
   async function loadOlderMessages() {
     const convId = activeId();
-    if (!convId) return;
-    const current = clampMessageLimit(limitByConv()[convId]);
-    if (current >= MAX_MESSAGE_PAGE_LIMIT) return;
-    const nextLimit = clampMessageLimit(current + DEFAULT_MESSAGE_PAGE_LIMIT);
-    setLimitByConv((prev) => ({ ...prev, [convId]: nextLimit }));
+    const conv = activeConv();
+    if (!convId || !conv || loadingOlderByConv()[convId]) return;
+    const cursor = olderCursorByConv()[convId];
+    if (!cursor) return;
+    setLoadingOlderByConv((prev) => ({ ...prev, [convId]: true }));
     try {
-      await refreshMessages(convId, { scroll: false, limitOverride: nextLimit });
+      const page = await listConversationMessagesPage(spacekernel.vfs, conv, {
+        limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+        cursor,
+        selfUserHex: selfHex(),
+      });
+      if (disposed) return;
+      const olderReactions = await listReactionsForMessages(
+        spacekernel.vfs,
+        conv,
+        page.messages,
+      ).catch(() => [] as ConversationReactionEvent[]);
+      if (disposed) return;
+      const loadedIds = new Set(page.messages.map((m) => m.messageId));
+      const stillActive = activeId() === convId;
+      if (stillActive) {
+        threadApi?.capturePrependAnchor();
+      }
+      batch(() => {
+        setOlderCursorByConv((prev) => ({
+          ...prev,
+          [convId]: page.nextCursor,
+        }));
+        if (page.messages.length > 0) {
+          setLoadedOlderByConv((prev) => ({ ...prev, [convId]: true }));
+          setMessagesByConv((prev) => ({
+            ...prev,
+            [convId]: mergeConversationMessages(
+              prev[convId] || [],
+              page.messages,
+            ),
+          }));
+          setReactionsByConv((prev) => ({
+            ...prev,
+            [convId]: mergeReactionEventsForMessages(
+              prev[convId] || [],
+              olderReactions,
+              loadedIds,
+            ),
+          }));
+        }
+      });
     } catch (err) {
+      threadApi?.clearPrependAnchor();
       if (!disposed) {
         setErrorMsg(errText(err, dict().loadFailed));
+      }
+    } finally {
+      if (!disposed) {
+        setLoadingOlderByConv((prev) => {
+          if (!prev[convId]) return prev;
+          const next = { ...prev };
+          delete next[convId];
+          return next;
+        });
       }
     }
   }
@@ -811,7 +917,10 @@ export function App() {
       }
       if (nextId) {
         const nextConv = items.find((c) => c.conversationId === nextId);
-        await refreshMessages(nextId, { convOverride: nextConv });
+        await refreshMessages(nextId, {
+          scroll: nextId !== current ? "force" : "follow",
+          convOverride: nextConv,
+        });
       }
       if (!quiet) setErrorMsg(null);
     } catch (err) {
@@ -924,7 +1033,7 @@ export function App() {
     setActiveId(convId);
     setMobilePane("thread");
     try {
-      await refreshMessages(convId);
+      await refreshMessages(convId, { scroll: "force" });
     } catch (err) {
       setErrorMsg(errText(err, dict().loadFailed));
     }
@@ -1361,7 +1470,7 @@ export function App() {
           message,
         ),
       }));
-      scrollToBottom();
+      scrollToBottom(true);
       setErrorMsg(null);
     } catch (err) {
       if (disposed) return;
@@ -1542,7 +1651,7 @@ export function App() {
           message,
         ),
       }));
-      scrollToBottom();
+      scrollToBottom(true);
       setErrorMsg(null);
       if (message.content.kind === "board") {
         openBoardModal(message.content);
@@ -1751,11 +1860,19 @@ export function App() {
     cancelVoiceRecording();
     setOpenPickerMsgId(null);
     setInsertMenuOpen(false);
-    setSelectedSpaceHex(spaceHex);
-    setActiveId(null);
-    setConversations([]);
-    setMembers([]);
-    setMobilePane("list");
+    batch(() => {
+      setSelectedSpaceHex(spaceHex);
+      setActiveId(null);
+      setConversations([]);
+      setMembers([]);
+      setMessagesByConv({});
+      setReactionsByConv({});
+      setReceiptsByConv({});
+      setOlderCursorByConv({});
+      setLoadedOlderByConv({});
+      setLoadingOlderByConv({});
+      setMobilePane("list");
+    });
     refreshAll(false).catch(() => {});
   }
 
@@ -2073,522 +2190,62 @@ export function App() {
                 <div class="ns-banner">{dict().viewerReadOnly}</div>
               </Show>
 
-              <div class="thread-messages" ref={messagesScrollEl}>
-                <Show
-                  when={
-                    activeMessages().length > 0 ||
-                    activeFailedDrafts().length > 0
-                  }
-                  fallback={
-                    <div class="ns-empty">
-                      <div class="ns-empty-title">{dict().noMessages}</div>
-                    </div>
-                  }
-                >
-                  <Show
-                    when={
-                      activeMessages().length >= activeMessageLimit() &&
-                      activeMessageLimit() < MAX_MESSAGE_PAGE_LIMIT
-                    }
-                  >
-                    <div class="load-older-wrap">
-                      <button
-                        type="button"
-                        class="ns-btn ns-btn-text"
-                        id="loadOlderBtn"
-                        onClick={() => {
-                          loadOlderMessages().catch(() => {});
-                        }}
-                      >
-                        {dict().loadOlderMessages}
-                      </button>
-                    </div>
-                  </Show>
-                  <For each={activeMessages()}>
-                    {(msg, idx) => {
-                      const isOwn = () =>
-                        Boolean(selfHex()) &&
-                        msg.authorUserHex.trim().toLowerCase() === selfHex();
-                      const isGrouped = () => {
-                        const prev = activeMessages()[idx() - 1];
-                        if (!prev) return false;
-                        return (
-                          prev.authorUserHex.trim().toLowerCase() ===
-                            msg.authorUserHex.trim().toLowerCase() &&
-                          Math.abs(msg.sentAtMs - prev.sentAtMs) < 120_000
-                        );
-                      };
-                      const isLastInGroup = () => {
-                        const next = activeMessages()[idx() + 1];
-                        if (!next) return true;
-                        return (
-                          next.authorUserHex.trim().toLowerCase() !==
-                            msg.authorUserHex.trim().toLowerCase() ||
-                          Math.abs(next.sentAtMs - msg.sentAtMs) >= 120_000
-                        );
-                      };
-                      const msgReactions = () =>
-                        activeReactionsByMsg()[msg.messageId] || [];
-                      const isPickerOpen = () =>
-                        openPickerMsgId() === msg.messageId;
-                      return (
-                        <div
-                          class={`msg-row${isOwn() ? " own" : ""}${isGrouped() ? " grouped" : ""}${isPickerOpen() ? " picker-open" : ""}`}
-                          data-message-id={msg.messageId}
-                        >
-                          <Show when={!isGrouped()}>
-                            <div class="msg-meta">
-                              <Show when={!isOwn()}>
-                                {(() => {
-                                  const parts = () => memberDisplay(msg.authorUserHex);
-                                  return (
-                                    <span class="msg-author" title={msg.authorUserHex}>
-                                      <Show
-                                        when={parts().name}
-                                        fallback={
-                                          <span class="ns-mono">{parts().fingerprint}</span>
-                                        }
-                                      >
-                                        <bdi class="msg-author-name">{parts().name}</bdi>
-                                        <span class="msg-author-fp ns-mono">
-                                          · {parts().fingerprint}
-                                        </span>
-                                      </Show>
-                                    </span>
-                                  );
-                                })()}
-                              </Show>
-                              <span>{formatMessageTime(msg.sentAtMs)}</span>
-                            </div>
-                          </Show>
-                          <div class="msg-bubble-wrap">
-                            <Show when={canSendInActive()}>
-                              <div
-                                class="quick-reaction-bar"
-                                role="toolbar"
-                                aria-label={dict().addReaction}
-                              >
-                                <For each={QUICK_REACTION_TOKENS}>
-                                  {(token) => (
-                                    <button
-                                      type="button"
-                                      class="quick-emoji-btn"
-                                      data-testid={`quick-react-${token.value}`}
-                                      title={token.value}
-                                      aria-label={token.value}
-                                      onClick={() => {
-                                        toggleReaction(
-                                          conv(),
-                                          msg,
-                                          token,
-                                        ).catch(() => {});
-                                      }}
-                                    >
-                                      {token.value}
-                                    </button>
-                                  )}
-                                </For>
-                                <span class="quick-divider" aria-hidden="true" />
-                                <button
-                                  type="button"
-                                  class="quick-emoji-btn"
-                                  data-reaction-picker-trigger="true"
-                                  data-testid="open-reaction-picker-btn"
-                                  title={dict().moreReactions}
-                                  aria-label={dict().moreReactions}
-                                  aria-expanded={isPickerOpen()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setOpenPickerMsgId((cur) =>
-                                      cur === msg.messageId ? null : msg.messageId,
-                                    );
-                                  }}
-                                >
-                                  <svg
-                                    width="14"
-                                    height="14"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2.1"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                  >
-                                    <circle cx="12" cy="12" r="9" />
-                                    <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-                                    <line x1="9" y1="9" x2="9.01" y2="9" />
-                                    <line x1="15" y1="9" x2="15.01" y2="9" />
-                                  </svg>
-                                </button>
-                              </div>
-                              <Show when={isPickerOpen()}>
-                                <div
-                                  class="emoji-popover"
-                                  data-testid="reaction-emoji-popover"
-                                  role="dialog"
-                                  aria-label={dict().chooseReaction}
-                                >
-                                  <div class="emoji-popover-label">
-                                    {dict().chooseReaction}
-                                  </div>
-                                  <div class="emoji-grid">
-                                    <For each={PICKER_REACTION_TOKENS}>
-                                      {(token) => (
-                                        <button
-                                          type="button"
-                                          class="emoji-cell"
-                                          data-testid={`picker-react-${token.value}`}
-                                          onClick={() => {
-                                            toggleReaction(
-                                              conv(),
-                                              msg,
-                                              token,
-                                            ).catch(() => {});
-                                          }}
-                                        >
-                                          {token.value}
-                                        </button>
-                                      )}
-                                    </For>
-                                  </div>
-                                </div>
-                              </Show>
-                            </Show>
-
-                            <div
-                              class={`msg-bubble${
-                                msg.content.kind === "board"
-                                  ? " has-board"
-                                  : msg.content.attachments.some((a) =>
-                                        isAudioFileName(a.name),
-                                      )
-                                    ? " has-audio"
-                                    : msg.content.attachments.length > 0 &&
-                                        msg.content.attachments.every((a) =>
-                                          isImageFileName(a.name),
-                                        )
-                                      ? msg.content.body.length === 0
-                                        ? " has-image media-only"
-                                        : " has-image"
-                                      : msg.content.attachments.length > 0
-                                        ? " has-file"
-                                        : ""
-                              }`}
-                            >
-                              <Show
-                                when={
-                                  msg.content.kind === "board"
-                                    ? msg.content
-                                    : null
-                                }
-                                fallback={
-                                  <>
-                                    <Show
-                                      when={
-                                        msg.content.kind === "text" &&
-                                        msg.content.body.length > 0
-                                      }
-                                    >
-                                      <div>
-                                        {msg.content.kind === "text"
-                                          ? msg.content.body
-                                          : ""}
-                                      </div>
-                                    </Show>
-                                    <Show
-                                      when={
-                                        msg.content.kind === "text" &&
-                                        msg.content.attachments.length > 0
-                                      }
-                                    >
-                                      <div class="msg-attachments">
-                                        <For
-                                          each={
-                                            msg.content.kind === "text"
-                                              ? msg.content.attachments
-                                              : []
-                                          }
-                                        >
-                                          {(att) => (
-                                            <Show
-                                              when={isAudioFileName(att.name)}
-                                              fallback={
-                                                <Show
-                                                  when={isImageFileName(att.name)}
-                                                  fallback={
-                                                    <FileAttachmentCard
-                                                      fileName={att.name}
-                                                      sizeBytes={att.size}
-                                                      onPreview={() => {
-                                                        openAttachmentPreview(
-                                                          conv(),
-                                                          msg,
-                                                          att,
-                                                        );
-                                                      }}
-                                                      onSave={() => {
-                                                        saveAttachment(
-                                                          att.path,
-                                                          att.name,
-                                                          att.size,
-                                                        ).catch(() => {});
-                                                      }}
-                                                      labels={fileCardLabels()}
-                                                    />
-                                                  }
-                                                >
-                                                  <ImageCard
-                                                    cacheKey={att.path}
-                                                    fileName={att.name}
-                                                    sizeBytes={att.size}
-                                                    initialMeta={att.imageMeta}
-                                                    loadBytes={(signal) =>
-                                                      streamReadAttachmentBytes(
-                                                        spacekernel.vfs,
-                                                        {
-                                                          path: att.path,
-                                                          conversationRootPath:
-                                                            conv().rootPath,
-                                                        },
-                                                        { signal },
-                                                      )
-                                                    }
-                                                    onOpen={(hint) => {
-                                                      openAttachmentPreview(
-                                                        conv(),
-                                                        msg,
-                                                        att,
-                                                        hint,
-                                                      );
-                                                    }}
-                                                    onSave={() => {
-                                                      saveAttachment(
-                                                        att.path,
-                                                        att.name,
-                                                        att.size,
-                                                      ).catch(() => {});
-                                                    }}
-                                                    labels={imageLabels()}
-                                                  />
-                                                </Show>
-                                              }
-                                            >
-                                              <AudioCard
-                                                fileName={att.name}
-                                                sizeBytes={att.size}
-                                                initialMeta={att.audioMeta}
-                                                loadBytes={() =>
-                                                  streamReadAttachmentBytes(
-                                                    spacekernel.vfs,
-                                                    {
-                                                      path: att.path,
-                                                      conversationRootPath:
-                                                        conv().rootPath,
-                                                    },
-                                                    {
-                                                      signal:
-                                                        lifecycleAbort.signal,
-                                                    },
-                                                  )
-                                                }
-                                                onSave={() => {
-                                                  saveAttachment(
-                                                    att.path,
-                                                    att.name,
-                                                    att.size,
-                                                  ).catch(() => {});
-                                                }}
-                                                labels={audioLabels()}
-                                              />
-                                            </Show>
-                                          )}
-                                        </For>
-                                      </div>
-                                    </Show>
-                                  </>
-                                }
-                              >
-                                {(board) => (
-                                  <BoardPreviewCard
-                                    createAdapter={() =>
-                                      createBoardAdapterFor(board())
-                                    }
-                                    title={board().title}
-                                    background={board().background}
-                                    isDark={env().isDark}
-                                    labels={boardLabels()}
-                                    refreshKey={
-                                      boardRefreshById()[board().boardId] ?? 0
-                                    }
-                                    onOpen={() => openBoardModal(board())}
-                                  />
-                                )}
-                              </Show>
-                            </div>
-                          </div>
-
-                          <Show when={msgReactions().length > 0}>
-                            <div
-                              class="reactions-row"
-                              data-testid="message-reactions-row"
-                            >
-                              <For each={msgReactions()}>
-                                {(item) => {
-                                  const label = () =>
-                                    reactionDisplayLabel(item.reaction);
-                                  return (
-                                    <button
-                                      type="button"
-                                      class={`reaction-pill${item.reactedBySelf ? " reacted" : ""}`}
-                                      data-testid={`reaction-pill-${label()}`}
-                                      aria-pressed={item.reactedBySelf}
-                                      disabled={!canSendInActive()}
-                                      title={
-                                        item.reactedBySelf
-                                          ? dict().reactionReactedHint
-                                          : dict().reactionAddHint
-                                      }
-                                      onClick={() => {
-                                        toggleReaction(
-                                          conv(),
-                                          msg,
-                                          item.reaction,
-                                        ).catch(() => {});
-                                      }}
-                                    >
-                                      <span>{label()}</span>
-                                      <span class="reaction-count">
-                                        {item.count}
-                                      </span>
-                                    </button>
-                                  );
-                                }}
-                              </For>
-                              <Show when={canSendInActive()}>
-                                <button
-                                  type="button"
-                                  class="reaction-add-pill"
-                                  data-reaction-picker-trigger="true"
-                                  title={dict().addReaction}
-                                  aria-label={dict().addReaction}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setOpenPickerMsgId((cur) =>
-                                      cur === msg.messageId ? null : msg.messageId,
-                                    );
-                                  }}
-                                >
-                                  <svg
-                                    width="12"
-                                    height="12"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="2.4"
-                                    stroke-linecap="round"
-                                  >
-                                    <line x1="12" y1="5" x2="12" y2="19" />
-                                    <line x1="5" y1="12" x2="19" y2="12" />
-                                  </svg>
-                                </button>
-                              </Show>
-                            </div>
-                          </Show>
-                          <Show when={isOwn() && isLastInGroup()}>
-                            {(() => {
-                              const status = () =>
-                                resolveEffectiveDeliveryStatus(
-                                  msg,
-                                  receiptsByConv()[conv().conversationId],
-                                  selfHex(),
-                                );
-                              return (
-                                <div class="msg-foot">
-                                  <span
-                                    class={`msg-status-dot${
-                                      status() === "Read"
-                                        ? " read"
-                                        : status() === "Delivered"
-                                          ? " delivered"
-                                          : status() === "CustodianStored"
-                                            ? " custodian"
-                                            : ""
-                                    }`}
-                                  >
-                                    {deliveryLabel(status())}
-                                  </span>
-                                </div>
-                              );
-                            })()}
-                          </Show>
-                        </div>
+              <Show when={activeThreadMountKey() || null} keyed>
+                {(_mountKey) => (
+                  <MessageThread
+                    conv={conv}
+                    messages={activeMessages}
+                    failedDrafts={activeFailedDrafts}
+                    reactionsByMsg={activeReactionsByMsg}
+                    receipts={() => receiptsByConv()[conv().conversationId]}
+                    selfHex={selfHex}
+                    canSend={canSendInActive}
+                    hasOlderMessages={activeHasOlderMessages}
+                    loadingOlderMessages={activeLoadingOlderMessages}
+                    openPickerMsgId={openPickerMsgId}
+                    isDark={() => env().isDark}
+                    boardRefreshById={boardRefreshById}
+                    dict={dict}
+                    audioLabels={audioLabels}
+                    imageLabels={imageLabels}
+                    fileCardLabels={fileCardLabels}
+                    boardLabels={boardLabels}
+                    lifecycleSignal={lifecycleAbort.signal}
+                    memberDisplay={memberDisplay}
+                    deliveryLabel={deliveryLabel}
+                    createBoardAdapter={(board) => createBoardAdapterFor(board)}
+                    onLoadOlder={() => {
+                      loadOlderMessages().catch(() => {});
+                    }}
+                    onToggleReaction={(targetConv, targetMsg, token) => {
+                      toggleReaction(targetConv, targetMsg, token).catch(
+                        () => {},
                       );
                     }}
-                  </For>
-
-                  <For each={activeFailedDrafts()}>
-                    {(draft) => (
-                      <div
-                        class="msg-row own failed"
-                        data-failed-id={draft.clientMessageId}
-                      >
-                        <div class="msg-bubble">
-                          <Show when={draft.body.length > 0}>
-                            <div>{draft.body}</div>
-                          </Show>
-                          <Show
-                            when={
-                              draft.attachment.kind === "ready"
-                                ? draft.attachment.file
-                                : null
-                            }
-                          >
-                            {(att) => (
-                              <span class="ns-pill">{att().name}</span>
-                            )}
-                          </Show>
-                          <Show
-                            when={
-                              draft.attachment.kind === "corrupt"
-                                ? draft.attachment
-                                : null
-                            }
-                          >
-                            {(corrupt) => (
-                              <span class="ns-pill ns-pill-warn">
-                                {corrupt().name
-                                  ? `${corrupt().name} · ${dict().draftAttachmentCorruptShort}`
-                                  : dict().draftAttachmentCorruptShort}
-                              </span>
-                            )}
-                          </Show>
-                        </div>
-                        <div class="msg-foot">
-                          <span>{dict().failedToSend}</span>
-                          <Show when={draft.attachment.kind !== "corrupt"}>
-                            <button
-                              type="button"
-                              class="ns-btn ns-btn-text"
-                              onClick={() => {
-                                retryDraft(draft).catch(() => {});
-                              }}
-                            >
-                              {dict().retry}
-                            </button>
-                          </Show>
-                          <button
-                            type="button"
-                            class="ns-btn ns-btn-text"
-                            onClick={() => dismissDraft(draft.clientMessageId)}
-                          >
-                            {dict().dismiss}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </For>
-                </Show>
-              </div>
+                    onSetOpenPickerMsgId={(updater) => {
+                      setOpenPickerMsgId(updater);
+                    }}
+                    onOpenAttachmentPreview={(targetConv, targetMsg, att, hint) => {
+                      openAttachmentPreview(targetConv, targetMsg, att, hint);
+                    }}
+                    onSaveAttachment={(path, fileName, expectedSize) => {
+                      saveAttachment(path, fileName, expectedSize).catch(
+                        () => {},
+                      );
+                    }}
+                    onOpenBoardModal={(board) => openBoardModal(board)}
+                    onRetryDraft={(draft) => {
+                      retryDraft(draft).catch(() => {});
+                    }}
+                    onDismissDraft={(clientMessageId) => {
+                      dismissDraft(clientMessageId);
+                    }}
+                    onRegisterApi={(api) => {
+                      threadApi = api;
+                    }}
+                  />
+                )}
+              </Show>
 
               <Show when={activeTypingUsers().length > 0}>
                 <div class="typing-strip" id="typingIndicator">

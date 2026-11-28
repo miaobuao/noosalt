@@ -331,6 +331,28 @@ export function mergeConversationMessage(
   return sortMessagesChronologically([...existing, incoming]);
 }
 
+export function mergeConversationMessages(
+  existing: readonly ConversationMessage[],
+  incoming: readonly ConversationMessage[],
+): ConversationMessage[] {
+  if (existing.length === 0) {
+    return sortMessagesChronologically([...incoming]);
+  }
+  if (incoming.length === 0) {
+    return sortMessagesChronologically([...existing]);
+  }
+  return sortMessagesChronologically([...existing, ...incoming]);
+}
+
+export function mergeReactionEventsForMessages(
+  existing: readonly ConversationReactionEvent[],
+  incoming: readonly ConversationReactionEvent[],
+  refreshedMessageIds: ReadonlySet<string>,
+): ConversationReactionEvent[] {
+  const kept = existing.filter((ev) => !refreshedMessageIds.has(ev.targetMessageId));
+  return kept.length === 0 ? [...incoming] : [...kept, ...incoming];
+}
+
 function watermarkCoversMessage(
   watermark: ConversationReceiptWatermark,
   msg: ConversationMessage,

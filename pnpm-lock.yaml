@@ -152,6 +152,9 @@ importers:
       '@spacekernel/ui':
         specifier: workspace:*
         version: link:../../../packages/ui
+      '@tanstack/solid-virtual':
+        specifier: 3.13.55
+        version: 3.13.55(solid-js@1.9.20)
       solid-js:
         specifier: 1.9.20
         version: 1.9.20

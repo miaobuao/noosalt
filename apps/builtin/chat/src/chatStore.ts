@@ -569,30 +569,70 @@ export async function createPrivateConversation(params: {
   };
 }
 
+export interface ConversationMessagesPage {
+  messages: ConversationMessage[];
+  nextCursor: string | null;
+}
+
+const MAX_EMPTY_CURSOR_SKIPS = 5;
+
+export async function listConversationMessagesPage(
+  vfs: ChatVfs,
+  conv: ConversationSummary,
+  opts?: {
+    limit?: number;
+    cursor?: string | null;
+    selfUserHex?: string;
+  },
+): Promise<ConversationMessagesPage> {
+  const safeLimit = clampMessageLimit(opts?.limit);
+  let cursor = opts?.cursor ?? undefined;
+  try {
+    for (let attempt = 0; attempt <= MAX_EMPTY_CURSOR_SKIPS; attempt += 1) {
+      const page = await vfs.readLog(`${conv.rootPath}/messages`, {
+        limit: safeLimit,
+        direction: "Backward",
+        ...(cursor ? { cursor } : {}),
+      });
+      const parsed: ConversationMessage[] = [];
+      for (const ev of page.events || []) {
+        const msg = parseLogEventToMessage(ev, conv.rootPath, opts?.selfUserHex);
+        if (msg) parsed.push(msg);
+      }
+      const nextCursor =
+        typeof page.nextCursor === "string" &&
+        page.nextCursor.length > 0 &&
+        page.nextCursor !== cursor
+          ? page.nextCursor
+          : null;
+      if (parsed.length > 0 || !nextCursor) {
+        return {
+          messages: sortMessagesChronologically(parsed),
+          nextCursor,
+        };
+      }
+      cursor = nextCursor;
+    }
+    return { messages: [], nextCursor: cursor ?? null };
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      return { messages: [], nextCursor: null };
+    }
+    throw err;
+  }
+}
+
 export async function listConversationMessages(
   vfs: ChatVfs,
   conv: ConversationSummary,
   limit?: number,
   selfUserHex?: string,
 ): Promise<ConversationMessage[]> {
-  const safeLimit = clampMessageLimit(limit);
-  try {
-    const page = await vfs.readLog(`${conv.rootPath}/messages`, {
-      limit: safeLimit,
-      direction: "Backward",
-    });
-    const parsed: ConversationMessage[] = [];
-    for (const ev of page.events || []) {
-      const msg = parseLogEventToMessage(ev, conv.rootPath, selfUserHex);
-      if (msg) parsed.push(msg);
-    }
-    return sortMessagesChronologically(parsed);
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      return [];
-    }
-    throw err;
-  }
+  const page = await listConversationMessagesPage(vfs, conv, {
+    limit,
+    selfUserHex,
+  });
+  return page.messages;
 }
 
 export type AppendMessageInput =

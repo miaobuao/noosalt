@@ -1,5 +1,7 @@
 export * from "./cn";
 export * from "./fuzzy";
+export * from "./avatar";
+export * from "./MemberAvatar";
 export * from "./AppIcon";
 export * from "./FileTypeIcon";
 export * from "./Button";
