@@ -336,6 +336,194 @@ impl RecordSummaryPage {
     }
 }
 
+/// Hard-capped page limit for `query_object_records_async` (`1..=256`, default `64`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ObjectRecordPageLimit(NonZeroU16);
+
+impl ObjectRecordPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for ObjectRecordPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ObjectRecordCursor {
+    pub causal_height: u64,
+    pub record_id: RecordId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectRecordQuery {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub cursor: Option<ObjectRecordCursor>,
+    pub limit: ObjectRecordPageLimit,
+}
+
+/// Bounded page of admitted object records sorted by `(causal_height, record_id)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedObjectRecordPage {
+    items: Vec<AdmittedObjectRecord>,
+    next_cursor: Option<ObjectRecordCursor>,
+    snapshot_rev: u64,
+}
+
+impl AdmittedObjectRecordPage {
+    pub fn new(items: Vec<AdmittedObjectRecord>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|r| ObjectRecordCursor {
+                causal_height: r.causal_height,
+                record_id: r.record_id,
+            })
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[AdmittedObjectRecord] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<ObjectRecordCursor> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<AdmittedObjectRecord>, Option<ObjectRecordCursor>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
+/// Hard-capped page limit for `query_domain_members` (`1..=256`, default `64`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RosterPageLimit(NonZeroU16);
+
+impl RosterPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for RosterPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RosterPageQuery {
+    pub domain: AccessDomainId,
+    pub cursor: Option<UserId>,
+    pub limit: RosterPageLimit,
+}
+
+/// Bounded page of effective domain members sorted by `UserId`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainRosterPage {
+    items: Vec<(UserId, Role)>,
+    next_cursor: Option<UserId>,
+    snapshot_rev: u64,
+}
+
+impl DomainRosterPage {
+    pub fn new(items: Vec<(UserId, Role)>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|(u, _)| *u)
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[(UserId, Role)] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<UserId> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<(UserId, Role)>, Option<UserId>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
 /// Exhaustive lifecycle state of a user device (makes retired management host unrepresentable).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserDeviceStatus {
@@ -6091,6 +6279,77 @@ impl LocalNode {
             });
         }
         Ok(RecordSummaryPage::new(items, has_more, guard.snapshot_rev))
+    }
+
+    /// Bounded paginated `query_object_records_async` (default 64 / hard cap 256 + `snapshot_rev`).
+    pub async fn query_object_records_async(
+        &self,
+        query: ObjectRecordQuery,
+    ) -> Result<AdmittedObjectRecordPage, NodeError> {
+        let snapshot_rev = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            let _ = guard.unlocked()?;
+            guard.snapshot_rev
+        };
+        let all = self
+            .object_records_async(query.domain, query.object)
+            .await?;
+        let limit = usize::from(query.limit.get());
+        let mut items = Vec::with_capacity(limit.min(all.len()));
+        let mut has_more = false;
+        for rec in all {
+            if let Some(cur) = query.cursor
+                && (rec.causal_height, rec.record_id) <= (cur.causal_height, cur.record_id)
+            {
+                continue;
+            }
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            items.push(rec);
+        }
+        Ok(AdmittedObjectRecordPage::new(items, has_more, snapshot_rev))
+    }
+
+    /// Bounded paginated effective domain roster query (default 64 / hard cap 256 + `snapshot_rev`).
+    pub fn query_domain_members(
+        &self,
+        query: RosterPageQuery,
+    ) -> Result<DomainRosterPage, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.kernel.domain(query.domain) else {
+            return Err(KernelError::UnknownDomain.into());
+        };
+        let parent_state = match dom.genesis().parent_domain() {
+            Some(pid) => guard.kernel.domain(pid),
+            None => None,
+        };
+        let limit = usize::from(query.limit.get());
+        let mut items = Vec::with_capacity(limit.min(dom.members().len()));
+        let mut has_more = false;
+        let range = match query.cursor {
+            Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        for (&u, _) in dom.members().range(range) {
+            let Some(eff) = dom.effective_role(u, parent_state) else {
+                continue;
+            };
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            items.push((u, eff));
+        }
+        Ok(DomainRosterPage::new(items, has_more, guard.snapshot_rev))
     }
 
     pub fn list_local_works(&self) -> Result<Vec<LocalWorkEntry>, NodeError> {

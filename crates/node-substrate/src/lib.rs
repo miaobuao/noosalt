@@ -18,10 +18,11 @@ pub mod hal;
 pub mod mem_hal;
 
 pub use engine::{
-    AdmittedObjectRecord, BlobStorageStats, BlobWriteSessionId, CompactionPolicy, FabricKv,
-    FabricKvOp, LocalNode, NodeError, NodeLifecycleStatus, RecordSummary, RecordSummaryPage,
-    RetentionPinReceipt, RetentionPinRequest, TipsPageLimit, TipsQuery, UserDeviceStatus,
-    UserDeviceSummary,
+    AdmittedObjectRecord, AdmittedObjectRecordPage, BlobStorageStats, BlobWriteSessionId,
+    CompactionPolicy, DomainRosterPage, FabricKv, FabricKvOp, LocalNode, NodeError,
+    NodeLifecycleStatus, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery,
+    RecordSummary, RecordSummaryPage, RetentionPinReceipt, RetentionPinRequest, RosterPageLimit,
+    RosterPageQuery, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
