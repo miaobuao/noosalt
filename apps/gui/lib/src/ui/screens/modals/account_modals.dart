@@ -416,10 +416,6 @@ class _AccountSwitcherDialog extends StatelessWidget {
                     spacing: 8,
                     overflowSpacing: 8,
                     children: [
-                      TextButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        child: Text(l10n.close),
-                      ),
                       FilledButton.tonalIcon(
                         key: const ValueKey('add_account_button'),
                         onPressed: ctrl.busy

@@ -119,6 +119,30 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatusDto, ClientErrorDto> 
         .map_err(Into::into)
 }
 
+pub async fn storage_overview(node_id: u64) -> Result<StorageOverviewDto, ClientErrorDto> {
+    host::storage_overview(node_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn set_storage_quota(
+    node_id: u64,
+    quota_bytes: Option<u64>,
+) -> Result<StorageOverviewDto, ClientErrorDto> {
+    host::set_storage_quota(node_id, quota_bytes)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn reclaim_storage(node_id: u64) -> Result<StorageReclaimResultDto, ClientErrorDto> {
+    host::reclaim_storage(node_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceSummaryDto>, ClientErrorDto> {
     host::list_spaces(node_id)
         .await
@@ -283,25 +307,6 @@ pub async fn watch_events(
 pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientErrorDto> {
     ensure_bootstrapped();
     host::read_sys_asset(path).await.map_err(Into::into)
-}
-
-pub async fn proc_spawn_app(
-    node_id: u64,
-    desktop_pid: u64,
-    app_id: String,
-    source_space_hex: Option<String>,
-) -> Result<LaunchedProcessDto, ClientErrorDto> {
-    host::proc_spawn_app(node_id, desktop_pid, app_id, source_space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryDto>, ClientErrorDto> {
-    host::proc_list(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
 }
 
 pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientErrorDto> {
@@ -728,13 +733,8 @@ pub async fn bindings_clear_privileged_contract(
         .map_err(Into::into)
 }
 
-pub async fn vfs_stat(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: Option<bool>,
-) -> Result<VfsStatDto, ClientErrorDto> {
-    host::vfs_stat_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
+pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatDto, ClientErrorDto> {
+    host::vfs_stat(node_id, pid, path)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -744,23 +744,15 @@ pub async fn vfs_readdir(
     node_id: u64,
     pid: u64,
     path: String,
-    shell_scoped: Option<bool>,
 ) -> Result<Vec<VfsDirEntryDto>, ClientErrorDto> {
-    host::vfs_readdir_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
+    host::vfs_readdir(node_id, pid, path)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 
-pub async fn vfs_read(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: Option<bool>,
-) -> Result<Vec<u8>, ClientErrorDto> {
-    host::vfs_read_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
-        .await
-        .map_err(Into::into)
+pub async fn vfs_read(node_id: u64, pid: u64, path: String) -> Result<Vec<u8>, ClientErrorDto> {
+    host::vfs_read(node_id, pid, path).await.map_err(Into::into)
 }
 
 pub async fn vfs_write(
@@ -768,9 +760,8 @@ pub async fn vfs_write(
     pid: u64,
     path: String,
     data: Vec<u8>,
-    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_write_scoped(node_id, pid, path, data, shell_scoped.unwrap_or(false))
+    host::vfs_write(node_id, pid, path, data)
         .await
         .map_err(Into::into)
 }
@@ -781,18 +772,10 @@ pub async fn vfs_write_with_policy(
     path: String,
     data: Vec<u8>,
     write_policy: VfsWritePolicyDto,
-    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_write_with_policy_scoped(
-        node_id,
-        pid,
-        path,
-        data,
-        write_policy.try_into()?,
-        shell_scoped.unwrap_or(false),
-    )
-    .await
-    .map_err(Into::into)
+    host::vfs_write_with_policy(node_id, pid, path, data, write_policy.try_into()?)
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn vfs_mkdir(
@@ -800,26 +783,19 @@ pub async fn vfs_mkdir(
     pid: u64,
     path: String,
     write_policy: Option<VfsWritePolicyDto>,
-    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_mkdir_scoped(
+    host::vfs_mkdir(
         node_id,
         pid,
         path,
         write_policy.map(TryInto::try_into).transpose()?,
-        shell_scoped.unwrap_or(false),
     )
     .await
     .map_err(Into::into)
 }
 
-pub async fn vfs_remove(
-    node_id: u64,
-    pid: u64,
-    path: String,
-    shell_scoped: Option<bool>,
-) -> Result<(), ClientErrorDto> {
-    host::vfs_remove_scoped(node_id, pid, path, shell_scoped.unwrap_or(false))
+pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {
+    host::vfs_remove(node_id, pid, path)
         .await
         .map_err(Into::into)
 }
@@ -829,9 +805,8 @@ pub async fn vfs_rename(
     pid: u64,
     from: String,
     to: String,
-    shell_scoped: Option<bool>,
 ) -> Result<(), ClientErrorDto> {
-    host::vfs_rename_scoped(node_id, pid, from, to, shell_scoped.unwrap_or(false))
+    host::vfs_rename(node_id, pid, from, to)
         .await
         .map_err(Into::into)
 }

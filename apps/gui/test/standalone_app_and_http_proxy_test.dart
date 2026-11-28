@@ -236,12 +236,7 @@ class _StandaloneTestGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
-      dockOpacityPct: 84,
-      dockBlurPx: 20,
-      windowOpacityPct: 100,
-      windowBlurPx: 20,
-      wallpaperFit: WallpaperFitDto.cover,
-      wallpaperDimPct: 0,
+      surfacePrefs: <String, String>{},
     ),
   );
 
@@ -259,6 +254,51 @@ class _StandaloneTestGateway implements ClientGateway {
         endpointHex: 'ep_1',
         addrs: const [],
       );
+
+  BigInt? lastSetQuotaBytes;
+  int reclaimStorageCalls = 0;
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.from(4096),
+        physicalBlobBytes: BigInt.from(4096),
+        quotaBytes: lastSetQuotaBytes,
+        availableDiskBytes: BigInt.from(1024 * 1024 * 1024),
+        filesBytes: BigInt.from(3072),
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.from(1024),
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.one,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async {
+    lastSetQuotaBytes = quotaBytes;
+    return storageOverview(nodeId: nodeId);
+  }
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async {
+    reclaimStorageCalls++;
+    return StorageReclaimResultDto(
+      freedBytes: BigInt.from(1024),
+      freedChunks: BigInt.one,
+      remainingPhysicalBytes: BigInt.from(3072),
+      abortedPendingDeps: false,
+    );
+  }
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async =>
@@ -1170,7 +1210,7 @@ void main() {
         expect(controller.preferences.themeMode, ClientThemeModeDto.dark);
         expect(controller.preferences.locale, ClientLocaleDto.zhCn);
 
-        // Node-only app can read node diagnostics, NEVER appearance preferences or wallpaper.
+        // Node-only app can read node diagnostics and storage overview, NEVER preferences or storage mutations.
         final nodeStatus =
             await dispatcher.dispatch(
                   BigInt.from(903),
@@ -1181,16 +1221,71 @@ void main() {
         expect(nodeStatus['dataDir'], '/tmp/noosalt_host_settings_cap_test');
         expect(nodeStatus.containsKey('themeMode'), isFalse);
 
+        final storageOverview =
+            await dispatcher.dispatch(
+                  BigInt.from(903),
+                  'host.getStorageOverview',
+                  const {},
+                )
+                as Map<String, Object?>;
+        expect(storageOverview['totalUsedBytes'], 4096);
+        expect(storageOverview['reclaimableBytes'], 1024);
+
         for (final call in const [
           ('host.getPreferences', <String, dynamic>{}),
-          ('host.getAssetMeta', <String, dynamic>{'slot': kWorkbenchBackdropSlot}),
+          ('host.getAssetMeta', <String, dynamic>{'slot': 'workbench.backdrop'}),
           ('host.updatePreferences', <String, dynamic>{'themeMode': 'light'}),
+          ('host.setStorageQuota', <String, dynamic>{'quotaBytes': 1048576}),
+          ('host.reclaimStorage', <String, dynamic>{}),
         ]) {
           await expectLater(
             dispatcher.dispatch(BigInt.from(903), call.$1, call.$2),
             throwsA(isA<HostRpcException>()),
           );
         }
+
+        // Storage-manage app can update quota and reclaim cache, NEVER read node/storage overview without node_read.
+        final storageManageApp = makeProc(
+          pid: 906,
+          appId: 'org.example.storage_manager',
+          capabilities: const [capHostStorageManage],
+        );
+        dispatcher.registerChildProcess(storageManageApp);
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(906),
+            'host.getStorageOverview',
+            const {},
+          ),
+          throwsA(isA<HostRpcException>()),
+        );
+        await expectLater(
+          dispatcher.dispatch(
+            BigInt.from(906),
+            'host.setStorageQuota',
+            const {'quotaBytes': 0},
+          ),
+          throwsA(isA<ArgumentError>()),
+        );
+        final quotaUpdated =
+            await dispatcher.dispatch(
+                  BigInt.from(906),
+                  'host.setStorageQuota',
+                  const {'quotaBytes': 5368709120},
+                )
+                as Map<String, Object?>;
+        expect(quotaUpdated['quotaBytes'], 5368709120);
+        expect(gateway.lastSetQuotaBytes, BigInt.from(5368709120));
+
+        final reclaimed =
+            await dispatcher.dispatch(
+                  BigInt.from(906),
+                  'host.reclaimStorage',
+                  const {},
+                )
+                as Map<String, Object?>;
+        expect(reclaimed['freedBytes'], 1024);
+        expect(gateway.reclaimStorageCalls, 1);
 
         // Narrowed intent:security action group enforcement:
         // space_lifecycle only allows create_space/join_space/remove_space, NEVER account/device actions.

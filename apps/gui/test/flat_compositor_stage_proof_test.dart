@@ -126,7 +126,9 @@ class _FakeHostGateway implements TrustedHostGateway {
   Map<String, Object?> envData = const {
     'locale': 'en',
     'isDark': false,
-    'workbenchBackdrop': {'slot': 'workbench.backdrop', 'revision': 1},
+    'hostAssets': {
+      'workbench.backdrop': {'slot': 'workbench.backdrop', 'revision': 1},
+    },
   };
 
   final StreamController<Map<String, Object?>> _hostUpdates =
@@ -733,7 +735,7 @@ void main() {
             isTrue,
           );
 
-          // Host asset isolation: surfaces lacking sys:host:asset_read/write MUST NOT receive workbenchBackdrop in env.
+          // Host asset isolation: surfaces lacking sys:host:asset_read/write MUST NOT receive hostAssets in env.
           final wbProc = backend1.mounted
               .firstWhere((m) => m.pid == wbPid)
               .process;
@@ -743,11 +745,11 @@ void main() {
           final wbMeta = ctrl1.buildSessionMeta(wbProc);
           final childMeta = ctrl1.buildSessionMeta(childProc);
           expect(
-            (wbMeta['env'] as Map<String, Object?>).containsKey('workbenchBackdrop'),
+            (wbMeta['env'] as Map<String, Object?>).containsKey('hostAssets'),
             isFalse,
           );
           expect(
-            (childMeta['env'] as Map<String, Object?>).containsKey('workbenchBackdrop'),
+            (childMeta['env'] as Map<String, Object?>).containsKey('hostAssets'),
             isFalse,
           );
         } finally {
@@ -764,13 +766,13 @@ void main() {
           await ctrl2.start();
           final wbPid = ctrl2.workbenchPid!;
 
-          // workbenchBackdrop IS visible when process holds sys:host:asset_read.
+          // hostAssets IS visible when process holds sys:host:asset_read.
           final wbProc = backend2.mounted
               .firstWhere((m) => m.pid == wbPid)
               .process;
           final wbMeta = ctrl2.buildSessionMeta(wbProc);
           expect(
-            (wbMeta['env'] as Map<String, Object?>)['workbenchBackdrop'],
+            (wbMeta['env'] as Map<String, Object?>)['hostAssets'],
             isNotNull,
           );
 

@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class AccountIdentityDto {
   final String userHex;
@@ -118,24 +118,14 @@ class ClientPreferencesDto {
   final ClientLocaleDto locale;
   final ClientUiScaleModeDto uiScaleMode;
   final int uiScalePct;
-  final int dockOpacityPct;
-  final int dockBlurPx;
-  final int windowOpacityPct;
-  final int windowBlurPx;
-  final WallpaperFitDto wallpaperFit;
-  final int wallpaperDimPct;
+  final Map<String, String> surfacePrefs;
 
   const ClientPreferencesDto({
     required this.themeMode,
     required this.locale,
     required this.uiScaleMode,
     required this.uiScalePct,
-    required this.dockOpacityPct,
-    required this.dockBlurPx,
-    required this.windowOpacityPct,
-    required this.windowBlurPx,
-    required this.wallpaperFit,
-    required this.wallpaperDimPct,
+    required this.surfacePrefs,
   });
 
   static Future<ClientPreferencesDto> default_() => GuiBridgeLib.instance.api
@@ -147,12 +137,7 @@ class ClientPreferencesDto {
       locale.hashCode ^
       uiScaleMode.hashCode ^
       uiScalePct.hashCode ^
-      dockOpacityPct.hashCode ^
-      dockBlurPx.hashCode ^
-      windowOpacityPct.hashCode ^
-      windowBlurPx.hashCode ^
-      wallpaperFit.hashCode ^
-      wallpaperDimPct.hashCode;
+      surfacePrefs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -163,12 +148,7 @@ class ClientPreferencesDto {
           locale == other.locale &&
           uiScaleMode == other.uiScaleMode &&
           uiScalePct == other.uiScalePct &&
-          dockOpacityPct == other.dockOpacityPct &&
-          dockBlurPx == other.dockBlurPx &&
-          windowOpacityPct == other.windowOpacityPct &&
-          windowBlurPx == other.windowBlurPx &&
-          wallpaperFit == other.wallpaperFit &&
-          wallpaperDimPct == other.wallpaperDimPct;
+          surfacePrefs == other.surfacePrefs;
 }
 
 enum ClientThemeModeDto {
@@ -460,13 +440,4 @@ class RecoveryCardPreviewDto {
           cardType == other.cardType &&
           userHex == other.userHex &&
           hint == other.hint;
-}
-
-enum WallpaperFitDto {
-  cover,
-  contain,
-  center;
-
-  static Future<WallpaperFitDto> default_() =>
-      GuiBridgeLib.instance.api.crateApiDtoAccountsWallpaperFitDtoDefault();
 }

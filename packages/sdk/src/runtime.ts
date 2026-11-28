@@ -592,6 +592,20 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     return typeof val === "string" && val.length > 0 && !/[;{}<>]/.test(val);
   }
 
+  function parseSurfaceIntPref(
+    env: Partial<AppEnv> | undefined,
+    key: string,
+    min: number,
+    max: number,
+    fallback: number,
+  ): number {
+    const raw = env?.surfacePrefs?.[key];
+    if (typeof raw !== "string") return fallback;
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
   function tokensToCss(
     tokens: Record<string, string>,
     env?: Partial<AppEnv>,
@@ -600,14 +614,39 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     const isDark = env && typeof env.isDark === "boolean" ? env.isDark : false;
     lines.push(`color-scheme: ${isDark ? "dark" : "light"};`);
     lines.push("font-size: calc(16px * var(--ui-scale, 1));");
+    const dockOpacityPct = parseSurfaceIntPref(env, "dockOpacityPct", 0, 100, 84);
+    const dockBlurPx = parseSurfaceIntPref(env, "dockBlurPx", 0, 40, 20);
+    const winOpacityPct = parseSurfaceIntPref(env, "windowOpacityPct", 20, 100, 100);
+    const winBlurPx = parseSurfaceIntPref(env, "windowBlurPx", 0, 40, 20);
+    const translucent = winOpacityPct < 100;
+    const alphaBoostByKey: Record<string, number> = {
+      "--ui-bg": 0,
+      "--ui-surface": 0,
+      "--ui-surface-low": 0,
+      "--ui-surface-container": 0,
+      "--ui-surface-high": 6,
+      "--ui-surface-highest": 10,
+      "--ui-surface-recessed": 0,
+      "--ui-surface-elevated": 14,
+      "--ui-surface-floating": 16,
+    };
     if (tokens && typeof tokens === "object") {
       for (const key of Object.keys(tokens)) {
         const val = tokens[key];
         if (isSafeTokenKey(key) && isSafeTokenValue(val)) {
-          lines.push(`${key}: ${val};`);
+          if (translucent && key in alphaBoostByKey) {
+            const pct = Math.min(100, winOpacityPct + alphaBoostByKey[key]!);
+            lines.push(`${key}: color-mix(in srgb, ${val} ${pct}%, transparent);`);
+          } else {
+            lines.push(`${key}: ${val};`);
+          }
         }
       }
     }
+    lines.push(`--ui-dock-opacity: ${(dockOpacityPct / 100).toFixed(2)};`);
+    lines.push(`--ui-dock-blur: ${dockBlurPx}px;`);
+    lines.push(`--ui-window-opacity: ${(winOpacityPct / 100).toFixed(2)};`);
+    lines.push(`--ui-window-blur: ${winBlurPx}px;`);
     return `:root {\n  ${lines.join("\n  ")}\n}`;
   }
 
@@ -623,10 +662,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       root.lang = env.locale.startsWith("zh") ? "zh-CN" : "en";
     }
     root.dataset.pointer = env.pointer;
-    root.dataset.surfaceMaterial =
-      typeof env.windowOpacityPct === "number" && env.windowOpacityPct < 100
-        ? "translucent"
-        : "solid";
+    const winOpacityPct = parseSurfaceIntPref(env, "windowOpacityPct", 20, 100, 100);
+    root.dataset.surfaceMaterial = winOpacityPct < 100 ? "translucent" : "solid";
 
     const css = tokensToCss(tokens, env);
     let styleEl = doc.getElementById("spacekernel-tokens");
@@ -1918,19 +1955,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         call("bindings.clear", { scope, matchKind, key }, undefined, opts),
     },
     proc: {
-      spawn: async (appId, opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          opts as Record<string, unknown> | undefined,
-        );
-        const raw = await call<unknown>(
-          "proc.spawn",
-          Object.assign({ appId }, rest),
-          undefined,
-          callOpts,
-        );
-        return normalizeLaunchedProcess(raw);
-      },
-      list: (opts) => call("proc.list", {}, undefined, opts),
       kill: (pid, opts) => call("proc.kill", { pid }, undefined, opts),
     },
     wm: {
@@ -1957,17 +1981,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         return call(
           "wm.setActiveWindow",
           Object.assign({ pid }, rest),
-          undefined,
-          callOpts,
-        );
-      },
-      grantMount: (targetPid, opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          opts as Record<string, unknown> | undefined,
-        );
-        return call(
-          "wm.grantMount",
-          Object.assign({ targetPid }, rest),
           undefined,
           callOpts,
         );
@@ -2054,6 +2067,12 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           undefined,
           opts,
         ),
+      getStorageOverview: (opts) =>
+        call("host.getStorageOverview", {}, undefined, opts),
+      setStorageQuota: (quotaBytes, opts) =>
+        call("host.setStorageQuota", { quotaBytes }, undefined, opts),
+      reclaimStorage: (opts) =>
+        call("host.reclaimStorage", {}, undefined, opts),
       updatePreferences: (patch, opts) =>
         call(
           "host.updatePreferences",
@@ -2062,21 +2081,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             ...(patch.locale !== undefined ? { locale: patch.locale } : {}),
             ...(patch.uiScaleMode !== undefined ? { uiScaleMode: patch.uiScaleMode } : {}),
             ...(patch.uiScalePct !== undefined ? { uiScalePct: patch.uiScalePct } : {}),
-            ...(patch.dockOpacityPct !== undefined
-              ? { dockOpacityPct: patch.dockOpacityPct }
-              : {}),
-            ...(patch.dockBlurPx !== undefined ? { dockBlurPx: patch.dockBlurPx } : {}),
-            ...(patch.windowOpacityPct !== undefined
-              ? { windowOpacityPct: patch.windowOpacityPct }
-              : {}),
-            ...(patch.windowBlurPx !== undefined
-              ? { windowBlurPx: patch.windowBlurPx }
-              : {}),
-            ...(patch.wallpaperFit !== undefined
-              ? { wallpaperFit: patch.wallpaperFit }
-              : {}),
-            ...(patch.wallpaperDimPct !== undefined
-              ? { wallpaperDimPct: patch.wallpaperDimPct }
+            ...(patch.surfacePrefs !== undefined
+              ? { surfacePrefs: patch.surfacePrefs }
               : {}),
           },
           undefined,

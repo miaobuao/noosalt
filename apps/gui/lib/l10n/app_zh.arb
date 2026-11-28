@@ -528,6 +528,7 @@
   "capHostAssetRead": "读取本机宿主媒体资源（如桌面背景）",
   "capHostAssetWrite": "更新或清除本机宿主媒体资源",
   "capHostNodeRead": "读取本地账号概览、已配对设备与节点信息",
+  "capHostStorageManage": "管理本机存储上限与清理临时缓存",
   "capHostSecuritySpaceLifecycle": "唤起创建、加入或移除空间的受信任宿主弹窗",
   "capHostSecurityAccountAndDevice": "唤起账号、设备配对与锁屏的受信任宿主弹窗",
   "capSpacesRead": "查看你所属的空间列表",
@@ -682,5 +683,11 @@
       }
     }
   },
-  "confirmTransferOwnershipAction": "确认转让"
+  "confirmTransferOwnershipAction": "确认转让",
+  "onboardingCreateIdentityHint": "在当前设备本地生成端到端加密身份，无需注册云端账号。",
+  "showPasswordTooltip": "显示密码",
+  "hidePasswordTooltip": "隐藏密码",
+  "pasteAction": "粘贴",
+  "saveAsInvalidDirError": "目录路径必须以 / 开头，且不能包含 .. 或 \\",
+  "saveAsInvalidFileNameError": "请输入有效的文件名，且不能包含 / 或 \\"
 }

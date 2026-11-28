@@ -30,6 +30,7 @@ const String capHostPreferencesWrite = 'sys:host:prefs_write';
 const String capHostAssetRead = 'sys:host:asset_read';
 const String capHostAssetWrite = 'sys:host:asset_write';
 const String capHostNodeRead = 'sys:host:node_read';
+const String capHostStorageManage = 'sys:host:storage_manage';
 const String capDomainReadAppChildren = 'domain:read:app_children';
 const String capDomainReadCurrentSpace = 'domain:read:current_space';
 const String capDomainReadAllSpaces = 'domain:read:all_spaces';
@@ -292,6 +293,56 @@ class HostRpcDispatcher {
   Map<String, Object?> get env => _env;
   bool get isDark => _isDark;
   bool get isDisposed => _disposed;
+
+  static Map<String, Object?> _largeFileToWire(LargeFileDto f) =>
+      <String, Object?>{
+        'spaceHex': f.spaceHex,
+        'spaceName': f.spaceName,
+        'path': f.path,
+        'fileName': f.fileName,
+        'sizeBytes': f.sizeBytes.toInt(),
+        'category': switch (f.category) {
+          StorageItemCategoryDto.file => 'file',
+          StorageItemCategoryDto.chatMedia => 'chat_media',
+        },
+      };
+
+  static Map<String, Object?> _storageOverviewToWire(StorageOverviewDto o) =>
+      <String, Object?>{
+        'totalUsedBytes': o.totalUsedBytes.toInt(),
+        'physicalBlobBytes': o.physicalBlobBytes.toInt(),
+        'quotaBytes': o.quotaBytes?.toInt(),
+        'availableDiskBytes': o.availableDiskBytes?.toInt(),
+        'filesBytes': o.filesBytes.toInt(),
+        'chatMediaBytes': o.chatMediaBytes.toInt(),
+        'historyBytes': o.historyBytes.toInt(),
+        'reclaimableBytes': o.reclaimableBytes.toInt(),
+        'otherBytes': o.otherBytes.toInt(),
+        'reclaimableChunkCount': o.reclaimableChunkCount.toInt(),
+        'reclaimBlockedPendingSync': o.reclaimBlockedPendingSync,
+        'truncated': o.truncated,
+        'largeFileThresholdBytes': o.largeFileThresholdBytes.toInt(),
+        'spaces': [
+          for (final s in o.spaces)
+            <String, Object?>{
+              'spaceHex': s.spaceHex,
+              'name': s.name,
+              'isPersonal': s.isPersonal,
+              'canRemove': s.canRemove,
+              'iconDataUrl': s.iconDataUrl,
+              'totalBytes': s.totalBytes.toInt(),
+              'filesBytes': s.filesBytes.toInt(),
+              'chatMediaBytes': s.chatMediaBytes.toInt(),
+              'otherBytes': s.otherBytes.toInt(),
+              'largestFiles': [
+                for (final f in s.largestFiles) _largeFileToWire(f),
+              ],
+            },
+        ],
+        'largestFiles': [
+          for (final f in o.largestFiles) _largeFileToWire(f),
+        ],
+      };
 
   void _setFocus(_ActiveFocusState next, {bool notify = true}) {
     final prevPid = activeWindowPid;
@@ -897,19 +948,6 @@ class HostRpcDispatcher {
     'writable': t.writable,
   };
 
-  Map<String, Object?> _processSummaryToMap(ProcessSummaryDto p) => {
-    'pid': p.pid.toInt(),
-    'ppid': p.ppid?.toInt(),
-    'kind': _processKindWire(p.kind),
-    'appId': p.appId,
-    'sourceSpaceHex': p.sourceSpaceHex,
-    'name': p.name,
-    'spaceHex': p.spaceHex,
-    'builtIn': p.builtIn,
-    'activeTarget':
-        p.activeTarget != null ? openTargetToMap(p.activeTarget!) : null,
-  };
-
   Map<String, Object?> _logEventToMap(VfsLogEventDto ev) => <String, Object?>{
     'subkeyOwnerHex': ev.subkeyOwnerHex,
     'subkeyNonceHex': ev.subkeyNonceHex,
@@ -1297,27 +1335,17 @@ class HostRpcDispatcher {
 
   WebShellVfsBridge _webShellVfsBridge(BigInt pid) {
     return WebShellVfsBridge(
-      stat: (path) =>
-          controller.vfsStat(pid, path, nodeId: nodeId, shellScoped: true),
-      readdir: (path) =>
-          controller.vfsReaddir(pid, path, nodeId: nodeId, shellScoped: true),
-      read: (path) =>
-          controller.vfsRead(pid, path, nodeId: nodeId, shellScoped: true),
-      write: (path, data) => controller.vfsWrite(
-        pid,
-        path,
-        data,
-        nodeId: nodeId,
-        shellScoped: true,
-      ),
-      mkdir: (path) =>
-          controller.vfsMkdir(pid, path, nodeId: nodeId, shellScoped: true),
+      stat: (path) => controller.vfsStat(pid, path, nodeId: nodeId),
+      readdir: (path) => controller.vfsReaddir(pid, path, nodeId: nodeId),
+      read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
+      write: (path, data) =>
+          controller.vfsWrite(pid, path, data, nodeId: nodeId),
+      mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
       mkdirWithPolicy: (path, policy) => controller.vfsMkdir(
         pid,
         path,
         writePolicy: policy,
         nodeId: nodeId,
-        shellScoped: true,
       ),
       writeWithPolicy: (path, data, policy) => controller.vfsWriteWithPolicy(
         pid,
@@ -1325,17 +1353,10 @@ class HostRpcDispatcher {
         data,
         policy,
         nodeId: nodeId,
-        shellScoped: true,
       ),
-      remove: (path) =>
-          controller.vfsRemove(pid, path, nodeId: nodeId, shellScoped: true),
-      rename: (from, to) => controller.vfsRename(
-        pid,
-        from,
-        to,
-        nodeId: nodeId,
-        shellScoped: true,
-      ),
+      remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
+      rename: (from, to) =>
+          controller.vfsRename(pid, from, to, nodeId: nodeId),
     );
   }
 
@@ -1466,26 +1487,6 @@ class HostRpcDispatcher {
     }
 
     switch (method) {
-      case 'proc.spawn':
-        _requireDesktopWm(callerPid, targetApp);
-        final appId = params['appId']?.toString() ?? '';
-        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final launched = await controller.procSpawnApp(
-          desktopPid: desk.pid,
-          appId: appId,
-          sourceSpaceHex: sourceSpaceHex,
-          nodeId: nodeId,
-        );
-        _children[launched.pid] = _ChildProcessEntry(launched);
-        _setFocus(_ChildPendingFocus(launched.pid), notify: false);
-        final descriptor = await transportDelegate.onChildSpawned(launched);
-        return buildSafeLaunchedProcessMap(launched, descriptor);
-
-      case 'proc.list':
-        _requireDesktopWm(callerPid, targetApp);
-        final list = await controller.procList(pid, nodeId: nodeId);
-        return list.map(_processSummaryToMap).toList();
-
       case 'proc.kill':
         _requireDesktopWm(callerPid, targetApp);
         final killPid = _parseOptionalBigInt(params['pid']);
@@ -1523,60 +1524,6 @@ class HostRpcDispatcher {
           );
         }
         return null;
-
-      case 'wm.grantMount':
-        _requireDesktopWm(callerPid, targetApp);
-        final targetPid = _parseOptionalBigInt(params['targetPid']);
-        final child = targetPid != null ? _children[targetPid]?.process : null;
-        if (targetPid == null || child == null) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.notFound,
-            'target process not found',
-          );
-        }
-        final mp = params['mountPoint']?.toString() ?? '/space/shared';
-        final sub = params['spaceSubpath']?.toString() ?? '/';
-        final writable = params['writable'] == true;
-        final appName = params['appName']?.toString().trim();
-        final spec = await uiDelegate.showDynamicMountGrant(
-          appName: (appName != null && appName.isNotEmpty)
-              ? appName
-              : _resolveAppLabel(child.name, child.appId),
-          mountPoint: mp,
-          spaceSubpath: sub,
-          writable: writable,
-        );
-        if (spec == null) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.cancelled,
-            'cancelled',
-          );
-        }
-        final updated = await controller.procGrantMount(
-          pid: targetPid,
-          mountPoint: spec.mountPoint,
-          spaceSubpath: spec.spaceSubpath,
-          writable: spec.writable,
-          nodeId: nodeId,
-        );
-        final existing = _children[targetPid];
-        if (existing != null) {
-          _children[targetPid] = existing.withProcess(
-            _withUpdatedMounts(existing.process, updated),
-          );
-        }
-        final mountsWire = mountsToList(updated);
-        transportDelegate.pushEvent(targetPid, 'host-update', <String, Object?>{
-          'meta': <String, Object?>{'mounts': mountsWire},
-        });
-        transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
-          'payload': <String, Object?>{
-            'kind': 'mounts-updated',
-            'pid': targetPid.toInt(),
-            'mounts': mountsWire,
-          },
-        });
-        return mountsWire;
 
       case 'pkg.listInstalled':
         _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
@@ -2077,24 +2024,68 @@ class HostRpcDispatcher {
         return mountsWire;
 
       case 'sys.requestSpaceMount':
-        final requester = onRequestSpaceMount;
-        if (requester == null) {
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open space mount permission dialog',
+        );
+        final reqSpaceHex =
+            params['spaceHex']?.toString().trim() ??
+            controller.selectedSpace?.spaceHex ??
+            '';
+        if (reqSpaceHex.isEmpty) {
           throw const HostRpcException(
-            ClientErrorCodeDto.unsupported,
-            'cross-space mount prompt is unavailable in this host surface',
+            ClientErrorCodeDto.invalidInput,
+            'spaceHex is required',
           );
         }
-        final reqSpaceHex = params['spaceHex']?.toString().trim() ?? '';
         final reqMp = params['mountPoint']?.toString().trim() ?? '/ctx/space';
         final reqSub = params['spaceSubpath']?.toString().trim() ?? '/';
         final reqWritable = params['writable'] == true;
-        final approved = await requester(
-          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
-          spaceHex: reqSpaceHex,
-          mountPoint: reqMp,
-          spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
-          writable: reqWritable,
-        );
+        final appLabel = _resolveAppLabel(targetApp.name, targetApp.appId);
+        final requester = onRequestSpaceMount;
+        final ({
+          String spaceHex,
+          String mountPoint,
+          String spaceSubpath,
+          bool writable,
+        })?
+        approved;
+        if (requester != null) {
+          approved = await requester(
+            appName: appLabel,
+            spaceHex: reqSpaceHex,
+            mountPoint: reqMp,
+            spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
+            writable: reqWritable,
+          );
+        } else {
+          String? targetSpaceName;
+          for (final sp in controller.spaces) {
+            if (sp.spaceHex.toLowerCase() == reqSpaceHex.toLowerCase()) {
+              targetSpaceName = sp.name;
+              break;
+            }
+          }
+          final modalAppLabel =
+              (targetSpaceName != null && targetSpaceName.isNotEmpty)
+              ? '$appLabel ($targetSpaceName)'
+              : appLabel;
+          final spec = await uiDelegate.showDynamicMountGrant(
+            appName: modalAppLabel,
+            mountPoint: reqMp,
+            spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
+            writable: reqWritable,
+          );
+          approved = spec == null
+              ? null
+              : (
+                  spaceHex: reqSpaceHex,
+                  mountPoint: spec.mountPoint,
+                  spaceSubpath: spec.spaceSubpath,
+                  writable: spec.writable,
+                );
+        }
         if (approved == null) {
           throw const HostRpcException(
             ClientErrorCodeDto.cancelled,
@@ -2774,17 +2765,6 @@ class HostRpcDispatcher {
         return null;
 
       case 'members.list':
-        _requireAnyCapability(targetApp, const [
-          capVfsMountCurrentEtcMembersRo,
-          capVfsMountHomeEtcMembersRo,
-          capVfsMountHomeEtcMembersRw,
-          capVfsMountAllEtcMembersRo,
-          capVfsMountAllEtcMembersRw,
-          capDomainReadAppChildren,
-          capDomainReadCurrentSpace,
-          capDomainReadAllSpaces,
-          capDomainManageSpaceGovernance,
-        ]);
         final rawListSpaceHex = params['spaceHex']?.toString().trim();
         final listSpaceHex =
             (rawListSpaceHex != null && rawListSpaceHex.isNotEmpty)
@@ -2811,13 +2791,6 @@ class HostRpcDispatcher {
             .toList();
 
       case 'members.getSelfProfile':
-        _requireAnyCapability(targetApp, const [
-          capVfsMountCurrentEtcMembersRo,
-          capVfsMountHomeEtcMembersRo,
-          capVfsMountHomeEtcMembersRw,
-          capVfsMountAllEtcMembersRo,
-          capVfsMountAllEtcMembersRw,
-        ]);
         final rawSelfSpaceHex = params['spaceHex']?.toString().trim();
         final selfSpaceHex =
             (rawSelfSpaceHex != null && rawSelfSpaceHex.isNotEmpty)
@@ -2831,16 +2804,6 @@ class HostRpcDispatcher {
         return _selfProfileToMap(profile);
 
       case 'members.setSelfProfile':
-        _requireAnyCapability(targetApp, const [
-          capVfsMountHomeEtcMembersRw,
-          capVfsMountAllEtcMembersRw,
-        ]);
-        if (targetApp.scope != DomainKindDto.home) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'only home-scoped apps may modify the default personal profile',
-          );
-        }
         final updatedDefault = await controller.membersSetSelfProfile(
           pid,
           nameUpdate: _parseProfileTextUpdate(params),
@@ -2850,10 +2813,6 @@ class HostRpcDispatcher {
         return _selfProfileToMap(updatedDefault);
 
       case 'members.setSpaceProfile':
-        _requireAnyCapability(targetApp, const [
-          capVfsMountHomeEtcMembersRw,
-          capVfsMountAllEtcMembersRw,
-        ]);
         final rawSetSpaceHex = params['spaceHex']?.toString().trim();
         final setSpaceHex =
             (rawSetSpaceHex != null && rawSetSpaceHex.isNotEmpty)
@@ -3151,11 +3110,6 @@ class HostRpcDispatcher {
           ClientUiScaleModeDto.auto => 'auto',
           ClientUiScaleModeDto.manual => 'manual',
         };
-        final wallpaperFitWire = switch (prefs.wallpaperFit) {
-          WallpaperFitDto.cover => 'cover',
-          WallpaperFitDto.contain => 'contain',
-          WallpaperFitDto.center => 'center',
-        };
         final effectiveUiScale = (_env['uiScale'] as num?)?.toDouble() ??
             (prefs.uiScaleMode == ClientUiScaleModeDto.manual
                 ? prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct) / 100.0
@@ -3168,21 +3122,7 @@ class HostRpcDispatcher {
           'uiScaleMode': uiScaleModeWire,
           'uiScalePct': prefs.uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
           'effectiveUiScale': effectiveUiScale,
-          'dockOpacityPct': prefs.dockOpacityPct.clamp(
-            kMinDockOpacityPct,
-            kMaxDockOpacityPct,
-          ),
-          'dockBlurPx': prefs.dockBlurPx.clamp(0, kMaxDockBlurPx),
-          'windowOpacityPct': prefs.windowOpacityPct.clamp(
-            kMinWindowOpacityPct,
-            kMaxWindowOpacityPct,
-          ),
-          'windowBlurPx': prefs.windowBlurPx.clamp(0, kMaxWindowBlurPx),
-          'wallpaperFit': wallpaperFitWire,
-          'wallpaperDimPct': prefs.wallpaperDimPct.clamp(
-            0,
-            kMaxWallpaperDimPct,
-          ),
+          'surfacePrefs': Map<String, String>.of(prefs.surfacePrefs),
           'viewportWidth': viewportWidth,
           'viewportHeight': viewportHeight,
         };
@@ -3217,6 +3157,49 @@ class HostRpcDispatcher {
               },
           ],
           'pendingPairingsCount': controller.pendingPairingsCount,
+        };
+
+      case 'host.getStorageOverview':
+        _requireCapability(targetApp, capHostNodeRead);
+        final overview = await controller.gateway.storageOverview(
+          nodeId: nodeId,
+        );
+        return _storageOverviewToWire(overview);
+
+      case 'host.setStorageQuota':
+        _requireCapability(targetApp, capHostStorageManage);
+        final rawQuota = params['quotaBytes'];
+        BigInt? parsedQuota;
+        if (rawQuota != null) {
+          if (rawQuota is int) {
+            parsedQuota = BigInt.from(rawQuota);
+          } else if (rawQuota is num &&
+              rawQuota.isFinite &&
+              rawQuota == rawQuota.truncateToDouble()) {
+            parsedQuota = BigInt.from(rawQuota.toInt());
+          } else if (rawQuota is String) {
+            parsedQuota = BigInt.tryParse(rawQuota.trim());
+          }
+          if (parsedQuota == null || parsedQuota <= BigInt.zero) {
+            throw ArgumentError(
+              'quotaBytes must be null or a positive integer',
+            );
+          }
+        }
+        final updated = await controller.gateway.setStorageQuota(
+          nodeId: nodeId,
+          quotaBytes: parsedQuota,
+        );
+        return _storageOverviewToWire(updated);
+
+      case 'host.reclaimStorage':
+        _requireCapability(targetApp, capHostStorageManage);
+        final result = await controller.gateway.reclaimStorage(nodeId: nodeId);
+        return <String, Object?>{
+          'freedBytes': result.freedBytes.toInt(),
+          'freedChunks': result.freedChunks.toInt(),
+          'remainingPhysicalBytes': result.remainingPhysicalBytes.toInt(),
+          'abortedPendingDeps': result.abortedPendingDeps,
         };
 
       case 'host.updatePreferences':
@@ -3271,62 +3254,30 @@ class HostRpcDispatcher {
           kMinUiScalePct,
           kMaxUiScalePct,
         );
-        final nextDockOpacityPct = parseBoundedInt(
-          'dockOpacityPct',
-          kMinDockOpacityPct,
-          kMaxDockOpacityPct,
-        );
-        final nextDockBlurPx = parseBoundedInt(
-          'dockBlurPx',
-          0,
-          kMaxDockBlurPx,
-        );
-        final nextWindowOpacityPct = parseBoundedInt(
-          'windowOpacityPct',
-          kMinWindowOpacityPct,
-          kMaxWindowOpacityPct,
-        );
-        final nextWindowBlurPx = parseBoundedInt(
-          'windowBlurPx',
-          0,
-          kMaxWindowBlurPx,
-        );
-        final nextWallpaperDimPct = parseBoundedInt(
-          'wallpaperDimPct',
-          0,
-          kMaxWallpaperDimPct,
-        );
-        WallpaperFitDto? nextWallpaperFit;
-        if (params.containsKey('wallpaperFit') &&
-            params['wallpaperFit'] != null) {
-          nextWallpaperFit = switch (params['wallpaperFit'].toString()) {
-            'cover' => WallpaperFitDto.cover,
-            'contain' => WallpaperFitDto.contain,
-            'center' => WallpaperFitDto.center,
-            final other => throw ArgumentError('invalid wallpaperFit: $other'),
-          };
+        Map<String, String?>? nextSurfacePrefsPatch;
+        if (params.containsKey('surfacePrefs') && params['surfacePrefs'] != null) {
+          final rawMap = params['surfacePrefs'];
+          if (rawMap is! Map) {
+            throw ArgumentError('surfacePrefs must be an object');
+          }
+          nextSurfacePrefsPatch = <String, String?>{};
+          for (final entry in rawMap.entries) {
+            final k = entry.key.toString();
+            final v = entry.value;
+            nextSurfacePrefsPatch[k] = v?.toString();
+          }
         }
         if (nextTheme != null ||
             nextLocale != null ||
             nextUiScaleMode != null ||
             nextUiScalePct != null ||
-            nextDockOpacityPct != null ||
-            nextDockBlurPx != null ||
-            nextWindowOpacityPct != null ||
-            nextWindowBlurPx != null ||
-            nextWallpaperFit != null ||
-            nextWallpaperDimPct != null) {
+            (nextSurfacePrefsPatch != null && nextSurfacePrefsPatch.isNotEmpty)) {
           await controller.updateClientPreferences(
             themeMode: nextTheme,
             locale: nextLocale,
             uiScaleMode: nextUiScaleMode,
             uiScalePct: nextUiScalePct,
-            dockOpacityPct: nextDockOpacityPct,
-            dockBlurPx: nextDockBlurPx,
-            windowOpacityPct: nextWindowOpacityPct,
-            windowBlurPx: nextWindowBlurPx,
-            wallpaperFit: nextWallpaperFit,
-            wallpaperDimPct: nextWallpaperDimPct,
+            surfacePrefsPatch: nextSurfacePrefsPatch,
           );
         }
         final updated = controller.preferences;
@@ -3349,25 +3300,7 @@ class HostRpcDispatcher {
             kMinUiScalePct,
             kMaxUiScalePct,
           ),
-          'dockOpacityPct': updated.dockOpacityPct.clamp(
-            kMinDockOpacityPct,
-            kMaxDockOpacityPct,
-          ),
-          'dockBlurPx': updated.dockBlurPx.clamp(0, kMaxDockBlurPx),
-          'windowOpacityPct': updated.windowOpacityPct.clamp(
-            kMinWindowOpacityPct,
-            kMaxWindowOpacityPct,
-          ),
-          'windowBlurPx': updated.windowBlurPx.clamp(0, kMaxWindowBlurPx),
-          'wallpaperFit': switch (updated.wallpaperFit) {
-            WallpaperFitDto.cover => 'cover',
-            WallpaperFitDto.contain => 'contain',
-            WallpaperFitDto.center => 'center',
-          },
-          'wallpaperDimPct': updated.wallpaperDimPct.clamp(
-            0,
-            kMaxWallpaperDimPct,
-          ),
+          'surfacePrefs': Map<String, String>.of(updated.surfacePrefs),
         };
 
       case 'host.getAssetMeta':

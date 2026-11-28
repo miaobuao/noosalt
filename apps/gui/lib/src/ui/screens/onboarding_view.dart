@@ -745,29 +745,55 @@ class _OnboardingViewState extends State<OnboardingView>
                                                 return Padding(
                                                   padding:
                                                       const EdgeInsets.only(
-                                                    top: 2,
+                                                    top: 4,
                                                   ),
-                                                  child: FilledButton.icon(
-                                                    key: const ValueKey(
-                                                      'create_identity_button',
-                                                    ),
-                                                    style:
-                                                        FilledButton.styleFrom(
-                                                      minimumSize: const Size
-                                                          .fromHeight(48),
-                                                      shape:
-                                                          const StadiumBorder(),
-                                                    ),
-                                                    onPressed: ctrl.busy
-                                                        ? null
-                                                        : _beginCreateIdentity,
-                                                    icon: const Icon(
-                                                      Icons.key_rounded,
-                                                      size: 20,
-                                                    ),
-                                                    label: Text(
-                                                      l10n.createIdentity,
-                                                    ),
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .stretch,
+                                                    children: [
+                                                      Text(
+                                                        l10n.onboardingCreateIdentityHint,
+                                                        textAlign:
+                                                            TextAlign.center,
+                                                        style: TextStyle(
+                                                          color: cs
+                                                              .onSurfaceVariant,
+                                                          fontSize: 13,
+                                                          height: 1.45,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(
+                                                        height: 14,
+                                                      ),
+                                                      FilledButton.icon(
+                                                        key: const ValueKey(
+                                                          'create_identity_button',
+                                                        ),
+                                                        style: FilledButton
+                                                            .styleFrom(
+                                                          minimumSize:
+                                                              const Size
+                                                                  .fromHeight(
+                                                            48,
+                                                          ),
+                                                          shape:
+                                                              const StadiumBorder(),
+                                                        ),
+                                                        onPressed: ctrl.busy
+                                                            ? null
+                                                            : _beginCreateIdentity,
+                                                        icon: const Icon(
+                                                          Icons.key_rounded,
+                                                          size: 20,
+                                                        ),
+                                                        label: Text(
+                                                          l10n.createIdentity,
+                                                        ),
+                                                      ),
+                                                    ],
                                                   ),
                                                 );
                                               }
@@ -1130,6 +1156,10 @@ class _OnboardingViewState extends State<OnboardingView>
                                                           ),
                                                           suffixIcon:
                                                               IconButton(
+                                                            tooltip:
+                                                                _obscureRecoveryPassword
+                                                                    ? l10n.showPasswordTooltip
+                                                                    : l10n.hidePasswordTooltip,
                                                             onPressed: () =>
                                                                 setState(
                                                               () => _obscureRecoveryPassword =

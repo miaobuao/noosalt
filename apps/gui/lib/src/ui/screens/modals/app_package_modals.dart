@@ -54,6 +54,7 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'sys:host:asset_read' => l10n.capHostAssetRead,
     'sys:host:asset_write' => l10n.capHostAssetWrite,
     'sys:host:node_read' => l10n.capHostNodeRead,
+    'sys:host:storage_manage' => l10n.capHostStorageManage,
     'actions:invoke' => l10n.capActionsInvoke,
     'intent:open' => l10n.capSysOpen,
     'intent:save_as' => l10n.capSysSaveAs,

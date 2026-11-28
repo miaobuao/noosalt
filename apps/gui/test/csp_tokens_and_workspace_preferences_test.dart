@@ -26,12 +26,7 @@ class _RegressionFakeGateway implements ClientGateway {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
-    dockOpacityPct: 84,
-    dockBlurPx: 20,
-    windowOpacityPct: 100,
-    windowBlurPx: 20,
-    wallpaperFit: WallpaperFitDto.cover,
-    wallpaperDimPct: 0,
+    surfacePrefs: <String, String>{},
   );
 
   int spawnDesktopCalls = 0;
@@ -118,6 +113,55 @@ class _RegressionFakeGateway implements ClientGateway {
         endpointHex: 'ep_$nodeId',
         addrs: const [],
       );
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.zero,
+        physicalBlobBytes: BigInt.zero,
+        filesBytes: BigInt.zero,
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.zero,
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.zero,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async => StorageOverviewDto(
+    totalUsedBytes: BigInt.zero,
+    physicalBlobBytes: BigInt.zero,
+    quotaBytes: quotaBytes,
+    filesBytes: BigInt.zero,
+    chatMediaBytes: BigInt.zero,
+    historyBytes: BigInt.zero,
+    reclaimableBytes: BigInt.zero,
+    otherBytes: BigInt.zero,
+    reclaimableChunkCount: BigInt.zero,
+    reclaimBlockedPendingSync: false,
+    truncated: false,
+    largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+    spaces: const [],
+    largestFiles: const [],
+  );
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async => StorageReclaimResultDto(
+    freedBytes: BigInt.zero,
+    freedChunks: BigInt.zero,
+    remainingPhysicalBytes: BigInt.zero,
+    abortedPendingDeps: false,
+  );
 
   @override
   Future<EnrolleePairingDto?> enrolleePairingStatus({
@@ -231,7 +275,7 @@ void main() {
     });
 
     testWidgets(
-      'buildDesignTokens emits dock/window glass tokens and alpha-modulates translucent windows',
+      'buildDesignTokens emits host-universal color and scale tokens without WM chrome coupling',
       (tester) async {
         late BuildContext darkCtx;
         await tester.pumpWidget(
@@ -245,31 +289,12 @@ void main() {
             ),
           ),
         );
-        final solidTokens = buildDesignTokens(
-          darkCtx,
-          dockOpacityPct: 72,
-          dockBlurPx: 24,
-          windowOpacityPct: 100,
-          windowBlurPx: 18,
-        );
-        expect(solidTokens['--ui-dock-opacity'], '0.72');
-        expect(solidTokens['--ui-dock-blur'], '24px');
-        expect(solidTokens['--ui-window-opacity'], '1.00');
-        expect(solidTokens['--ui-window-blur'], '18px');
-        expect(solidTokens['--ui-surface'], solidTokens['--ui-surface-solid']);
-
-        final glassTokens = buildDesignTokens(
-          darkCtx,
-          dockOpacityPct: 60,
-          dockBlurPx: 30,
-          windowOpacityPct: 75,
-          windowBlurPx: 26,
-        );
-        expect(glassTokens['--ui-window-opacity'], '0.75');
-        expect(glassTokens['--ui-window-blur'], '26px');
-        expect(glassTokens['--ui-surface'], startsWith('rgba('));
-        expect(glassTokens['--ui-surface'], endsWith(', 0.75)'));
-        expect(glassTokens['--ui-surface-solid'], startsWith('#'));
+        final tokens = buildDesignTokens(darkCtx, uiScale: 1.25);
+        expect(tokens['--ui-scale'], '1.25');
+        expect(tokens['--ui-surface'], tokens['--ui-surface-solid']);
+        expect(tokens['--ui-surface-solid'], startsWith('#'));
+        expect(tokens.containsKey('--ui-dock-opacity'), isFalse);
+        expect(tokens.containsKey('--ui-window-opacity'), isFalse);
       },
     );
 
@@ -622,21 +647,11 @@ void main() {
           locale: ClientLocaleDto.zhCn,
         );
 
-        expect(
-          controller.preferences,
-          const ClientPreferencesDto(
-            themeMode: ClientThemeModeDto.dark,
-            locale: ClientLocaleDto.zhCn,
-            uiScaleMode: ClientUiScaleModeDto.auto,
-            uiScalePct: 100,
-            dockOpacityPct: 84,
-            dockBlurPx: 20,
-            windowOpacityPct: 100,
-            windowBlurPx: 20,
-            wallpaperFit: WallpaperFitDto.cover,
-            wallpaperDimPct: 0,
-          ),
-        );
+        expect(controller.preferences.themeMode, ClientThemeModeDto.dark);
+        expect(controller.preferences.locale, ClientLocaleDto.zhCn);
+        expect(controller.preferences.uiScaleMode, ClientUiScaleModeDto.auto);
+        expect(controller.preferences.uiScalePct, 100);
+        expect(controller.preferences.surfacePrefs, isEmpty);
 
         firstCallGate.complete(
           const ClientPreferencesDto(
@@ -644,48 +659,23 @@ void main() {
             locale: ClientLocaleDto.system,
             uiScaleMode: ClientUiScaleModeDto.auto,
             uiScalePct: 100,
-            dockOpacityPct: 84,
-            dockBlurPx: 20,
-            windowOpacityPct: 100,
-            windowBlurPx: 20,
-            wallpaperFit: WallpaperFitDto.cover,
-            wallpaperDimPct: 0,
+            surfacePrefs: <String, String>{},
           ),
         );
 
         await Future.wait([f1, f2, f3]);
 
-        expect(
-          controller.preferences,
-          const ClientPreferencesDto(
-            themeMode: ClientThemeModeDto.dark,
-            locale: ClientLocaleDto.zhCn,
-            uiScaleMode: ClientUiScaleModeDto.auto,
-            uiScalePct: 100,
-            dockOpacityPct: 84,
-            dockBlurPx: 20,
-            windowOpacityPct: 100,
-            windowBlurPx: 20,
-            wallpaperFit: WallpaperFitDto.cover,
-            wallpaperDimPct: 0,
-          ),
-        );
+        expect(controller.preferences.themeMode, ClientThemeModeDto.dark);
+        expect(controller.preferences.locale, ClientLocaleDto.zhCn);
+        expect(controller.preferences.uiScaleMode, ClientUiScaleModeDto.auto);
+        expect(controller.preferences.uiScalePct, 100);
+        expect(controller.preferences.surfacePrefs, isEmpty);
         expect(recordedWrites.length, 2);
-        expect(
-          recordedWrites.last,
-          const ClientPreferencesDto(
-            themeMode: ClientThemeModeDto.dark,
-            locale: ClientLocaleDto.zhCn,
-            uiScaleMode: ClientUiScaleModeDto.auto,
-            uiScalePct: 100,
-            dockOpacityPct: 84,
-            dockBlurPx: 20,
-            windowOpacityPct: 100,
-            windowBlurPx: 20,
-            wallpaperFit: WallpaperFitDto.cover,
-            wallpaperDimPct: 0,
-          ),
-        );
+        expect(recordedWrites.last.themeMode, ClientThemeModeDto.dark);
+        expect(recordedWrites.last.locale, ClientLocaleDto.zhCn);
+        expect(recordedWrites.last.uiScaleMode, ClientUiScaleModeDto.auto);
+        expect(recordedWrites.last.uiScalePct, 100);
+        expect(recordedWrites.last.surfacePrefs, isEmpty);
 
         controller.dispose();
         await gateway.disposeStreams();

@@ -163,13 +163,8 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     final viewportSize = MediaQuery.sizeOf(context);
     final uiScaleMode = widget.controller.uiScaleMode;
     final uiScalePct = widget.controller.uiScalePct;
-    final dockOpacityPct = widget.controller.dockOpacityPct;
-    final dockBlurPx = widget.controller.dockBlurPx;
-    final windowOpacityPct = widget.controller.windowOpacityPct;
-    final windowBlurPx = widget.controller.windowBlurPx;
-    final wallpaperFit = widget.controller.wallpaperFit;
-    final wallpaperDimPct = widget.controller.wallpaperDimPct;
-    final workbenchBackdrop = widget.controller.workbenchBackdrop;
+    final surfacePrefs = widget.controller.surfacePrefs;
+    final hostAssets = widget.controller.hostAssets;
     final effectiveUiScale = resolveEffectiveUiScale(
       mode: uiScaleMode,
       manualPct: uiScalePct,
@@ -178,10 +173,6 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     final tokens = buildDesignTokens(
       context,
       uiScale: effectiveUiScale,
-      dockOpacityPct: dockOpacityPct,
-      dockBlurPx: dockBlurPx,
-      windowOpacityPct: windowOpacityPct,
-      windowBlurPx: windowBlurPx,
     );
     final space = widget.controller.selectedSpace ??
         (widget.controller.spaces.isNotEmpty
@@ -195,13 +186,8 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       uiScaleMode: uiScaleMode,
       uiScalePct: uiScalePct,
       effectiveUiScale: effectiveUiScale,
-      dockOpacityPct: dockOpacityPct,
-      dockBlurPx: dockBlurPx,
-      windowOpacityPct: windowOpacityPct,
-      windowBlurPx: windowBlurPx,
-      wallpaperFit: wallpaperFit,
-      wallpaperDimPct: wallpaperDimPct,
-      workbenchBackdrop: workbenchBackdrop,
+      surfacePrefs: surfacePrefs,
+      hostAssets: hostAssets,
     );
     gw.updateDesignState(
       tokens: tokens,

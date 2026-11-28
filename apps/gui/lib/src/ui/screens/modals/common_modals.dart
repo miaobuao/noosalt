@@ -319,12 +319,13 @@ class ModalFrame extends StatelessWidget {
                         ),
                       ),
                     ),
-                    TextButton(
+                    IconButton(
                       onPressed: () {
                         onDismissError?.call();
                         Navigator.of(context).pop();
                       },
-                      child: Text(l10n.close),
+                      tooltip: l10n.close,
+                      icon: const Icon(Icons.close_rounded),
                     ),
                   ],
                 ),

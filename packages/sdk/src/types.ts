@@ -522,12 +522,7 @@ export interface HostPreferencesState {
   uiScaleMode: HostUiScaleMode;
   uiScalePct: number;
   effectiveUiScale: number;
-  dockOpacityPct: number;
-  dockBlurPx: number;
-  windowOpacityPct: number;
-  windowBlurPx: number;
-  wallpaperFit: HostWallpaperFit;
-  wallpaperDimPct: number;
+  surfacePrefs: Record<string, string>;
   viewportWidth?: number | null;
   viewportHeight?: number | null;
 }
@@ -546,17 +541,61 @@ export interface HostNodeStatus {
   pendingPairingsCount: number;
 }
 
+export type HostStorageItemCategory = "file" | "chat_media";
+
+export interface HostLargeFile {
+  spaceHex: string;
+  spaceName: string;
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  category: HostStorageItemCategory;
+}
+
+export interface HostSpaceStorage {
+  spaceHex: string;
+  name: string;
+  isPersonal: boolean;
+  canRemove: boolean;
+  iconDataUrl: string | null;
+  totalBytes: number;
+  filesBytes: number;
+  chatMediaBytes: number;
+  otherBytes: number;
+  largestFiles: HostLargeFile[];
+}
+
+export interface HostStorageOverview {
+  totalUsedBytes: number;
+  physicalBlobBytes: number;
+  quotaBytes: number | null;
+  availableDiskBytes: number | null;
+  filesBytes: number;
+  chatMediaBytes: number;
+  historyBytes: number;
+  reclaimableBytes: number;
+  otherBytes: number;
+  reclaimableChunkCount: number;
+  reclaimBlockedPendingSync: boolean;
+  truncated: boolean;
+  largeFileThresholdBytes: number;
+  spaces: HostSpaceStorage[];
+  largestFiles: HostLargeFile[];
+}
+
+export interface HostStorageReclaimResult {
+  freedBytes: number;
+  freedChunks: number;
+  remainingPhysicalBytes: number;
+  abortedPendingDeps: boolean;
+}
+
 export interface HostPreferencesPatch {
   themeMode?: HostThemeMode;
   locale?: HostLocalePref;
   uiScaleMode?: HostUiScaleMode;
   uiScalePct?: number;
-  dockOpacityPct?: number;
-  dockBlurPx?: number;
-  windowOpacityPct?: number;
-  windowBlurPx?: number;
-  wallpaperFit?: HostWallpaperFit;
-  wallpaperDimPct?: number;
+  surfacePrefs?: Record<string, string | null>;
 }
 
 export interface HostPreferencesSnapshot {
@@ -564,12 +603,7 @@ export interface HostPreferencesSnapshot {
   locale: HostLocalePref;
   uiScaleMode: HostUiScaleMode;
   uiScalePct: number;
-  dockOpacityPct: number;
-  dockBlurPx: number;
-  windowOpacityPct: number;
-  windowBlurPx: number;
-  wallpaperFit: HostWallpaperFit;
-  wallpaperDimPct: number;
+  surfacePrefs: Record<string, string>;
 }
 
 export interface CapturedAudioResult {
@@ -635,13 +669,8 @@ export interface AppEnv {
   uiScale?: number;
   uiScaleMode?: HostUiScaleMode;
   uiScalePct?: number;
-  dockOpacityPct?: number;
-  dockBlurPx?: number;
-  windowOpacityPct?: number;
-  windowBlurPx?: number;
-  wallpaperFit?: HostWallpaperFit;
-  wallpaperDimPct?: number;
-  workbenchBackdrop?: HostAssetInfo | null;
+  surfacePrefs?: Record<string, string>;
+  hostAssets?: Record<string, HostAssetInfo | null>;
   viewportWidth?: number;
   viewportHeight?: number;
   spaceHex: string;
@@ -1454,11 +1483,6 @@ export interface SpaceKernelApi {
     ) => Promise<void>;
   };
   proc: {
-    spawn: (
-      appId: string,
-      opts?: SpawnProcessOptions,
-    ) => Promise<LaunchedProcess>;
-    list: (opts?: CallOptions) => Promise<ProcessSummary[]>;
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
   };
   wm: {
@@ -1471,16 +1495,6 @@ export interface SpaceKernelApi {
       pid: number | null,
       opts?: { title?: string; subtitle?: string } & CallOptions,
     ) => Promise<void>;
-    grantMount: (
-      targetPid: number,
-      opts?: {
-        mountPoint?: string;
-        spaceSubpath?: string;
-        writable?: boolean;
-        appName?: string;
-        signal?: AbortSignal;
-      },
-    ) => Promise<VfsMountInfo[]>;
     onWindowEvent: (fn: (ev: WmEvent) => void) => () => void;
   };
   compositor: {
@@ -1521,6 +1535,12 @@ export interface SpaceKernelApi {
     getNodeStatus: (
       opts?: { refreshDevices?: boolean } & CallOptions,
     ) => Promise<HostNodeStatus>;
+    getStorageOverview: (opts?: CallOptions) => Promise<HostStorageOverview>;
+    setStorageQuota: (
+      quotaBytes: number | null,
+      opts?: CallOptions,
+    ) => Promise<HostStorageOverview>;
+    reclaimStorage: (opts?: CallOptions) => Promise<HostStorageReclaimResult>;
     updatePreferences: (
       patch: HostPreferencesPatch,
       opts?: CallOptions,

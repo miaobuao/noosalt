@@ -296,12 +296,7 @@ class _RpcTestGateway implements ClientGateway {
       locale: ClientLocaleDto.system,
       uiScaleMode: ClientUiScaleModeDto.auto,
       uiScalePct: 100,
-      dockOpacityPct: 84,
-      dockBlurPx: 20,
-      windowOpacityPct: 100,
-      windowBlurPx: 20,
-      wallpaperFit: WallpaperFitDto.cover,
-      wallpaperDimPct: 0,
+      surfacePrefs: <String, String>{},
     ),
   );
 
@@ -319,6 +314,55 @@ class _RpcTestGateway implements ClientGateway {
         endpointHex: 'ep_1',
         addrs: const [],
       );
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.zero,
+        physicalBlobBytes: BigInt.zero,
+        filesBytes: BigInt.zero,
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.zero,
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.zero,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async => StorageOverviewDto(
+    totalUsedBytes: BigInt.zero,
+    physicalBlobBytes: BigInt.zero,
+    quotaBytes: quotaBytes,
+    filesBytes: BigInt.zero,
+    chatMediaBytes: BigInt.zero,
+    historyBytes: BigInt.zero,
+    reclaimableBytes: BigInt.zero,
+    otherBytes: BigInt.zero,
+    reclaimableChunkCount: BigInt.zero,
+    reclaimBlockedPendingSync: false,
+    truncated: false,
+    largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+    spaces: const [],
+    largestFiles: const [],
+  );
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async => StorageReclaimResultDto(
+    freedBytes: BigInt.zero,
+    freedChunks: BigInt.zero,
+    remainingPhysicalBytes: BigInt.zero,
+    abortedPendingDeps: false,
+  );
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async {
@@ -385,7 +429,6 @@ class _RpcTestGateway implements ClientGateway {
     httpHosts: const [],
   );
 
-  @override
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt nodeId,
     required BigInt desktopPid,
@@ -439,7 +482,6 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     required List<int> data,
-    bool shellScoped = false,
   }) async {
     files[path] = Uint8List.fromList(data);
   }
@@ -449,7 +491,6 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   }) async => files[path] ?? Uint8List(0);
 
   @override
@@ -562,7 +603,6 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     VfsWritePolicyDto? writePolicy,
-    bool shellScoped = false,
   }) async {
     mkdirCalls.add((path, writePolicy));
   }
@@ -572,7 +612,6 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   }) async => VfsStatDto(
     path: path,
     kind: VfsNodeKindDto.directory,
@@ -596,7 +635,6 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   }) async => [
     VfsDirEntryDto(
       name: 'apps',
@@ -1184,30 +1222,24 @@ void main() {
       expect(rebindResp.statusCode, HttpStatus.forbidden);
       await rebindResp.drain<void>();
 
-      // 2. Spawn two child apps via desktop HTTP RPC -> distinct per-pid ports & origins, zero entryHtml/appFiles!
-      final spawnFilesResp = await _postRpcRaw(
-        client: client,
-        server: desktopServer,
-        contentType: 'application/json',
-        body: Uint8List.fromList(
-          utf8.encode(
-            jsonEncode({
-              'method': 'proc.spawn',
-              'params': {'appId': 'sys.files'},
-            }),
-          ),
-        ),
+      // 2. Register child app on HostRpcDispatcher + transport -> distinct per-pid ports & origins, zero entryHtml/appFiles!
+      final filesProc = await gateway.procSpawnApp(
+        nodeId: BigInt.one,
+        desktopPid: desktopProc.pid,
+        appId: 'sys.files',
       );
-      expect(spawnFilesResp.status, HttpStatus.ok);
-      final spawnFilesJson =
-          jsonDecode(utf8.decode(spawnFilesResp.body)) as Map<String, dynamic>;
-      expect(spawnFilesJson['ok'], isTrue);
-      final filesResult = spawnFilesJson['result'] as Map<String, dynamic>;
+      dispatcher.registerChildProcess(filesProc);
+      dispatcher.syncFocusedPid(filesProc.pid);
+      final filesDesc = await transport.onChildSpawned(filesProc);
+      final filesResult = dispatcher.buildSafeLaunchedProcessMap(
+        filesProc,
+        filesDesc,
+      );
       expect(filesResult.containsKey('entryHtml'), isFalse);
       expect(filesResult.containsKey('appFiles'), isFalse);
       expect(filesResult['launchUrl'], isA<String>());
 
-      final filesPid = BigInt.from(filesResult['pid'] as int);
+      final filesPid = filesProc.pid;
       final filesServer = transport.serverForPid(filesPid)!;
       expect(filesServer.port, isNot(desktopServer.port));
       expect(filesServer.bootSecret, isNot(desktopServer.bootSecret));
@@ -1297,13 +1329,10 @@ void main() {
       expect(preflight.status, HttpStatus.forbidden);
       expect(preflight.headers.value('access-control-allow-origin'), isNull);
 
-      // 4. Child CANNOT call desktop-only RPCs or proc.proxy.
+      // 4. Child CANNOT call desktop-only RPCs.
       for (final forbiddenMethod in const [
-        'proc.spawn',
-        'proc.list',
         'proc.kill',
         'wm.setActiveWindow',
-        'wm.grantMount',
       ]) {
         final r = await _postRpcRaw(
           client: client,
@@ -1952,12 +1981,14 @@ void main() {
         controller.dispose();
       });
 
-      final filesRaw =
-          await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'sys.files',
-              })
-              as Map<String, dynamic>;
-      final filesPid = BigInt.from(filesRaw['pid'] as int);
+      final filesProc = await gateway.procSpawnApp(
+        nodeId: BigInt.one,
+        desktopPid: desktopProc.pid,
+        appId: 'sys.files',
+      );
+      dispatcher.registerChildProcess(filesProc);
+      dispatcher.syncFocusedPid(filesProc.pid);
+      final filesPid = filesProc.pid;
 
       await dispatcher.dispatch(filesPid, 'vfs.mkdir', {
         'path': '/space/apps',
@@ -2270,12 +2301,15 @@ void main() {
         controller.dispose();
       });
 
-      final spawned =
-          await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'sys.chat',
-              })
-              as Map<String, Object?>;
-      final chatPid = BigInt.from(spawned['pid']! as int);
+      final chatProc = await gateway.procSpawnApp(
+        nodeId: BigInt.one,
+        desktopPid: desktopProc.pid,
+        appId: 'sys.chat',
+      );
+      dispatcher.registerChildProcess(chatProc);
+      dispatcher.syncFocusedPid(chatProc.pid);
+      await transport.onChildSpawned(chatProc);
+      final chatPid = chatProc.pid;
       final chatServer = transport.serverForPid(chatPid)!;
 
       // 1. sys.connect over HTTP JSON
@@ -2721,12 +2755,16 @@ void main() {
       transport.bindDispatcher(dispatcher);
       final desktopServer = await transport.startDesktopOrigin(desktopProc);
 
-      final spawned =
-          await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
-                'appId': 'sys.files',
-              })
-              as Map<String, Object?>;
-      final filesPid = BigInt.from(spawned['pid']! as int);
+      const testBackdropSlot = 'workbench.backdrop';
+      final filesProc = await gateway.procSpawnApp(
+        nodeId: BigInt.one,
+        desktopPid: desktopProc.pid,
+        appId: 'sys.files',
+      );
+      dispatcher.registerChildProcess(filesProc);
+      dispatcher.syncFocusedPid(filesProc.pid);
+      await transport.onChildSpawned(filesProc);
+      final filesPid = filesProc.pid;
       final filesServer = transport.serverForPid(filesPid)!;
 
       final client = HttpClient();
@@ -2742,10 +2780,10 @@ void main() {
       final cancelled = await dispatcher.dispatch(
         filesPid,
         'sys.setHostAsset',
-        {'slot': kWorkbenchBackdropSlot, 'path': '/space/loop.mp4'},
+        {'slot': testBackdropSlot, 'path': '/space/loop.mp4'},
       );
       expect((cancelled as Map)['status'], 'cancelled');
-      expect(controller.workbenchBackdrop, isNull);
+      expect(controller.cachedHostAsset(testBackdropSlot), isNull);
       expect(uiDelegate.hostAssetConfirmCalls.length, 1);
 
       // 2. User approves portal confirmation -> host asset committed with sourcePin & cached on controller.
@@ -2753,17 +2791,20 @@ void main() {
       final applied = await dispatcher.dispatch(
         filesPid,
         'sys.setHostAsset',
-        {'slot': kWorkbenchBackdropSlot, 'path': '/space/loop.mp4'},
+        {'slot': testBackdropSlot, 'path': '/space/loop.mp4'},
       );
       expect((applied as Map)['status'], 'applied');
       expect(gateway.seenSourcePins, hasLength(1));
-      expect(controller.workbenchBackdrop?.fileName, 'loop.mp4');
-      expect(controller.workbenchBackdrop?.kind, HostAssetMediaKindDto.video);
+      expect(controller.cachedHostAsset(testBackdropSlot)?.fileName, 'loop.mp4');
+      expect(
+        controller.cachedHostAsset(testBackdropSlot)?.kind,
+        HostAssetMediaKindDto.video,
+      );
 
       // 3. Workbench server (with sys:host:asset_read) serves HTTP 206 Partial Content Range streaming.
-      final rev = controller.workbenchBackdrop!.revision;
+      final rev = controller.cachedHostAsset(testBackdropSlot)!.revision;
       final assetUri = Uri.parse(
-        'http://localhost:${desktopServer.port}/_spacekernel/host-asset/$kWorkbenchBackdropSlot/$rev',
+        'http://localhost:${desktopServer.port}/_spacekernel/host-asset/$testBackdropSlot/$rev',
       );
       final req = await client.getUrl(assetUri);
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=100-199');
@@ -2781,7 +2822,7 @@ void main() {
       // 4. Unauthorized child process (without sys:host:asset_read / sys:host:asset_write) gets 403.
       final deniedReq = await client.getUrl(
         Uri.parse(
-          'http://localhost:${filesServer.port}/_spacekernel/host-asset/$kWorkbenchBackdropSlot/$rev',
+          'http://localhost:${filesServer.port}/_spacekernel/host-asset/$testBackdropSlot/$rev',
         ),
       );
       final deniedResp = await deniedReq.close();

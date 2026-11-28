@@ -1365,7 +1365,8 @@ class AppIconBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final effectiveRadius = radius ?? (size * 0.28);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final effectiveRadius = radius ?? (size * 0.25);
     final decoded = _decodeIconWidget();
     final colors = _fallbackColors();
     return Container(
@@ -1382,22 +1383,40 @@ class AppIconBadge extends StatelessWidget {
             : null,
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.14),
-            blurRadius: 6,
+            color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.12),
+            blurRadius: 8,
             offset: const Offset(0, 2),
           ),
         ],
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(effectiveRadius),
-        child: decoded ??
-            Center(
-              child: Icon(
-                Icons.apps_rounded,
-                size: size * 0.56,
-                color: Colors.white,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            decoded ??
+                Center(
+                  child: Icon(
+                    Icons.apps_rounded,
+                    size: size * 0.56,
+                    color: Colors.white,
+                  ),
+                ),
+            IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(effectiveRadius),
+                  border: Border.all(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.13)
+                        : Colors.black.withValues(alpha: 0.09),
+                    width: 0.75,
+                  ),
+                ),
               ),
             ),
+          ],
+        ),
       ),
     );
   }

@@ -164,28 +164,6 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<Uint8List> readSysAsset(String path) =>
       gateway.readSysAsset(path: path);
 
-  Future<LaunchedProcessDto> procSpawnApp({
-    required BigInt desktopPid,
-    required String appId,
-    String? sourceSpaceHex,
-    BigInt? nodeId,
-  }) =>
-      gateway.procSpawnApp(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        desktopPid: desktopPid,
-        appId: appId,
-        sourceSpaceHex: sourceSpaceHex,
-      );
-
-  Future<List<ProcessSummaryDto>> procList(
-    BigInt pid, {
-    BigInt? nodeId,
-  }) =>
-      gateway.procList(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-      );
-
   Future<List<BigInt>> procKill(BigInt pid, {BigInt? nodeId}) async {
     final resolvedNodeId = nodeId ?? _requireActiveNodeId();
     return gateway.procKill(nodeId: resolvedNodeId, pid: pid);

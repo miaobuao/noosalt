@@ -129,12 +129,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
-    dockOpacityPct: 84,
-    dockBlurPx: 20,
-    windowOpacityPct: 100,
-    windowBlurPx: 20,
-    wallpaperFit: WallpaperFitDto.cover,
-    wallpaperDimPct: 0,
+    surfacePrefs: <String, String>{},
   );
   final List<ClientPreferencesDto> preferenceUpdates = [];
   final Map<String, String> pairingBundleUserMap;
@@ -333,6 +328,40 @@ class _MultiAccountFakeGateway implements ClientGateway {
       addrs: const ['127.0.0.1:4433'],
     );
   }
+
+  @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) async =>
+      StorageOverviewDto(
+        totalUsedBytes: BigInt.zero,
+        physicalBlobBytes: BigInt.zero,
+        filesBytes: BigInt.zero,
+        chatMediaBytes: BigInt.zero,
+        historyBytes: BigInt.zero,
+        reclaimableBytes: BigInt.zero,
+        otherBytes: BigInt.zero,
+        reclaimableChunkCount: BigInt.zero,
+        reclaimBlockedPendingSync: false,
+        truncated: false,
+        largeFileThresholdBytes: BigInt.from(50 * 1024 * 1024),
+        spaces: const [],
+        largestFiles: const [],
+      );
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) async => storageOverview(nodeId: nodeId);
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({
+    required BigInt nodeId,
+  }) async => StorageReclaimResultDto(
+    freedBytes: BigInt.zero,
+    freedChunks: BigInt.zero,
+    remainingPhysicalBytes: BigInt.zero,
+    abortedPendingDeps: false,
+  );
 
   @override
   Future<EnrolleePairingDto?> enrolleePairingStatus({
@@ -970,7 +999,7 @@ void main() {
         find.byKey(const ValueKey('generate_offer_button')),
         findsOneWidget,
       );
-      await tester.tap(find.text('Close').first);
+      await tester.tap(find.byTooltip('Close').first);
       await tester.pumpAndSettle();
 
       // 2) rename_account opens Trusted Rename Account dialog and updates active account label.
@@ -993,21 +1022,14 @@ void main() {
         locale: ClientLocaleDto.zhCn,
       );
       await tester.pumpAndSettle();
+      expect(gateway.preferenceUpdates.last.themeMode, ClientThemeModeDto.dark);
+      expect(gateway.preferenceUpdates.last.locale, ClientLocaleDto.zhCn);
       expect(
-        gateway.preferenceUpdates.last,
-        const ClientPreferencesDto(
-          themeMode: ClientThemeModeDto.dark,
-          locale: ClientLocaleDto.zhCn,
-          uiScaleMode: ClientUiScaleModeDto.auto,
-          uiScalePct: 100,
-          dockOpacityPct: 84,
-          dockBlurPx: 20,
-          windowOpacityPct: 100,
-          windowBlurPx: 20,
-          wallpaperFit: WallpaperFitDto.cover,
-          wallpaperDimPct: 0,
-        ),
+        gateway.preferenceUpdates.last.uiScaleMode,
+        ClientUiScaleModeDto.auto,
       );
+      expect(gateway.preferenceUpdates.last.uiScalePct, 100);
+      expect(gateway.preferenceUpdates.last.surfacePrefs, isEmpty);
       expect(controller.themeMode, ThemeMode.dark);
       expect(controller.effectiveLocale, const Locale('zh'));
     },

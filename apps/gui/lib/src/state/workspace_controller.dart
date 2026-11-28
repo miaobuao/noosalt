@@ -60,8 +60,6 @@ String shortHex(String hex, {int head = 8, int tail = 6}) {
   return '${hex.substring(0, head)}...${hex.substring(hex.length - tail)}';
 }
 
-const String kWorkbenchBackdropSlot = 'workbench.backdrop';
-
 abstract class _WorkspaceControllerBase extends ChangeNotifier {
   final ClientGateway gateway;
   final String dataDir;
@@ -79,12 +77,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     locale: ClientLocaleDto.system,
     uiScaleMode: ClientUiScaleModeDto.auto,
     uiScalePct: 100,
-    dockOpacityPct: 84,
-    dockBlurPx: 20,
-    windowOpacityPct: 100,
-    windowBlurPx: 20,
-    wallpaperFit: WallpaperFitDto.cover,
-    wallpaperDimPct: 0,
+    surfacePrefs: <String, String>{},
   );
   final Map<String, HostAssetInfoDto> _hostAssets = <String, HostAssetInfoDto>{};
   int _prefsEpoch = 0;
@@ -119,20 +112,11 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   int get uiScalePct => _preferences.uiScalePct;
 
-  int get dockOpacityPct => _preferences.dockOpacityPct;
+  Map<String, String> get surfacePrefs =>
+      Map<String, String>.unmodifiable(_preferences.surfacePrefs);
 
-  int get dockBlurPx => _preferences.dockBlurPx;
-
-  int get windowOpacityPct => _preferences.windowOpacityPct;
-
-  int get windowBlurPx => _preferences.windowBlurPx;
-
-  WallpaperFitDto get wallpaperFit => _preferences.wallpaperFit;
-
-  int get wallpaperDimPct => _preferences.wallpaperDimPct;
-
-  HostAssetInfoDto? get workbenchBackdrop =>
-      _hostAssets[kWorkbenchBackdropSlot];
+  Map<String, HostAssetInfoDto> get hostAssets =>
+      Map<String, HostAssetInfoDto>.unmodifiable(_hostAssets);
 
   HostAssetInfoDto? cachedHostAsset(String slot) => _hostAssets[slot];
 

@@ -429,6 +429,8 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
     }
   }
 
+  bool _nameTouched = false;
+
   @override
   void dispose() {
     _dirController.dispose();
@@ -456,12 +458,25 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
     return segs.isEmpty ? '/' : '/${segs.join('/')}';
   }
 
+  void _submitSaveAs() {
+    Navigator.of(context).pop(
+      SaveAsResult(
+        dirSubpath: _normalizeDir(_dirController.text),
+        fileName: _nameController.text.trim(),
+        spaceHex: _selectedSpaceHex,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final canSave = _isValidDir(_dirController.text) &&
-        _isValidFileName(_nameController.text);
+    final dirValid = _isValidDir(_dirController.text);
+    final nameValid = _isValidFileName(_nameController.text);
+    final canSave = dirValid && nameValid;
+    final showNameError =
+        !nameValid && (_nameTouched || _nameController.text.isNotEmpty);
 
     return Dialog(
       key: const ValueKey('save_as_dialog'),
@@ -551,7 +566,11 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
                 TextField(
                   key: const ValueKey('save_as_dir_input'),
                   controller: _dirController,
-                  decoration: const InputDecoration(hintText: '/'),
+                  textInputAction: TextInputAction.next,
+                  decoration: InputDecoration(
+                    hintText: '/',
+                    errorText: dirValid ? null : l10n.saveAsInvalidDirError,
+                  ),
                   style: TextStyle(
                     color: cs.onSurface,
                     fontSize: 13.5,
@@ -572,8 +591,20 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
                 TextField(
                   key: const ValueKey('save_as_name_input'),
                   controller: _nameController,
+                  textInputAction: TextInputAction.done,
+                  onChanged: (_) {
+                    if (!_nameTouched) {
+                      setState(() => _nameTouched = true);
+                    }
+                  },
+                  onSubmitted: (_) {
+                    if (canSave) _submitSaveAs();
+                  },
                   decoration: InputDecoration(
                     hintText: l10n.fileNamePlaceholder,
+                    errorText: showNameError
+                        ? l10n.saveAsInvalidFileNameError
+                        : null,
                   ),
                 ),
                 const SizedBox(height: 22),
@@ -590,17 +621,7 @@ class _SaveAsDialogState extends State<_SaveAsDialog> {
                     ),
                     FilledButton(
                       key: const ValueKey('save_as_confirm'),
-                      onPressed: !canSave
-                          ? null
-                          : () => Navigator.of(context).pop(
-                                SaveAsResult(
-                                  dirSubpath: _normalizeDir(
-                                    _dirController.text,
-                                  ),
-                                  fileName: _nameController.text.trim(),
-                                  spaceHex: _selectedSpaceHex,
-                                ),
-                              ),
+                      onPressed: !canSave ? null : _submitSaveAs,
                       child: Text(l10n.saveAsAction),
                     ),
                   ],
@@ -636,7 +657,6 @@ Future<bool> showSetHostAssetConfirmModal(
       final cs = Theme.of(ctx).colorScheme;
       final l10n = AppLocalizations.of(ctx)!;
       final isVideo = source.kind == HostAssetMediaKindDto.video;
-      final isBackdrop = source.slot == 'workbench.backdrop';
       final kindLabel = isVideo
           ? l10n.setWallpaperKindVideo
           : l10n.setWallpaperKindImage;
@@ -644,30 +664,19 @@ Future<bool> showSetHostAssetConfirmModal(
       return AlertDialog(
         key: const ValueKey('set_host_asset_confirm_dialog'),
         icon: Icon(
-          isVideo ? Icons.movie_outlined : Icons.wallpaper_rounded,
+          isVideo ? Icons.movie_outlined : Icons.image_outlined,
           color: cs.primary,
           size: 28,
         ),
-        title: Text(
-          isBackdrop
-              ? l10n.setWallpaperConfirmTitle
-              : l10n.setHostAssetConfirmTitle,
-        ),
+        title: Text(l10n.setHostAssetConfirmTitle),
         content: Text(
-          isBackdrop
-              ? l10n.setWallpaperConfirmBody(
-                  appName,
-                  source.fileName,
-                  kindLabel,
-                  sizeLabel,
-                )
-              : l10n.setHostAssetConfirmBody(
-                  appName,
-                  source.fileName,
-                  kindLabel,
-                  sizeLabel,
-                  source.slot,
-                ),
+          l10n.setHostAssetConfirmBody(
+            appName,
+            source.fileName,
+            kindLabel,
+            sizeLabel,
+            source.slot,
+          ),
         ),
         actions: [
           TextButton(
@@ -678,11 +687,7 @@ Future<bool> showSetHostAssetConfirmModal(
           FilledButton(
             key: const ValueKey('set_host_asset_confirm_btn'),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(
-              isBackdrop
-                  ? l10n.setWallpaperConfirmAction
-                  : l10n.setHostAssetConfirmAction,
-            ),
+            child: Text(l10n.setHostAssetConfirmAction),
           ),
         ],
       );

@@ -55,6 +55,15 @@ abstract interface class ClientGateway {
 
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId});
 
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId});
+
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  });
+
+  Future<StorageReclaimResultDto> reclaimStorage({required BigInt nodeId});
+
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId});
 
   Future<SpaceSummaryDto> createSpace({
@@ -135,18 +144,6 @@ abstract interface class ClientGateway {
   });
 
   Future<Uint8List> readSysAsset({required String path});
-
-  Future<LaunchedProcessDto> procSpawnApp({
-    required BigInt nodeId,
-    required BigInt desktopPid,
-    required String appId,
-    String? sourceSpaceHex,
-  });
-
-  Future<List<ProcessSummaryDto>> procList({
-    required BigInt nodeId,
-    required BigInt pid,
-  });
 
   Future<List<BigInt>> procKill({
     required BigInt nodeId,
@@ -355,21 +352,18 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   });
 
   Future<List<VfsDirEntryDto>> vfsReaddir({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   });
 
   Future<Uint8List> vfsRead({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   });
 
   Future<void> vfsWrite({
@@ -377,7 +371,6 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String path,
     required List<int> data,
-    bool shellScoped = false,
   });
 
   Future<void> vfsWriteWithPolicy({
@@ -386,7 +379,6 @@ abstract interface class ClientGateway {
     required String path,
     required List<int> data,
     required VfsWritePolicyDto writePolicy,
-    bool shellScoped = false,
   });
 
   Future<void> vfsMkdir({
@@ -394,14 +386,12 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String path,
     VfsWritePolicyDto? writePolicy,
-    bool shellScoped = false,
   });
 
   Future<void> vfsRemove({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
   });
 
   Future<void> vfsRename({
@@ -409,7 +399,6 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String from,
     required String to,
-    bool shellScoped = false,
   });
 
   Future<BigInt> vfsOpen({
@@ -925,6 +914,20 @@ class FrbClientGateway implements ClientGateway {
       frb.nodeStatus(nodeId: nodeId);
 
   @override
+  Future<StorageOverviewDto> storageOverview({required BigInt nodeId}) =>
+      frb.storageOverview(nodeId: nodeId);
+
+  @override
+  Future<StorageOverviewDto> setStorageQuota({
+    required BigInt nodeId,
+    BigInt? quotaBytes,
+  }) => frb.setStorageQuota(nodeId: nodeId, quotaBytes: quotaBytes);
+
+  @override
+  Future<StorageReclaimResultDto> reclaimStorage({required BigInt nodeId}) =>
+      frb.reclaimStorage(nodeId: nodeId);
+
+  @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) =>
       frb.listSpaces(nodeId: nodeId);
 
@@ -1052,27 +1055,6 @@ class FrbClientGateway implements ClientGateway {
   @override
   Future<Uint8List> readSysAsset({required String path}) =>
       frb.readSysAsset(path: path);
-
-  @override
-  Future<LaunchedProcessDto> procSpawnApp({
-    required BigInt nodeId,
-    required BigInt desktopPid,
-    required String appId,
-    String? sourceSpaceHex,
-  }) =>
-      frb.procSpawnApp(
-        nodeId: nodeId,
-        desktopPid: desktopPid,
-        appId: appId,
-        sourceSpaceHex: sourceSpaceHex,
-      );
-
-  @override
-  Future<List<ProcessSummaryDto>> procList({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) =>
-      frb.procList(nodeId: nodeId, pid: pid);
 
   @override
   Future<List<BigInt>> procKill({
@@ -1463,39 +1445,21 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
-  }) => frb.vfsStat(
-    nodeId: nodeId,
-    pid: pid,
-    path: path,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsStat(nodeId: nodeId, pid: pid, path: path);
 
   @override
   Future<List<VfsDirEntryDto>> vfsReaddir({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
-  }) => frb.vfsReaddir(
-    nodeId: nodeId,
-    pid: pid,
-    path: path,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsReaddir(nodeId: nodeId, pid: pid, path: path);
 
   @override
   Future<Uint8List> vfsRead({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
-  }) => frb.vfsRead(
-    nodeId: nodeId,
-    pid: pid,
-    path: path,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsRead(nodeId: nodeId, pid: pid, path: path);
 
   @override
   Future<void> vfsWrite({
@@ -1503,14 +1467,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     required List<int> data,
-    bool shellScoped = false,
-  }) => frb.vfsWrite(
-    nodeId: nodeId,
-    pid: pid,
-    path: path,
-    data: data,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsWrite(nodeId: nodeId, pid: pid, path: path, data: data);
 
   @override
   Future<void> vfsWriteWithPolicy({
@@ -1519,14 +1476,12 @@ class FrbClientGateway implements ClientGateway {
     required String path,
     required List<int> data,
     required VfsWritePolicyDto writePolicy,
-    bool shellScoped = false,
   }) => frb.vfsWriteWithPolicy(
     nodeId: nodeId,
     pid: pid,
     path: path,
     data: data,
     writePolicy: writePolicy,
-    shellScoped: shellScoped,
   );
 
   @override
@@ -1535,13 +1490,11 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
     required String path,
     VfsWritePolicyDto? writePolicy,
-    bool shellScoped = false,
   }) => frb.vfsMkdir(
     nodeId: nodeId,
     pid: pid,
     path: path,
     writePolicy: writePolicy,
-    shellScoped: shellScoped,
   );
 
   @override
@@ -1549,13 +1502,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
     required String path,
-    bool shellScoped = false,
-  }) => frb.vfsRemove(
-    nodeId: nodeId,
-    pid: pid,
-    path: path,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsRemove(nodeId: nodeId, pid: pid, path: path);
 
   @override
   Future<void> vfsRename({
@@ -1563,14 +1510,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
     required String from,
     required String to,
-    bool shellScoped = false,
-  }) => frb.vfsRename(
-    nodeId: nodeId,
-    pid: pid,
-    from: from,
-    to: to,
-    shellScoped: shellScoped,
-  );
+  }) => frb.vfsRename(nodeId: nodeId, pid: pid, from: from, to: to);
 
   @override
   Future<BigInt> vfsOpen({

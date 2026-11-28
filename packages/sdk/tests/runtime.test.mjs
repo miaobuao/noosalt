@@ -210,7 +210,7 @@ test("enforces one-shot hostPort guard against duplicate init messages", async (
   await callP;
 });
 
-test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMount, and createInvite", async () => {
+test("strips AbortSignal from RPC params in saveAs, requestMount, and createInvite", async () => {
   const { api, win, parentWindow } = createMockRuntimeHarness();
   const port = createMockPort("main");
   win.dispatch("message", {
@@ -248,37 +248,7 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
   mountAc.abort();
   await assert.rejects(mountP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
-  // 3. proc.spawn
-  const spawnAc = new AbortController();
-  const spawnP = api.proc.spawn("sys.files", {
-    focus: true,
-    signal: spawnAc.signal,
-  });
-  await Promise.resolve();
-  assert.equal(port.sent.length, 3);
-  assert.equal("signal" in port.sent[2].payload.params, false);
-  assert.equal(port.sent[2].payload.params.appId, "sys.files");
-  assert.equal(port.sent[2].payload.params.focus, true);
-  spawnAc.abort();
-  await assert.rejects(spawnP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
-
-  // 4. wm.grantMount
-  const wmGrantAc = new AbortController();
-  const wmGrantP = api.wm.grantMount(42, {
-    mountPoint: "/space/shared",
-    spaceSubpath: "/docs",
-    writable: true,
-    signal: wmGrantAc.signal,
-  });
-  await Promise.resolve();
-  assert.equal(port.sent.length, 4);
-  assert.equal(port.sent[3].payload.method, "wm.grantMount");
-  assert.equal("signal" in port.sent[3].payload.params, false);
-  assert.equal(port.sent[3].payload.params.targetPid, 42);
-  wmGrantAc.abort();
-  await assert.rejects(wmGrantP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
-
-  // 5. members.createInvite
+  // 3. members.createInvite
   const inviteAc = new AbortController();
   const inviteP = api.members.createInvite({
     role: "Editor",
@@ -286,10 +256,10 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, spawn, grantMo
     signal: inviteAc.signal,
   });
   await Promise.resolve();
-  assert.equal(port.sent.length, 5);
-  assert.equal("signal" in port.sent[4].payload.params, false);
-  assert.equal(port.sent[4].payload.params.role, "Editor");
-  assert.deepEqual(port.sent[4].payload.params.audience, { kind: "open", maxUses: 1 });
+  assert.equal(port.sent.length, 3);
+  assert.equal("signal" in port.sent[2].payload.params, false);
+  assert.equal(port.sent[2].payload.params.role, "Editor");
+  assert.deepEqual(port.sent[2].payload.params.audience, { kind: "open", maxUses: 1 });
   inviteAc.abort();
   await assert.rejects(inviteP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 });

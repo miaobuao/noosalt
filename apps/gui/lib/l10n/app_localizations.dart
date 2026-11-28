@@ -2240,6 +2240,12 @@ abstract class AppLocalizations {
   /// **'Read local account summary, paired devices, and node details'**
   String get capHostNodeRead;
 
+  /// No description provided for @capHostStorageManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage local storage limit and clear temporary cache'**
+  String get capHostStorageManage;
+
   /// No description provided for @capHostSecuritySpaceLifecycle.
   ///
   /// In en, this message translates to:
@@ -2568,6 +2574,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Transfer ownership'**
   String get confirmTransferOwnershipAction;
+
+  /// No description provided for @onboardingCreateIdentityHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Generate an end-to-end encrypted identity stored locally on this device.'**
+  String get onboardingCreateIdentityHint;
+
+  /// No description provided for @showPasswordTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Show password'**
+  String get showPasswordTooltip;
+
+  /// No description provided for @hidePasswordTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide password'**
+  String get hidePasswordTooltip;
+
+  /// No description provided for @pasteAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Paste'**
+  String get pasteAction;
+
+  /// No description provided for @saveAsInvalidDirError.
+  ///
+  /// In en, this message translates to:
+  /// **'Directory must start with / and cannot contain .. or \\'**
+  String get saveAsInvalidDirError;
+
+  /// No description provided for @saveAsInvalidFileNameError.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a valid file name without / or \\'**
+  String get saveAsInvalidFileNameError;
 }
 
 class _AppLocalizationsDelegate
