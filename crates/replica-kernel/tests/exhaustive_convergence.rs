@@ -1,27 +1,28 @@
 //! Exhaustive multi-replica arrival-order permutation and state-space convergence tests
-//! running directly against the production L1 `replica_kernel::Kernel`.
+//! running directly against the pure single-step `replica_kernel` primitives via `MemoryReplica`.
 //!
 //! Covers:
 //! 1. All 7! = 5,040 arrival permutations of Genesis duplicate encapsulation, same-scope
-//!    supersession, unsealed causal descendants, and retroactive `HistorySeal` reconciliation
-//!    plus step-bounded conservative GC over cyclic cross-object reference graphs.
-//! 2. All asynchronous parent/child interleavings of managed-subdomain interval revocation,
-//!    late historical control suffix replay, certified `FreezeEpoch` single-seat takeover,
-//!    uncertified freeze preservation, and concurrent adversarial takeover/rollback attacks.
+//!    supersession, unsealed causal descendants, and retroactive `HistorySeal` reconciliation.
+//! 2. All 7! = 5,040 arrival permutations of two-tier strict-hierarchy authority DAG concurrency:
+//!    multi-Manager concurrent conflicts, Owner preemption of a revoked Manager's branch, and
+//!    retroactive eviction of data records referencing preempted phases.
+//! 3. All asynchronous parent/child interleavings of `ManagedChild` private-channel creation,
+//!    parent revocation (including revoke-then-reinvite), parent `TransferOwnership` sovereignty
+//!    propagation, and `AdvanceParentAnchor` cascade stripping.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
 
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
     ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility, GcStepOutcome,
-    GrantableRole, HistorySealV1, InlinePayload, Kernel, KernelError, MAX_INLINE_SEAL_RECORDS,
-    MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret,
-    RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionRef, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TakeoverProof, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, GrantableRole, GroupId, HistorySealV1,
+    InlinePayload, MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD, MemoryReplica,
+    ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret, RecordAdmissionState,
+    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionRef, Role,
+    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WritePolicy,
 };
 
 fn make_blob(domain: AccessDomainId, phase: DomainControlId, tag: u8) -> (BlobRef, BlobChunkId) {
@@ -60,50 +61,64 @@ fn next_permutation<T: Ord>(slice: &mut [T]) -> bool {
 
 #[derive(Clone)]
 enum ArrivalItem {
-    Record(SignedRecordV1),
-    Control(DomainControlRecordV1),
+    Record(Box<SignedRecordV1>),
+    Control(Box<DomainControlRecordV1>, Option<PhaseSecret>),
 }
 
 /// Drives a replica through an arbitrary arrival order, retrying `PendingDependency` items
 /// until fixpoint (mirroring asynchronous out-of-order network delivery + dependency redelivery).
-fn deliver_order_to_fixpoint(mut kernel: Kernel, items: &[ArrivalItem], order: &[usize]) -> Kernel {
+fn deliver_order_to_fixpoint(
+    mut replica: MemoryReplica,
+    items: &[ArrivalItem],
+    order: &[usize],
+) -> MemoryReplica {
     let mut pending_records: Vec<SignedRecordV1> = Vec::new();
-    let mut pending_controls: Vec<DomainControlRecordV1> = Vec::new();
+    let mut pending_controls: Vec<(DomainControlRecordV1, Option<PhaseSecret>)> = Vec::new();
 
     for &idx in order {
         match &items[idx] {
             ArrivalItem::Record(rec) => {
                 if matches!(
-                    kernel.accept_record(rec.clone(), AdmissionOrigin::Remote),
+                    replica.accept_record((**rec).clone(), AdmissionOrigin::Remote),
                     AcceptOutcome::PendingDependency { .. }
                 ) {
-                    pending_records.push(rec.clone());
+                    pending_records.push((**rec).clone());
                 }
             }
-            ArrivalItem::Control(ctrl) => {
-                if kernel.apply_domain_control(ctrl.clone()).is_err() {
-                    pending_controls.push(ctrl.clone());
+            ArrivalItem::Control(ctrl, sec) => {
+                if let Ok(delta) = replica.apply_domain_control((**ctrl).clone()) {
+                    if let Some(secret) = sec {
+                        let _ = replica.register_phase_secret(
+                            ctrl.domain,
+                            delta.control_id,
+                            secret.clone(),
+                        );
+                    }
+                } else {
+                    pending_controls.push(((**ctrl).clone(), sec.clone()));
                 }
             }
         }
 
-        // Drain any newly unblocked dependencies to fixpoint.
         loop {
             let mut progressed = false;
 
             let mut next_ctrls = Vec::new();
-            for c in pending_controls.drain(..) {
-                if kernel.apply_domain_control(c.clone()).is_ok() {
+            for (c, sec) in pending_controls.drain(..) {
+                if let Ok(delta) = replica.apply_domain_control(c.clone()) {
+                    if let Some(secret) = sec {
+                        let _ = replica.register_phase_secret(c.domain, delta.control_id, secret);
+                    }
                     progressed = true;
                 } else {
-                    next_ctrls.push(c);
+                    next_ctrls.push((c, sec));
                 }
             }
             pending_controls = next_ctrls;
 
             let mut next_recs = Vec::new();
             for r in pending_records.drain(..) {
-                match kernel.accept_record(r.clone(), AdmissionOrigin::Remote) {
+                match replica.accept_record(r.clone(), AdmissionOrigin::Remote) {
                     AcceptOutcome::PendingDependency { .. } => next_recs.push(r),
                     AcceptOutcome::Admitted { .. }
                     | AcceptOutcome::DeterministicallyRejected(_)
@@ -128,11 +143,11 @@ fn deliver_order_to_fixpoint(mut kernel: Kernel, items: &[ArrivalItem], order: &
         pending_records.is_empty(),
         "all records must settle to Admitted or DeterministicallyRejected by fixpoint"
     );
-    kernel
+    replica
 }
 
 #[test]
-fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_permutations() {
+fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutations() {
     let owner = UserIdentity::from_seed([0x11; 32]);
     let dev = DeviceIdentity::from_seed(owner.user_id(), [0x12; 32]);
     let uc = UserControlRecordV1::sign(
@@ -147,14 +162,13 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
     let dom_id = AccessDomainId::from_bytes([0x20; 32]);
     let dc_gen = DomainControlRecordV1::sign(
         dom_id,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom_id,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: owner.user_id(),
             },
@@ -165,8 +179,6 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
     let phase0 = dc_gen.control_id();
     let secret0 = PhaseSecret::from_bytes([0x21; 32]);
 
-    // 1. DomainRoot directory object (`SubkeyAuthorOnly`), child file object (`Direct`),
-    //    cyclic object pair (`cyc_a <-> cyc_b`), and unreachable orphan object (`orphan`).
     let dir_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("tid"),
         write_policy: WritePolicy::SubkeyAuthorOnly {
@@ -180,15 +192,12 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
     };
     let dir_oid = dir_spec.derive_object_id(dom_id);
 
-    let (blob_gen, cid_gen) = make_blob(dom_id, phase0, 0xA1);
+    let (blob_gen, _cid_gen) = make_blob(dom_id, phase0, 0xA1);
     let (blob_o1, cid_o1) = make_blob(dom_id, phase0, 0xA2);
-    let (blob_u1, cid_u1) = make_blob(dom_id, phase0, 0xA3);
-    let (blob_u2, cid_u2) = make_blob(dom_id, phase0, 0xA4);
-    let (blob_k1_old, cid_k1_old) = make_blob(dom_id, phase0, 0xA5);
+    let (blob_u1, _cid_u1) = make_blob(dom_id, phase0, 0xA3);
+    let (blob_u2, _cid_u2) = make_blob(dom_id, phase0, 0xA4);
+    let (blob_k1_old, _cid_k1_old) = make_blob(dom_id, phase0, 0xA5);
     let (blob_k2, cid_k2) = make_blob(dom_id, phase0, 0xA6);
-    let (blob_cyc_a, cid_cyc_a) = make_blob(dom_id, phase0, 0xA7);
-    let (blob_cyc_b, cid_cyc_b) = make_blob(dom_id, phase0, 0xA8);
-    let (blob_orphan, cid_orphan) = make_blob(dom_id, phase0, 0xA9);
 
     let file_ext = RecordPayloadV1::External(blob_gen.clone());
     let file_spec = ObjectGenesisV1 {
@@ -202,43 +211,9 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
     };
     let file_oid = file_spec.derive_object_id(dom_id);
 
-    let cyc_a_spec = ObjectGenesisV1 {
-        type_id: TypeId::new("core.file@1").expect("tid"),
-        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::mergeable(8).expect("dag"),
-        flags: ObjectFlags::NONE,
-        creator_user: owner.user_id(),
-        creation_nonce: [0x33; 32],
-        initial_content_root: None,
-    };
-    let cyc_a_oid = cyc_a_spec.derive_object_id(dom_id);
-
-    let cyc_b_spec = ObjectGenesisV1 {
-        type_id: TypeId::new("core.file@1").expect("tid"),
-        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::mergeable(8).expect("dag"),
-        flags: ObjectFlags::NONE,
-        creator_user: owner.user_id(),
-        creation_nonce: [0x34; 32],
-        initial_content_root: None,
-    };
-    let cyc_b_oid = cyc_b_spec.derive_object_id(dom_id);
-
-    let orphan_ext = RecordPayloadV1::External(blob_orphan.clone());
-    let orphan_spec = ObjectGenesisV1 {
-        type_id: TypeId::new("core.file@1").expect("tid"),
-        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::mergeable(8).expect("dag"),
-        flags: ObjectFlags::NONE,
-        creator_user: owner.user_id(),
-        creation_nonce: [0x35; 32],
-        initial_content_root: Some(orphan_ext.content_root()),
-    };
-    let orphan_oid = orphan_spec.derive_object_id(dom_id);
-
     let dc_set_root = DomainControlRecordV1::sign(
         dom_id,
-        Some(phase0),
+        BoundedCanonicalSet::singleton(phase0).expect("p"),
         1,
         0,
         None,
@@ -260,7 +235,6 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
                 author: dev.device_ref(),
                 policy_phase: phase0,
                 parents: BoundedCanonicalSet::try_new(parents).expect("parents"),
-                write_grant: None,
             },
             pt,
             &secret0,
@@ -270,7 +244,6 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
         .expect("seal record")
     };
 
-    // Baseline static records installed before the permutation race.
     let dir_gen = seal_rec(
         dir_oid,
         vec![],
@@ -317,103 +290,16 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
             StorageEpoch(1),
             Some(k2),
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"entry-k2").expect("in")),
-            BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![
-                RetentionRef::Object {
-                    domain: dom_id,
-                    object: cyc_a_oid,
-                },
+            BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(
                 RetentionRef::Blob(blob_k2),
-            ])
+            )
             .expect("refs"),
         )
         .expect("s2a"),
         0x42,
     );
 
-    // Cyclic objects A <-> B reachable from DomainRoot via `s2a`.
-    let cyc_a_gen = seal_rec(
-        cyc_a_oid,
-        vec![],
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            cyc_a_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("cyc a gen"),
-        0x43,
-    );
-    let cyc_a_link = seal_rec(
-        cyc_a_oid,
-        vec![cyc_a_gen.record_id()],
-        &RecordPlaintextV1::append(
-            StorageEpoch(1),
-            None,
-            RecordPayloadV1::External(blob_cyc_a.clone()),
-            BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![
-                RetentionRef::Object {
-                    domain: dom_id,
-                    object: cyc_b_oid,
-                },
-                RetentionRef::Blob(blob_cyc_a),
-            ])
-            .expect("refs"),
-        )
-        .expect("cyc a link"),
-        0x44,
-    );
-    let cyc_b_gen = seal_rec(
-        cyc_b_oid,
-        vec![],
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            cyc_b_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("cyc b gen"),
-        0x45,
-    );
-    let cyc_b_link = seal_rec(
-        cyc_b_oid,
-        vec![cyc_b_gen.record_id()],
-        &RecordPlaintextV1::append(
-            StorageEpoch(1),
-            None,
-            RecordPayloadV1::External(blob_cyc_b.clone()),
-            BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![
-                RetentionRef::Object {
-                    domain: dom_id,
-                    object: cyc_a_oid,
-                },
-                RetentionRef::Blob(blob_cyc_b),
-            ])
-            .expect("refs"),
-        )
-        .expect("cyc b link"),
-        0x46,
-    );
-    let orphan_gen = seal_rec(
-        orphan_oid,
-        vec![],
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            orphan_spec,
-            Some(orphan_ext),
-            BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_orphan)).expect("orphan ref"),
-        )
-        .expect("orphan gen"),
-        0x47,
-    );
-
-    // 7 racing items whose arrival order will be exhaustively permuted (7! = 5,040 orders!):
-    //  0: g_a  (Genesis encapsulation A for file_oid, blob_gen)
-    //  1: g_b  (Alternate legal Genesis encapsulation B for same ObjectGenesisV1, blob_gen)
-    //  2: o1   (Object-scoped successor of g_a, blob_o1 -> supersedes blob_gen)
-    //  3: u1   (Unsealed rogue successor of o1, blob_u1 -> MUST be evicted by HistorySeal)
-    //  4: u2   (Causal descendant of u1, blob_u2 -> MUST be transitively evicted!)
-    //  5: s1b  (Subkey k1 successor of s1a, drops blob_k1_old while keeping file_oid & k2 intact)
-    //  6: seal (DomainControlOp::RotatePhase sealing phase0 WITHOUT u1 and u2!)
+    // 7 racing items permuted through all 7! = 5,040 orders:
     let g_a = seal_rec(
         file_oid,
         vec![],
@@ -438,8 +324,6 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
         .expect("g_b"),
         0x61,
     );
-    // Always parent `o1` off the non-canonical (lexicographically greater) alternate Genesis so
-    // cross-Genesis tip supersession is exercised deterministically independent of BLAKE3 hash order.
     let o1_parent = g_a.record_id().max(g_b.record_id());
     let o1 = seal_rec(
         file_oid,
@@ -499,11 +383,6 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
         s1a.record_id(),
         s1b.record_id(),
         s2a.record_id(),
-        cyc_a_gen.record_id(),
-        cyc_a_link.record_id(),
-        cyc_b_gen.record_id(),
-        cyc_b_link.record_id(),
-        orphan_gen.record_id(),
         g_a.record_id(),
         g_b.record_id(),
         o1.record_id(),
@@ -511,7 +390,7 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
     .expect("seal set");
     let dc_seal = DomainControlRecordV1::sign_with_seal(
         dom_id,
-        Some(dc_set_root.control_id()),
+        BoundedCanonicalSet::singleton(dc_set_root.control_id()).expect("p"),
         2,
         0,
         None,
@@ -520,48 +399,40 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
         &dev,
     );
 
-    let mut base_kernel = Kernel::default();
-    base_kernel.apply_user_control(uc).expect("uc");
-    base_kernel.apply_domain_control(dc_gen).expect("dc_gen");
-    base_kernel
+    let mut base_replica = MemoryReplica::default();
+    base_replica.apply_user_control(uc).expect("uc");
+    base_replica.apply_domain_control(dc_gen).expect("dc_gen");
+    base_replica
         .register_phase_secret(dom_id, phase0, secret0)
         .expect("secret0");
-    base_kernel
+    base_replica
         .apply_domain_control(dc_set_root)
         .expect("dc_set_root");
-    for rec in [
-        dir_gen, s1a, s2a, cyc_a_gen, cyc_a_link, cyc_b_gen, cyc_b_link, orphan_gen,
-    ] {
+    for rec in [dir_gen, s1a, s2a] {
         assert!(matches!(
-            base_kernel.accept_record(rec, AdmissionOrigin::Remote),
+            base_replica.accept_record(rec, AdmissionOrigin::Remote),
             AcceptOutcome::Admitted { .. }
         ));
     }
 
     let racing_items = vec![
-        ArrivalItem::Record(g_a.clone()),
-        ArrivalItem::Record(g_b.clone()),
-        ArrivalItem::Record(o1.clone()),
-        ArrivalItem::Record(u1.clone()),
-        ArrivalItem::Record(u2.clone()),
-        ArrivalItem::Record(s1b.clone()),
-        ArrivalItem::Control(dc_seal),
+        ArrivalItem::Record(Box::new(g_a.clone())),
+        ArrivalItem::Record(Box::new(g_b.clone())),
+        ArrivalItem::Record(Box::new(o1.clone())),
+        ArrivalItem::Record(Box::new(u1.clone())),
+        ArrivalItem::Record(Box::new(u2.clone())),
+        ArrivalItem::Record(Box::new(s1b.clone())),
+        ArrivalItem::Control(Box::new(dc_seal), None),
     ];
 
-    let all_stored_chunks = BTreeSet::from([
-        cid_gen, cid_o1, cid_u1, cid_u2, cid_k1_old, cid_k2, cid_cyc_a, cid_cyc_b, cid_orphan,
-    ]);
-    let expected_protected = BTreeSet::from([cid_o1, cid_k2, cid_cyc_a, cid_cyc_b]);
-    let expected_reclaimable = BTreeSet::from([cid_gen, cid_u1, cid_u2, cid_k1_old, cid_orphan]);
-
+    let expected_live_blobs = BTreeSet::from([cid_o1, cid_k2]);
     let mut order: Vec<usize> = (0..racing_items.len()).collect();
-    let mut permutation_count: usize = 0;
+    let mut permutation_count = 0usize;
 
     loop {
         permutation_count += 1;
-        let mut replica = deliver_order_to_fixpoint(base_kernel.clone(), &racing_items, &order);
+        let replica = deliver_order_to_fixpoint(base_replica.clone(), &racing_items, &order);
 
-        // 1. Both unsealed records (u1 and its causal descendant u2) MUST be DeterministicallyRejected.
         assert_eq!(
             replica.record_state(u1.record_id()),
             Some(RecordAdmissionState::DeterministicallyRejected),
@@ -585,55 +456,40 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
             );
         }
 
-        // 2. File object tips, causal heights, and live refs MUST converge identically.
-        let file_state = replica.object(dom_id, file_oid).expect("file state");
+        let file_head = replica.object_head(dom_id, file_oid).expect("file head");
         assert_eq!(
-            file_state.tips(),
+            file_head.tips(),
             &BTreeSet::from([o1.record_id()]),
             "file tips diverged in order {order:?}"
         );
-        assert_eq!(file_state.causal_height(g_a.record_id()), Some(0));
-        assert_eq!(file_state.causal_height(g_b.record_id()), Some(0));
-        assert_eq!(file_state.causal_height(o1.record_id()), Some(1));
-        assert_eq!(file_state.causal_height(u1.record_id()), None);
-        assert_eq!(file_state.causal_height(u2.record_id()), None);
         assert_eq!(
-            file_state.live_blob_chunks(),
+            replica
+                .record_meta(dom_id, file_oid, g_a.record_id())
+                .map(|m| m.causal_height),
+            Some(0)
+        );
+        assert_eq!(
+            replica
+                .record_meta(dom_id, file_oid, g_b.record_id())
+                .map(|m| m.causal_height),
+            Some(0)
+        );
+        assert_eq!(
+            replica
+                .record_meta(dom_id, file_oid, o1.record_id())
+                .map(|m| m.causal_height),
+            Some(1)
+        );
+        assert_eq!(
+            file_head.live_blob_chunks(),
             BTreeSet::from([cid_o1]),
-            "alternate Genesis replay or unsealed eviction leaked blobs in order {order:?}"
+            "file live blobs diverged in order {order:?}"
         );
-
-        // 3. Global protected chunk set MUST be bit-identical across all 5,040 orders.
         assert_eq!(
-            replica.protected_blob_chunks(1, 0),
-            expected_protected,
-            "protected chunk set diverged in order {order:?}"
+            replica.domain_live_blob_chunks(dom_id),
+            expected_live_blobs,
+            "domain live blob refcounts diverged in order {order:?}"
         );
-
-        // 4. Resumable step-bounded GC (budget=1 over cyclic graph) MUST terminate & reclaim exact garbage.
-        if permutation_count % 64 == 1 {
-            let mut steps = 0usize;
-            let reclaimed = loop {
-                steps += 1;
-                assert!(
-                    steps <= 32,
-                    "cyclic graph GC mark must terminate in bounded steps"
-                );
-                match replica.step_conservative_gc(&all_stored_chunks, 1, 0, 1) {
-                    GcStepOutcome::BudgetPaused { .. } => continue,
-                    GcStepOutcome::Complete { reclaimable, .. } => {
-                        break reclaimable.into_iter().collect::<BTreeSet<_>>();
-                    }
-                    GcStepOutcome::ConservativeAbortPendingDeps => {
-                        panic!("unexpected pending deps abort after convergence");
-                    }
-                }
-            };
-            assert_eq!(
-                reclaimed, expected_reclaimable,
-                "step-bounded GC reclaimable set diverged in order {order:?}"
-            );
-        }
 
         if !next_permutation(&mut order) {
             break;
@@ -642,11 +498,287 @@ fn history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_pe
 
     assert_eq!(
         permutation_count, 5_040,
-        "must exhaustively check all 7! permutations"
+        "must exhaustively verify all 7! permutations"
     );
 }
 
-/// Enumerates all valid topological interleavings of two causal sequences of lengths `m` and `n`.
+#[test]
+fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_permutations() {
+    let owner = UserIdentity::from_seed([0x01; 32]);
+    let mgr1 = UserIdentity::from_seed([0x02; 32]);
+    let mgr2 = UserIdentity::from_seed([0x03; 32]);
+    let bob = UserIdentity::from_seed([0x04; 32]);
+    let charlie = UserIdentity::from_seed([0x05; 32]);
+
+    let o_dev = DeviceIdentity::from_seed(owner.user_id(), [0x11; 32]);
+    let m1_dev = DeviceIdentity::from_seed(mgr1.user_id(), [0x12; 32]);
+    let m2_dev = DeviceIdentity::from_seed(mgr2.user_id(), [0x13; 32]);
+    let b_dev = DeviceIdentity::from_seed(bob.user_id(), [0x14; 32]);
+    let c_dev = DeviceIdentity::from_seed(charlie.user_id(), [0x15; 32]);
+
+    let dom = AccessDomainId::from_bytes([0xD1; 32]);
+    let grp = GroupId::from_bytes([0xE1; 32]);
+
+    let dc_gen = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::empty(),
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
+            },
+            initial_members: BTreeMap::from([
+                (mgr1.user_id(), GrantableRole::Manager),
+                (mgr2.user_id(), GrantableRole::Manager),
+                (bob.user_id(), GrantableRole::Editor),
+            ]),
+        },
+        &o_dev,
+    );
+    let phase0 = dc_gen.control_id();
+    let secret0 = PhaseSecret::from_bytes([0x50; 32]);
+
+    // Base object created at phase0.
+    let obj_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.file@1").expect("tid"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: owner.user_id(),
+        creation_nonce: [0x99; 32],
+        initial_content_root: None,
+    };
+    let oid = obj_spec.derive_object_id(dom);
+    let obj_gen = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: oid,
+            author: o_dev.device_ref(),
+            policy_phase: phase0,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(1),
+            obj_spec,
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("gen pt"),
+        &secret0,
+        ObjectNonce::from_bytes([0x10; 24]),
+        &o_dev,
+    )
+    .expect("seal gen");
+
+    let keep_gen_seal = Some(HistorySealV1::Inline(
+        BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("seal"),
+    ));
+
+    // 7 racing items across Owner + Manager 1 + Manager 2 + data records:
+    //  0: m1_kick_bob  (M1 kicks Bob offline -> creates phase m1_p1)
+    //  1: m1_add_c     (M1 adds Charlie on top of m1_p1)
+    //  2: m2_demote_b  (M2 demotes Bob to Viewer -> creates phase m2_p1)
+    //  3: m2_group_b   (M2 adds Bob to custom group on top of m2_p1)
+    //  4: owner_fire_1 (Owner fires M1 concurrently with M1's branch -> preempts M1!)
+    //  5: r_preempted  (Data record authored by M1 under preempted phase m1_p1 -> MUST be evicted!)
+    //  6: r_valid      (Data record authored by M2 under valid phase m2_p1 -> MUST survive!)
+    let m1_kick_bob = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(phase0).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: bob.user_id(),
+        },
+        keep_gen_seal.clone(),
+        &m1_dev,
+    );
+    let m1_p1 = m1_kick_bob.control_id();
+    let m1_sec = PhaseSecret::from_bytes([0x51; 32]);
+
+    let m1_add_c = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::singleton(m1_p1).expect("p"),
+        2,
+        0,
+        None,
+        DomainControlOp::SetMemberRole {
+            user: charlie.user_id(),
+            role: GrantableRole::Editor,
+        },
+        &m1_dev,
+    );
+
+    let m2_demote_b = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(phase0).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::SetMemberRole {
+            user: bob.user_id(),
+            role: GrantableRole::Viewer,
+        },
+        keep_gen_seal.clone(),
+        &m2_dev,
+    );
+    let m2_p1 = m2_demote_b.control_id();
+    let m2_sec = PhaseSecret::from_bytes([0x52; 32]);
+
+    let m2_group_b = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::singleton(m2_p1).expect("p"),
+        2,
+        0,
+        None,
+        DomainControlOp::SetGroupMember {
+            group: grp,
+            user: bob.user_id(),
+            present: true,
+        },
+        &m2_dev,
+    );
+
+    let owner_fire_1 = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(phase0).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: mgr1.user_id(),
+        },
+        keep_gen_seal,
+        &o_dev,
+    );
+
+    let r_preempted = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: oid,
+            author: m1_dev.device_ref(),
+            policy_phase: m1_p1,
+            parents: BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch(1),
+            None,
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"rogue-mgr-write").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("pt"),
+        &m1_sec,
+        ObjectNonce::from_bytes([0x21; 24]),
+        &m1_dev,
+    )
+    .expect("r_preempted");
+
+    let r_valid = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: oid,
+            author: m2_dev.device_ref(),
+            policy_phase: m2_p1,
+            parents: BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch(1),
+            None,
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"valid-mgr-write").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("pt"),
+        &m2_sec,
+        ObjectNonce::from_bytes([0x22; 24]),
+        &m2_dev,
+    )
+    .expect("r_valid");
+
+    let mut base = MemoryReplica::default();
+    for (u, d) in [
+        (&owner, &o_dev),
+        (&mgr1, &m1_dev),
+        (&mgr2, &m2_dev),
+        (&bob, &b_dev),
+        (&charlie, &c_dev),
+    ] {
+        base.apply_user_control(UserControlRecordV1::sign(
+            u,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        ))
+        .expect("uc");
+    }
+    base.apply_domain_control(dc_gen).expect("dc_gen");
+    base.register_phase_secret(dom, phase0, secret0)
+        .expect("sec0");
+    assert!(matches!(
+        base.accept_record(obj_gen, AdmissionOrigin::Remote),
+        AcceptOutcome::Admitted { .. }
+    ));
+
+    let items = vec![
+        ArrivalItem::Control(Box::new(m1_kick_bob), Some(m1_sec)),
+        ArrivalItem::Control(Box::new(m1_add_c), None),
+        ArrivalItem::Control(Box::new(m2_demote_b), Some(m2_sec)),
+        ArrivalItem::Control(Box::new(m2_group_b), None),
+        ArrivalItem::Control(Box::new(owner_fire_1), None),
+        ArrivalItem::Record(Box::new(r_preempted.clone())),
+        ArrivalItem::Record(Box::new(r_valid.clone())),
+    ];
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut count = 0usize;
+    loop {
+        count += 1;
+        let rep = deliver_order_to_fixpoint(base.clone(), &items, &order);
+        let dom_state = rep.domain(dom).expect("dom");
+
+        assert_eq!(dom_state.current_owner(), owner.user_id());
+        assert_eq!(dom_state.members().get(&mgr1.user_id()), None);
+        assert_eq!(
+            dom_state.members().get(&mgr2.user_id()),
+            Some(&Role::Manager)
+        );
+        assert_eq!(dom_state.members().get(&bob.user_id()), Some(&Role::Viewer));
+        assert_eq!(dom_state.members().get(&charlie.user_id()), None);
+        assert!(
+            dom_state
+                .groups()
+                .get(&grp)
+                .is_some_and(|m| m.contains(&bob.user_id()))
+        );
+        assert!(dom_state.is_phase_preempted(m1_p1));
+        assert!(!dom_state.is_phase_preempted(m2_p1));
+
+        assert_eq!(
+            rep.record_state(r_preempted.record_id()),
+            Some(RecordAdmissionState::DeterministicallyRejected),
+            "preempted Manager record must be evicted/rejected in order {order:?}"
+        );
+        assert_eq!(
+            rep.record_state(r_valid.record_id()),
+            Some(RecordAdmissionState::Admitted),
+            "valid Manager record must survive in order {order:?}"
+        );
+        let head = rep.object_head(dom, oid).expect("head");
+        assert_eq!(head.tips(), &BTreeSet::from([r_valid.record_id()]));
+
+        if !next_permutation(&mut order) {
+            break;
+        }
+    }
+    assert_eq!(count, 5_040);
+}
+
 fn enumerate_two_chain_interleavings(m: usize, n: usize) -> Vec<Vec<bool>> {
     let mut results = Vec::new();
     let mut cur = Vec::with_capacity(m + n);
@@ -671,77 +803,48 @@ fn enumerate_two_chain_interleavings(m: usize, n: usize) -> Vec<Vec<bool>> {
 }
 
 #[test]
-fn managed_subdomain_revocation_freeze_and_takeover_converge_across_all_interleavings() {
-    let parent_owner = UserIdentity::from_seed([0x71; 32]);
-    let child_owner = UserIdentity::from_seed([0x72; 32]);
-    let cand = UserIdentity::from_seed([0x73; 32]);
-    let reinvited = UserIdentity::from_seed([0x74; 32]);
-    let removed_child = UserIdentity::from_seed([0x75; 32]);
-    let outsider = UserIdentity::from_seed([0x76; 32]);
+fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all_interleavings() {
+    let owner1 = UserIdentity::from_seed([0x71; 32]);
+    let owner2 = UserIdentity::from_seed([0x72; 32]);
+    let mgr = UserIdentity::from_seed([0x73; 32]);
+    let bob = UserIdentity::from_seed([0x74; 32]);
 
-    let p_dev = DeviceIdentity::from_seed(parent_owner.user_id(), [0x81; 32]);
-    let o_dev = DeviceIdentity::from_seed(child_owner.user_id(), [0x82; 32]);
-    let cand_d1 = DeviceIdentity::from_seed(cand.user_id(), [0x83; 32]);
-    let cand_d2 = DeviceIdentity::from_seed(cand.user_id(), [0x84; 32]);
-    let reinv_dev = DeviceIdentity::from_seed(reinvited.user_id(), [0x85; 32]);
-    let rem_dev = DeviceIdentity::from_seed(removed_child.user_id(), [0x86; 32]);
-    let out_dev = DeviceIdentity::from_seed(outsider.user_id(), [0x87; 32]);
+    let o1_dev = DeviceIdentity::from_seed(owner1.user_id(), [0x81; 32]);
+    let o2_dev = DeviceIdentity::from_seed(owner2.user_id(), [0x82; 32]);
+    let m_dev = DeviceIdentity::from_seed(mgr.user_id(), [0x83; 32]);
+    let b_dev = DeviceIdentity::from_seed(bob.user_id(), [0x84; 32]);
 
     let user_controls = vec![
         UserControlRecordV1::sign(
-            &parent_owner,
+            &owner1,
             0,
             UserControlOp::AuthorizeDevice {
-                device: p_dev.device_id(),
-                hpke_pubkey: p_dev.hpke_public_key(),
+                device: o1_dev.device_id(),
+                hpke_pubkey: o1_dev.hpke_public_key(),
             },
         ),
         UserControlRecordV1::sign(
-            &child_owner,
+            &owner2,
             0,
             UserControlOp::AuthorizeDevice {
-                device: o_dev.device_id(),
-                hpke_pubkey: o_dev.hpke_public_key(),
+                device: o2_dev.device_id(),
+                hpke_pubkey: o2_dev.hpke_public_key(),
             },
         ),
         UserControlRecordV1::sign(
-            &cand,
+            &mgr,
             0,
             UserControlOp::AuthorizeDevice {
-                device: cand_d1.device_id(),
-                hpke_pubkey: cand_d1.hpke_public_key(),
+                device: m_dev.device_id(),
+                hpke_pubkey: m_dev.hpke_public_key(),
             },
         ),
         UserControlRecordV1::sign(
-            &cand,
-            1,
-            UserControlOp::AuthorizeDevice {
-                device: cand_d2.device_id(),
-                hpke_pubkey: cand_d2.hpke_public_key(),
-            },
-        ),
-        UserControlRecordV1::sign(
-            &reinvited,
+            &bob,
             0,
             UserControlOp::AuthorizeDevice {
-                device: reinv_dev.device_id(),
-                hpke_pubkey: reinv_dev.hpke_public_key(),
-            },
-        ),
-        UserControlRecordV1::sign(
-            &removed_child,
-            0,
-            UserControlOp::AuthorizeDevice {
-                device: rem_dev.device_id(),
-                hpke_pubkey: rem_dev.hpke_public_key(),
-            },
-        ),
-        UserControlRecordV1::sign(
-            &outsider,
-            0,
-            UserControlOp::AuthorizeDevice {
-                device: out_dev.device_id(),
-                hpke_pubkey: out_dev.hpke_public_key(),
+                device: b_dev.device_id(),
+                hpke_pubkey: b_dev.hpke_public_key(),
             },
         ),
     ];
@@ -750,375 +853,152 @@ fn managed_subdomain_revocation_freeze_and_takeover_converge_across_all_interlea
     let child_id = AccessDomainId::from_bytes([0x91; 32]);
     let empty_seal = || Some(HistorySealV1::Inline(BoundedCanonicalSet::empty()));
 
+    // Parent chain: p0 (gen) -> p1 (revoke bob) -> p2 (reinvite bob) -> p3 (transfer owner1 -> owner2)
     let p0 = DomainControlRecordV1::sign(
         parent_id,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: parent_id,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
-                founder: parent_owner.user_id(),
+                founder: owner1.user_id(),
             },
             initial_members: BTreeMap::from([
-                (child_owner.user_id(), GrantableRole::Editor),
-                (cand.user_id(), GrantableRole::Editor),
-                (reinvited.user_id(), GrantableRole::Editor),
-                (removed_child.user_id(), GrantableRole::Editor),
-                (outsider.user_id(), GrantableRole::Editor),
+                (owner2.user_id(), GrantableRole::Manager),
+                (mgr.user_id(), GrantableRole::Manager),
+                (bob.user_id(), GrantableRole::Editor),
             ]),
         },
-        &p_dev,
+        &o1_dev,
     );
+    let p1 = DomainControlRecordV1::sign_with_seal(
+        parent_id,
+        BoundedCanonicalSet::singleton(p0.control_id()).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: bob.user_id(),
+        },
+        empty_seal(),
+        &o1_dev,
+    );
+    let p2 = DomainControlRecordV1::sign(
+        parent_id,
+        BoundedCanonicalSet::singleton(p1.control_id()).expect("p"),
+        2,
+        0,
+        None,
+        DomainControlOp::SetMemberRole {
+            user: bob.user_id(),
+            role: GrantableRole::Editor,
+        },
+        &o1_dev,
+    );
+    let p3 = DomainControlRecordV1::sign_with_seal(
+        parent_id,
+        BoundedCanonicalSet::singleton(p2.control_id()).expect("p"),
+        3,
+        1,
+        None,
+        DomainControlOp::TransferOwnership {
+            new_owner: owner2.user_id(),
+        },
+        empty_seal(),
+        &o1_dev,
+    );
+
+    // Child private channel created by Manager `mgr`: owner1 is automatically Owner;
+    // then `owner2` (new parent sovereign Owner at p3!) advances anchor to p3 (epoch 1),
+    // stripping `bob` (because bob was revoked in `(p0, p3]` despite reinvite!) and becoming child Owner.
     let c0 = DomainControlRecordV1::sign(
         child_id,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         Some(p0.control_id()),
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: child_id,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::ManagedChild {
                     parent_domain: parent_id,
                     parent_control_anchor: p0.control_id(),
                 },
-                founder: child_owner.user_id(),
+                founder: mgr.user_id(),
             },
-            initial_members: BTreeMap::from([
-                (cand.user_id(), GrantableRole::Editor),
-                (reinvited.user_id(), GrantableRole::Editor),
-                (removed_child.user_id(), GrantableRole::Editor),
-            ]),
+            initial_members: BTreeMap::from([(bob.user_id(), GrantableRole::Editor)]),
         },
-        &o_dev,
+        &m_dev,
     );
-
-    // ==================== CASE A: Certified FreezeEpoch + Interval Revocation + Takeover ====================
-    let c1_rm = DomainControlRecordV1::sign_with_seal(
+    let c1 = DomainControlRecordV1::sign_with_seal(
         child_id,
-        Some(c0.control_id()),
-        1,
-        0,
-        Some(p0.control_id()),
-        DomainControlOp::RemoveMember {
-            user: removed_child.user_id(),
-        },
-        empty_seal(),
-        &o_dev,
-    );
-    let c2_freeze = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c1_rm.control_id()),
-        2,
-        0,
-        Some(p0.control_id()),
-        DomainControlOp::FreezeEpoch {
-            designated_successor: Some(cand_d1.device_ref()),
-        },
-        empty_seal(),
-        &o_dev,
-    );
-
-    let p1_rm_reinv = DomainControlRecordV1::sign_with_seal(
-        parent_id,
-        Some(p0.control_id()),
-        1,
-        0,
-        None,
-        DomainControlOp::RemoveMember {
-            user: reinvited.user_id(),
-        },
-        empty_seal(),
-        &p_dev,
-    );
-    let p2_reinvite = DomainControlRecordV1::sign(
-        parent_id,
-        Some(p1_rm_reinv.control_id()),
-        2,
-        0,
-        None,
-        DomainControlOp::SetMemberRole {
-            user: reinvited.user_id(),
-            role: GrantableRole::Editor,
-        },
-        &p_dev,
-    );
-    let p3_rm_owner = DomainControlRecordV1::sign_with_seal(
-        parent_id,
-        Some(p2_reinvite.control_id()),
-        3,
-        0,
-        None,
-        DomainControlOp::RemoveMember {
-            user: child_owner.user_id(),
-        },
-        empty_seal(),
-        &p_dev,
-    );
-    let p4_grant = DomainControlRecordV1::sign(
-        parent_id,
-        Some(p3_rm_owner.control_id()),
-        4,
-        0,
-        None,
-        DomainControlOp::AuthorizeChildTakeover {
-            child_domain: child_id,
-            target_owner_epoch: NonZeroU64::MIN,
-            base_control: c2_freeze.control_id(),
-            successor: cand_d1.device_ref(),
-        },
-        &p_dev,
-    );
-    let c3_takeover = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c2_freeze.control_id()),
-        3,
-        1,
-        Some(p4_grant.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p4_grant.control_id()),
-        },
-        empty_seal(),
-        &cand_d1,
-    );
-
-    // Adversarial control records that MUST be rejected at every state in every interleaving.
-    let atk_same_epoch_after_freeze = DomainControlRecordV1::sign(
-        child_id,
-        Some(c2_freeze.control_id()),
-        3,
-        0,
-        Some(p0.control_id()),
-        DomainControlOp::SetMemberRole {
-            user: cand.user_id(),
-            role: GrantableRole::Manager,
-        },
-        &o_dev,
-    );
-    let atk_wrong_device = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c2_freeze.control_id()),
-        3,
-        1,
-        Some(p4_grant.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p4_grant.control_id()),
-        },
-        empty_seal(),
-        &cand_d2,
-    );
-    let atk_outsider = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c2_freeze.control_id()),
-        3,
-        1,
-        Some(p4_grant.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p4_grant.control_id()),
-        },
-        empty_seal(),
-        &out_dev,
-    );
-    let atk_removed_on_c0 = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c0.control_id()),
+        BoundedCanonicalSet::singleton(c0.control_id()).expect("p"),
         1,
         1,
-        Some(p4_grant.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p4_grant.control_id()),
-        },
+        Some(p3.control_id()),
+        DomainControlOp::AdvanceParentAnchor,
         empty_seal(),
-        &rem_dev,
-    );
-    let atk_dup_parent_grant = DomainControlRecordV1::sign(
-        parent_id,
-        Some(p4_grant.control_id()),
-        5,
-        0,
-        None,
-        DomainControlOp::AuthorizeChildTakeover {
-            child_domain: child_id,
-            target_owner_epoch: NonZeroU64::MIN,
-            base_control: c2_freeze.control_id(),
-            successor: cand_d2.device_ref(),
-        },
-        &p_dev,
+        &o2_dev,
     );
 
-    let parent_seq_a = [p1_rm_reinv, p2_reinvite, p3_rm_owner, p4_grant];
-    let child_seq_a = [c1_rm.clone(), c2_freeze, c3_takeover.clone()];
-    let attacks = vec![
-        atk_same_epoch_after_freeze,
-        atk_wrong_device,
-        atk_outsider,
-        atk_removed_on_c0,
-        atk_dup_parent_grant,
-    ];
+    let parent_seq = [p0, p1, p2, p3];
+    let child_seq = [c0, c1];
+    let interleavings = enumerate_two_chain_interleavings(parent_seq.len(), child_seq.len());
+    assert_eq!(interleavings.len(), 15);
 
-    let mut base = Kernel::default();
-    for uc in &user_controls {
-        base.apply_user_control(uc.clone()).expect("uc");
-    }
-    base.apply_domain_control(p0.clone()).expect("p0");
-    base.apply_domain_control(c0.clone()).expect("c0");
-
-    let interleavings_a = enumerate_two_chain_interleavings(parent_seq_a.len(), child_seq_a.len());
-    assert_eq!(interleavings_a.len(), 35);
-
-    for sched in &interleavings_a {
-        let mut replica = base.clone();
-        let mut p_idx = 0usize;
-        let mut c_idx = 0usize;
-        let mut deferred_child: Vec<DomainControlRecordV1> = Vec::new();
-
-        for &is_child in sched {
+    for schedule in interleavings {
+        let mut rep = MemoryReplica::default();
+        for uc in &user_controls {
+            rep.apply_user_control(uc.clone()).expect("uc");
+        }
+        let mut pi = 0usize;
+        let mut ci = 0usize;
+        let mut deferred_child = Vec::new();
+        for is_child in schedule {
             if !is_child {
-                replica
-                    .apply_domain_control(parent_seq_a[p_idx].clone())
+                rep.apply_domain_control(parent_seq[pi].clone())
                     .expect("parent step");
-                p_idx += 1;
+                pi += 1;
             } else {
-                let rec = child_seq_a[c_idx].clone();
-                c_idx += 1;
-                // `c3_takeover` may arrive before `p4_grant` -> defer until parent catches up.
-                if replica.apply_domain_control(rec.clone()).is_err() {
+                let rec = child_seq[ci].clone();
+                ci += 1;
+                if rep.apply_domain_control(rec.clone()).is_err() {
                     deferred_child.push(rec);
                 }
             }
-
-            // Retry any deferred child controls once parent advances.
             loop {
                 let mut progressed = false;
-                let mut still_deferred = Vec::new();
+                let mut next = Vec::new();
                 for rec in deferred_child.drain(..) {
-                    if replica.apply_domain_control(rec.clone()).is_ok() {
+                    if rep.apply_domain_control(rec.clone()).is_ok() {
                         progressed = true;
                     } else {
-                        still_deferred.push(rec);
+                        next.push(rec);
                     }
                 }
-                deferred_child = still_deferred;
+                deferred_child = next;
                 if !progressed {
                     break;
                 }
             }
-
-            // Probe every adversarial control at every intermediate state: MUST ALWAYS fail!
-            for atk in &attacks {
-                assert!(
-                    replica.apply_domain_control(atk.clone()).is_err(),
-                    "adversarial control unexpectedly succeeded in schedule {sched:?}"
-                );
-            }
-
-            // Continuous safety invariants at every step:
-            let dom = replica.domain(child_id).expect("child domain");
-            assert_ne!(dom.current_owner(), outsider.user_id());
-            assert_ne!(dom.current_owner(), removed_child.user_id());
-            if p_idx >= 1 && dom.locked_parent_anchor() == Some(p0.control_id()) {
-                assert!(
-                    replica.is_publish_blocked_by_barrier(child_id),
-                    "pre-rotation fail-closed barrier must block publishing once parent revocation observed"
-                );
-            }
         }
-
-        assert!(deferred_child.is_empty(), "all valid controls must settle");
-        let dom = replica.domain(child_id).expect("final child domain");
-        assert_eq!(dom.head(), c3_takeover.control_id());
-        assert_eq!(dom.owner_epoch(), 1);
-        assert_eq!(dom.current_owner(), cand.user_id());
-        assert!(!dom.is_frozen());
-        assert!(dom.members().contains_key(&cand.user_id()));
-        assert!(
-            !dom.members().contains_key(&reinvited.user_id()),
-            "interval-revoked-then-reinvited member MUST NOT survive anchor advance"
+        assert!(deferred_child.is_empty());
+        let child = rep.domain(child_id).expect("child");
+        let parent = rep.domain(parent_id).expect("parent");
+        assert_eq!(child.current_owner(), owner2.user_id());
+        assert_eq!(child.owner_epoch(), 1);
+        assert!(!child.members().contains_key(&bob.user_id()));
+        assert!(!child.has_unrotated_parent_revocation(Some(parent)));
+        assert_eq!(
+            child.effective_role(owner2.user_id(), Some(parent)),
+            Some(Role::Owner)
         );
-        assert!(!dom.members().contains_key(&removed_child.user_id()));
-        assert!(!dom.members().contains_key(&child_owner.user_id()));
-        assert!(!dom.members().contains_key(&outsider.user_id()));
-    }
-
-    // ==================== CASE B: Uncertified Freeze (no FreezeEpoch) -> Blind Parent Stale-C0 Takeover Rejected ====================
-    let pb1_rm_owner = DomainControlRecordV1::sign_with_seal(
-        parent_id,
-        Some(p0.control_id()),
-        1,
-        0,
-        None,
-        DomainControlOp::RemoveMember {
-            user: child_owner.user_id(),
-        },
-        empty_seal(),
-        &p_dev,
-    );
-    let pb2_blind_grant = DomainControlRecordV1::sign(
-        parent_id,
-        Some(pb1_rm_owner.control_id()),
-        2,
-        0,
-        None,
-        DomainControlOp::AuthorizeChildTakeover {
-            child_domain: child_id,
-            target_owner_epoch: NonZeroU64::MIN,
-            base_control: c0.control_id(),
-            successor: rem_dev.device_ref(),
-        },
-        &p_dev,
-    );
-    let cb_stale_takeover = DomainControlRecordV1::sign_with_seal(
-        child_id,
-        Some(c0.control_id()),
-        1,
-        1,
-        Some(pb2_blind_grant.control_id()),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(pb2_blind_grant.control_id()),
-        },
-        empty_seal(),
-        &rem_dev,
-    );
-
-    let parent_seq_b = [pb1_rm_owner, pb2_blind_grant];
-    let child_seq_b = [c1_rm.clone()];
-    let interleavings_b = enumerate_two_chain_interleavings(parent_seq_b.len(), child_seq_b.len());
-    assert_eq!(interleavings_b.len(), 3);
-
-    for sched in &interleavings_b {
-        let mut replica = base.clone();
-        let mut p_idx = 0usize;
-        let mut c_idx = 0usize;
-        for &is_child in sched {
-            if !is_child {
-                replica
-                    .apply_domain_control(parent_seq_b[p_idx].clone())
-                    .expect("pb step");
-                p_idx += 1;
-            } else {
-                replica
-                    .apply_domain_control(child_seq_b[c_idx].clone())
-                    .expect("late historical c1_rm must replay cleanly even while Frozen");
-                c_idx += 1;
-            }
-            if p_idx == 2 {
-                assert_eq!(
-                    replica.apply_domain_control(cb_stale_takeover.clone()),
-                    Err(KernelError::TakeoverBaseNotCertified),
-                    "uncertified C0 takeover MUST be deterministically rejected in schedule {sched:?}"
-                );
-            }
-        }
-        let dom = replica.domain(child_id).expect("final child B");
-        assert!(dom.is_frozen());
-        assert_eq!(dom.head(), c1_rm.control_id());
-        assert_eq!(dom.current_owner(), child_owner.user_id());
-        assert!(!dom.members().contains_key(&removed_child.user_id()));
-        assert!(dom.members().contains_key(&cand.user_id()));
+        assert_eq!(
+            child.effective_role(mgr.user_id(), Some(parent)),
+            Some(Role::Manager)
+        );
     }
 }

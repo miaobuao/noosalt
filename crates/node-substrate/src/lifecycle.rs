@@ -1,0 +1,1415 @@
+//! Single-node durable lifecycle, cold-boot cryptographic control replay,
+//! indeterminate-commit recovery, identity onboarding/locking, and handshake verification.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bytes::Bytes;
+use replica_kernel::{
+    AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, DeviceId, DeviceIdentity,
+    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
+    Ed25519Signature, EndpointId, HandshakeAuth, HandshakeHello, KernelError, LocalWorkEntry,
+    ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
+    RecordId, RecordMetaV1, UserControlOp, UserControlRecordV1, UserControlState, UserId,
+    UserIdentity, VerifiedPeerLink, WireValue, validate_phase_secret,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
+
+use crate::admission::QueuedAdmitItem;
+use crate::blob_store::{ActiveBlobSession, BlobWriteSessionId, ChunkQuotaLedger};
+use crate::gc::{LocalGcState, decode_retention_pin_checked};
+use crate::hal::{
+    EnvPort, HalError, KeyPort, KeyRange, KvNamespace, KvWriteOp, RawNetPort, RawStorePort,
+    STORAGE_VERSION_V1, StorageGateAction, encode_storage_version, evaluate_storage_gate,
+    storage_gate_error_to_hal,
+};
+use crate::store_schema::{
+    BoundedLruCache, CachePolicy, META_KEY_BOOT_EPOCH, META_KEY_KERNEL_STORE_VERSION,
+    META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_KEY_SHARDS,
+    NS_LOCAL_WORKS, NS_META, NS_OBJECTS, NS_PENDING_DEPS, NS_PHASE_RECORDS, NS_PHASE_SECRETS,
+    NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_USERS, StoredPendingDepV1,
+    StoredRecordRowV1, decode_local_work, decode_u64_meta, domain_control_key,
+    encode_retention_pin, encode_u64_meta, object_head_key, phase_secret_key, record_row_key,
+    seal_device_identity, seal_phase_secret_row, unseal_device_identity, unseal_object_head_row,
+    unseal_phase_secret_row, user_control_key,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NodeError {
+    Kernel(KernelError),
+    Hal(HalError),
+    Locked,
+    SessionNotFound,
+    QuotaExceeded,
+    /// Storage write or `flush_durable` returned an error after a commit may have reached disk.
+    /// All further state writes and GC sweeps are hard-blocked until
+    /// `LocalNode::recover_from_store()` reconciles memory against `RawStorePort`.
+    IndeterminateCommit(String),
+}
+
+impl From<KernelError> for NodeError {
+    fn from(value: KernelError) -> Self {
+        Self::Kernel(value)
+    }
+}
+
+impl From<HalError> for NodeError {
+    fn from(value: HalError) -> Self {
+        Self::Hal(value)
+    }
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for NodeError {}
+
+/// Per-(domain, phase) sorted `(first_user, last_user, shard_index)` index for O(log S)
+/// sharded HPKE key lookup without scanning `NS_KEY_SHARDS`.
+pub(crate) type KeyShardRangeIndex =
+    BTreeMap<(AccessDomainId, DomainControlId), Vec<(UserId, UserId, u32)>>;
+
+/// Active unlocked session state: holds keys, local device identity, active streaming sessions,
+/// dedup index, and bounded LRU read caches. Dropping this struct on `lock()` automatically
+/// zeroizes `master_key` and clears all ephemeral session material.
+pub(crate) struct UnlockedNodeState {
+    pub(crate) master_key: Zeroizing<[u8; 32]>,
+    pub(crate) local_device: DeviceIdentity,
+    pub(crate) next_session_id: u64,
+    pub(crate) blob_sessions: BTreeMap<BlobWriteSessionId, ActiveBlobSession>,
+    pub(crate) dedup_index:
+        BTreeMap<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
+    pub(crate) key_shard_ranges: KeyShardRangeIndex,
+    pub(crate) object_cache: BoundedLruCache<(AccessDomainId, ObjectId), ObjectHeadStateV1>,
+    pub(crate) record_meta_cache:
+        BoundedLruCache<(AccessDomainId, ObjectId, RecordId), RecordMetaV1>,
+}
+
+impl UnlockedNodeState {
+    pub(crate) fn new(
+        master_key: Zeroizing<[u8; 32]>,
+        local_device: DeviceIdentity,
+        policy: CachePolicy,
+    ) -> Self {
+        Self {
+            master_key,
+            local_device,
+            next_session_id: 1,
+            blob_sessions: BTreeMap::new(),
+            dedup_index: BTreeMap::new(),
+            key_shard_ranges: BTreeMap::new(),
+            object_cache: BoundedLruCache::new(policy.max_cached_objects),
+            record_meta_cache: BoundedLruCache::new(policy.max_cached_records),
+        }
+    }
+}
+
+/// Observable node lifecycle state (preserves the distinction between an uninitialized store
+/// ready for onboarding and an initialized store that is currently locked).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeLifecycleStatus {
+    Uninitialized,
+    Locked,
+    Unlocked { user: UserId, device: DeviceId },
+}
+
+/// Strict node lifecycle state machine: makes `(unlocked=true, local_device=None)`,
+/// `(unlocked=true, master_key=None)`, and `(initialized=false, unlocked=true)` unrepresentable.
+pub(crate) enum NodeLifecycle {
+    Uninitialized,
+    Locked,
+    Unlocked(Box<UnlockedNodeState>),
+}
+
+/// Hot control-plane and GC runtime state held in memory.
+/// Object heads (`NS_OBJECTS`) and records (`NS_RECORDS`) live authoritatively in normalized KV
+/// rows on `RawStorePort`, with only bounded LRU caches inside `UnlockedNodeState`.
+pub(crate) struct NodeRuntimeState {
+    pub(crate) lifecycle: NodeLifecycle,
+    pub(crate) store_id: [u8; 32],
+    pub(crate) boot_epoch: u64,
+    pub(crate) cache_policy: CachePolicy,
+    pub(crate) users: BTreeMap<UserId, UserControlState>,
+    pub(crate) domains: BTreeMap<AccessDomainId, DomainState>,
+    pub(crate) phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    pub(crate) pending_deps: BTreeMap<RecordId, StoredPendingDepV1>,
+    pub(crate) waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    pub(crate) local_works: Vec<LocalWorkEntry>,
+    pub(crate) gc: LocalGcState,
+    pub(crate) snapshot_rev: u64,
+    pub(crate) quota: ChunkQuotaLedger,
+}
+
+impl NodeRuntimeState {
+    pub(crate) fn unlocked(&self) -> Result<&UnlockedNodeState, NodeError> {
+        match &self.lifecycle {
+            NodeLifecycle::Unlocked(st) => Ok(st),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => Err(NodeError::Locked),
+        }
+    }
+
+    pub(crate) fn unlocked_mut(&mut self) -> Result<&mut UnlockedNodeState, NodeError> {
+        match &mut self.lifecycle {
+            NodeLifecycle::Unlocked(st) => Ok(st),
+            NodeLifecycle::Uninitialized | NodeLifecycle::Locked => Err(NodeError::Locked),
+        }
+    }
+
+    pub(crate) fn parent_domain_of(&self, dom: &DomainState) -> Option<&DomainState> {
+        dom.genesis()
+            .parent_domain()
+            .and_then(|pid| self.domains.get(&pid))
+    }
+
+    pub(crate) fn insert_pending_dep(&mut self, rid: RecordId, dep: StoredPendingDepV1) {
+        self.clear_pending_dep(rid);
+        for &p in dep.missing_parents.iter() {
+            self.waiting_children_by_parent
+                .entry(p)
+                .or_default()
+                .insert(rid);
+        }
+        self.pending_deps.insert(rid, dep);
+    }
+
+    pub(crate) fn clear_pending_dep(&mut self, rid: RecordId) {
+        if let Some(old) = self.pending_deps.remove(&rid) {
+            for &p in old.missing_parents.iter() {
+                if let Some(waiters) = self.waiting_children_by_parent.get_mut(&p) {
+                    waiters.remove(&rid);
+                    if waiters.is_empty() {
+                        self.waiting_children_by_parent.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct LoadedHotState {
+    users: BTreeMap<UserId, UserControlState>,
+    domains: BTreeMap<AccessDomainId, DomainState>,
+    phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    pending_deps: BTreeMap<RecordId, StoredPendingDepV1>,
+    waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    local_works: Vec<LocalWorkEntry>,
+}
+
+/// Single-node durable substrate engine over fine-grained normalized ACID KV rows and
+/// content-addressed blob storage.
+pub struct LocalNode {
+    pub(crate) net: Arc<dyn RawNetPort>,
+    pub(crate) store: Arc<dyn RawStorePort>,
+    pub(crate) key_port: Arc<dyn KeyPort>,
+    pub(crate) env: Arc<dyn EnvPort>,
+    /// Linearizes state writes (`apply_*`, `admit_*`, `pin_retention`, `commit_blob_write`,
+    /// `forget_domain`, `recover_from_store`) against GC Sweep deletion.
+    pub(crate) write_sweep_gate: AsyncMutex<()>,
+    pub(crate) admit_queue: Mutex<VecDeque<QueuedAdmitItem>>,
+    pub(crate) commit_latch: Arc<Mutex<Option<String>>>,
+    pub(crate) inner: Mutex<NodeRuntimeState>,
+}
+
+impl LocalNode {
+    pub(crate) fn lock_inner(&self) -> Result<MutexGuard<'_, NodeRuntimeState>, NodeError> {
+        self.inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))
+    }
+
+    /// Boots a single-node durable engine with an explicit `DeviceIdentity`.
+    pub async fn boot_from_store(
+        local_device: DeviceIdentity,
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
+        Self::boot_internal(Some(local_device), net, store, key_port, env).await
+    }
+
+    /// Opens a single-node durable engine from `RawStorePort`, automatically unsealing any
+    /// persisted `DeviceIdentity` under `KeyPort` or remaining `Uninitialized` until
+    /// `initialize_identity` or `adopt_device_identity` is called.
+    pub async fn open_store(
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
+        Self::boot_internal(None, net, store, key_port, env).await
+    }
+
+    async fn boot_internal(
+        explicit_device: Option<DeviceIdentity>,
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
+        let master_key = key_port.load_or_create_master_key().await?;
+
+        // 0. Check monotonic kernel-layer storage format version BEFORE replaying any rows.
+        let stored_kernel_ver = store.get(NS_META, META_KEY_KERNEL_STORE_VERSION).await?;
+        let is_kernel_store_empty = if stored_kernel_ver.is_none() {
+            let one = NonZeroU32::MIN;
+            let mut empty = true;
+            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+                if !store
+                    .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
+                    .await?
+                    .entries()
+                    .is_empty()
+                {
+                    empty = false;
+                    break;
+                }
+            }
+            empty
+        } else {
+            false
+        };
+        let kernel_store_version_to_stamp = match evaluate_storage_gate(
+            stored_kernel_ver.as_deref(),
+            is_kernel_store_empty,
+            STORAGE_VERSION_V1,
+        )
+        .map_err(|err| NodeError::Hal(storage_gate_error_to_hal("kernel store", err)))?
+        {
+            StorageGateAction::Bootstrap(ver) => Some(ver),
+            StorageGateAction::Ready => None,
+            StorageGateAction::Upgrade { from, to } => {
+                return Err(NodeError::Hal(HalError::Store(format!(
+                    "unsupported kernel store version {from} (expected {to})"
+                ))));
+            }
+        };
+
+        // 1. Advance monotonic boot_epoch & ensure durable store_id FIRST.
+        let prev_boot = match store.get(NS_META, META_KEY_BOOT_EPOCH).await? {
+            Some(bytes) => decode_u64_meta(&bytes)?,
+            None => 0,
+        };
+        let boot_epoch = prev_boot.saturating_add(1);
+        let boot_mono = env.monotonic_ms();
+        let (store_id, store_id_is_new) = match store.get(NS_META, META_KEY_STORE_ID).await? {
+            Some(bytes) => {
+                let arr: [u8; 32] = bytes.as_ref().try_into().map_err(|_| {
+                    HalError::Corrupt(format!(
+                        "corrupt META_KEY_STORE_ID length {} (expected 32)",
+                        bytes.len()
+                    ))
+                })?;
+                (arr, false)
+            }
+            None => {
+                let mut arr = [0u8; 32];
+                env.fill_random(&mut arr);
+                (arr, true)
+            }
+        };
+
+        let persisted_sealed = store.get(NS_META, META_KEY_SEALED_DEVICE).await?;
+        let local_device = match explicit_device {
+            Some(dev) => Some(dev),
+            None => match persisted_sealed {
+                Some(bytes) => Some(unseal_device_identity(&master_key, &store_id, &bytes)?),
+                None => None,
+            },
+        };
+        let is_unlocked = local_device.is_some();
+
+        // 2. Cryptographically replay ONLY hot control state (`NS_USERS`, `NS_DOMAINS`,
+        //    `NS_PHASE_SECRETS`, `NS_PENDING_DEPS`, `NS_LOCAL_WORKS`). Object heads and records
+        //    are loaded on demand through bounded LRU caches (zero cold-boot object scan).
+        let hot =
+            Self::load_hot_state_from_store(&store, &store_id, &master_key, is_unlocked).await?;
+
+        // 3. Restore & re-anchor RetentionPins (Fail-Closed Monotonic Clock TTL).
+        let mut boot_ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_BOOT_EPOCH.to_vec(),
+            value: encode_u64_meta(boot_epoch),
+        }];
+        if store_id_is_new {
+            boot_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_STORE_ID.to_vec(),
+                value: Bytes::copy_from_slice(&store_id),
+            });
+        }
+        if let Some(ver) = kernel_store_version_to_stamp {
+            boot_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_KERNEL_STORE_VERSION.to_vec(),
+                value: Bytes::copy_from_slice(&encode_storage_version(ver)),
+            });
+        }
+        let mut gc = LocalGcState::default();
+        for (key, val) in Self::scan_all_ns(&store, NS_RETENTION_PINS).await? {
+            let mut pin = decode_retention_pin_checked(&val)?;
+            if pin.remaining_ttl_ms > 0 {
+                pin.reanchor(boot_epoch, boot_mono);
+                boot_ops.push(KvWriteOp::Put {
+                    ns: NS_RETENTION_PINS,
+                    key,
+                    value: Bytes::from(encode_retention_pin(&pin)),
+                });
+                gc.restore_retention_pin(pin);
+            }
+        }
+        store.commit_batch(boot_ops).await?;
+        store.flush_durable().await?;
+
+        // 4. Reconstruct physical chunk accounting (metadata-only scan, zero payload reads).
+        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> =
+            store.list_blob_chunk_sizes().await?.into_iter().collect();
+
+        let cache_policy = CachePolicy::default();
+        let lifecycle = match local_device {
+            Some(dev) => NodeLifecycle::Unlocked(Box::new(UnlockedNodeState::new(
+                master_key,
+                dev,
+                cache_policy,
+            ))),
+            None => NodeLifecycle::Uninitialized,
+        };
+
+        Ok(Arc::new(Self {
+            net,
+            store,
+            key_port,
+            env,
+            write_sweep_gate: AsyncMutex::new(()),
+            admit_queue: Mutex::new(VecDeque::new()),
+            commit_latch: Arc::new(Mutex::new(None)),
+            inner: Mutex::new(NodeRuntimeState {
+                lifecycle,
+                store_id,
+                boot_epoch,
+                cache_policy,
+                users: hot.users,
+                domains: hot.domains,
+                phase_secrets: hot.phase_secrets,
+                pending_deps: hot.pending_deps,
+                waiting_children_by_parent: hot.waiting_children_by_parent,
+                local_works: hot.local_works,
+                gc,
+                snapshot_rev: 1,
+                quota: ChunkQuotaLedger::from_existing(chunk_physical_sizes),
+            }),
+        }))
+    }
+
+    async fn load_hot_state_from_store(
+        store: &Arc<dyn RawStorePort>,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+        unlock_secrets: bool,
+    ) -> Result<LoadedHotState, NodeError> {
+        // 1. Replay UserControl chains in exact `(UserId, seq_be)` key order.
+        let mut users: BTreeMap<UserId, UserControlState> = BTreeMap::new();
+        for (key, raw) in Self::scan_all_ns(store, NS_USERS).await? {
+            let rec = UserControlRecordV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            if key != user_control_key(rec.user, rec.seq) {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt user control key binding".into(),
+                )));
+            }
+            users.entry(rec.user).or_default().apply(rec)?;
+        }
+
+        // 2. Group DomainControl DAG rows by domain (already ordered by `(depth_be, cid)`).
+        let mut by_domain: BTreeMap<AccessDomainId, Vec<DomainControlRecordV1>> = BTreeMap::new();
+        for (key, raw) in Self::scan_all_ns(store, NS_DOMAINS).await? {
+            let rec =
+                DomainControlRecordV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            let cid = rec.control_id();
+            if key != domain_control_key(rec.domain, rec.depth, cid) {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt domain control key binding".into(),
+                )));
+            }
+            by_domain.entry(rec.domain).or_default().push(rec);
+        }
+
+        // Replay Root domains BEFORE ManagedChild domains so child Genesis/anchors resolve cleanly.
+        let mut root_domains = Vec::new();
+        let mut child_domains = Vec::new();
+        for (dom_id, recs) in by_domain {
+            let is_child = recs.first().is_some_and(|r| {
+                matches!(&r.op, DomainControlOp::Genesis { spec, .. } if spec.is_managed_child())
+            });
+            if is_child {
+                child_domains.push((dom_id, recs));
+            } else {
+                root_domains.push((dom_id, recs));
+            }
+        }
+
+        let mut domains: BTreeMap<AccessDomainId, DomainState> = BTreeMap::new();
+        for (dom_id, recs) in root_domains.into_iter().chain(child_domains) {
+            let mut iter = recs.into_iter();
+            let Some(genesis_rec) = iter.next() else {
+                continue;
+            };
+            let parent_id = match &genesis_rec.op {
+                DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
+                _ => return Err(KernelError::InvalidControlChain.into()),
+            };
+            let parent_ref = parent_id.and_then(|pid| domains.get(&pid));
+            let mut state =
+                DomainState::from_genesis_with_replay(genesis_rec, &users, parent_ref, true)?;
+            for ctrl in iter {
+                let _ = state.apply_control_mode(ctrl, &users, parent_ref, true)?;
+            }
+            domains.insert(dom_id, state);
+        }
+
+        // 3. Unseal & validate domain phase secrets (only when unlocked).
+        let mut phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret> =
+            BTreeMap::new();
+        if unlock_secrets {
+            for (key, raw) in Self::scan_all_ns(store, NS_PHASE_SECRETS).await? {
+                if key.len() != 64 {
+                    return Err(NodeError::Hal(HalError::Corrupt(
+                        "corrupt phase secret key length".into(),
+                    )));
+                }
+                let mut d_bytes = [0u8; 32];
+                let mut p_bytes = [0u8; 32];
+                d_bytes.copy_from_slice(&key[0..32]);
+                p_bytes.copy_from_slice(&key[32..64]);
+                let domain = AccessDomainId::from_bytes(d_bytes);
+                let phase = DomainControlId::from_bytes(p_bytes);
+                let secret = unseal_phase_secret_row(master_key, store_id, domain, phase, &raw)?;
+                if let Some(dom) = domains.get(&domain) {
+                    let existing = phase_secrets.get(&(domain, phase));
+                    if validate_phase_secret(dom, phase, &secret, existing)? {
+                        phase_secrets.insert((domain, phase), secret);
+                    }
+                }
+            }
+        }
+
+        // 4. Reload pending dependencies for fail-closed GC gating & rejection cascades.
+        let mut pending_deps: BTreeMap<RecordId, StoredPendingDepV1> = BTreeMap::new();
+        let mut waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>> =
+            BTreeMap::new();
+        for (key, raw) in Self::scan_all_ns(store, NS_PENDING_DEPS).await? {
+            let rid_bytes: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+                NodeError::Hal(HalError::Corrupt("corrupt pending dep key length".into()))
+            })?;
+            let rid = RecordId::from_bytes(rid_bytes);
+            let dep = StoredPendingDepV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            for &p in dep.missing_parents.iter() {
+                waiting_children_by_parent.entry(p).or_default().insert(rid);
+            }
+            pending_deps.insert(rid, dep);
+        }
+
+        // 5. Reload persisted LocalWork entries.
+        let mut local_works = Vec::new();
+        for (key, raw) in Self::scan_all_ns(store, NS_LOCAL_WORKS).await? {
+            let entry = decode_local_work(&raw)?;
+            if key != entry.record.record_id().as_bytes() {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt local work key binding".into(),
+                )));
+            }
+            local_works.push(entry);
+        }
+
+        Ok(LoadedHotState {
+            users,
+            domains,
+            phase_secrets,
+            pending_deps,
+            waiting_children_by_parent,
+            local_works,
+        })
+    }
+
+    // ==================== Indeterminate Commit Guard & Recovery ====================
+
+    pub fn is_commit_indeterminate(&self) -> bool {
+        self.commit_latch
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn check_commit_healthy(&self) -> Result<(), NodeError> {
+        let guard = self
+            .commit_latch
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("commit latch poisoned".into())))?;
+        if let Some(reason) = guard.as_ref() {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn latch_indeterminate(&self, reason: String) -> NodeError {
+        if let Ok(mut guard) = self.commit_latch.lock() {
+            *guard = Some(reason.clone());
+        }
+        NodeError::IndeterminateCommit(reason)
+    }
+
+    pub(crate) async fn persist_batch_durable(&self, ops: Vec<KvWriteOp>) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.store.commit_batch(ops).await {
+            return Err(self.latch_indeterminate(format!("commit_batch failed: {err}")));
+        }
+        if let Err(err) = self.store.flush_durable().await {
+            return Err(
+                self.latch_indeterminate(format!("flush_durable failed after commit_batch: {err}"))
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_durable_guarded(&self) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if let Err(err) = self.store.flush_durable().await {
+            return Err(self.latch_indeterminate(format!("flush_durable failed: {err}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn put_blob_chunks_guarded(
+        &self,
+        chunks: Vec<(BlobChunkId, Bytes)>,
+    ) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.store.put_blob_chunks(chunks).await {
+            return Err(self.latch_indeterminate(format!("put_blob_chunks failed: {err}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn put_blob_chunk_guarded(
+        &self,
+        id: BlobChunkId,
+        bytes: Bytes,
+    ) -> Result<(), NodeError> {
+        self.check_commit_healthy()?;
+        if let Err(err) = self.store.put_blob_chunk(id, bytes).await {
+            return Err(self.latch_indeterminate(format!("put_blob_chunk failed: {err}")));
+        }
+        Ok(())
+    }
+
+    /// Reconciles hot control state, LRU caches, retention pins, and physical chunk accounting
+    /// against `RawStorePort` after an `IndeterminateCommit` error in O(1) w.r.t. object count.
+    /// Clears the indeterminate latch ONLY after a fresh `flush_durable` and reload succeed.
+    pub async fn recover_from_store(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.store.flush_durable().await?;
+
+        let (store_id, boot_epoch, master_key_opt, prev_quota_limit) = {
+            let guard = self.lock_inner()?;
+            let mk = match &guard.lifecycle {
+                NodeLifecycle::Unlocked(st) => Some(st.master_key.clone()),
+                NodeLifecycle::Uninitialized | NodeLifecycle::Locked => None,
+            };
+            (
+                guard.store_id,
+                guard.boot_epoch,
+                mk,
+                guard.quota.physical_quota_bytes(),
+            )
+        };
+
+        let unlock_secrets = master_key_opt.is_some();
+        let master_key = match master_key_opt {
+            Some(mk) => mk,
+            None => self.key_port.load_or_create_master_key().await?,
+        };
+        let hot =
+            Self::load_hot_state_from_store(&self.store, &store_id, &master_key, unlock_secrets)
+                .await?;
+
+        let now_mono = self.env.monotonic_ms();
+        let mut rebuilt_gc = LocalGcState::default();
+        for (_key, val) in Self::scan_all_ns(&self.store, NS_RETENTION_PINS).await? {
+            let mut pin = decode_retention_pin_checked(&val)?;
+            if pin.remaining_ttl_ms > 0 {
+                if pin.checkpoint_boot_epoch != boot_epoch {
+                    pin.reanchor(boot_epoch, now_mono);
+                }
+                rebuilt_gc.restore_retention_pin(pin);
+            }
+        }
+
+        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> = self
+            .store
+            .list_blob_chunk_sizes()
+            .await?
+            .into_iter()
+            .collect();
+        let mut rebuilt_quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
+        rebuilt_quota.set_quota(prev_quota_limit);
+
+        {
+            let mut guard = self.lock_inner()?;
+            if let NodeLifecycle::Unlocked(st) = &mut guard.lifecycle {
+                st.blob_sessions.clear();
+                st.dedup_index.clear();
+                st.key_shard_ranges.clear();
+                st.object_cache.clear();
+                st.record_meta_cache.clear();
+            }
+            guard.users = hot.users;
+            guard.domains = hot.domains;
+            guard.phase_secrets = hot.phase_secrets;
+            guard.pending_deps = hot.pending_deps;
+            guard.waiting_children_by_parent = hot.waiting_children_by_parent;
+            guard.local_works = hot.local_works;
+            guard.gc = rebuilt_gc;
+            guard.quota = rebuilt_quota;
+            guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        }
+        if let Ok(mut latch) = self.commit_latch.lock() {
+            *latch = None;
+        }
+        Ok(())
+    }
+
+    // ==================== Normalized KV Scan & Authenticated Row Readers ====================
+
+    pub(crate) async fn scan_all_ns(
+        store: &Arc<dyn RawStorePort>,
+        ns: KvNamespace,
+    ) -> Result<Vec<(Vec<u8>, Bytes)>, NodeError> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(255);
+        loop {
+            let page = store
+                .scan_range(ns, KeyRange::default(), cursor, page_limit)
+                .await?;
+            let (entries, next_cursor) = page.into_parts();
+            out.extend(entries);
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn scan_prefix_all(
+        store: &Arc<dyn RawStorePort>,
+        ns: KvNamespace,
+        prefix: Vec<u8>,
+    ) -> Result<Vec<(Vec<u8>, Bytes)>, NodeError> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(255);
+        loop {
+            let page = store
+                .scan_range(
+                    ns,
+                    KeyRange {
+                        prefix: prefix.clone(),
+                    },
+                    cursor,
+                    page_limit,
+                )
+                .await?;
+            let (entries, next_cursor) = page.into_parts();
+            out.extend(entries);
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn list_domain_object_ids_from_store(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<ObjectId>, NodeError> {
+        let rows =
+            Self::scan_prefix_all(&self.store, NS_OBJECTS, domain.as_bytes().to_vec()).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            if key.len() != 64 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt object head key length".into(),
+                )));
+            }
+            let mut oid = [0u8; 32];
+            oid.copy_from_slice(&key[32..64]);
+            out.push(ObjectId::from_bytes(oid));
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn load_object_head_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Option<ObjectHeadStateV1>, NodeError> {
+        let (store_id, master_key) = {
+            let mut guard = self.lock_inner()?;
+            let store_id = guard.store_id;
+            let unlocked = guard.unlocked_mut()?;
+            if let Some(hit) = unlocked.object_cache.get(&(domain, object)) {
+                return Ok(Some(hit.clone()));
+            }
+            (store_id, unlocked.master_key.clone())
+        };
+        let key = object_head_key(domain, object);
+        let Some(raw) = self.store.get(NS_OBJECTS, &key).await? else {
+            return Ok(None);
+        };
+        let head = unseal_object_head_row(&master_key, &store_id, domain, object, &raw)?;
+        let mut guard = self.lock_inner()?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked.object_cache.insert((domain, object), head.clone());
+        }
+        Ok(Some(head))
+    }
+
+    pub(crate) async fn load_record_row_verified(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        record_id: RecordId,
+    ) -> Result<Option<StoredRecordRowV1>, NodeError> {
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        let key = record_row_key(domain, object, record_id);
+        let Some(raw) = self.store.get(NS_RECORDS, &key).await? else {
+            return Ok(None);
+        };
+        let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+        row.verify_authenticated(&master_key, &store_id, domain, object, record_id)?;
+        let mut guard = self.lock_inner()?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked
+                .record_meta_cache
+                .insert((domain, object, record_id), row.meta.clone());
+        }
+        Ok(Some(row))
+    }
+
+    pub(crate) async fn load_record_meta_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        record_id: RecordId,
+    ) -> Result<Option<RecordMetaV1>, NodeError> {
+        {
+            let mut guard = self.lock_inner()?;
+            let unlocked = guard.unlocked_mut()?;
+            if let Some(hit) = unlocked.record_meta_cache.get(&(domain, object, record_id)) {
+                return Ok(Some(hit.clone()));
+            }
+        }
+        Ok(self
+            .load_record_row_verified(domain, object, record_id)
+            .await?
+            .map(|r| r.meta))
+    }
+
+    // ==================== Accessors, Cache Policy & Identity Lifecycle ====================
+
+    pub fn raw_net(&self) -> Arc<dyn RawNetPort> {
+        Arc::clone(&self.net)
+    }
+
+    pub fn env(&self) -> Arc<dyn EnvPort> {
+        Arc::clone(&self.env)
+    }
+
+    pub async fn available_storage_bytes(&self) -> Option<u64> {
+        self.store.available_storage_bytes().await
+    }
+
+    pub async fn has_persisted_identity(&self) -> Result<bool, NodeError> {
+        if !matches!(self.lifecycle_status(), NodeLifecycleStatus::Uninitialized) {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .is_some())
+    }
+
+    pub fn boot_epoch(&self) -> Result<u64, NodeError> {
+        Ok(self.lock_inner()?.boot_epoch)
+    }
+
+    pub fn store_id_bytes(&self) -> [u8; 32] {
+        self.inner.lock().map(|g| g.store_id).unwrap_or([0u8; 32])
+    }
+
+    pub fn set_cache_policy(&self, policy: CachePolicy) -> Result<(), NodeError> {
+        let mut guard = self.lock_inner()?;
+        guard.cache_policy = policy;
+        if let NodeLifecycle::Unlocked(unlocked) = &mut guard.lifecycle {
+            unlocked
+                .object_cache
+                .set_capacity(policy.max_cached_objects);
+            unlocked
+                .record_meta_cache
+                .set_capacity(policy.max_cached_records);
+        }
+        Ok(())
+    }
+
+    pub fn cache_policy(&self) -> Result<CachePolicy, NodeError> {
+        Ok(self.lock_inner()?.cache_policy)
+    }
+
+    pub fn lifecycle_status(&self) -> NodeLifecycleStatus {
+        match self.inner.lock() {
+            Ok(g) => match &g.lifecycle {
+                NodeLifecycle::Uninitialized => NodeLifecycleStatus::Uninitialized,
+                NodeLifecycle::Locked => NodeLifecycleStatus::Locked,
+                NodeLifecycle::Unlocked(st) => NodeLifecycleStatus::Unlocked {
+                    user: st.local_device.user_id(),
+                    device: st.local_device.device_id(),
+                },
+            },
+            Err(_) => NodeLifecycleStatus::Locked,
+        }
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        matches!(
+            self.lifecycle_status(),
+            NodeLifecycleStatus::Unlocked { .. }
+        )
+    }
+
+    pub fn local_user_opt(&self) -> Option<UserId> {
+        match self.lifecycle_status() {
+            NodeLifecycleStatus::Unlocked { user, .. } => Some(user),
+            NodeLifecycleStatus::Uninitialized | NodeLifecycleStatus::Locked => None,
+        }
+    }
+
+    pub fn local_device_opt(&self) -> Option<DeviceId> {
+        match self.lifecycle_status() {
+            NodeLifecycleStatus::Unlocked { device, .. } => Some(device),
+            NodeLifecycleStatus::Uninitialized | NodeLifecycleStatus::Locked => None,
+        }
+    }
+
+    pub fn local_device(&self) -> Result<DeviceIdentity, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.unlocked()?.local_device.clone())
+    }
+
+    /// Initializes a brand-new user identity and first device on an uninitialized store.
+    pub async fn initialize_identity(
+        &self,
+        user: &UserIdentity,
+        device_seed: [u8; 32],
+    ) -> Result<DeviceIdentity, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        if self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .is_some()
+        {
+            return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+        }
+        let (store_id, cache_policy, mut staged_user) = {
+            let guard = self.lock_inner()?;
+            if !matches!(guard.lifecycle, NodeLifecycle::Uninitialized) {
+                return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+            }
+            (
+                guard.store_id,
+                guard.cache_policy,
+                guard
+                    .users
+                    .get(&user.user_id())
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let master_key = self.key_port.load_or_create_master_key().await?;
+        let device = DeviceIdentity::from_seed(user.user_id(), device_seed);
+        let endpoint = self.net.local_endpoint_id();
+
+        let r0 = UserControlRecordV1::sign(
+            user,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id(),
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        let r1 = UserControlRecordV1::sign(
+            user,
+            1,
+            UserControlOp::SetDeviceEndpoint {
+                device: device.device_id(),
+                endpoint,
+            },
+        );
+        let r2 = UserControlRecordV1::sign(
+            user,
+            2,
+            UserControlOp::SetManagementHost {
+                device: device.device_id(),
+            },
+        );
+        staged_user.apply(r0.clone())?;
+        staged_user.apply(r1.clone())?;
+        staged_user.apply(r2.clone())?;
+
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed =
+            seal_device_identity(&master_key, &store_id, nonce, user.user_id(), &device_seed)?;
+        let mut ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_SEALED_DEVICE.to_vec(),
+            value: Bytes::from(sealed),
+        }];
+        for rec in [r0, r1, r2] {
+            ops.push(KvWriteOp::Put {
+                ns: NS_USERS,
+                key: user_control_key(rec.user, rec.seq),
+                value: Bytes::from(rec.to_canonical_bytes()),
+            });
+        }
+        self.persist_batch_durable(ops).await?;
+
+        let mut guard = self.lock_inner()?;
+        guard.lifecycle = NodeLifecycle::Unlocked(Box::new(UnlockedNodeState::new(
+            master_key,
+            device.clone(),
+            cache_policy,
+        )));
+        guard.users.insert(user.user_id(), staged_user);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(device)
+    }
+
+    /// Persists an enrolled/recovered `DeviceIdentity` and commits its user control chain
+    /// (and optional bootstrapped domains/phase secrets) atomically to storage.
+    pub async fn adopt_device_identity(
+        &self,
+        user_id: UserId,
+        device_seed: [u8; 32],
+        user_controls: Vec<UserControlRecordV1>,
+        domains: Vec<DomainBootstrapBundle>,
+    ) -> Result<DeviceIdentity, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        if self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .is_some()
+        {
+            return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+        }
+        let (store_id, cache_policy, mut staged_users, mut staged_domains, mut staged_secrets) = {
+            let guard = self.lock_inner()?;
+            if !matches!(guard.lifecycle, NodeLifecycle::Uninitialized) {
+                return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+            }
+            (
+                guard.store_id,
+                guard.cache_policy,
+                guard.users.clone(),
+                guard.domains.clone(),
+                guard.phase_secrets.clone(),
+            )
+        };
+        let master_key = self.key_port.load_or_create_master_key().await?;
+        let device = DeviceIdentity::from_seed(user_id, device_seed);
+
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed = seal_device_identity(&master_key, &store_id, nonce, user_id, &device_seed)?;
+        let mut ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_SEALED_DEVICE.to_vec(),
+            value: Bytes::from(sealed),
+        }];
+
+        for uc in user_controls {
+            staged_users.entry(uc.user).or_default().apply(uc.clone())?;
+            ops.push(KvWriteOp::Put {
+                ns: NS_USERS,
+                key: user_control_key(uc.user, uc.seq),
+                value: Bytes::from(uc.to_canonical_bytes()),
+            });
+        }
+        if !staged_users
+            .get(&user_id)
+            .is_some_and(|u| u.is_device_active(device.device_id()))
+        {
+            return Err(NodeError::Kernel(KernelError::Unauthorized));
+        }
+
+        // Sort root domains BEFORE managed child domains so child Genesis never fails with MissingParentControlAnchor.
+        let mut root_bundles = Vec::new();
+        let mut child_bundles = Vec::new();
+        for bundle in domains {
+            let is_child = bundle.controls().first().is_some_and(|dc| {
+                matches!(&dc.op, DomainControlOp::Genesis { spec, .. } if spec.is_managed_child())
+            });
+            if is_child {
+                child_bundles.push(bundle);
+            } else {
+                root_bundles.push(bundle);
+            }
+        }
+
+        for bundle in root_bundles.into_iter().chain(child_bundles) {
+            let (controls, phase_secrets) = bundle.into_parts();
+            let Some(expected_domain) = controls.first().map(|dc| dc.domain) else {
+                continue;
+            };
+            let certified = replica_kernel::certified_replay_prefix_ids(&staged_users, &controls);
+            for dc in controls {
+                if dc.domain != expected_domain {
+                    return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+                }
+                let cid = dc.control_id();
+                let replay = certified.contains(&cid);
+                if let Some(mut dom) = staged_domains.remove(&expected_domain) {
+                    let parent = dom
+                        .genesis()
+                        .parent_domain()
+                        .and_then(|pid| staged_domains.get(&pid));
+                    let res = dom.apply_control_mode(dc.clone(), &staged_users, parent, replay);
+                    staged_domains.insert(expected_domain, dom);
+                    let _ = res?;
+                } else {
+                    let parent_id = match &dc.op {
+                        DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
+                        _ => return Err(KernelError::UnknownDomain.into()),
+                    };
+                    let parent = parent_id.and_then(|pid| staged_domains.get(&pid));
+                    let state = DomainState::from_genesis_with_replay(
+                        dc.clone(),
+                        &staged_users,
+                        parent,
+                        replay,
+                    )?;
+                    staged_domains.insert(expected_domain, state);
+                }
+                ops.push(KvWriteOp::Put {
+                    ns: NS_DOMAINS,
+                    key: domain_control_key(dc.domain, dc.depth, cid),
+                    value: Bytes::from(dc.to_canonical_bytes()),
+                });
+            }
+
+            let dom = staged_domains
+                .get(&expected_domain)
+                .ok_or(KernelError::UnknownDomain)?;
+            for (phase, secret) in phase_secrets {
+                let existing = staged_secrets.get(&(expected_domain, phase));
+                if validate_phase_secret(dom, phase, &secret, existing)? {
+                    staged_secrets.insert((expected_domain, phase), secret.clone());
+                    let mut p_nonce = [0u8; 24];
+                    self.env.fill_random(&mut p_nonce);
+                    let sealed_row = seal_phase_secret_row(
+                        &master_key,
+                        &store_id,
+                        expected_domain,
+                        phase,
+                        p_nonce,
+                        &secret,
+                    )?;
+                    ops.push(KvWriteOp::Put {
+                        ns: NS_PHASE_SECRETS,
+                        key: phase_secret_key(expected_domain, phase),
+                        value: sealed_row,
+                    });
+                }
+            }
+        }
+
+        self.persist_batch_durable(ops).await?;
+
+        let mut guard = self.lock_inner()?;
+        guard.lifecycle = NodeLifecycle::Unlocked(Box::new(UnlockedNodeState::new(
+            master_key,
+            device.clone(),
+            cache_policy,
+        )));
+        guard.users = staged_users;
+        guard.domains = staged_domains;
+        guard.phase_secrets = staged_secrets;
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(device)
+    }
+
+    /// Locks the node in-memory by zeroizing and dropping the master key, device signing key,
+    /// LRU caches, active blob sessions, and domain phase secrets from RAM while keeping the
+    /// persisted `KeyPort` entry intact so `unlock()` can restore the session.
+    pub async fn lock(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let mut guard = self.lock_inner()?;
+        let prev = std::mem::replace(&mut guard.lifecycle, NodeLifecycle::Locked);
+        match prev {
+            NodeLifecycle::Unlocked(unlocked) => {
+                for (_, sess) in unlocked.blob_sessions {
+                    let _ = guard.gc.release_object_lease(sess.lease_id);
+                }
+                guard.phase_secrets.clear();
+                guard.gc.clear_ephemeral_session_state();
+            }
+            NodeLifecycle::Uninitialized => {
+                guard.lifecycle = NodeLifecycle::Uninitialized;
+            }
+            NodeLifecycle::Locked => {}
+        }
+        Ok(())
+    }
+
+    pub async fn unlock(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let (already_unlocked, store_id, cache_policy, existing_pins) = {
+            let guard = self.lock_inner()?;
+            (
+                matches!(guard.lifecycle, NodeLifecycle::Unlocked(_)),
+                guard.store_id,
+                guard.cache_policy,
+                guard
+                    .gc
+                    .retention_pins
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if already_unlocked {
+            return Ok(());
+        }
+        let key = self.key_port.load_or_create_master_key().await?;
+        let sealed = self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .ok_or(NodeError::Locked)?;
+        let device = unseal_device_identity(&key, &store_id, &sealed)?;
+        let hot = Self::load_hot_state_from_store(&self.store, &store_id, &key, true).await?;
+
+        let mut guard = self.lock_inner()?;
+        guard.users = hot.users;
+        guard.domains = hot.domains;
+        guard.phase_secrets = hot.phase_secrets;
+        guard.pending_deps = hot.pending_deps;
+        guard.waiting_children_by_parent = hot.waiting_children_by_parent;
+        guard.local_works = hot.local_works;
+        for pin in existing_pins {
+            guard.gc.restore_retention_pin(pin);
+        }
+        guard.lifecycle =
+            NodeLifecycle::Unlocked(Box::new(UnlockedNodeState::new(key, device, cache_policy)));
+        Ok(())
+    }
+
+    /// Atomically purges every persisted KV row belonging to `domain` across all kernel buckets,
+    /// removes domain-owned state from RAM, and runs a best-effort conservative GC sweep to
+    /// reclaim orphaned blob chunks.
+    pub async fn forget_domain(&self, domain: AccessDomainId) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+
+        let prefix = domain.as_bytes().to_vec();
+        let mut ops = Vec::new();
+        let mut domain_record_ids: BTreeSet<RecordId> = BTreeSet::new();
+
+        for (k, _) in Self::scan_prefix_all(&self.store, NS_RECORD_INDEX, prefix.clone()).await? {
+            if k.len() == 64 {
+                let mut r_bytes = [0u8; 32];
+                r_bytes.copy_from_slice(&k[32..64]);
+                domain_record_ids.insert(RecordId::from_bytes(r_bytes));
+            }
+            ops.push(KvWriteOp::Delete {
+                ns: NS_RECORD_INDEX,
+                key: k,
+            });
+        }
+        for ns in [
+            NS_DOMAINS,
+            NS_PHASE_SECRETS,
+            NS_OBJECTS,
+            NS_RECORDS,
+            NS_PHASE_RECORDS,
+            NS_BLOB_REFCOUNTS,
+            NS_KEY_SHARDS,
+        ] {
+            for (k, _) in Self::scan_prefix_all(&self.store, ns, prefix.clone()).await? {
+                ops.push(KvWriteOp::Delete { ns, key: k });
+            }
+        }
+
+        let (pending_to_drop, local_work_to_drop, pins_to_drop) = {
+            let guard = self.lock_inner()?;
+            let pending: Vec<RecordId> = guard
+                .pending_deps
+                .iter()
+                .filter_map(|(&rid, dep)| (dep.domain == domain).then_some(rid))
+                .collect();
+            let lw: Vec<RecordId> = guard
+                .local_works
+                .iter()
+                .filter_map(|entry| {
+                    (entry.record.context.domain == domain).then_some(entry.record.record_id())
+                })
+                .collect();
+            let mut pins = Vec::new();
+            for &rid in domain_record_ids.iter().chain(lw.iter()) {
+                if guard.gc.retention_pins.contains_key(&rid) {
+                    pins.push(rid);
+                }
+            }
+            (pending, lw, pins)
+        };
+
+        for rid in &pending_to_drop {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_PENDING_DEPS,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
+        for rid in &local_work_to_drop {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_LOCAL_WORKS,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
+        for rid in &pins_to_drop {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_RETENTION_PINS,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
+
+        self.persist_batch_durable(ops).await?;
+
+        {
+            let mut guard = self.lock_inner()?;
+            guard.domains.remove(&domain);
+            guard.phase_secrets.retain(|&(d, _), _| d != domain);
+            for rid in pending_to_drop {
+                guard.clear_pending_dep(rid);
+            }
+            guard
+                .local_works
+                .retain(|entry| entry.record.context.domain != domain);
+            for rid in pins_to_drop {
+                let _ = guard.gc.release_retention_pin(rid);
+            }
+            if let Ok(unlocked) = guard.unlocked_mut() {
+                unlocked.key_shard_ranges.retain(|&(d, _), _| d != domain);
+                unlocked.dedup_index.retain(|&(d, _, _), _| d != domain);
+                unlocked.object_cache.retain(|&(d, _), _| d != domain);
+                unlocked
+                    .record_meta_cache
+                    .retain(|&(d, _, _), _| d != domain);
+            }
+            let _ = guard.gc.bump_generation();
+            guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        }
+
+        drop(_gate);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort conservative GC sweep after domain purge"
+        )]
+        let _ = self.step_conservative_gc(usize::MAX).await;
+        Ok(())
+    }
+
+    // ==================== Handshake Verification Bridge ====================
+
+    pub fn start_handshake(
+        &self,
+        expected_server_endpoint: EndpointId,
+        peer_meta: Vec<u8>,
+    ) -> Result<(PeerHandshakeInitiator, HandshakeHello), NodeError> {
+        let dev = self.local_device()?;
+        let local_ep = self.net.local_endpoint_id();
+        let mut nonce = [0u8; 32];
+        self.env.fill_random(&mut nonce);
+        Ok(PeerHandshakeInitiator::start(
+            &dev,
+            local_ep,
+            expected_server_endpoint,
+            nonce,
+            peer_meta,
+        )?)
+    }
+
+    pub fn respond_handshake(
+        &self,
+        expected_client_endpoint: EndpointId,
+        peer_meta: Vec<u8>,
+        client_hello: HandshakeHello,
+    ) -> Result<(PeerHandshakeResponder, HandshakeAuth), NodeError> {
+        let dev = self.local_device()?;
+        let local_ep = self.net.local_endpoint_id();
+        let mut nonce = [0u8; 32];
+        self.env.fill_random(&mut nonce);
+        Ok(PeerHandshakeResponder::respond(
+            &dev,
+            local_ep,
+            expected_client_endpoint,
+            nonce,
+            peer_meta,
+            client_hello,
+        )?)
+    }
+
+    pub fn finish_initiator_handshake(
+        &self,
+        initiator: PeerHandshakeInitiator,
+        server_auth: &HandshakeAuth,
+    ) -> Result<(VerifiedPeerLink, Ed25519Signature), NodeError> {
+        let guard = self.lock_inner()?;
+        let local_device = &guard.unlocked()?.local_device;
+        Ok(initiator.verify_server_and_finish(local_device, server_auth, &guard.users)?)
+    }
+
+    pub fn finish_responder_handshake(
+        &self,
+        responder: PeerHandshakeResponder,
+        client_sig: &Ed25519Signature,
+    ) -> Result<VerifiedPeerLink, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        Ok(responder.verify_client_finish(client_sig, &guard.users)?)
+    }
+}

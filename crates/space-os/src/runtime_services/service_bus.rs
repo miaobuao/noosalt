@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp,
-    DomainGenesisSpec, DomainInfoSnapshot, DomainVisibility, EphemeralChannel, EphemeralClass,
-    EphemeralMessage, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent,
-    FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
-    ObjectGenesisV1, RecordPayloadV1, Role, SpaceId, TypeId, UserId, WireValue, WritePolicy,
+    DomainGenesisSpec, DomainInfoSnapshot, EphemeralChannel, EphemeralClass, EphemeralMessage,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade,
+    GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1,
+    RecordPayloadV1, Role, SpaceId, TypeId, UserId, WireValue, WritePolicy,
 };
 use serde_json::{Map, Value};
 use space_vfs::VfsPath;
@@ -678,7 +678,6 @@ fn domain_snapshot_to_json(info: &DomainInfoSnapshot, mount_point: Option<&str>)
         "mountPoint": mount_point,
         "memberCount": info.member_count(),
         "members": members,
-        "frozen": info.frozen,
         "parentAccessBlocked": info.parent_access_blocked,
         "removedMembers": removed_members,
         "cryptoReady": info.crypto_ready,
@@ -896,7 +895,6 @@ async fn handle_domains_call(
             fabric
                 .create_domain(DomainGenesisSpec {
                     domain: child_domain,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     parent_domain: Some(parent_domain),
                     initial_members,
                 })
@@ -1231,13 +1229,11 @@ async fn validate_authorized_domain(
         ));
     }
     if require_writable
-        && (info.frozen
-            || info.parent_access_blocked
-            || !info.local_role.is_some_and(|r| r.can_edit()))
+        && (info.parent_access_blocked || !info.local_role.is_some_and(|r| r.can_edit()))
     {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "domain is read-only or frozen",
+            "domain is read-only",
         ));
     }
     Ok(domain)
@@ -1528,10 +1524,10 @@ async fn handle_pubsub_call(
                                 "local user is not an active member of this domain",
                             ));
                         };
-                        if info.frozen || info.parent_access_blocked || !role.can_edit() {
+                        if info.parent_access_blocked || !role.can_edit() {
                             return Err(ClientError::new(
                                 ClientErrorCode::PermissionDenied,
-                                "domain is read-only or frozen",
+                                "domain is read-only",
                             ));
                         }
                         let recs = fabric
@@ -2446,8 +2442,8 @@ mod tests {
 
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
-            CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM,
-            CONTRACT_SURFACE_WM, PKG_WORKBENCH,
+            CAP_COMPOSITOR, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_WM, CONTRACT_SURFACE_WM,
+            PKG_WORKBENCH,
         };
         use crate::runtime_services::package::PackageAvailabilityScope;
         use crate::runtime_services::process::TargetKind;

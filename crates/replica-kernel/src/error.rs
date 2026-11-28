@@ -13,12 +13,12 @@ pub enum KernelError {
     MissingPhaseSecret,
     UnknownObject,
     Unauthorized,
-    DomainFrozen,
     PreRotationBarrierActive,
     ClosedPhase,
     ParentDomainInvalid,
     MissingParentControlAnchor,
     InvalidControlChain,
+    UnsupportedFeature,
     InvalidGenesisBinding,
     InvalidBodyForParents,
     InvalidParentCount,
@@ -37,11 +37,6 @@ pub enum KernelError {
     MissingBlobChunk,
     InvalidHandshake,
     QuotaExceeded,
-    TakeoverAlreadyAuthorized,
-    TakeoverUnauthorized,
-    TakeoverOwnerStillActive,
-    TakeoverBaseNotCertified,
-    InvalidRetentionPin,
 }
 
 impl From<CoreError> for KernelError {

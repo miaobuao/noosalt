@@ -15,7 +15,9 @@ export const chatEn = {
   newGroupTitle: "New Private Group",
   addMemberGroup: "New group…",
   groupTitlePlaceholder: "Group name (optional)",
-  groupHistoryNotice: "Starts a new encrypted group without sharing prior DM history.",
+  groupHistoryNotice: "Starts a new encrypted private channel without sharing prior DM history.",
+  dmRootSpaceHint:
+    "Direct messages with peers live in independent 2-member Spaces. Create a Space and invite a peer to start a new sovereign DM.",
   selectMembers: "Participants",
   noOtherMembers: "Invite other members to this Space to start private conversations.",
   noConversations: "Choose a conversation",

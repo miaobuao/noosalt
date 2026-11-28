@@ -5,15 +5,18 @@
 //!   a single user's devices are NEVER split across two shards, so locating any member's shard is
 //!   an exact $O(\log S)$ range lookup over `[first_user, last_user]`.
 //! - Acyclic dual-root 16-ary range-authenticated BLAKE3 Merkle tree:
-//!   1. `plan_root`: commits to the deterministic `(domain, seq, owner_epoch, phase_secret_commit,
-//!      shard_ranges, recipient_sets)` plan BEFORE any HPKE encryption and is bound in every HPKE AAD.
+//!   1. `plan_root`: commits to the deterministic `(domain, parents_digest, owner_epoch,
+//!      phase_secret_commit, shard_ranges, recipient_sets)` plan BEFORE any HPKE encryption and
+//!      is bound in every HPKE AAD.
 //!   2. `shards_root`: 16-ary range-authenticated BLAKE3 Merkle root over sealed `KeyShardV1` leaves,
 //!      signed inside `DomainControlRecordV1` via `KeyDistributionPayloadV1::External`.
+//! - Decoupled from authority evaluation via the pure-value `RotationContext` contract.
 //! - Small domains (`<= 64` recipients) use `KeyDistributionPayloadV1::Inline` (zero extra hops);
 //!   large domains (`> 64` recipients) keep `DomainControlRecordV1` O(1) (~80 bytes) while each
 //!   member fetches only its own ~6 KiB shard + ~1.2 KiB Merkle inclusion proof.
 //! - Zero async, zero IO, zero `HashMap`/`HashSet`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use protocol_core::{
@@ -24,7 +27,7 @@ use protocol_core::{
 use zeroize::Zeroizing;
 
 use crate::error::KernelError;
-use crate::identity::DeviceIdentity;
+use crate::identity::{DeviceIdentity, UserControlState};
 
 /// Soft recipient-device target per shard along complete `UserId` boundaries.
 pub const KEY_SHARD_TARGET_RECIPIENTS: usize = 64;
@@ -45,6 +48,7 @@ pub const MAX_KEY_SHARD_MERKLE_DEPTH: usize = 4;
 /// Maximum total shards permitted in one sharded key distribution tree (`16^4`).
 pub const MAX_KEY_SHARDS: u32 = 65_536;
 
+const PURPOSE_KEY_DIST_PARENTS: &[u8] = b"spacekernel/key-dist-parents/v1";
 const PURPOSE_KEY_DIST_PLAN_LEAF: &[u8] = b"spacekernel/key-dist-plan-leaf/v1";
 const PURPOSE_KEY_DIST_PLAN_ROOT: &[u8] = b"spacekernel/key-dist-plan-root/v1";
 const PURPOSE_KEY_DIST_HPKE_INFO: &[u8] = b"spacekernel/key-dist-hpke-info/v1";
@@ -53,6 +57,37 @@ const PURPOSE_KEY_SHARD_LEAF: &[u8] = b"spacekernel/key-shard-leaf/v1";
 const PURPOSE_KEY_SHARD_NODE: &[u8] = b"spacekernel/key-shard-node/v1";
 const PURPOSE_GRANT_PHASE_INFO: &[u8] = b"spacekernel/grant-phase-access-info/v1";
 const PURPOSE_GRANT_PHASE_AAD: &[u8] = b"spacekernel/grant-phase-access-aad/v1";
+
+/// Pure-value decoupling contract emitted by `authority` and consumed by `key_distribution`.
+/// Isolates authority DAG semantics from key-distribution mechanisms so future tree-based
+/// rekeying schemes can plug in without modifying the authority DAG or data plane.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RotationContext {
+    pub domain: AccessDomainId,
+    pub parents_digest: ContentHash,
+    pub owner_epoch: u64,
+    pub requires_rotation: bool,
+    /// True whenever a `Manager`/`Owner` is revoked/demoted, ownership transfers, or an explicit
+    /// admin rotation occurs (signals future admin-tree key state invalidation).
+    pub invalidates_admin_state: bool,
+    pub owner: UserId,
+    pub post_members: BTreeSet<UserId>,
+    pub revoked_users: BTreeSet<UserId>,
+    pub added_users: BTreeSet<UserId>,
+}
+
+/// Computes the canonical digest over a sorted slice of causal parent `DomainControlId`s.
+pub fn derive_parents_digest(parents: &[DomainControlId]) -> ContentHash {
+    let mut enc = Encoder::with_capacity(parents.len().saturating_mul(34).saturating_add(16));
+    enc.array(parents.len() as u64);
+    for p in parents {
+        p.encode(&mut enc);
+    }
+    ContentHash::from_bytes(domain_separated_hash(
+        PURPOSE_KEY_DIST_PARENTS,
+        &[enc.as_bytes()],
+    ))
+}
 
 /// One sealed HPKE envelope targeting a specific `DeviceRef` inside a `KeyShardV1`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -666,10 +701,11 @@ pub fn partition_sorted_recipients_with_target(
     Ok(shards)
 }
 
-/// Computes the deterministic acyclic `plan_root` BEFORE any HPKE sealing.
+/// Computes the deterministic acyclic `plan_root` BEFORE any HPKE sealing, anchored to
+/// the canonical DAG `parents_digest` and `owner_epoch`.
 pub fn compute_key_distribution_plan_root(
     domain: AccessDomainId,
-    control_seq: u64,
+    parents_digest: ContentHash,
     owner_epoch: u64,
     phase_secret_commit: ContentHash,
     planned_shards: &[Vec<(DeviceRef, HpkePublicKey)>],
@@ -678,9 +714,9 @@ pub fn compute_key_distribution_plan_root(
         return Err(KernelError::InvalidControlChain);
     }
     let mut root_enc =
-        Encoder::with_capacity(planned_shards.len().saturating_mul(36).saturating_add(96));
+        Encoder::with_capacity(planned_shards.len().saturating_mul(36).saturating_add(128));
     domain.encode(&mut root_enc);
-    root_enc.unsigned(control_seq);
+    parents_digest.encode(&mut root_enc);
     root_enc.unsigned(owner_epoch);
     phase_secret_commit.encode(&mut root_enc);
     root_enc.unsigned(planned_shards.len() as u64);
@@ -710,24 +746,24 @@ pub fn compute_key_distribution_plan_root(
     )))
 }
 
-/// Computes the canonical HPKE AAD binding an envelope to `(domain, seq, epoch, commit, plan_root, shard_index, recipient)`.
+/// Computes the canonical HPKE AAD binding an envelope to
+/// `(domain, parents_digest, owner_epoch, commit, plan_root, shard_index, recipient)`.
 pub fn derive_key_distribution_aad(
     domain: AccessDomainId,
-    control_seq: u64,
+    parents_digest: ContentHash,
     owner_epoch: u64,
     phase_secret_commit: ContentHash,
     plan_root: ContentHash,
     shard_index: u32,
     recipient: DeviceRef,
 ) -> [u8; 32] {
-    let seq_b = control_seq.to_be_bytes();
     let epoch_b = owner_epoch.to_be_bytes();
     let idx_b = shard_index.to_be_bytes();
     domain_separated_hash(
         PURPOSE_KEY_DIST_HPKE_AAD,
         &[
             domain.as_bytes(),
-            &seq_b,
+            parents_digest.as_bytes(),
             &epoch_b,
             phase_secret_commit.as_bytes(),
             plan_root.as_bytes(),
@@ -736,6 +772,65 @@ pub fn derive_key_distribution_aad(
             recipient.device.as_bytes(),
         ],
     )
+}
+
+/// Validates a `KeyDistributionPayloadV1` strictly against a `RotationContext`.
+/// Enforces post-membership, active/ever-authorized devices, sovereign `Owner` inclusion on
+/// `Inline` shards (preventing a `Manager` from locking out `Owner`), and `plan_root` equality.
+pub fn validate_key_distribution_payload(
+    ctx: &RotationContext,
+    phase_secret_commit: ContentHash,
+    payload: &KeyDistributionPayloadV1,
+    users: &BTreeMap<UserId, UserControlState>,
+    replay_prefix: bool,
+) -> Result<(), KernelError> {
+    let KeyDistributionPayloadV1::Inline { plan_root, shard } = payload else {
+        return Ok(());
+    };
+    let mut owner_covered = false;
+    let mut resolved_recipients = Vec::with_capacity(shard.entries().len());
+    let mut all_hpke_known = true;
+    for entry in shard.entries() {
+        if !ctx.post_members.contains(&entry.recipient.user) {
+            return Err(KernelError::Unauthorized);
+        }
+        if entry.recipient.user == ctx.owner {
+            owner_covered = true;
+        }
+        if let Some(u) = users.get(&entry.recipient.user) {
+            let dev_ok = if replay_prefix {
+                u.was_device_ever_authorized(entry.recipient.device)
+            } else {
+                u.is_device_active(entry.recipient.device)
+            };
+            if !dev_ok {
+                return Err(KernelError::DeviceRetired);
+            }
+            if let Some(pk) = u.active_device_hpke_key(entry.recipient.device) {
+                resolved_recipients.push((entry.recipient, pk));
+            } else {
+                all_hpke_known = false;
+            }
+        } else {
+            all_hpke_known = false;
+        }
+    }
+    if !owner_covered {
+        return Err(KernelError::Unauthorized);
+    }
+    if all_hpke_known && !resolved_recipients.is_empty() {
+        let expected = compute_key_distribution_plan_root(
+            ctx.domain,
+            ctx.parents_digest,
+            ctx.owner_epoch,
+            phase_secret_commit,
+            &[resolved_recipients],
+        )?;
+        if expected != *plan_root {
+            return Err(KernelError::InvalidControlChain);
+        }
+    }
+    Ok(())
 }
 
 /// Builds a 16-ary range-authenticated Merkle tree over `shards`, returning `(shards_root, proofs)`.
@@ -821,7 +916,7 @@ pub struct SealedKeyDistribution {
 /// (`<= 64` recipients) or a content-addressed 16-ary sharded HPKE Merkle tree (`> 64` recipients).
 pub fn seal_sharded_key_distribution<R>(
     domain: AccessDomainId,
-    control_seq: u64,
+    parents_digest: ContentHash,
     owner_epoch: u64,
     phase_secret: &PhaseSecret,
     phase_secret_commit: ContentHash,
@@ -834,7 +929,7 @@ where
     let planned = partition_recipients_into_shards(recipients)?;
     let plan_root = compute_key_distribution_plan_root(
         domain,
-        control_seq,
+        parents_digest,
         owner_epoch,
         phase_secret_commit,
         &planned,
@@ -854,7 +949,7 @@ where
         for &(recipient, pk) in shard_plan {
             let aad = derive_key_distribution_aad(
                 domain,
-                control_seq,
+                parents_digest,
                 owner_epoch,
                 phase_secret_commit,
                 plan_root,
@@ -921,7 +1016,7 @@ where
 pub fn open_key_distribution_shard(
     device: &DeviceIdentity,
     domain: AccessDomainId,
-    control_seq: u64,
+    parents_digest: ContentHash,
     owner_epoch: u64,
     phase_secret_commit: ContentHash,
     plan_root: ContentHash,
@@ -932,7 +1027,7 @@ pub fn open_key_distribution_shard(
     open_key_distribution_shard_with_opener(
         device.device_ref(),
         domain,
-        control_seq,
+        parents_digest,
         owner_epoch,
         phase_secret_commit,
         plan_root,
@@ -956,7 +1051,7 @@ pub fn open_key_distribution_shard(
 pub(crate) fn open_key_distribution_shard_with_opener<F>(
     recipient: DeviceRef,
     domain: AccessDomainId,
-    control_seq: u64,
+    parents_digest: ContentHash,
     owner_epoch: u64,
     phase_secret_commit: ContentHash,
     plan_root: ContentHash,
@@ -977,7 +1072,7 @@ where
         .ok_or(KernelError::Unauthorized)?;
     let aad = derive_key_distribution_aad(
         domain,
-        control_seq,
+        parents_digest,
         owner_epoch,
         phase_secret_commit,
         plan_root,

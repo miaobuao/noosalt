@@ -33,6 +33,7 @@ import {
   listAllConversations,
   listConversationMessages,
   listConversationMessagesPage,
+  listDirectMessageSpaces,
   listReactionsForMessages,
   readConversationReceipts,
   upsertConversationReaction,
@@ -448,7 +449,6 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
             { userHex: alice, role: "owner" },
             ...(params.memberUserHexes || []).map((u) => ({ userHex: u, role: "editor" })),
           ],
-          frozen: false,
           parentAccessBlocked: false,
           removedMembers: [],
           cryptoReady: true,
@@ -526,6 +526,68 @@ test("pure user-space chatStore manages Space channels, child-domain DMs/groups,
     members,
   });
   assert.equal(reloaded.length, 3);
+});
+
+test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 DMs", async () => {
+  const vfs = createMemoryChatVfs();
+  const alice = "1".repeat(64);
+  const bob = "2".repeat(64);
+  const carol = "3".repeat(64);
+  const personalHex = "a".repeat(64);
+  const dmSpaceHex = "b".repeat(64);
+  const teamSpaceHex = "c".repeat(64);
+
+  const dmSpaces = await listDirectMessageSpaces({
+    vfs,
+    spaces: [
+      {
+        spaceHex: personalHex,
+        name: "Personal",
+        role: "Owner",
+        canWrite: true,
+        isPersonal: true,
+        memberCount: 1,
+        syncState: "synced",
+      },
+      {
+        spaceHex: dmSpaceHex,
+        name: "Alice & Bob",
+        role: "Owner",
+        canWrite: true,
+        isPersonal: false,
+        memberCount: 2,
+        syncState: "synced",
+      },
+      {
+        spaceHex: teamSpaceHex,
+        name: "Engineering",
+        role: "Editor",
+        canWrite: true,
+        isPersonal: false,
+        memberCount: 3,
+        syncState: "synced",
+      },
+    ],
+    listSpaceMembers: async (hex) =>
+      hex === dmSpaceHex
+        ? [
+            { userHex: alice, role: "Owner" },
+            { userHex: bob, role: "Editor" },
+          ]
+        : [
+            { userHex: alice, role: "Owner" },
+            { userHex: bob, role: "Editor" },
+            { userHex: carol, role: "Editor" },
+          ],
+  });
+
+  assert.equal(dmSpaces.length, 1);
+  assert.equal(dmSpaces[0].conversationId, `dm-space:${dmSpaceHex}`);
+  assert.equal(dmSpaces[0].kind, "Dm");
+  assert.equal(dmSpaces[0].domainHex, dmSpaceHex);
+  assert.equal(dmSpaces[0].rootPath, `/spaces/${dmSpaceHex}/channels/general`);
+  assert.equal(dmSpaces[0].parentAccessBlocked, false);
+  assert.deepEqual(dmSpaces[0].participantUserHexes, [alice, bob]);
 });
 
 test("draftStore isolates per-conversation drafts across DM and channel and survives reload", async () => {
@@ -879,7 +941,6 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
                 { userHex: alice, role: "owner" },
                 { userHex: bob, role: "editor" },
               ],
-              frozen: false,
               parentAccessBlocked: false,
               removedMembers: [],
               cryptoReady: true,

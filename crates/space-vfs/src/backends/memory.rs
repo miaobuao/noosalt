@@ -506,6 +506,7 @@ impl VfsBackend for MemoryBackend {
                 subkey_id_hex: nonce_hex.clone(),
                 author_user_hex: "00".repeat(32),
                 storage_epoch: 0,
+                latest_causal_height: seq,
                 latest_record_hex: nonce_hex.clone(),
                 active_record_hexes: vec![nonce_hex],
                 content: VfsLogEventContent::Active(body.to_vec()),
@@ -539,10 +540,12 @@ impl VfsBackend for MemoryBackend {
             match op {
                 VfsLogMutationOp::Edit(new_body) => {
                     if !ev.is_redacted() {
+                        ev.latest_causal_height = ev.latest_causal_height.saturating_add(1);
                         ev.content = VfsLogEventContent::Active(new_body);
                     }
                 }
                 VfsLogMutationOp::Redact => {
+                    ev.latest_causal_height = ev.latest_causal_height.saturating_add(1);
                     ev.content = VfsLogEventContent::Redacted;
                 }
             }

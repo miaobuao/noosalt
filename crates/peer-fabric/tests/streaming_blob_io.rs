@@ -19,10 +19,9 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AccessDomainId, BlobChunkId, BlobCompressionPolicy, DeviceIdentity, DomainVisibility,
-    EndpointId, GcStepOutcome, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
-    LocalNode, NodeError, PageCursor, RawStorePort, UserControlOp, UserControlRecordV1,
-    UserIdentity, split_fastcdc,
+    AccessDomainId, BlobChunkId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome,
+    HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, LocalNode, NodeError,
+    PageCursor, RawStorePort, UserControlOp, UserControlRecordV1, UserIdentity, split_fastcdc,
 };
 use peer_fabric::{DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps};
 
@@ -165,7 +164,6 @@ async fn boot_local_with_domain(seed: u8) -> (Arc<LocalNode>, CountingRawStore, 
     fabric
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })

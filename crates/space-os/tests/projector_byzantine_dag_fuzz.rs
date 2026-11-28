@@ -26,12 +26,12 @@ use node_substrate::hal::{EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
-    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainVisibility, EndpointId, GcStepOutcome, GrantableRole, InlinePayload, LocalNode,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId,
-    ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionRef, SchemaVersion, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp, EndpointId,
+    GcStepOutcome, GrantableRole, InlinePayload, LocalNode, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret,
+    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SchemaVersion,
+    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
     DomainGenesisSpec, FabricFacade, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
@@ -159,7 +159,6 @@ impl DomainHarness {
         let domain = AccessDomainId::from_bytes(rng.next_bytes32());
         fab.create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (manager.user_id(), GrantableRole::Manager),
@@ -232,7 +231,6 @@ impl DomainHarness {
             author: author_dev.device_ref(),
             policy_phase: self.phase,
             parents: BoundedCanonicalSet::empty(),
-            write_grant: None,
         };
         let signed = SignedRecordV1::seal_and_sign(
             ctx,
@@ -286,7 +284,6 @@ impl DomainHarness {
                 parents,
             )
             .ok()?,
-            write_grant: None,
         };
         let signed = SignedRecordV1::seal_and_sign(
             ctx,
@@ -671,7 +668,11 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                     if let RetentionRef::Object { domain, object } = r
                         && *domain == h.domain
                     {
-                        let obj_recs = h.node.object_records(*domain, *object).expect("att recs");
+                        let obj_recs = h
+                            .node
+                            .object_records_async(*domain, *object)
+                            .await
+                            .expect("att recs");
                         assert!(
                             !obj_recs.is_empty(),
                             "DANGLING REF: project_log visible retained_ref {object:?} was GC'd (seed={seed})"
@@ -738,7 +739,6 @@ async fn project_file_alternate_genesis_and_gc_retention_differential_fuzz() {
                 author: h.owner_dev.device_ref(),
                 policy_phase: h.phase,
                 parents: BoundedCanonicalSet::empty(),
-                write_grant: None,
             },
             &pt1,
             &h.secret,
@@ -753,7 +753,6 @@ async fn project_file_alternate_genesis_and_gc_retention_differential_fuzz() {
                 author: h.owner_dev.device_ref(),
                 policy_phase: h.phase,
                 parents: BoundedCanonicalSet::empty(),
-                write_grant: None,
             },
             &pt2,
             &h.secret,
@@ -1138,7 +1137,8 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
             if entry.target_domain == h.domain {
                 let target_recs = h
                     .node
-                    .object_records(entry.target_domain, entry.target_object)
+                    .object_records_async(entry.target_domain, entry.target_object)
+                    .await
                     .expect("target recs");
                 assert!(
                     !target_recs.is_empty(),

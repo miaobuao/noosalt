@@ -1694,9 +1694,9 @@ mod ceremony_security_tests {
     };
     use node_substrate::{
         AccessDomainId, CeremonySecret, DeviceIdentity, DomainControlOp, DomainInvitationV1,
-        DomainVisibility, EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN, InvitationId,
-        InvitationWireReq, InvitationWireResp, JoinGrantSpec, LocalNode, SpaceId, UserControlOp,
-        UserControlRecordV1, UserIdentity, WireValue,
+        EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN, InvitationId, InvitationWireReq,
+        InvitationWireResp, JoinGrantSpec, LocalNode, SpaceId, UserControlOp, UserControlRecordV1,
+        UserIdentity, WireValue,
     };
 
     use crate::engine::FabricNode;
@@ -1771,7 +1771,6 @@ mod ceremony_security_tests {
         alice_fab
             .create_domain(DomainGenesisSpec {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::new(),
             })

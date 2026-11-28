@@ -20,8 +20,8 @@ use node_substrate::{
     BlobCompressionPolicy, BlobCompressionPreset, BlobManifestV1, BlobRef, BoundedCanonicalSet,
     ChunkDescriptor, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1, DagPolicy,
     DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    DomainIndexKey, DomainTopology, DomainVisibility, EndpointId, GcStepOutcome, KernelError,
-    LocalNode, MANIFEST_BRANCH_FANOUT, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
+    DomainIndexKey, DomainTopology, EndpointId, GcStepOutcome, KernelError, LocalNode,
+    MANIFEST_BRANCH_FANOUT, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ManifestBranchNodeV1, ManifestBranchRef, ObjectFlags, ObjectGenesisV1, ObjectNonce,
     PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
     StorageEpoch, SymmetricKey, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
@@ -172,14 +172,13 @@ async fn boot_node_with_domain(
     let phase_secret = PhaseSecret::from_bytes([seed.wrapping_add(10); 32]);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: user.user_id(),
             },
@@ -226,7 +225,6 @@ fn make_object_with_blob(
         policy_phase: phase_id,
         parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(Vec::new())
             .expect("parents"),
-        write_grant: None,
     };
     let refs =
         BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![RetentionRef::Blob(

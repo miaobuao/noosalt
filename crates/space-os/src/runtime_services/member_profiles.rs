@@ -773,6 +773,7 @@ mod tests {
                 subkey_id_hex: "11".repeat(32),
                 author_user_hex: alice.clone(),
                 storage_epoch: 1,
+                latest_causal_height: 1,
                 latest_record_hex: "99".repeat(32),
                 active_record_hexes: vec!["99".repeat(32)],
                 content: VfsLogEventContent::Active(
@@ -792,6 +793,7 @@ mod tests {
                 subkey_id_hex: "22".repeat(32),
                 author_user_hex: alice.clone(),
                 storage_epoch: 1,
+                latest_causal_height: 1,
                 latest_record_hex: "10".repeat(32),
                 active_record_hexes: vec!["10".repeat(32)],
                 content: VfsLogEventContent::Active(
@@ -811,6 +813,7 @@ mod tests {
                 subkey_id_hex: "33".repeat(32),
                 author_user_hex: alice.clone(),
                 storage_epoch: 2,
+                latest_causal_height: 2,
                 latest_record_hex: "20".repeat(32),
                 active_record_hexes: vec!["20".repeat(32)],
                 content: VfsLogEventContent::Active(

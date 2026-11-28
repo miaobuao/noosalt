@@ -17,8 +17,8 @@ use peer_fabric::{
 use space_os::projectors::project_dir;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_COMPOSITOR, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM,
-    CONTRACT_SURFACE_WM, PKG_WORKBENCH, PackageRef,
+    AppManifest, CAP_COMPOSITOR, CAP_NET_HTTP, CAP_SERVICE_BACKGROUND, CAP_WM, CONTRACT_SURFACE_WM,
+    PKG_WORKBENCH, PackageRef,
 };
 use space_os::runtime_services::model::HttpHostPolicyDecision;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -194,14 +194,14 @@ async fn share_domain_to_peers(owner: &Harness, peers: &[&Harness], domain: Acce
         .expect("dom state")
         .expect("dom exists");
     let mut secrets = Vec::new();
-    for dc in dom_state.control_records() {
+    for dc in dom_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = owner.local.domain_phase_secret(domain, cid).expect("sec") {
             secrets.push((cid, sec));
         }
     }
     for peer in peers {
-        for dc in dom_state.control_records() {
+        for dc in dom_state.control_records_topo() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await

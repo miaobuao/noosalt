@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use peer_fabric::{
     AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, CLIENT_IDENTITY_PROFILE,
-    DeviceId, DeviceRef, DomainGenesisSpec, DomainSyncPhase, DomainVisibility,
-    EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience,
-    GrantableRole, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle,
-    JoinGrantState, NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
+    DeviceId, DeviceRef, DomainGenesisSpec, DomainSyncPhase, EncryptedRecoveryCard,
+    EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience, GrantableRole,
+    InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle, JoinGrantState,
+    NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
     RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId, UserDeviceStatus, UserId, WireValue,
 };
 use space_vfs::{
@@ -1503,7 +1503,6 @@ async fn ensure_root_space_initialized(
         fabric
             .create_domain(DomainGenesisSpec {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::new(),
             })

@@ -17,11 +17,10 @@ use node_substrate::mem_hal::{
 };
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
-    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainVisibility, EndpointId, GcStepOutcome, GrantableRole, InlinePayload, LocalNode,
-    ObjectFlags, ObjectGenesisV1, ObjectId, RecordBodyV1, RecordId, RecordPayloadV1,
-    RetentionPinRequest, RetentionRef, TipsPageLimit, TipsQuery, TypeId, UserControlOp,
-    UserControlRecordV1, UserId, UserIdentity, WritePolicy,
+    BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp, EndpointId,
+    GcStepOutcome, GrantableRole, InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, ObjectId,
+    RecordBodyV1, RecordId, RecordPayloadV1, RetentionPinRequest, RetentionRef, TipsPageLimit,
+    TipsQuery, TypeId, UserControlOp, UserControlRecordV1, UserId, UserIdentity, WritePolicy,
 };
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropTtlMs, EphemeralChannel,
@@ -138,12 +137,14 @@ async fn assert_cluster_invariants(nodes: &[SimNode], cfg: &ClusterOracleConfig,
             };
             let records = node
                 .local
-                .domain_records(domain)
+                .domain_records_async(domain)
+                .await
                 .expect("oracle domain_records");
 
             // Map each control_id -> chain index so we can enforce post-revocation exclusion.
             let phase_index: BTreeMap<DomainControlId, usize> = dom_state
-                .control_records()
+                .control_records_topo()
+                .into_iter()
                 .enumerate()
                 .map(|(i, dc)| (dc.control_id(), i))
                 .collect();
@@ -348,7 +349,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
         .expect("dom")
         .expect("ex");
     for n in &nodes {
-        for dc in dom.control_records() {
+        for dc in dom.control_records_topo() {
             n.local.apply_domain_control(dc.clone()).await.expect("dc");
             let cid = dc.control_id();
             if let Some(sec) = nodes[0]
@@ -485,7 +486,7 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             }
             5 => {
                 let actor = (rng.next_u32() % 4) as usize;
-                if let Ok(recs) = nodes[actor].local.domain_records(domain)
+                if let Ok(recs) = nodes[actor].local.domain_records_async(domain).await
                     && let Some(rec) = recs.last()
                 {
                     let _ = nodes[actor]
@@ -571,7 +572,8 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     // Verify 100% convergence across ALL 5 nodes!
     let ref_records: BTreeSet<RecordId> = nodes[0]
         .local
-        .domain_records(domain)
+        .domain_records_async(domain)
+        .await
         .expect("recs")
         .into_iter()
         .map(|r| r.record_id())
@@ -599,7 +601,8 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
     for (idx, n) in nodes.iter().enumerate().skip(1) {
         let recs: BTreeSet<RecordId> = n
             .local
-            .domain_records(domain)
+            .domain_records_async(domain)
+            .await
             .expect("recs")
             .into_iter()
             .map(|r| r.record_id())
@@ -697,7 +700,6 @@ async fn scale_260_concurrent_tips_full_pagination() {
     node.fabric
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -872,7 +874,6 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: members.clone(),
         })
@@ -882,7 +883,6 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: child_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_domain),
             initial_members: members,
         })
@@ -897,7 +897,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             .expect("dom")
             .expect("dom exists");
         for n in &nodes {
-            for dc in dom.control_records() {
+            for dc in dom.control_records_topo() {
                 n.local.apply_domain_control(dc.clone()).await.expect("dc");
                 let cid = dc.control_id();
                 if let Some(sec) = nodes[0]
@@ -1325,7 +1325,7 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
                         if let Some(p_dom) =
                             nodes[0].local.domain_state(parent_domain).expect("pdom")
                         {
-                            for dc in p_dom.control_records() {
+                            for dc in p_dom.control_records_topo() {
                                 let _ = nodes[3].local.apply_domain_control(dc.clone()).await;
                             }
                         }
@@ -1502,7 +1502,8 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
     for &dom_id in &[parent_domain, child_domain] {
         let ref_ids: BTreeSet<RecordId> = nodes[0]
             .local
-            .domain_records(dom_id)
+            .domain_records_async(dom_id)
+            .await
             .expect("ref recs")
             .into_iter()
             .map(|r| r.record_id())
@@ -1510,7 +1511,8 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
         for &idx in &honest[1..] {
             let ids: BTreeSet<RecordId> = nodes[idx]
                 .local
-                .domain_records(dom_id)
+                .domain_records_async(dom_id)
+                .await
                 .expect("node recs")
                 .into_iter()
                 .map(|r| r.record_id())

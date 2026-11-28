@@ -12,8 +12,8 @@
 //!      `FetchKeyShard` (< 12 KiB wire round-trip) and decrypts post-rotation records with ZERO
 //!      redundant `phase_secret_envelopes` or Drop fan-out.
 //! 2. `sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection`:
-//!    - Forged Merkle proofs, flipped root/sibling bits, swapped shards, and cross-domain/cross-seq/
-//!      cross-plan_root HPKE AAD tampering ALL fail closed.
+//!    - Forged Merkle proofs, flipped root/sibling bits, swapped shards, and cross-domain/
+//!      cross-parents_digest/cross-epoch/cross-plan_root HPKE AAD tampering ALL fail closed.
 //!    - Live authenticated `PeerLinkReq::FetchKeyShard` cross-user probe (Bob asking for Carol's
 //!      shard) and revoked-member probe (Dave after `RemoveMember`) MUST return `Unauthorized`.
 //!    - Non-blocking $O(1)$ incremental device admission (`grant_phase_access_to_device`): Bob adds
@@ -41,14 +41,14 @@ use node_substrate::hal::{
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, ContentHash, DagPolicy, DeviceId,
-    DeviceIdentity, DeviceRef, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
-    DomainTopology, DomainVisibility, Encoder, EndpointId, GrantAudience, GrantableRole,
+    DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainGenesisV1, DomainTopology, Encoder, EndpointId, GrantAudience, GrantableRole,
     HandshakeAuth, HpkeKeyPair, InlinePayload, KEY_SHARD_TARGET_RECIPIENTS, KernelError,
     KeyDistributionPayloadV1, KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1,
     LocalNode, MAX_MERGEABLE_PARENTS, MAX_RECIPIENTS_PER_KEY_SHARD, ObjectFlags, ObjectGenesisV1,
     PhaseSecret, RangeNodeDigest, RecordPayloadV1, SchemaVersion, TypeId, UserControlOp,
-    UserControlRecordV1, UserId, UserIdentity, WireValue, WritePolicy, derive_phase_secret_commit,
-    open_grant_phase_access_envelope, open_key_distribution_shard,
+    UserControlRecordV1, UserId, UserIdentity, WireValue, WritePolicy, derive_parents_digest,
+    derive_phase_secret_commit, open_grant_phase_access_envelope, open_key_distribution_shard,
     seal_grant_phase_access_envelope, seal_sharded_key_distribution,
 };
 use peer_fabric::{
@@ -316,12 +316,14 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
     }
     assert_eq!(recipients.len(), 10_000);
 
+    let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x07; 32])]);
     let mut eph_ctr = 0u64;
-    let sealed = seal_sharded_key_distribution(dom, 7, 0, &secret, commit, &recipients, || {
-        eph_ctr += 1;
-        seed32(0xFE, eph_ctr)
-    })
-    .expect("seal 10k sharded HPKE tree");
+    let sealed =
+        seal_sharded_key_distribution(dom, parents_digest, 0, &secret, commit, &recipients, || {
+            eph_ctr += 1;
+            seed32(0xFE, eph_ctr)
+        })
+        .expect("seal 10k sharded HPKE tree");
     let payload = sealed.payload;
     let bundles = sealed.shards;
 
@@ -391,7 +393,7 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
         let opened = open_key_distribution_shard(
             dev,
             dom,
-            7,
+            parents_digest,
             0,
             commit,
             plan_root,
@@ -451,14 +453,13 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
     let init_secret = PhaseSecret::from_bytes([0x56; 32]);
     let genesis_dc = DomainControlRecordV1::sign_with_seal_and_commit(
         live_dom,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: live_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -640,12 +641,15 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
             hpke.public_key(),
         ));
     }
+    let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x03; 32])]);
+    let wrong_parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x04; 32])]);
     let mut eph_ctr = 0u64;
-    let sealed = seal_sharded_key_distribution(dom, 3, 1, &secret, commit, &recipients, || {
-        eph_ctr += 1;
-        seed32(0xE4, eph_ctr)
-    })
-    .expect("seal");
+    let sealed =
+        seal_sharded_key_distribution(dom, parents_digest, 1, &secret, commit, &recipients, || {
+            eph_ctr += 1;
+            seed32(0xE4, eph_ctr)
+        })
+        .expect("seal");
     let payload = sealed.payload;
     let bundles = sealed.shards;
     let KeyDistributionPayloadV1::External {
@@ -665,7 +669,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
     let err = open_key_distribution_shard(
         &target_dev,
         dom,
-        3,
+        parents_digest,
         1,
         commit,
         plan_root,
@@ -693,7 +697,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         open_key_distribution_shard(
             &target_dev,
             dom,
-            3,
+            parents_digest,
             1,
             commit,
             plan_root,
@@ -710,7 +714,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         open_key_distribution_shard(
             &target_dev,
             dom,
-            3,
+            parents_digest,
             1,
             commit,
             plan_root,
@@ -721,14 +725,14 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         .is_err()
     );
 
-    // 4. Cross-domain / wrong-seq / wrong-epoch / altered plan_root HPKE AAD binding -> MUST fail!
+    // 4. Cross-domain / wrong-parents_digest / wrong-epoch / altered plan_root HPKE AAD binding -> MUST fail!
     let mut bad_plan = *plan_root.as_bytes();
     bad_plan[0] ^= 0xFF;
     assert!(
         open_key_distribution_shard(
             &target_dev,
             wrong_dom,
-            3,
+            parents_digest,
             1,
             commit,
             plan_root,
@@ -742,7 +746,7 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         open_key_distribution_shard(
             &target_dev,
             dom,
-            4,
+            wrong_parents_digest,
             1,
             commit,
             plan_root,
@@ -756,7 +760,21 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         open_key_distribution_shard(
             &target_dev,
             dom,
-            3,
+            parents_digest,
+            2,
+            commit,
+            plan_root,
+            shards_root,
+            target_shard,
+            target_proof,
+        )
+        .is_err()
+    );
+    assert!(
+        open_key_distribution_shard(
+            &target_dev,
+            dom,
+            parents_digest,
             1,
             commit,
             ContentHash::from_bytes(bad_plan),
@@ -817,14 +835,13 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
     let s0 = PhaseSecret::from_bytes([0x67; 32]);
     let gen_dc = DomainControlRecordV1::sign_with_seal_and_commit(
         live_dom,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: live_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -1058,10 +1075,11 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
         [0x22; 32],
     )
     .expect("seal fake");
+    let (parents, depth) = cur_state.next_parents_and_depth();
     let forged_removed_dc = DomainControlRecordV1::sign(
         live_dom,
-        Some(cur_state.head()),
-        cur_state.control_count() as u64,
+        parents.clone(),
+        depth,
         cur_state.owner_epoch(),
         None,
         DomainControlOp::GrantPhaseAccess {
@@ -1085,8 +1103,8 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
 
     let forged_unknown_dev_dc = DomainControlRecordV1::sign(
         live_dom,
-        Some(cur_state.head()),
-        cur_state.control_count() as u64,
+        parents,
+        depth,
         cur_state.owner_epoch(),
         None,
         DomainControlOp::GrantPhaseAccess {
@@ -1132,7 +1150,6 @@ async fn invitation_claim_large_domain_uses_lazy_essential_bootstrap_controls() 
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -1273,11 +1290,20 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
             hpke.public_key(),
         ));
     }
+    let whale_parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x01; 32])]);
     let mut eph = 0u64;
-    let sealed = seal_sharded_key_distribution(dom, 1, 0, &secret, commit, &recipients, || {
-        eph += 1;
-        seed32(0x33, eph)
-    })
+    let sealed = seal_sharded_key_distribution(
+        dom,
+        whale_parents_digest,
+        0,
+        &secret,
+        commit,
+        &recipients,
+        || {
+            eph += 1;
+            seed32(0x33, eph)
+        },
+    )
     .expect("seal 90-device whale + 80 single-device users");
     let KeyDistributionPayloadV1::External {
         plan_root,
@@ -1303,7 +1329,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     let opened = open_key_distribution_shard(
         &whale_dev,
         dom,
-        1,
+        whale_parents_digest,
         0,
         commit,
         plan_root,
@@ -1327,9 +1353,17 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         ));
     }
     assert_eq!(
-        seal_sharded_key_distribution(dom, 1, 0, &secret, commit, &too_many, || [0x55; 32])
-            .expect_err("1025 devices for one user must fail QuotaExceeded")
-            .to_string(),
+        seal_sharded_key_distribution(
+            dom,
+            whale_parents_digest,
+            0,
+            &secret,
+            commit,
+            &too_many,
+            || [0x55; 32],
+        )
+        .expect_err("1025 devices for one user must fail QuotaExceeded")
+        .to_string(),
         KernelError::QuotaExceeded.to_string()
     );
 
@@ -1375,9 +1409,11 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     //     isolating the post-decrypt `derive_phase_secret_commit != phase_secret_commit` check!)
     //     AND `open_grant_phase_access_envelope` with mismatched `expected_commit` MUST fail with ContentRootMismatch!
     let wrong_commit = ContentHash::from_bytes([0xDE; 32]);
+    let bad_commit_parents_digest =
+        derive_parents_digest(&[DomainControlId::from_bytes([0x02; 32])]);
     let bad_commit_sealed = seal_sharded_key_distribution(
         dom,
-        2,
+        bad_commit_parents_digest,
         0,
         &secret,
         wrong_commit,
@@ -1397,7 +1433,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         open_key_distribution_shard(
             &whale_dev,
             dom,
-            2,
+            bad_commit_parents_digest,
             0,
             wrong_commit,
             bc_plan,
@@ -1410,7 +1446,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     );
     let grant_env = seal_grant_phase_access_envelope(
         dom,
-        node_substrate::DomainControlId::from_bytes([0x99; 32]),
+        DomainControlId::from_bytes([0x99; 32]),
         whale_dev.device_ref(),
         &whale_dev.hpke_public_key(),
         &secret,
@@ -1421,7 +1457,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         open_grant_phase_access_envelope(
             &whale_dev,
             dom,
-            node_substrate::DomainControlId::from_bytes([0x99; 32]),
+            DomainControlId::from_bytes([0x99; 32]),
             &grant_env,
             Some(wrong_commit),
         )
@@ -1430,7 +1466,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     );
 
     // 2. Owner-initiated directional push sync + Late-Joiner GrantPhaseAccess rejection +
-    //    SetDesignatedSuccessor lazy bootstrap!
+    //    TransferOwnership / ManagedChild lazy bootstrap!
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(0x79, 1_700_000_000_000));
     let (alice_u, alice_d, alice_ep, _a_st, _a_net, alice_node, alice_fab, alice_tasks) =
@@ -1439,7 +1475,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         boot_peer(&hub, &env, [72; 32], [172; 32], [232; 32], [52; 32]).await;
     let (carol_u, carol_d, _carol_ep, _c_st, _c_net, carol_node, _carol_fab, carol_tasks) =
         boot_peer(&hub, &env, [73; 32], [173; 32], [233; 32], [53; 32]).await;
-    let (dave_u, dave_d, _dave_ep, _d_st, _d_net, dave_node, _dave_fab, dave_tasks) =
+    let (dave_u, _dave_d, _dave_ep, _d_st, _d_net, dave_node, _dave_fab, dave_tasks) =
         boot_peer(&hub, &env, [74; 32], [174; 32], [234; 32], [54; 32]).await;
     let (zoe_u, _zoe_d, _zoe_ep, _z_st, _z_net, zoe_node, zoe_fab, zoe_tasks) =
         boot_peer(&hub, &env, [75; 32], [175; 32], [235; 32], [55; 32]).await;
@@ -1480,7 +1516,6 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: live_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members,
         })
@@ -1644,10 +1679,11 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         [0xAA; 32],
     )
     .expect("seal late env");
+    let (parents, depth) = st_now.next_parents_and_depth();
     let forged_late_dc = DomainControlRecordV1::sign(
         live_dom,
-        Some(st_now.head()),
-        st_now.control_count() as u64,
+        parents,
+        depth,
         st_now.owner_epoch(),
         None,
         DomainControlOp::GrantPhaseAccess {
@@ -1669,11 +1705,13 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         "expected Unauthorized for late-joiner historical GrantPhaseAccess, got {late_err:?}"
     );
 
-    // 4. Designated successor lazy bootstrap on a managed child domain:
-    //    Alice creates a child domain under `live_dom` and sets Dave (who never authored a control!)
-    //    as designated successor, then Zoe claims a live invitation to `child_dom` over INVITATION_ALPN
-    //    -> MUST succeed with ZERO `UnknownUser` because `domain_essential_bootstrap_user_controls`
-    //    includes designated successors and parent-domain essential users!
+    // 4. Transferred owner + managed child lazy bootstrap:
+    //    Alice transfers sovereign ownership of `live_dom` to Dave (who never authored a control!),
+    //    then Zoe claims a live invitation to `live_dom` over INVITATION_ALPN -> MUST succeed with
+    //    ZERO `UnknownUser` because `domain_essential_bootstrap_user_controls` includes the
+    //    `TransferOwnership` new owner (while excluding the 70 passive Viewers!). Then Alice
+    //    (now parent Manager) creates a managed child domain under `live_dom` and verifies that
+    //    the child inherits sovereign parent owner Dave and includes him in essential bootstrap UCRs.
     for uc in zoe_node
         .user_control_records(zoe_u.user_id())
         .expect("zoe uc")
@@ -1686,68 +1724,36 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     alice_fab
         .apply_domain_control(
             live_dom,
-            DomainControlOp::SetMemberRole {
-                user: zoe_u.user_id(),
-                role: GrantableRole::Viewer,
+            DomainControlOp::TransferOwnership {
+                new_owner: dave_u.user_id(),
             },
         )
         .await
-        .expect("add zoe to parent live_dom");
-    let child_dom = AccessDomainId::from_bytes([0x89; 32]);
-    let mut child_members = BTreeMap::new();
-    child_members.insert(dave_u.user_id(), GrantableRole::Manager);
-    alice_fab
-        .create_domain(DomainGenesisSpec {
-            domain: child_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
-            parent_domain: Some(live_dom),
-            initial_members: child_members,
-        })
-        .await
-        .expect("create managed child_dom");
-    alice_fab
-        .apply_domain_control(
-            child_dom,
-            DomainControlOp::SetDesignatedSuccessor {
-                successor: Some(dave_d.device_ref()),
-            },
-        )
-        .await
-        .expect("set designated successor dave");
+        .expect("transfer parent ownership to dave");
     let essential = alice_node
-        .domain_essential_bootstrap_user_controls(child_dom, &[zoe_u.user_id()])
+        .domain_essential_bootstrap_user_controls(live_dom, &[zoe_u.user_id()])
         .expect("essential");
     assert!(
         essential.iter().any(|uc| uc.user == dave_u.user_id()),
-        "essential bootstrap UCRs MUST include designated successor Dave!"
+        "essential bootstrap UCRs MUST include TransferOwnership new owner Dave!"
+    );
+    assert!(
+        essential.len() <= 8,
+        "essential bootstrap UCRs must exclude 70 passive members, got {}",
+        essential.len()
     );
     let (_inv_id, bundle) = alice_fab
         .create_invitation(
-            child_dom,
+            live_dom,
             None,
             GrantableRole::Editor,
             GrantAudience::Targeted(zoe_u.user_id()),
             None,
-            Some("successor-child-space".into()),
+            Some("transferred-root-space".into()),
         )
         .await
         .expect("create invite");
-    for uc in alice_node
-        .user_control_records(alice_u.user_id())
-        .expect("alice uc")
-    {
-        zoe_node.apply_user_control(uc).await.expect("z apply a");
-    }
-    for dc in alice_node
-        .domain_control_records(live_dom)
-        .expect("live dcs")
-    {
-        zoe_node
-            .apply_domain_control(dc)
-            .await
-            .expect("z apply parent dc");
-    }
-    // Verify Zoe does NOT have Dave's UCR yet before claiming the child invitation!
+    // Verify Zoe does NOT have Dave's UCR yet before claiming the invitation!
     assert!(
         zoe_node
             .user_control_records(dave_u.user_id())
@@ -1758,15 +1764,58 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     let snap = zoe_fab
         .claim_invitation(bundle)
         .await
-        .expect("zoe claim invitation with designated successor MUST succeed");
+        .expect("zoe claim invitation after TransferOwnership MUST succeed");
     assert_eq!(snap.phase, peer_fabric::InvitationClaimPhase::Admitted);
-    assert!(zoe_node.domain_state(child_dom).expect("zoe dom").is_some());
+    let zoe_live_state = zoe_node
+        .domain_state(live_dom)
+        .expect("zoe dom")
+        .expect("zoe live state");
+    assert_eq!(
+        zoe_live_state.current_owner(),
+        dave_u.user_id(),
+        "live_dom must reflect transferred sovereign owner Dave"
+    );
     assert!(
         !zoe_node
             .user_control_records(dave_u.user_id())
             .expect("z dave uc after")
             .is_empty(),
-        "claim_invitation lazy bootstrap MUST have delivered designated successor Dave's UCR!"
+        "claim_invitation lazy bootstrap MUST have delivered TransferOwnership new owner Dave's UCR!"
+    );
+
+    // Parent Manager (Alice) creates a ManagedChild under `live_dom`; parent owner Dave is
+    // automatically projected as sovereign Owner and included in child essential bootstrap UCRs.
+    let child_dom = AccessDomainId::from_bytes([0x89; 32]);
+    let mut child_members = BTreeMap::new();
+    child_members.insert(zoe_u.user_id(), GrantableRole::Editor);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain: child_dom,
+            parent_domain: Some(live_dom),
+            initial_members: child_members,
+        })
+        .await
+        .expect("create managed child_dom");
+    let child_state = alice_node
+        .domain_state(child_dom)
+        .expect("child dom")
+        .expect("child state");
+    assert_eq!(
+        child_state.current_owner(),
+        dave_u.user_id(),
+        "managed child must inherit transferred sovereign parent owner Dave"
+    );
+    let child_essential = alice_node
+        .domain_essential_bootstrap_user_controls(child_dom, &[zoe_u.user_id()])
+        .expect("child essential");
+    assert!(
+        child_essential.iter().any(|uc| uc.user == dave_u.user_id()),
+        "managed child essential bootstrap UCRs MUST include sovereign parent owner Dave!"
+    );
+    assert!(
+        child_essential.len() <= 8,
+        "managed child essential bootstrap UCRs must exclude 70 passive parent members, got {}",
+        child_essential.len()
     );
 
     for t in alice_tasks
@@ -1793,7 +1842,7 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         boot_peer(&hub, &env, [83; 32], [183; 32], [243; 32], [63; 32]).await;
     let (dave_u, dave_d, _dave_ep, _d_st, _d_net, dave_node, _dave_fab, dave_tasks) =
         boot_peer(&hub, &env, [84; 32], [184; 32], [244; 32], [64; 32]).await;
-    let (erin_u, erin_d, _erin_ep, _e_st, _e_net, erin_node, _erin_fab, erin_tasks) =
+    let (erin_u, _erin_d, _erin_ep, _e_st, _e_net, erin_node, _erin_fab, erin_tasks) =
         boot_peer(&hub, &env, [85; 32], [185; 32], [245; 32], [65; 32]).await;
 
     for (u, n) in [
@@ -1835,7 +1884,6 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: members,
         })
@@ -1888,6 +1936,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         .expect("sec")
         .expect("rot secret");
     let st = alice_node.domain_state(dom).expect("st").expect("some");
+    let (parents, depth) = st.next_parents_and_depth();
+    let next_parents_digest = derive_parents_digest(parents.as_slice());
     let env_for_carol = seal_grant_phase_access_envelope(
         dom,
         rot_phase,
@@ -1902,8 +1952,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     for (label, signer) in [("Editor", &carol_d), ("Viewer", &dave_d)] {
         let bad_rbac_dc = DomainControlRecordV1::sign(
             dom,
-            Some(st.head()),
-            st.control_count() as u64,
+            parents.clone(),
+            depth,
             st.owner_epoch(),
             None,
             DomainControlOp::GrantPhaseAccess {
@@ -1927,11 +1977,11 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     }
 
     // 1b. Unknown target_phase -> InvalidControlChain!
-    let bogus_phase = node_substrate::DomainControlId::from_bytes([0xFE; 32]);
+    let bogus_phase = DomainControlId::from_bytes([0xFE; 32]);
     let bad_phase_dc = DomainControlRecordV1::sign(
         dom,
-        Some(st.head()),
-        st.control_count() as u64,
+        parents.clone(),
+        depth,
         st.owner_epoch(),
         None,
         DomainControlOp::GrantPhaseAccess {
@@ -1953,7 +2003,7 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     // 1c. key_distribution: Some with phase_secret_commit: None -> InvalidControlChain!
     let dummy_inline = seal_sharded_key_distribution(
         dom,
-        st.control_count() as u64,
+        next_parents_digest,
         st.owner_epoch(),
         &rot_secret,
         derive_phase_secret_commit(dom, &rot_secret),
@@ -1964,8 +2014,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     .payload;
     let missing_commit_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
         dom,
-        Some(st.head()),
-        st.control_count() as u64,
+        parents.clone(),
+        depth,
         st.owner_epoch(),
         None,
         DomainControlOp::SetDomainMeta {
@@ -1998,7 +2048,7 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     };
     let rogue_inline = seal_sharded_key_distribution(
         dom,
-        st.control_count() as u64,
+        next_parents_digest,
         st.owner_epoch(),
         &rot_secret,
         derive_phase_secret_commit(dom, &rot_secret),
@@ -2009,8 +2059,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     .payload;
     let rogue_inline_dc = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
         dom,
-        Some(st.head()),
-        st.control_count() as u64,
+        parents.clone(),
+        depth,
         st.owner_epoch(),
         None,
         DomainControlOp::SetDomainMeta {
@@ -2034,8 +2084,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     // 1e. Root Manager (Bob) IS allowed to sign GrantPhaseAccess for an existing member's active device!
     let mgr_grant_dc = DomainControlRecordV1::sign(
         dom,
-        Some(st.head()),
-        st.control_count() as u64,
+        parents,
+        depth,
         st.owner_epoch(),
         None,
         DomainControlOp::GrantPhaseAccess {
@@ -2087,51 +2137,142 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
         "Alice (owner) MUST hold local NS_KEY_SHARDS for External phase"
     );
 
-    // 3. Managed child `FreezeEpoch` + `AuthorizeChildTakeover` lazy bootstrap includes successors!
-    let child_dom = AccessDomainId::from_bytes([0x9C; 32]);
-    let mut child_m = BTreeMap::new();
-    child_m.insert(dave_u.user_id(), GrantableRole::Manager);
-    child_m.insert(erin_u.user_id(), GrantableRole::Manager);
+    // 3. `TransferOwnership` (new owner) + `ManagedChild` parent owner / members lazy bootstrap!
+    //    First, create a managed child anchored at epoch 0 with a `GrantPhaseAccess` targeting
+    //    Dave (who never authored a control).
+    let child_dom_pre = AccessDomainId::from_bytes([0x9C; 32]);
+    let mut child_m_pre = BTreeMap::new();
+    child_m_pre.insert(dave_u.user_id(), GrantableRole::Manager);
+    child_m_pre.insert(erin_u.user_id(), GrantableRole::Manager);
     alice_fab
         .create_domain(DomainGenesisSpec {
-            domain: child_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
+            domain: child_dom_pre,
             parent_domain: Some(dom),
-            initial_members: child_m,
+            initial_members: child_m_pre,
         })
         .await
-        .expect("create child");
-    let freeze_head = alice_fab
-        .apply_domain_control(
-            child_dom,
-            DomainControlOp::FreezeEpoch {
-                designated_successor: Some(dave_d.device_ref()),
-            },
-        )
+        .expect("create child_dom_pre");
+    let child_gen_phase = alice_node
+        .domain_state(child_dom_pre)
+        .expect("child st")
+        .expect("child some")
+        .head();
+    alice_fab
+        .grant_phase_access_to_device(child_dom_pre, child_gen_phase, dave_d.device_ref())
         .await
-        .expect("freeze child");
+        .expect("grant child phase access to dave");
+
+    // Transfer sovereign ownership of parent `dom` to Erin (who never authored a control!).
     alice_fab
         .apply_domain_control(
             dom,
-            DomainControlOp::AuthorizeChildTakeover {
-                child_domain: child_dom,
-                target_owner_epoch: std::num::NonZeroU64::new(1).expect("nz"),
-                base_control: freeze_head,
-                successor: erin_d.device_ref(),
+            DomainControlOp::TransferOwnership {
+                new_owner: erin_u.user_id(),
             },
         )
         .await
-        .expect("authorize child takeover");
-    let child_essential = alice_node
-        .domain_essential_bootstrap_user_controls(child_dom, &[])
-        .expect("child essential");
+        .expect("transfer parent ownership to erin");
+    let parent_essential = alice_node
+        .domain_essential_bootstrap_user_controls(dom, &[])
+        .expect("parent essential");
     assert!(
-        child_essential.iter().any(|uc| uc.user == dave_u.user_id()),
-        "FreezeEpoch designated_successor Dave MUST be in essential bootstrap UCRs"
+        parent_essential
+            .iter()
+            .any(|uc| uc.user == erin_u.user_id()),
+        "TransferOwnership new owner Erin MUST be in parent essential bootstrap UCRs"
     );
     assert!(
-        child_essential.iter().any(|uc| uc.user == erin_u.user_id()),
-        "Parent AuthorizeChildTakeover successor Erin MUST be in essential bootstrap UCRs"
+        parent_essential
+            .iter()
+            .any(|uc| uc.user == alice_u.user_id())
+            && parent_essential.iter().any(|uc| uc.user == bob_u.user_id()),
+        "Parent control authors Alice and Bob MUST be in parent essential bootstrap UCRs"
+    );
+    assert!(
+        parent_essential.len() <= 6,
+        "Parent essential bootstrap UCRs must exclude 70 passive members, got {}",
+        parent_essential.len()
+    );
+
+    // Pre-transfer managed child essential bootstrap includes BOTH child GrantPhaseAccess member
+    // Dave AND parent TransferOwnership new owner Erin while excluding 70 passive parent members.
+    let child_pre_essential = alice_node
+        .domain_essential_bootstrap_user_controls(child_dom_pre, &[carol_u.user_id()])
+        .expect("child pre essential");
+    assert!(
+        child_pre_essential
+            .iter()
+            .any(|uc| uc.user == erin_u.user_id()),
+        "Parent TransferOwnership new owner Erin MUST be in pre-transfer child essential bootstrap UCRs"
+    );
+    assert!(
+        child_pre_essential
+            .iter()
+            .any(|uc| uc.user == dave_u.user_id()),
+        "ManagedChild GrantPhaseAccess member Dave MUST be in child essential bootstrap UCRs"
+    );
+    assert!(
+        child_pre_essential
+            .iter()
+            .any(|uc| uc.user == carol_u.user_id()),
+        "Requested extra member Carol MUST be in child essential bootstrap UCRs"
+    );
+    assert!(
+        child_pre_essential.len() <= 8,
+        "Child essential bootstrap UCRs must exclude 70 passive parent members, got {}",
+        child_pre_essential.len()
+    );
+
+    // Post-transfer managed child created by parent Manager (Alice) automatically projects Erin as
+    // sovereign parent owner and includes parent owner + child members in bootstrap/member UCRs.
+    let child_dom_post = AccessDomainId::from_bytes([0x9D; 32]);
+    let mut child_m_post = BTreeMap::new();
+    child_m_post.insert(dave_u.user_id(), GrantableRole::Editor);
+    alice_fab
+        .create_domain(DomainGenesisSpec {
+            domain: child_dom_post,
+            parent_domain: Some(dom),
+            initial_members: child_m_post,
+        })
+        .await
+        .expect("create child_dom_post");
+    let child_post_state = alice_node
+        .domain_state(child_dom_post)
+        .expect("child post st")
+        .expect("child post some");
+    assert_eq!(
+        child_post_state.current_owner(),
+        erin_u.user_id(),
+        "ManagedChild anchored post-TransferOwnership MUST project Erin as sovereign owner"
+    );
+    let child_post_essential = alice_node
+        .domain_essential_bootstrap_user_controls(child_dom_post, &[carol_u.user_id()])
+        .expect("child post essential");
+    assert!(
+        child_post_essential
+            .iter()
+            .any(|uc| uc.user == erin_u.user_id()),
+        "ManagedChild sovereign parent owner Erin MUST be in child essential bootstrap UCRs"
+    );
+    assert!(
+        child_post_essential.len() <= 8,
+        "ManagedChild essential bootstrap UCRs must exclude 70 passive parent members, got {}",
+        child_post_essential.len()
+    );
+    let child_member_ucs = alice_node
+        .domain_member_user_controls(child_dom_post)
+        .expect("child member ucs");
+    assert!(
+        child_member_ucs
+            .iter()
+            .any(|uc| uc.user == erin_u.user_id())
+            && child_member_ucs
+                .iter()
+                .any(|uc| uc.user == dave_u.user_id())
+            && child_member_ucs
+                .iter()
+                .any(|uc| uc.user == alice_u.user_id()),
+        "ManagedChild member UCRs must include parent sovereign owner Erin and child members"
     );
 
     // Shut down Owner (Alice) completely!
@@ -2169,11 +2310,14 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     );
 
     // 4. Corrupt `NS_KEY_SHARDS` row fail-closed on cold reboot:
-    let shard_ns = node_substrate::hal::KvNamespace::Kernel(6);
+    let shard_ns = node_substrate::hal::KvNamespace::Kernel(12);
+    let mut rot_prefix = Vec::with_capacity(64);
+    rot_prefix.extend_from_slice(dom.as_bytes());
+    rot_prefix.extend_from_slice(rot_phase.as_bytes());
     let page = alice_store
         .scan_range(
             shard_ns,
-            node_substrate::hal::KeyRange::default(),
+            node_substrate::hal::KeyRange { prefix: rot_prefix },
             None,
             NonZeroU32::new(16).expect("nz"),
         )

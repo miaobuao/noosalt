@@ -65,7 +65,6 @@ export interface DomainInfoEntry {
   mountPoint: string | null;
   memberCount: number;
   members: DomainMemberInfo[];
-  frozen: boolean;
   parentAccessBlocked: boolean;
   removedMembers: string[];
   cryptoReady: boolean;

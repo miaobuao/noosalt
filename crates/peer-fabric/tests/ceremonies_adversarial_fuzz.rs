@@ -22,9 +22,9 @@ use node_substrate::hal::{AlpnId, EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, CeremonySecret, DeviceIdentity, DomainControlOp, DomainInvitationV1,
-    DomainVisibility, EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN,
-    InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
-    JoinGrantSpec, LocalNode, PAIRING_ALPN, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
+    EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN, InvitationBundleV1,
+    InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec,
+    LocalNode, PAIRING_ALPN, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
     RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SpaceId, UserControlOp,
     UserControlRecordV1, UserIdentity, WireValue,
 };
@@ -302,7 +302,6 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: root_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::new(),
             })
@@ -312,7 +311,6 @@ async fn pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz() {
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: child_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: Some(root_dom),
                 initial_members: BTreeMap::new(),
             })
@@ -604,7 +602,6 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
         host.fab
             .create_domain(DomainGenesisSpec {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::new(),
             })
@@ -894,7 +891,6 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             rogue_fab
                 .create_domain(DomainGenesisSpec {
                     domain: foreign_dom,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     parent_domain: None,
                     initial_members: BTreeMap::new(),
                 })
@@ -994,7 +990,6 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: root_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::new(),
             })
@@ -1004,7 +999,6 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: child_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: Some(root_dom),
                 initial_members: BTreeMap::new(),
             })

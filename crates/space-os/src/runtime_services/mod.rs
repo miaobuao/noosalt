@@ -27,11 +27,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceRef, DomainControlId,
-    DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralPublishRequest, FabricError,
-    FabricEvent, FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
-    ObjectGenesisV1, ObjectId, RecordPayloadV1, Role, TakeoverProof, TypeId, UserId, WireValue,
-    WritePolicy,
+    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlId,
+    DomainControlOp, DomainGenesisSpec, EphemeralPublishRequest, FabricError, FabricEvent,
+    FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    ObjectGenesisV1, ObjectId, RecordPayloadV1, Role, TypeId, UserId, WireValue, WritePolicy,
 };
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 use tokio::sync::broadcast;
@@ -114,7 +113,6 @@ impl SpaceOs {
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members,
             })
@@ -161,7 +159,6 @@ impl SpaceOs {
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain: child_domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: Some(parent_domain),
                 initial_members,
             })
@@ -281,68 +278,14 @@ impl SpaceOs {
             .await?)
     }
 
-    pub async fn set_designated_successor(
+    pub async fn transfer_ownership(
         &self,
         domain: AccessDomainId,
-        successor: Option<DeviceRef>,
+        new_owner: UserId,
     ) -> Result<DomainControlId, SpaceOsError> {
         Ok(self
             .fabric
-            .apply_domain_control(
-                domain,
-                DomainControlOp::SetDesignatedSuccessor { successor },
-            )
-            .await?)
-    }
-
-    /// Seals the current `owner_epoch` of a managed child domain as a terminal certified freeze base,
-    /// closing all prior unsealed phases and preventing any subsequent same-epoch control mutation.
-    pub async fn freeze_child_epoch(
-        &self,
-        domain: AccessDomainId,
-        designated_successor: Option<DeviceRef>,
-    ) -> Result<DomainControlId, SpaceOsError> {
-        Ok(self
-            .fabric
-            .apply_domain_control(
-                domain,
-                DomainControlOp::FreezeEpoch {
-                    designated_successor,
-                },
-            )
-            .await?)
-    }
-
-    pub async fn authorize_child_takeover(
-        &self,
-        parent_domain: AccessDomainId,
-        child_domain: AccessDomainId,
-        target_owner_epoch: std::num::NonZeroU64,
-        base_control: DomainControlId,
-        successor: DeviceRef,
-    ) -> Result<DomainControlId, SpaceOsError> {
-        Ok(self
-            .fabric
-            .apply_domain_control(
-                parent_domain,
-                DomainControlOp::AuthorizeChildTakeover {
-                    child_domain,
-                    target_owner_epoch,
-                    base_control,
-                    successor,
-                },
-            )
-            .await?)
-    }
-
-    pub async fn claim_child_takeover(
-        &self,
-        child_domain: AccessDomainId,
-        proof: TakeoverProof,
-    ) -> Result<DomainControlId, SpaceOsError> {
-        Ok(self
-            .fabric
-            .apply_domain_control(child_domain, DomainControlOp::ClaimTakeover { proof })
+            .apply_domain_control(domain, DomainControlOp::TransferOwnership { new_owner })
             .await?)
     }
 

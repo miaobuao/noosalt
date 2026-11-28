@@ -108,10 +108,9 @@ impl std::error::Error for ClientError {}
 pub fn map_kernel_error_code(err: &KernelError) -> ClientErrorCode {
     match err {
         KernelError::DeviceRetired => ClientErrorCode::DeviceRetired,
-        KernelError::Unauthorized
-        | KernelError::DomainFrozen
-        | KernelError::SubkeyUnauthorized
-        | KernelError::TakeoverUnauthorized => ClientErrorCode::PermissionDenied,
+        KernelError::Unauthorized | KernelError::SubkeyUnauthorized => {
+            ClientErrorCode::PermissionDenied
+        }
         KernelError::UnknownUser
         | KernelError::UnknownDevice
         | KernelError::UnknownDomain
@@ -121,9 +120,6 @@ pub fn map_kernel_error_code(err: &KernelError) -> ClientErrorCode {
         }
         KernelError::PreRotationBarrierActive
         | KernelError::ClosedPhase
-        | KernelError::TakeoverAlreadyAuthorized
-        | KernelError::TakeoverOwnerStillActive
-        | KernelError::TakeoverBaseNotCertified
         | KernelError::QuotaExceeded => ClientErrorCode::Conflict,
         KernelError::Decode(_) => ClientErrorCode::StorageCorrupt,
         _ => ClientErrorCode::InvalidInput,

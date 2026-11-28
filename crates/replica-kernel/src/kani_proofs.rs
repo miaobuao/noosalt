@@ -1,17 +1,20 @@
-//! Focused Kani symbolic proofs for L1 `replica-kernel` core wire formats, 64-bit safety
-//! invariants, authorization/dedup isolation, recovery parsing, and Dolev-Yao stubbed
-//! end-to-end blob read pipelines (`open_chunk` and `read_blob_range`).
+//! Focused Kani symbolic proofs for `replica-kernel` core wire formats, 64-bit safety
+//! invariants, strict-hierarchy authorization, dedup isolation, recovery parsing, and
+//! Dolev-Yao stubbed end-to-end blob read & key-distribution pipelines.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use protocol_core::{
     AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1,
     ChunkFingerprint, ChunkLogicalLen, CoreError, DomainControlId, DomainIndexKey, GroupId,
-    ObjectNonce, RecordId, SymmetricKey, WireValue,
+    ObjectNonce, SymmetricKey, WireValue,
 };
 use zeroize::Zeroizing;
 
+use crate::authority::{
+    DomainFeatureFlags, DomainTopology, GrantableRole, MAX_HISTORY_SEAL_CHUNKS, Role,
+    SealChunkCoord, SealChunkCount, can_manage_role_transition,
+};
 use crate::blob::{
     BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind, CipherObjectV1,
     MAX_ENCODED_CHUNK_BYTES, MAX_MANIFEST_DEPTH, ManifestBranchNodeV1, ManifestBranchRef,
@@ -20,20 +23,16 @@ use crate::blob::{
 };
 use crate::causal::{
     BaseWritePolicy, DagPolicy, InlinePayload, LocalWorkReason, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, ObjectFlags, RecordPayloadV1, RetentionPin, RetentionRef, WritePolicy,
-    evaluate_base_write_policy, merge_retention_pin_ttl, validate_genesis_retention_refs,
-    validate_no_compression_flag,
+    MAX_MERGEABLE_PARENTS, ObjectFlags, RecordPayloadV1, RetentionRef, WritePolicy,
+    evaluate_base_write_policy, validate_genesis_retention_refs, validate_no_compression_flag,
 };
 use crate::ceremony::GrantAudience;
-use crate::domain::{
-    DomainVisibility, GrantableRole, MAX_HISTORY_SEAL_CHUNKS, Role, SealChunkCoord, SealChunkCount,
-    TakeoverProof,
-};
 use crate::error::KernelError;
 use crate::recovery::{Argon2idParams, MAX_RECOVERY_HINT_BYTES, RecoveryCardScheme, RecoveryHint};
 
-/// 1. Proves canonical bijection (zero signature malleability), zero panic, and hard parent bounds
-/// across L1 wire types (`DagPolicy`, `WritePolicy`, `Role`, `GrantableRole`, `ObjectFlags`, `TakeoverProof`).
+/// 1. Proves canonical bijection (zero signature malleability), zero panic, and hard bounds
+/// across core wire types (`DagPolicy`, `WritePolicy`, `Role`, `GrantableRole`, `ObjectFlags`,
+/// `DomainFeatureFlags`).
 #[kani::proof]
 #[kani::unwind(8)]
 fn wire_types_canonical_bijection_and_bounds() {
@@ -72,24 +71,22 @@ fn wire_types_canonical_bijection_and_bounds() {
         assert_eq!(flags.to_canonical_bytes().as_slice(), slice);
         assert_eq!(flags.bits() & !ObjectFlags::VALID_MASK, 0);
     }
-    if let Ok(tp) = TakeoverProof::from_canonical_bytes(slice) {
-        assert_eq!(tp.to_canonical_bytes().as_slice(), slice);
+    if let Ok(df) = DomainFeatureFlags::from_canonical_bytes(slice) {
+        assert_eq!(df.to_canonical_bytes().as_slice(), slice);
+        assert_eq!(df.bits() & !DomainFeatureFlags::VALID_MASK, 0);
     }
 }
 
-/// 1a. Proves canonical bijection across domain visibility, write policy, local work reason,
-/// and join grant audience wire enums over arbitrary untrusted symbolic wire bytes.
+/// 1a. Proves canonical bijection across write policy, local work reason, and join grant audience
+/// wire enums over arbitrary untrusted symbolic wire bytes.
 #[kani::proof]
 #[kani::unwind(8)]
-fn wire_policy_visibility_and_grant_audience_bijection() {
+fn wire_policy_local_work_and_grant_audience_bijection() {
     let buf: [u8; 6] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
     let slice = &buf[..len];
 
-    if let Ok(vis) = DomainVisibility::from_canonical_bytes(slice) {
-        assert_eq!(vis.to_canonical_bytes().as_slice(), slice);
-    }
     if let Ok(bwp) = BaseWritePolicy::from_canonical_bytes(slice) {
         assert_eq!(bwp.to_canonical_bytes().as_slice(), slice);
     }
@@ -101,61 +98,58 @@ fn wire_policy_visibility_and_grant_audience_bijection() {
     }
 }
 
-/// 1b. Proves canonical bijection of unified `TakeoverProof` over full 36-byte untrusted input
-/// (ensuring zero signature malleability and unrepresentable unilateral takeover proofs).
+/// 2. Proves strict-hierarchy non-coup laws over ALL symbolic `(actor, target_before, target_after)`:
+/// - `Viewer` and `Editor` can NEVER manage any transition;
+/// - No actor can EVER touch a target with `rank >= rank(actor)` or grant a role with `rank >= rank(actor)`;
+/// - `Owner` can NEVER be removed or demoted via `can_manage_role_transition`;
+/// - `Manager` can NEVER touch `Owner` or another `Manager`, nor grant `Manager`/`Owner`.
 #[kani::proof]
-#[kani::unwind(38)]
-fn takeover_proof_canonical_bijection() {
-    let buf: [u8; 36] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
-    let slice = &buf[..len];
-    if let Ok(tp) = TakeoverProof::from_canonical_bytes(slice) {
-        assert_eq!(tp.to_canonical_bytes().as_slice(), slice);
-    }
-}
-
-/// 2. Proves 64-bit symbolic fail-closed monotonic clock TTL & non-truncation laws on
-/// production `RetentionPin::remaining_at` and `merge_retention_pin_ttl`.
-#[kani::proof]
-fn retention_pin_monotonic_clock_and_non_truncation_safety() {
-    let remaining_ttl_ms: u64 = kani::any();
-    let checkpoint_boot_epoch: u64 = kani::any();
-    let checkpoint_mono_ms: u64 = kani::any();
-    let current_boot_epoch: u64 = kani::any();
-    let current_mono_ms: u64 = kani::any();
-
-    let pin = RetentionPin {
-        pin_id: RecordId::from_bytes([1; 32]),
-        protected_chunks: BTreeSet::new(),
-        remaining_ttl_ms,
-        checkpoint_boot_epoch,
-        checkpoint_mono_ms,
+fn strict_hierarchy_non_coup_authorization_laws() {
+    let to_role = |v: u8| -> Role {
+        match v {
+            0 => Role::Viewer,
+            1 => Role::Editor,
+            2 => Role::Manager,
+            _ => Role::Owner,
+        }
+    };
+    let to_opt_role = |v: u8| -> Option<Role> {
+        match v {
+            0 => None,
+            1 => Some(Role::Viewer),
+            2 => Some(Role::Editor),
+            3 => Some(Role::Manager),
+            _ => Some(Role::Owner),
+        }
     };
 
-    let rem = pin.remaining_at(current_boot_epoch, current_mono_ms);
-    assert!(rem <= remaining_ttl_ms);
+    let actor_idx: u8 = kani::any();
+    let before_idx: u8 = kani::any();
+    let after_idx: u8 = kani::any();
+    kani::assume(actor_idx <= 3 && before_idx <= 4 && after_idx <= 4);
 
-    if remaining_ttl_ms == 0 {
-        assert!(!pin.is_active(current_boot_epoch, current_mono_ms));
-    } else if current_boot_epoch != checkpoint_boot_epoch || current_mono_ms <= checkpoint_mono_ms {
-        assert_eq!(rem, remaining_ttl_ms);
-        assert!(pin.is_active(current_boot_epoch, current_mono_ms));
-    } else {
-        let elapsed = current_mono_ms - checkpoint_mono_ms;
-        assert_eq!(
-            pin.is_active(current_boot_epoch, current_mono_ms),
-            elapsed < remaining_ttl_ms
-        );
+    let actor = to_role(actor_idx);
+    let before = to_opt_role(before_idx);
+    let after = to_opt_role(after_idx);
+
+    let allowed = can_manage_role_transition(actor, before, after);
+    if !actor.is_manager_or_owner() {
+        assert!(!allowed);
     }
-
-    let incoming_ttl_ms: u64 = kani::any();
-    let merged = merge_retention_pin_ttl(rem, incoming_ttl_ms);
-    assert!(merged >= rem);
-    if rem == 0 {
-        assert_eq!(merged, incoming_ttl_ms);
-    } else {
-        assert!(merged >= incoming_ttl_ms);
+    if before == Some(Role::Owner) || after == Some(Role::Owner) {
+        assert!(!allowed);
+    }
+    if actor == Role::Manager && (before == Some(Role::Manager) || after == Some(Role::Manager)) {
+        assert!(!allowed);
+    }
+    if allowed {
+        assert!(actor.is_manager_or_owner());
+        if let Some(b) = before {
+            assert!((actor as u8) > (b as u8));
+        }
+        if let Some(a) = after {
+            assert!((actor as u8) > (a as u8));
+        }
     }
 }
 
@@ -870,11 +864,10 @@ fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
     }
 }
 
-/// Proves canonical bijection, zero malleability for `RefScope` and `CipherKind`, and
-/// commutative/associative/self-inverse digest laws for `xor_digest_in_place`.
+/// Proves canonical bijection and zero malleability for `RefScope` and `CipherKind`.
 #[kani::proof]
 #[kani::unwind(40)]
-fn ref_scope_and_cold_digest_algebra_laws() {
+fn ref_scope_and_cipher_kind_canonical_bijection() {
     let ck_buf: [u8; 4] = kani::any();
     let ck_len: usize = kani::any();
     kani::assume(ck_len <= ck_buf.len());
@@ -890,33 +883,6 @@ fn ref_scope_and_cold_digest_algebra_laws() {
     if let Ok(scope) = crate::causal::RefScope::from_canonical_bytes(slice) {
         assert_eq!(scope.to_canonical_bytes().as_slice(), slice);
     }
-
-    let a: [u8; 32] = kani::any();
-    let b: [u8; 32] = kani::any();
-    let c: [u8; 32] = kani::any();
-
-    let mut ab = [0u8; 32];
-    crate::checkpoint::xor_digest_in_place(&mut ab, &a);
-    crate::checkpoint::xor_digest_in_place(&mut ab, &b);
-
-    let mut ba = [0u8; 32];
-    crate::checkpoint::xor_digest_in_place(&mut ba, &b);
-    crate::checkpoint::xor_digest_in_place(&mut ba, &a);
-    assert_eq!(ab, ba);
-
-    let mut abc_1 = ab;
-    crate::checkpoint::xor_digest_in_place(&mut abc_1, &c);
-    let mut bc = [0u8; 32];
-    crate::checkpoint::xor_digest_in_place(&mut bc, &b);
-    crate::checkpoint::xor_digest_in_place(&mut bc, &c);
-    let mut abc_2 = [0u8; 32];
-    crate::checkpoint::xor_digest_in_place(&mut abc_2, &a);
-    crate::checkpoint::xor_digest_in_place(&mut abc_2, &bc);
-    assert_eq!(abc_1, abc_2);
-
-    // Self-inverse: XORing twice cancels out cleanly.
-    crate::checkpoint::xor_digest_in_place(&mut ab, &b);
-    assert_eq!(ab, a);
 }
 
 /// Proves `ManifestBranchRef` height/length/nonzero bounds, `verify_manifest_branch_header_binding`
@@ -1872,7 +1838,7 @@ fn open_key_distribution_shard_dolev_yao_fail_closed() {
     let res = open_key_distribution_shard_with_opener(
         recipient,
         dom,
-        1,
+        ContentHash::from_bytes([0x09; 32]),
         0,
         expected_commit,
         ContentHash::from_bytes([0x11; 32]),
@@ -1912,8 +1878,6 @@ fn open_key_distribution_shard_dolev_yao_fail_closed() {
 #[kani::proof]
 #[kani::unwind(8)]
 fn domain_topology_and_seal_chunk_count_canonical_bijection() {
-    use crate::domain::{DomainTopology, MAX_HISTORY_SEAL_CHUNKS, SealChunkCount};
-
     let buf: [u8; 5] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());

@@ -11,8 +11,8 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, DagPolicy, DeviceIdentity, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology, DomainVisibility,
-    EndpointId, GrantableRole, LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
+    DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology, EndpointId,
+    GrantableRole, LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ManifestBranchNodeV1, ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1,
     RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1, StorageEpoch, TypeId,
     UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
@@ -108,14 +108,13 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -227,7 +226,6 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         policy_phase: phase_id,
         parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::try_new(Vec::new())
             .expect("parents"),
-        write_grant: None,
     };
     let refs =
         BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![RetentionRef::Blob(
@@ -429,7 +427,6 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
                 gen_rid,
             ])
             .expect("p"),
-            write_grant: None,
         },
         &supersede_pt,
         &secret,

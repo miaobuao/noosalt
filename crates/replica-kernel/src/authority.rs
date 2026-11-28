@@ -1,0 +1,3670 @@
+//! Pure synchronous strict-hierarchy two-tier causal control DAG (`AccessDomain`).
+//!
+//! Governance invariants:
+//! - Strict role ordering: `Viewer(0) < Editor(1) < Manager(2) < Owner(3)`.
+//! - Every domain has a unique sovereign `Owner`; `Root` domains support explicit
+//!   `TransferOwnership` (monotonically advancing `owner_epoch`), while `ManagedChild`
+//!   private channels inherit sovereignty dynamically from their parent `Root` `Owner`.
+//! - Strict subordination law (`can_manage_role_transition`): an actor may only create,
+//!   modify, or remove roles strictly below their own rank (`rank(actor) > rank(before)` and
+//!   `rank(actor) > rank(after)`). `Manager`s can offline manage `Editor`/`Viewer` members,
+//!   groups, and invitations without touching `Owner` or peer `Manager`s.
+//! - Deterministic order-independent two-tier DAG evaluation:
+//!   1. Tier 1 (`Owner` spine): resolves `owner_epoch` transfers, `DomainFeatureFlags`, and
+//!      `Owner` revocations/demotions of `Manager`s. A Tier-2 (`Manager`) control record
+//!      concurrent with a Tier-1 event revoking/demoting its author is deterministically
+//!      preempted (invalidating its phase without rollback patches).
+//!   2. Tier 2 (non-preempted `Manager` ops): concurrent same-tier conflicts converge by
+//!      minimum-privilege / revocation-wins (`Removed < Viewer < Editor`), while Tier-1 tips
+//!      always dominate concurrent Tier-2 tips on the same target.
+//! - Decoupled from key distribution: emits pure-value `RotationContext` consumed by
+//!   `key_distribution` and exposes `EnableFeature(DomainFeatureFlags)` for gated upgrades.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use protocol_core::{
+    AccessDomainId, BoundedCanonicalSet, ContentHash, DecodeError, Decoder, DeviceRef,
+    DomainControlId, Ed25519Signature, Encoder, GroupId, HpkeBox, InvitationId, ObjectId, RecordId,
+    SchemaVersion, UserId, WireValue, derive_content_hash_wire, domain_separated_hash,
+    verify_ed25519,
+};
+
+use crate::ceremony::{JoinGrantSpec, JoinGrantState};
+use crate::error::KernelError;
+use crate::identity::{DeviceIdentity, UserControlState};
+use crate::key_distribution::{
+    KeyDistributionPayloadV1, RotationContext, derive_parents_digest,
+    validate_key_distribution_payload,
+};
+
+const PURPOSE_DOMAIN_CONTROL: &[u8] = b"spacekernel/domain-control/v1";
+const PURPOSE_HISTORY_SEAL_ROOT: &[u8] = b"spacekernel/history-seal-root/v1";
+
+/// Maximum causal parent references in a single `DomainControlRecordV1`.
+pub const MAX_DOMAIN_CONTROL_PARENTS: usize = 16;
+/// Maximum `RecordId` entries encoded inline in a single `DomainControlRecordV1` or
+/// `SealHistoryChunk` frame.
+pub const MAX_INLINE_SEAL_RECORDS: usize = 4096;
+/// Hard bound on number of seal chunks in one sharded `HistorySealV1::Chunked` commitment.
+pub const MAX_HISTORY_SEAL_CHUNKS: u32 = 1024;
+/// Maximum initial non-founder members in a `DomainControlOp::Genesis`.
+pub const MAX_INITIAL_MEMBERS: usize = 256;
+/// Maximum UTF-8 byte length for `DomainControlOp::SetDomainMeta.app_tag`.
+pub const MAX_DOMAIN_APP_TAG_BYTES: usize = 256;
+
+/// Validated total chunk count (`1..=MAX_HISTORY_SEAL_CHUNKS`) for sharded history seals.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SealChunkCount(NonZeroU32);
+
+impl SealChunkCount {
+    pub fn new(raw: u32) -> Result<Self, DecodeError> {
+        let nz = NonZeroU32::new(raw).ok_or(DecodeError::InvalidValue)?;
+        if nz.get() > MAX_HISTORY_SEAL_CHUNKS {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(nz))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl WireValue for SealChunkCount {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(self.0.get()));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let raw = u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        Self::new(raw)
+    }
+}
+
+/// Validated `(index, total)` coordinate for a `SealHistoryChunk`, guaranteeing `index < total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SealChunkCoord {
+    index: u32,
+    total: SealChunkCount,
+}
+
+impl SealChunkCoord {
+    pub fn new(index: u32, total: SealChunkCount) -> Result<Self, DecodeError> {
+        if index >= total.get() {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self { index, total })
+    }
+
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    pub const fn total(self) -> SealChunkCount {
+        self.total
+    }
+}
+
+/// Computes the deterministic commitment root over ordered `SealHistoryChunk` slices.
+pub fn derive_history_seal_root(chunks: &[Vec<RecordId>]) -> ContentHash {
+    let total_rids: usize = chunks.iter().map(Vec::len).sum();
+    let est_bytes = total_rids
+        .saturating_mul(34)
+        .saturating_add(chunks.len().saturating_mul(9))
+        .saturating_add(9);
+    let mut enc = Encoder::with_capacity(est_bytes);
+    enc.array(chunks.len() as u64);
+    for chunk in chunks {
+        enc.array(chunk.len() as u64);
+        for rid in chunk {
+            rid.encode(&mut enc);
+        }
+    }
+    let bytes = enc.into_bytes();
+    ContentHash::from_bytes(domain_separated_hash(PURPOSE_HISTORY_SEAL_ROOT, &[&bytes]))
+}
+
+/// Verifiable, strictly bounded historical record seal attached to a `DomainControlRecordV1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HistorySealV1 {
+    /// Small-phase fast path (`<= MAX_INLINE_SEAL_RECORDS` inline).
+    Inline(BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>),
+    /// Large-phase sharded seal (`> MAX_INLINE_SEAL_RECORDS`): commits to `total_chunks`
+    /// ancestor `DomainControlOp::SealHistoryChunk` control records whose root equals `seal_root`.
+    Chunked {
+        seal_root: ContentHash,
+        total_chunks: SealChunkCount,
+    },
+}
+
+impl WireValue for HistorySealV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Inline(set) => {
+                encoder.array(2);
+                encoder.unsigned(0);
+                set.encode(encoder);
+            }
+            Self::Chunked {
+                seal_root,
+                total_chunks,
+            } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                seal_root.encode(encoder);
+                total_chunks.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        match (decoder.unsigned()?, len) {
+            (0, 2) => Ok(Self::Inline(BoundedCanonicalSet::decode(decoder)?)),
+            (1, 3) => {
+                let seal_root = ContentHash::decode(decoder)?;
+                let total_chunks = SealChunkCount::decode(decoder)?;
+                Ok(Self::Chunked {
+                    seal_root,
+                    total_chunks,
+                })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Strictly ordered domain authority roles.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum Role {
+    Viewer = 0,
+    Editor = 1,
+    Manager = 2,
+    Owner = 3,
+}
+
+impl Role {
+    pub const fn can_edit(self) -> bool {
+        !matches!(self, Self::Viewer)
+    }
+
+    pub const fn is_manager_or_owner(self) -> bool {
+        matches!(self, Self::Manager | Self::Owner)
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        if (self as u8) <= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+impl WireValue for Role {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Viewer),
+            1 => Ok(Self::Editor),
+            2 => Ok(Self::Manager),
+            3 => Ok(Self::Owner),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Non-owner role valid for `Genesis` non-founder members, `SetMemberRole`, and `JoinGrantSpec`.
+/// Makes granting or assigning `Role::Owner` outside `Genesis` / `TransferOwnership` unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum GrantableRole {
+    Viewer = 0,
+    Editor = 1,
+    Manager = 2,
+}
+
+impl GrantableRole {
+    pub const fn as_role(self) -> Role {
+        match self {
+            Self::Viewer => Role::Viewer,
+            Self::Editor => Role::Editor,
+            Self::Manager => Role::Manager,
+        }
+    }
+}
+
+impl From<GrantableRole> for Role {
+    fn from(role: GrantableRole) -> Self {
+        role.as_role()
+    }
+}
+
+impl TryFrom<Role> for GrantableRole {
+    type Error = KernelError;
+
+    fn try_from(role: Role) -> Result<Self, Self::Error> {
+        match role {
+            Role::Viewer => Ok(Self::Viewer),
+            Role::Editor => Ok(Self::Editor),
+            Role::Manager => Ok(Self::Manager),
+            Role::Owner => Err(KernelError::Unauthorized),
+        }
+    }
+}
+
+impl WireValue for GrantableRole {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Viewer),
+            1 => Ok(Self::Editor),
+            2 => Ok(Self::Manager),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Pure strict-hierarchy authorization law shared directly between production admission and Kani:
+/// an actor may only manage role transitions strictly below their own rank
+/// (`rank(actor) > rank(target_before)` AND `rank(actor) > rank(target_after)`).
+pub const fn can_manage_role_transition(
+    actor: Role,
+    target_before: Option<Role>,
+    target_after: Option<Role>,
+) -> bool {
+    if !actor.is_manager_or_owner() {
+        return false;
+    }
+    let actor_rank = actor as u8;
+    let before_ok = match target_before {
+        Some(r) => actor_rank > (r as u8),
+        None => true,
+    };
+    let after_ok = match target_after {
+        Some(r) => actor_rank > (r as u8),
+        None => true,
+    };
+    before_ok && after_ok
+}
+
+/// Validated monotonically-activatable domain protocol feature flags.
+/// Unknown bits fail closed at construction and wire decode time.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DomainFeatureFlags(u64);
+
+impl DomainFeatureFlags {
+    pub const NONE: Self = Self(0);
+    pub const SHARDED_HPKE_V1: Self = Self(1 << 0);
+    pub const ZSTD_BLOBS_V1: Self = Self(1 << 1);
+    pub const VALID_MASK: u64 = Self::SHARDED_HPKE_V1.0 | Self::ZSTD_BLOBS_V1.0;
+
+    pub const fn from_bits(bits: u64) -> Result<Self, DecodeError> {
+        if bits & !Self::VALID_MASK != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+}
+
+impl WireValue for DomainFeatureFlags {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::from_bits(decoder.unsigned()?)
+    }
+}
+
+/// Single-level managed topology for `DomainGenesisV1`: makes mismatched
+/// `(Some(parent_domain), None)` or `(None, Some(parent_control_anchor))` unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainTopology {
+    Root,
+    ManagedChild {
+        parent_domain: AccessDomainId,
+        parent_control_anchor: DomainControlId,
+    },
+}
+
+impl DomainTopology {
+    pub const fn parent_domain(self) -> Option<AccessDomainId> {
+        match self {
+            Self::Root => None,
+            Self::ManagedChild { parent_domain, .. } => Some(parent_domain),
+        }
+    }
+
+    pub const fn parent_control_anchor(self) -> Option<DomainControlId> {
+        match self {
+            Self::Root => None,
+            Self::ManagedChild {
+                parent_control_anchor,
+                ..
+            } => Some(parent_control_anchor),
+        }
+    }
+
+    pub const fn is_managed_child(self) -> bool {
+        matches!(self, Self::ManagedChild { .. })
+    }
+}
+
+impl WireValue for DomainTopology {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Root => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::ManagedChild {
+                parent_domain,
+                parent_control_anchor,
+            } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                parent_domain.encode(encoder);
+                parent_control_anchor.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        match (decoder.unsigned()?, len) {
+            (0, 1) => Ok(Self::Root),
+            (1, 3) => Ok(Self::ManagedChild {
+                parent_domain: AccessDomainId::decode(decoder)?,
+                parent_control_anchor: DomainControlId::decode(decoder)?,
+            }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Immutable genesis specification for an encrypted private `AccessDomain`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainGenesisV1 {
+    pub domain: AccessDomainId,
+    pub topology: DomainTopology,
+    pub founder: UserId,
+}
+
+impl DomainGenesisV1 {
+    pub const fn parent_domain(&self) -> Option<AccessDomainId> {
+        self.topology.parent_domain()
+    }
+
+    pub const fn parent_control_anchor(&self) -> Option<DomainControlId> {
+        self.topology.parent_control_anchor()
+    }
+
+    pub const fn is_managed_child(&self) -> bool {
+        self.topology.is_managed_child()
+    }
+}
+
+impl WireValue for DomainGenesisV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        self.topology.encode(encoder);
+        self.founder.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let domain = AccessDomainId::decode(decoder)?;
+        let topology = DomainTopology::decode(decoder)?;
+        if topology.parent_domain() == Some(domain) {
+            return Err(DecodeError::InvalidValue);
+        }
+        let founder = UserId::decode(decoder)?;
+        Ok(Self {
+            domain,
+            topology,
+            founder,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DomainControlOp {
+    /// Domain creation: on `Root`, founder is `Owner`; on `ManagedChild`, parent's sovereign
+    /// `Owner` is always `Owner`, while a parent `Manager` founder starts as `Manager`.
+    Genesis {
+        spec: DomainGenesisV1,
+        initial_members: BTreeMap<UserId, GrantableRole>,
+    },
+    /// Assigns a strictly subordinate role (`rank(actor) > rank(before)` and `rank(actor) > rank(after)`).
+    SetMemberRole { user: UserId, role: GrantableRole },
+    /// Removes a strictly subordinate member and seals all unsealed ancestor phases.
+    RemoveMember { user: UserId },
+    /// Advances a managed child domain's `parent_control_anchor`, cascading parent revocations.
+    AdvanceParentAnchor,
+    /// Adds or removes a member from a custom permission `Group` (zero key rotation on add).
+    SetGroupMember {
+        group: GroupId,
+        user: UserId,
+        present: bool,
+    },
+    /// Registers a permanent `DomainRoot` object anchor for GC reachability.
+    SetDomainRoot { root_object: ObjectId },
+    /// Registers an invitation join grant on a domain.
+    IssueJoinGrant { grant: JoinGrantSpec },
+    /// Revokes a previously issued join grant.
+    RevokeJoinGrant { grant_id: InvitationId },
+    /// Admits a member under a valid join grant (incrementing use count).
+    AdmitByGrant {
+        grant_id: InvitationId,
+        user: UserId,
+    },
+    /// Sets optional human label and write-once `app_tag` on a domain.
+    SetDomainMeta {
+        label: Option<String>,
+        app_tag: Option<String>,
+    },
+    /// Bounded shard of a large `HistorySealV1::Chunked` commitment (`<= MAX_INLINE_SEAL_RECORDS`).
+    SealHistoryChunk {
+        seal_root: ContentHash,
+        coord: SealChunkCoord,
+        records: BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>,
+    },
+    /// Explicit phase rotation & history seal (device retirement, manual rotation, or tip merge).
+    RotatePhase,
+    /// Non-blocking O(1) incremental device admission: grants a newly authorized active device
+    /// of an existing member access to `target_phase` via a single HPKE envelope.
+    GrantPhaseAccess {
+        target_phase: DomainControlId,
+        recipient: DeviceRef,
+        envelope: HpkeBox,
+    },
+    /// Explicit sovereign ownership transfer on a `Root` domain (advances `owner_epoch` by 1
+    /// and seals all unsealed ancestor phases; previous Owner becomes `Manager`).
+    TransferOwnership { new_owner: UserId },
+    /// Monotonically activates validated domain protocol feature flags (`Owner` only).
+    EnableFeature { flags: DomainFeatureFlags },
+}
+
+impl WireValue for DomainControlOp {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Genesis {
+                spec,
+                initial_members,
+            } => {
+                encoder.array(3);
+                encoder.unsigned(0);
+                spec.encode(encoder);
+                encoder.array(initial_members.len() as u64);
+                for (u, r) in initial_members {
+                    encoder.array(2);
+                    u.encode(encoder);
+                    r.encode(encoder);
+                }
+            }
+            Self::SetMemberRole { user, role } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                user.encode(encoder);
+                role.encode(encoder);
+            }
+            Self::RemoveMember { user } => {
+                encoder.array(2);
+                encoder.unsigned(2);
+                user.encode(encoder);
+            }
+            Self::AdvanceParentAnchor => {
+                encoder.array(1);
+                encoder.unsigned(3);
+            }
+            Self::SetGroupMember {
+                group,
+                user,
+                present,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(4);
+                group.encode(encoder);
+                user.encode(encoder);
+                encoder.boolean(*present);
+            }
+            Self::SetDomainRoot { root_object } => {
+                encoder.array(2);
+                encoder.unsigned(5);
+                root_object.encode(encoder);
+            }
+            Self::IssueJoinGrant { grant } => {
+                encoder.array(2);
+                encoder.unsigned(6);
+                grant.encode(encoder);
+            }
+            Self::RevokeJoinGrant { grant_id } => {
+                encoder.array(2);
+                encoder.unsigned(7);
+                grant_id.encode(encoder);
+            }
+            Self::AdmitByGrant { grant_id, user } => {
+                encoder.array(3);
+                encoder.unsigned(8);
+                grant_id.encode(encoder);
+                user.encode(encoder);
+            }
+            Self::SetDomainMeta { label, app_tag } => {
+                encoder.array(3);
+                encoder.unsigned(9);
+                match label {
+                    Some(s) => encoder.text(s),
+                    None => encoder.null(),
+                }
+                match app_tag {
+                    Some(s) => encoder.text(s),
+                    None => encoder.null(),
+                }
+            }
+            Self::SealHistoryChunk {
+                seal_root,
+                coord,
+                records,
+            } => {
+                encoder.array(5);
+                encoder.unsigned(10);
+                seal_root.encode(encoder);
+                encoder.unsigned(u64::from(coord.index()));
+                coord.total().encode(encoder);
+                records.encode(encoder);
+            }
+            Self::RotatePhase => {
+                encoder.array(1);
+                encoder.unsigned(11);
+            }
+            Self::GrantPhaseAccess {
+                target_phase,
+                recipient,
+                envelope,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(12);
+                target_phase.encode(encoder);
+                recipient.encode(encoder);
+                envelope.encode(encoder);
+            }
+            Self::TransferOwnership { new_owner } => {
+                encoder.array(2);
+                encoder.unsigned(13);
+                new_owner.encode(encoder);
+            }
+            Self::EnableFeature { flags } => {
+                encoder.array(2);
+                encoder.unsigned(14);
+                flags.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(5)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 3) => {
+                let spec = DomainGenesisV1::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_INITIAL_MEMBERS)?;
+                let mut initial_members = BTreeMap::new();
+                let mut last_user: Option<UserId> = None;
+                for _ in 0..n {
+                    decoder.array(2)?;
+                    let u = UserId::decode(decoder)?;
+                    if u == spec.founder {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    if last_user.is_some_and(|prev| prev >= u) {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    last_user = Some(u);
+                    let r = GrantableRole::decode(decoder)?;
+                    initial_members.insert(u, r);
+                }
+                Ok(Self::Genesis {
+                    spec,
+                    initial_members,
+                })
+            }
+            (1, 3) => Ok(Self::SetMemberRole {
+                user: UserId::decode(decoder)?,
+                role: GrantableRole::decode(decoder)?,
+            }),
+            (2, 2) => Ok(Self::RemoveMember {
+                user: UserId::decode(decoder)?,
+            }),
+            (3, 1) => Ok(Self::AdvanceParentAnchor),
+            (4, 4) => Ok(Self::SetGroupMember {
+                group: GroupId::decode(decoder)?,
+                user: UserId::decode(decoder)?,
+                present: decoder.boolean()?,
+            }),
+            (5, 2) => Ok(Self::SetDomainRoot {
+                root_object: ObjectId::decode(decoder)?,
+            }),
+            (6, 2) => Ok(Self::IssueJoinGrant {
+                grant: JoinGrantSpec::decode(decoder)?,
+            }),
+            (7, 2) => Ok(Self::RevokeJoinGrant {
+                grant_id: InvitationId::decode(decoder)?,
+            }),
+            (8, 3) => Ok(Self::AdmitByGrant {
+                grant_id: InvitationId::decode(decoder)?,
+                user: UserId::decode(decoder)?,
+            }),
+            (9, 3) => {
+                let label = decoder.optional_text(256)?;
+                let app_tag = decoder.optional_text(MAX_DOMAIN_APP_TAG_BYTES)?;
+                if app_tag.as_deref() == Some("") {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::SetDomainMeta { label, app_tag })
+            }
+            (10, 5) => {
+                let seal_root = ContentHash::decode(decoder)?;
+                let chunk_index =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+                let total_chunks = SealChunkCount::decode(decoder)?;
+                let coord = SealChunkCoord::new(chunk_index, total_chunks)?;
+                let records = BoundedCanonicalSet::decode(decoder)?;
+                Ok(Self::SealHistoryChunk {
+                    seal_root,
+                    coord,
+                    records,
+                })
+            }
+            (11, 1) => Ok(Self::RotatePhase),
+            (12, 4) => {
+                let target_phase = DomainControlId::decode(decoder)?;
+                let recipient = DeviceRef::decode(decoder)?;
+                let envelope = HpkeBox::decode(decoder)?;
+                if envelope.ciphertext().len() > 128 {
+                    return Err(DecodeError::LimitExceeded);
+                }
+                Ok(Self::GrantPhaseAccess {
+                    target_phase,
+                    recipient,
+                    envelope,
+                })
+            }
+            (13, 2) => Ok(Self::TransferOwnership {
+                new_owner: UserId::decode(decoder)?,
+            }),
+            (14, 2) => Ok(Self::EnableFeature {
+                flags: DomainFeatureFlags::decode(decoder)?,
+            }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Signed causal control DAG vertex for an `AccessDomain`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainControlRecordV1 {
+    pub domain: AccessDomainId,
+    pub parents: BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+    pub depth: u64,
+    pub owner_epoch: u64,
+    pub parent_control_anchor: Option<DomainControlId>,
+    pub op: DomainControlOp,
+    pub history_seal: Option<HistorySealV1>,
+    pub phase_secret_commit: Option<ContentHash>,
+    pub key_distribution: Option<Box<KeyDistributionPayloadV1>>,
+    pub author: DeviceRef,
+    pub signature: Ed25519Signature,
+}
+
+impl DomainControlRecordV1 {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control signable payload takes full canonical DAG header"
+    )]
+    fn signable_bytes(
+        domain: AccessDomainId,
+        parents: &BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: &DomainControlOp,
+        history_seal: Option<&HistorySealV1>,
+        phase_secret_commit: Option<&ContentHash>,
+        key_distribution: Option<&KeyDistributionPayloadV1>,
+        author: DeviceRef,
+    ) -> Vec<u8> {
+        let mut enc = Encoder::default();
+        enc.array(11);
+        SchemaVersion.encode(&mut enc);
+        domain.encode(&mut enc);
+        parents.encode(&mut enc);
+        enc.unsigned(depth);
+        enc.unsigned(owner_epoch);
+        enc.option(parent_control_anchor.as_ref());
+        op.encode(&mut enc);
+        enc.option(history_seal);
+        enc.option(phase_secret_commit);
+        enc.option(key_distribution);
+        author.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical DAG header"
+    )]
+    pub fn sign(
+        domain: AccessDomainId,
+        parents: BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        signer: &DeviceIdentity,
+    ) -> Self {
+        Self::sign_with_seal_commit_and_key_dist(
+            domain,
+            parents,
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            None,
+            None,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical DAG header plus optional HistorySealV1"
+    )]
+    pub fn sign_with_seal(
+        domain: AccessDomainId,
+        parents: BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        signer: &DeviceIdentity,
+    ) -> Self {
+        Self::sign_with_seal_commit_and_key_dist(
+            domain,
+            parents,
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            history_seal,
+            None,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical DAG header plus seal and phase commit"
+    )]
+    pub fn sign_with_seal_and_commit(
+        domain: AccessDomainId,
+        parents: BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        phase_secret_commit: Option<ContentHash>,
+        signer: &DeviceIdentity,
+    ) -> Self {
+        Self::sign_with_seal_commit_and_key_dist(
+            domain,
+            parents,
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            history_seal,
+            phase_secret_commit,
+            None,
+            signer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing binds full canonical DAG header, seal, phase commit, and key distribution"
+    )]
+    pub fn sign_with_seal_commit_and_key_dist(
+        domain: AccessDomainId,
+        parents: BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        op: DomainControlOp,
+        history_seal: Option<HistorySealV1>,
+        phase_secret_commit: Option<ContentHash>,
+        key_distribution: Option<KeyDistributionPayloadV1>,
+        signer: &DeviceIdentity,
+    ) -> Self {
+        let author = signer.device_ref();
+        let bytes = Self::signable_bytes(
+            domain,
+            &parents,
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            &op,
+            history_seal.as_ref(),
+            phase_secret_commit.as_ref(),
+            key_distribution.as_ref(),
+            author,
+        );
+        let signature = signer.sign(PURPOSE_DOMAIN_CONTROL, &bytes);
+        Self {
+            domain,
+            parents,
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            op,
+            history_seal,
+            phase_secret_commit,
+            key_distribution: key_distribution.map(Box::new),
+            author,
+            signature,
+        }
+    }
+
+    pub fn control_id(&self) -> DomainControlId {
+        let content = derive_content_hash_wire(self);
+        DomainControlId::from_bytes(*content.as_bytes())
+    }
+
+    pub fn parents_digest(&self) -> ContentHash {
+        derive_parents_digest(self.parents.as_slice())
+    }
+
+    pub fn verify_signature(&self) -> Result<(), KernelError> {
+        let bytes = Self::signable_bytes(
+            self.domain,
+            &self.parents,
+            self.depth,
+            self.owner_epoch,
+            self.parent_control_anchor,
+            &self.op,
+            self.history_seal.as_ref(),
+            self.phase_secret_commit.as_ref(),
+            self.key_distribution.as_deref(),
+            self.author,
+        );
+        verify_ed25519(
+            &self.author.device,
+            PURPOSE_DOMAIN_CONTROL,
+            &bytes,
+            &self.signature,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_local_structure(&self) -> Result<(), DecodeError> {
+        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }
+        match &self.op {
+            DomainControlOp::Genesis { spec, .. } => {
+                if !self.parents.is_empty()
+                    || self.depth != 0
+                    || self.owner_epoch != 0
+                    || self.domain != spec.domain
+                    || self.author.user != spec.founder
+                    || self.parent_control_anchor != spec.parent_control_anchor()
+                    || self.history_seal.is_some()
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+            }
+            DomainControlOp::TransferOwnership { new_owner } => {
+                if self.parents.is_empty()
+                    || self.depth == 0
+                    || self.owner_epoch == 0
+                    || *new_owner == self.author.user
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+            }
+            _ => {
+                if self.parents.is_empty() || self.depth == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WireValue for DomainControlRecordV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(12);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        self.parents.encode(encoder);
+        encoder.unsigned(self.depth);
+        encoder.unsigned(self.owner_epoch);
+        encoder.option(self.parent_control_anchor.as_ref());
+        self.op.encode(encoder);
+        encoder.option(self.history_seal.as_ref());
+        encoder.option(self.phase_secret_commit.as_ref());
+        encoder.option(self.key_distribution.as_deref());
+        self.author.encode(encoder);
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(12)?;
+        SchemaVersion::decode(decoder)?;
+        let record = Self {
+            domain: AccessDomainId::decode(decoder)?,
+            parents: BoundedCanonicalSet::decode(decoder)?,
+            depth: decoder.unsigned()?,
+            owner_epoch: decoder.unsigned()?,
+            parent_control_anchor: decoder.option()?,
+            op: DomainControlOp::decode(decoder)?,
+            history_seal: decoder.option()?,
+            phase_secret_commit: decoder.option()?,
+            key_distribution: decoder.option::<KeyDistributionPayloadV1>()?.map(Box::new),
+            author: DeviceRef::decode(decoder)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        record.validate_local_structure()?;
+        Ok(record)
+    }
+}
+
+/// Structured delta returned whenever a control DAG node is admitted into `DomainState`.
+/// Drives atomic retroactive eviction of unsealed/preempted data records in `node-substrate`
+/// and supplies `RotationContext` to `key_distribution`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlApplyDelta {
+    pub control_id: DomainControlId,
+    /// Phases newly marked preempted (e.g., concurrent `Manager` branch invalidated by `Owner`).
+    /// ALL records referencing these phases MUST be retroactively evicted.
+    pub newly_invalidated_phases: Vec<DomainControlId>,
+    /// Phases newly sealed OR whose allowed `HistorySeal` set narrowed due to a concurrent sealer.
+    pub updated_sealed_phases: BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>>,
+    /// Pure-value key-rotation context emitted for `key_distribution`.
+    pub rotation_context: RotationContext,
+}
+
+impl ControlApplyDelta {
+    pub fn requires_record_reconciliation(&self) -> bool {
+        !self.newly_invalidated_phases.is_empty() || !self.updated_sealed_phases.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ControlTier {
+    Owner = 1,
+    Manager = 2,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DagNode {
+    id: DomainControlId,
+    record: DomainControlRecordV1,
+    /// Users stripped via parent-anchor advancement when this `ManagedChild` node was applied.
+    stripped_by_parent_anchor: BTreeSet<UserId>,
+    /// Resolved `HistorySeal` record set (for `Inline` or `Chunked` seals).
+    resolved_seal_set: Option<Arc<BTreeSet<RecordId>>>,
+    /// True iff this node seals all unsealed causal ancestors (revocation, downgrade, rotation, etc.).
+    seals_ancestors: bool,
+}
+
+/// Materialized projection of a downward-closed cone of the domain control DAG.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EvaluatedCone {
+    current_owner: UserId,
+    owner_epoch: u64,
+    features: DomainFeatureFlags,
+    domain_roots: BTreeSet<ObjectId>,
+    members: BTreeMap<UserId, Role>,
+    groups: BTreeMap<GroupId, BTreeSet<UserId>>,
+    join_grants: BTreeMap<InvitationId, JoinGrantState>,
+    label: Option<String>,
+    app_tag: Option<String>,
+    sealed_phases: BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>>,
+    preempted_phases: BTreeSet<DomainControlId>,
+    pending_seal_chunks: BTreeMap<ContentHash, (SealChunkCount, BTreeMap<u32, Vec<RecordId>>)>,
+    /// Non-preempted nodes in this cone that removed a user (used for parent-anchor cascade checks).
+    effective_removals: BTreeMap<DomainControlId, BTreeSet<UserId>>,
+    /// Per-node effective tier for non-preempted nodes in this cone.
+    node_tiers: BTreeMap<DomainControlId, ControlTier>,
+    /// Causal-maximal parent anchors observed across tips of this cone (for `ManagedChild`).
+    tip_parent_anchors: BTreeSet<DomainControlId>,
+}
+
+/// Pure deterministic two-tier strict-hierarchy causal control DAG state for one `AccessDomain`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainState {
+    genesis: DomainGenesisV1,
+    genesis_id: DomainControlId,
+    nodes: BTreeMap<DomainControlId, DagNode>,
+    /// Current causal frontier (non-empty).
+    tips: BTreeSet<DomainControlId>,
+    /// Deterministic order-independent projection of the entire DAG `nodes`.
+    head_eval: EvaluatedCone,
+    /// Cached ever-member set across all admitted nodes (monotonic grow-only).
+    ever_members: BTreeSet<UserId>,
+}
+
+/// Computes all ancestors (inclusive) of `seeds` within `nodes`.
+fn collect_past(
+    nodes: &BTreeMap<DomainControlId, DagNode>,
+    seeds: impl IntoIterator<Item = DomainControlId>,
+) -> BTreeSet<DomainControlId> {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<DomainControlId> = seeds.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(node) = nodes.get(&id) {
+            for &p in node.record.parents.iter() {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Computes strict ancestor sets `anc[u]` (inclusive of `u`) for all `u` in `cone`
+/// using compact dense index bitsets so reachability queries run in $O(1)$.
+struct ConeDagIndex {
+    ordered: Vec<DomainControlId>,
+    id_to_idx: BTreeMap<DomainControlId, usize>,
+    words_per_node: usize,
+    anc_bits: Vec<u64>,
+}
+
+impl ConeDagIndex {
+    fn build(nodes: &BTreeMap<DomainControlId, DagNode>, cone: &BTreeSet<DomainControlId>) -> Self {
+        let mut ordered: Vec<(u64, DomainControlId)> = cone
+            .iter()
+            .filter_map(|id| nodes.get(id).map(|n| (n.record.depth, *id)))
+            .collect();
+        ordered.sort_unstable();
+        let ordered_ids: Vec<DomainControlId> = ordered.into_iter().map(|(_, id)| id).collect();
+        let n = ordered_ids.len();
+        let mut id_to_idx = BTreeMap::new();
+        for (i, &id) in ordered_ids.iter().enumerate() {
+            id_to_idx.insert(id, i);
+        }
+        let words_per_node = n.div_ceil(64).max(1);
+        let mut anc_bits = vec![0u64; n.saturating_mul(words_per_node)];
+        for (i, &id) in ordered_ids.iter().enumerate() {
+            let row_start = i.saturating_mul(words_per_node);
+            anc_bits[row_start + (i / 64)] |= 1u64 << (i % 64);
+            if let Some(node) = nodes.get(&id) {
+                for &p in node.record.parents.iter() {
+                    if let Some(&pi) = id_to_idx.get(&p) {
+                        let p_start = pi.saturating_mul(words_per_node);
+                        for w in 0..words_per_node {
+                            anc_bits[row_start + w] |= anc_bits[p_start + w];
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            ordered: ordered_ids,
+            id_to_idx,
+            words_per_node,
+            anc_bits,
+        }
+    }
+
+    /// True iff `a` is an ancestor of (or equal to) `b`.
+    fn is_ancestor_or_eq(&self, a: DomainControlId, b: DomainControlId) -> bool {
+        let (Some(&ai), Some(&bi)) = (self.id_to_idx.get(&a), self.id_to_idx.get(&b)) else {
+            return false;
+        };
+        let word = self.anc_bits[bi.saturating_mul(self.words_per_node) + (ai / 64)];
+        (word & (1u64 << (ai % 64))) != 0
+    }
+
+    fn is_strict_ancestor(&self, a: DomainControlId, b: DomainControlId) -> bool {
+        a != b && self.is_ancestor_or_eq(a, b)
+    }
+
+    fn is_concurrent(&self, a: DomainControlId, b: DomainControlId) -> bool {
+        !self.is_ancestor_or_eq(a, b) && !self.is_ancestor_or_eq(b, a)
+    }
+}
+
+/// Reduces a set of non-preempted events touching the same target by keeping only causal-maximal
+/// tips, then preferring Tier 1 (`Owner`) over concurrent Tier 2 (`Manager`) tips.
+fn maximal_tier_filtered<'a, T>(
+    dag: &ConeDagIndex,
+    events: &'a [(DomainControlId, ControlTier, T)],
+) -> Vec<&'a (DomainControlId, ControlTier, T)> {
+    let mut maximal: Vec<&(DomainControlId, ControlTier, T)> = Vec::new();
+    for ev in events {
+        let dominated = events
+            .iter()
+            .any(|other| dag.is_strict_ancestor(ev.0, other.0));
+        if !dominated {
+            maximal.push(ev);
+        }
+    }
+    let has_owner = maximal.iter().any(|ev| ev.1 == ControlTier::Owner);
+    if has_owner {
+        maximal.retain(|ev| ev.1 == ControlTier::Owner);
+    }
+    maximal
+}
+
+fn min_optional_role(a: Option<Role>, b: Option<Role>) -> Option<Role> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(ra), Some(rb)) => Some(ra.intersect(rb)),
+    }
+}
+
+/// Pure, 100% order-independent two-tier evaluation of a downward-closed DAG cone.
+fn evaluate_cone(
+    genesis: &DomainGenesisV1,
+    genesis_id: DomainControlId,
+    nodes: &BTreeMap<DomainControlId, DagNode>,
+    cone: &BTreeSet<DomainControlId>,
+    parent: Option<&DomainState>,
+) -> EvaluatedCone {
+    let dag = ConeDagIndex::build(nodes, cone);
+
+    // Determine cone tips and (for ManagedChild) the causal-maximal parent anchors.
+    let mut cone_tips: BTreeSet<DomainControlId> = cone.clone();
+    for &id in &dag.ordered {
+        if let Some(node) = nodes.get(&id) {
+            for &p in node.record.parents.iter() {
+                cone_tips.remove(&p);
+            }
+        }
+    }
+    let mut tip_parent_anchors = BTreeSet::new();
+    if genesis.is_managed_child() {
+        for &tip in &cone_tips {
+            if let Some(anchor) = nodes.get(&tip).and_then(|n| n.record.parent_control_anchor) {
+                tip_parent_anchors.insert(anchor);
+            }
+        }
+        if tip_parent_anchors.is_empty()
+            && let Some(anchor) = genesis.parent_control_anchor()
+        {
+            tip_parent_anchors.insert(anchor);
+        }
+    }
+
+    // ==================== Tier 1: Sovereign Owner Spine ====================
+    let mut preempted_phases: BTreeSet<DomainControlId> = BTreeSet::new();
+    let mut owner_by_epoch: BTreeMap<u64, UserId> = BTreeMap::new();
+    let mut transfer_winner_by_epoch: BTreeMap<u64, DomainControlId> = BTreeMap::new();
+
+    if genesis.is_managed_child() {
+        let parent_owner = parent
+            .and_then(|p| p.owner_at_anchors(&tip_parent_anchors))
+            .unwrap_or(genesis.founder);
+        owner_by_epoch.insert(0, parent_owner);
+    } else {
+        owner_by_epoch.insert(0, genesis.founder);
+
+        // Group TransferOwnership candidates by target owner_epoch ascending.
+        let mut transfers_by_epoch: BTreeMap<u64, Vec<DomainControlId>> = BTreeMap::new();
+        for &id in &dag.ordered {
+            if let Some(node) = nodes.get(&id)
+                && matches!(node.record.op, DomainControlOp::TransferOwnership { .. })
+            {
+                transfers_by_epoch
+                    .entry(node.record.owner_epoch)
+                    .or_default()
+                    .push(id);
+            }
+        }
+
+        let mut prev_winner: Option<DomainControlId> = None;
+        let mut current_epoch = 0u64;
+        loop {
+            let next_epoch = current_epoch.saturating_add(1);
+            let Some(candidates) = transfers_by_epoch.get(&next_epoch) else {
+                break;
+            };
+            let Some(&expected_author) = owner_by_epoch.get(&current_epoch) else {
+                break;
+            };
+            let mut valid_candidates: Vec<DomainControlId> = Vec::new();
+            for &cid in candidates {
+                if let Some(node) = nodes.get(&cid) {
+                    let descends_prev =
+                        prev_winner.is_none_or(|pw| dag.is_strict_ancestor(pw, cid));
+                    if node.record.author.user == expected_author && descends_prev {
+                        valid_candidates.push(cid);
+                    }
+                }
+            }
+            valid_candidates.sort();
+            let Some(&winner) = valid_candidates.first() else {
+                break;
+            };
+            if let Some(node) = nodes.get(&winner)
+                && let DomainControlOp::TransferOwnership { new_owner } = node.record.op
+            {
+                owner_by_epoch.insert(next_epoch, new_owner);
+                transfer_winner_by_epoch.insert(next_epoch, winner);
+                prev_winner = Some(winner);
+                current_epoch = next_epoch;
+            } else {
+                break;
+            }
+        }
+
+        // Preempt any node belonging to a losing ownership transfer branch.
+        for &id in &dag.ordered {
+            if let Some(node) = nodes.get(&id) {
+                let epoch = node.record.owner_epoch;
+                if matches!(node.record.op, DomainControlOp::TransferOwnership { .. })
+                    && transfer_winner_by_epoch.get(&epoch) != Some(&id)
+                {
+                    preempted_phases.insert(id);
+                    continue;
+                }
+                if epoch > 0 {
+                    match transfer_winner_by_epoch.get(&epoch) {
+                        Some(&win_cid) if dag.is_ancestor_or_eq(win_cid, id) => {}
+                        _ => {
+                            preempted_phases.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let highest_owner_epoch = owner_by_epoch.keys().next_back().copied().unwrap_or(0);
+    let current_owner = if genesis.is_managed_child() {
+        parent
+            .and_then(|p| p.owner_at_anchors(&tip_parent_anchors))
+            .unwrap_or(genesis.founder)
+    } else {
+        owner_by_epoch
+            .get(&highest_owner_epoch)
+            .copied()
+            .unwrap_or(genesis.founder)
+    };
+    let current_owner_epoch = if genesis.is_managed_child() {
+        parent
+            .and_then(|p| p.owner_epoch_at_anchors(&tip_parent_anchors))
+            .unwrap_or(0)
+    } else {
+        highest_owner_epoch
+    };
+
+    // Classify every non-preempted node into Tier 1 (Owner) vs Tier 2 (Manager).
+    let mut node_tiers: BTreeMap<DomainControlId, ControlTier> = BTreeMap::new();
+    let mut owner_manager_revocations: BTreeMap<UserId, Vec<DomainControlId>> = BTreeMap::new();
+
+    for &id in &dag.ordered {
+        if preempted_phases.contains(&id) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        let sovereign_at_node = if genesis.is_managed_child() {
+            node.record
+                .parent_control_anchor
+                .and_then(|a| parent.and_then(|p| p.owner_at(a)))
+                .unwrap_or(current_owner)
+        } else if matches!(node.record.op, DomainControlOp::TransferOwnership { .. }) {
+            // TransferOwnership is authored by the previous epoch's Owner.
+            owner_by_epoch
+                .get(&node.record.owner_epoch.saturating_sub(1))
+                .copied()
+                .unwrap_or(genesis.founder)
+        } else {
+            owner_by_epoch
+                .get(&node.record.owner_epoch)
+                .copied()
+                .unwrap_or(genesis.founder)
+        };
+
+        let tier = if node.record.author.user == sovereign_at_node {
+            ControlTier::Owner
+        } else {
+            ControlTier::Manager
+        };
+        node_tiers.insert(id, tier);
+
+        if tier == ControlTier::Owner {
+            match &node.record.op {
+                DomainControlOp::RemoveMember { user } => {
+                    owner_manager_revocations.entry(*user).or_default().push(id);
+                }
+                DomainControlOp::SetMemberRole { user, role }
+                    if *role != GrantableRole::Manager =>
+                {
+                    owner_manager_revocations.entry(*user).or_default().push(id);
+                }
+                _ => {}
+            }
+            for &stripped in &node.stripped_by_parent_anchor {
+                owner_manager_revocations
+                    .entry(stripped)
+                    .or_default()
+                    .push(id);
+            }
+        }
+    }
+
+    // Tier-1 preemption of concurrent Tier-2 branches whose Manager author was concurrently
+    // revoked or demoted below Manager by Owner.
+    for &id in &dag.ordered {
+        if preempted_phases.contains(&id) || id == genesis_id {
+            continue;
+        }
+        if node_tiers.get(&id) != Some(&ControlTier::Manager) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        if let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
+            && rev_nodes.iter().any(|&w| dag.is_concurrent(id, w))
+        {
+            preempted_phases.insert(id);
+            node_tiers.remove(&id);
+        }
+    }
+
+    // JoinGrant evaluation (Revoke-Wins over concurrent AdmitByGrant; deterministic cap tie-break).
+    // Resolve grant issuers first, then check revocations & capped admissions.
+    let mut grant_issues: BTreeMap<InvitationId, Vec<(DomainControlId, JoinGrantSpec)>> =
+        BTreeMap::new();
+    let mut grant_revokes: BTreeMap<InvitationId, Vec<DomainControlId>> = BTreeMap::new();
+    let mut grant_admits: BTreeMap<InvitationId, Vec<(u64, DomainControlId, UserId)>> =
+        BTreeMap::new();
+
+    for &id in &dag.ordered {
+        if preempted_phases.contains(&id) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        match &node.record.op {
+            DomainControlOp::IssueJoinGrant { grant } => {
+                grant_issues
+                    .entry(grant.grant_id)
+                    .or_default()
+                    .push((id, grant.clone()));
+            }
+            DomainControlOp::RevokeJoinGrant { grant_id } => {
+                grant_revokes.entry(*grant_id).or_default().push(id);
+            }
+            DomainControlOp::AdmitByGrant { grant_id, user } => {
+                grant_admits
+                    .entry(*grant_id)
+                    .or_default()
+                    .push((node.record.depth, id, *user));
+            }
+            _ => {}
+        }
+    }
+
+    let mut join_grants: BTreeMap<InvitationId, JoinGrantState> = BTreeMap::new();
+    let mut valid_admit_roles: BTreeMap<DomainControlId, (UserId, Role)> = BTreeMap::new();
+
+    for (grant_id, mut issues) in grant_issues {
+        issues.sort_by_key(|(cid, _)| *cid);
+        let Some((issue_cid, spec)) = issues.into_iter().next() else {
+            continue;
+        };
+        let mut state = JoinGrantState::new(spec.clone());
+        let revokes = grant_revokes.get(&grant_id);
+        if let Some(mut admits) = grant_admits.remove(&grant_id) {
+            admits.sort();
+            for (_, admit_cid, user) in admits {
+                // Must descend from the winning IssueJoinGrant and must NOT be concurrent with
+                // (or after) any non-preempted RevokeJoinGrant for this grant.
+                if !dag.is_strict_ancestor(issue_cid, admit_cid) {
+                    preempted_phases.insert(admit_cid);
+                    node_tiers.remove(&admit_cid);
+                    continue;
+                }
+                let blocked_by_revoke = revokes.is_some_and(|revs| {
+                    revs.iter().any(|&r| {
+                        dag.is_concurrent(admit_cid, r) || dag.is_strict_ancestor(r, admit_cid)
+                    })
+                });
+                if blocked_by_revoke || state.record_admission(user).is_err() {
+                    preempted_phases.insert(admit_cid);
+                    node_tiers.remove(&admit_cid);
+                    continue;
+                }
+                valid_admit_roles.insert(admit_cid, (user, spec.role_as_role()));
+            }
+        }
+        if revokes.is_some_and(|r| !r.is_empty()) {
+            state.revoke();
+        }
+        join_grants.insert(grant_id, state);
+    }
+    // Any AdmitByGrant whose IssueJoinGrant was preempted is also preempted.
+    for (_, orphaned_admits) in grant_admits {
+        for (_, admit_cid, _) in orphaned_admits {
+            preempted_phases.insert(admit_cid);
+            node_tiers.remove(&admit_cid);
+        }
+    }
+
+    // ==================== Collect Per-Target Non-Preempted Events ====================
+    type TieredEvent<T> = (DomainControlId, ControlTier, T);
+    let mut member_events: BTreeMap<UserId, Vec<TieredEvent<Option<Role>>>> = BTreeMap::new();
+    let mut group_events: BTreeMap<(GroupId, UserId), Vec<TieredEvent<bool>>> = BTreeMap::new();
+    let mut touched_groups_by_user: BTreeMap<UserId, BTreeSet<GroupId>> = BTreeMap::new();
+    let mut effective_removals: BTreeMap<DomainControlId, BTreeSet<UserId>> = BTreeMap::new();
+    let mut domain_roots: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut features = DomainFeatureFlags::NONE;
+    let mut label_events: Vec<(DomainControlId, ControlTier, Option<String>)> = Vec::new();
+    let mut app_tag_events: Vec<(DomainControlId, String)> = Vec::new();
+    let mut pending_seal_chunks: BTreeMap<
+        ContentHash,
+        (SealChunkCount, BTreeMap<u32, Vec<RecordId>>),
+    > = BTreeMap::new();
+    let mut sealing_nodes: Vec<DomainControlId> = Vec::new();
+
+    for &id in &dag.ordered {
+        if preempted_phases.contains(&id) {
+            continue;
+        }
+        let Some(node) = nodes.get(&id) else {
+            continue;
+        };
+        let tier = node_tiers.get(&id).copied().unwrap_or(ControlTier::Manager);
+
+        if node.seals_ancestors {
+            sealing_nodes.push(id);
+        }
+
+        // Parent-anchor revocations on ManagedChild strip those users at this node.
+        for &stripped in &node.stripped_by_parent_anchor {
+            member_events
+                .entry(stripped)
+                .or_default()
+                .push((id, tier, None));
+            effective_removals.entry(id).or_default().insert(stripped);
+        }
+
+        match &node.record.op {
+            DomainControlOp::Genesis {
+                spec,
+                initial_members,
+            } => {
+                if genesis.is_managed_child() && spec.founder != current_owner {
+                    member_events.entry(spec.founder).or_default().push((
+                        id,
+                        ControlTier::Owner,
+                        Some(Role::Manager),
+                    ));
+                }
+                for (&u, &r) in initial_members {
+                    member_events.entry(u).or_default().push((
+                        id,
+                        ControlTier::Owner,
+                        Some(r.as_role()),
+                    ));
+                }
+            }
+            DomainControlOp::SetMemberRole { user, role } => {
+                member_events
+                    .entry(*user)
+                    .or_default()
+                    .push((id, tier, Some(role.as_role())));
+            }
+            DomainControlOp::RemoveMember { user } => {
+                member_events
+                    .entry(*user)
+                    .or_default()
+                    .push((id, tier, None));
+                effective_removals.entry(id).or_default().insert(*user);
+            }
+            DomainControlOp::AdmitByGrant { .. } => {
+                if let Some(&(user, role)) = valid_admit_roles.get(&id) {
+                    member_events
+                        .entry(user)
+                        .or_default()
+                        .push((id, tier, Some(role)));
+                }
+            }
+            DomainControlOp::TransferOwnership { new_owner } => {
+                // Previous owner transitions to Manager; new owner becomes Owner (handled below).
+                member_events
+                    .entry(node.record.author.user)
+                    .or_default()
+                    .push((id, ControlTier::Owner, Some(Role::Manager)));
+                member_events.entry(*new_owner).or_default().push((
+                    id,
+                    ControlTier::Owner,
+                    Some(Role::Owner),
+                ));
+            }
+            DomainControlOp::SetGroupMember {
+                group,
+                user,
+                present,
+            } => {
+                group_events
+                    .entry((*group, *user))
+                    .or_default()
+                    .push((id, tier, *present));
+                touched_groups_by_user
+                    .entry(*user)
+                    .or_default()
+                    .insert(*group);
+            }
+            DomainControlOp::SetDomainRoot { root_object } => {
+                domain_roots.insert(*root_object);
+            }
+            DomainControlOp::EnableFeature { flags } => {
+                if tier == ControlTier::Owner {
+                    features = features.union(*flags);
+                }
+            }
+            DomainControlOp::SetDomainMeta { label, app_tag } => {
+                label_events.push((id, tier, label.clone()));
+                if let Some(tag) = app_tag {
+                    app_tag_events.push((id, tag.clone()));
+                }
+            }
+            DomainControlOp::SealHistoryChunk {
+                seal_root,
+                coord,
+                records,
+            } => {
+                let entry = pending_seal_chunks
+                    .entry(*seal_root)
+                    .or_insert_with(|| (coord.total(), BTreeMap::new()));
+                if entry.0 == coord.total() {
+                    entry.1.insert(coord.index(), records.as_slice().to_vec());
+                }
+            }
+            DomainControlOp::AdvanceParentAnchor
+            | DomainControlOp::IssueJoinGrant { .. }
+            | DomainControlOp::RevokeJoinGrant { .. }
+            | DomainControlOp::RotatePhase
+            | DomainControlOp::GrantPhaseAccess { .. } => {}
+        }
+
+        // Remove consumed chunked seal roots once a non-preempted node consumes them.
+        if let Some(HistorySealV1::Chunked { seal_root, .. }) = &node.record.history_seal {
+            pending_seal_chunks.remove(seal_root);
+        }
+    }
+
+    // Inject member removals as group removals so revoking a user strips their groups too.
+    for (&rem_cid, removed_set) in &effective_removals {
+        let tier = node_tiers
+            .get(&rem_cid)
+            .copied()
+            .unwrap_or(ControlTier::Manager);
+        for &u in removed_set {
+            if let Some(gset) = touched_groups_by_user.get(&u) {
+                for &g in gset {
+                    group_events
+                        .entry((g, u))
+                        .or_default()
+                        .push((rem_cid, tier, false));
+                }
+            }
+        }
+    }
+
+    // ==================== Reduce Members ====================
+    let mut members: BTreeMap<UserId, Role> = BTreeMap::new();
+    members.insert(current_owner, Role::Owner);
+    for (user, events) in &member_events {
+        if *user == current_owner {
+            continue;
+        }
+        let winners = maximal_tier_filtered(&dag, events);
+        let mut resolved: Option<Role> = None;
+        let mut first = true;
+        for &&(_, _, role_opt) in &winners {
+            if first {
+                resolved = role_opt;
+                first = false;
+            } else {
+                resolved = min_optional_role(resolved, role_opt);
+            }
+        }
+        if let Some(r) = resolved {
+            // Never elevate a non-current_owner to Role::Owner via stale transfer events.
+            let clamped = if r == Role::Owner { Role::Manager } else { r };
+            // On ManagedChild, every non-owner member must still be present in parent at tip anchors.
+            let parent_ok = if genesis.is_managed_child() {
+                parent.is_none_or(|p| {
+                    p.member_role_at_anchors(&tip_parent_anchors, *user)
+                        .is_some()
+                })
+            } else {
+                true
+            };
+            if parent_ok {
+                members.insert(*user, clamped);
+            }
+        }
+    }
+
+    // ==================== Reduce Groups ====================
+    let mut groups: BTreeMap<GroupId, BTreeSet<UserId>> = BTreeMap::new();
+    for ((group, user), events) in &group_events {
+        if !members.contains_key(user) {
+            continue;
+        }
+        let winners = maximal_tier_filtered(&dag, events);
+        // Same-tier conflict: removal (`false`) wins over addition (`true`).
+        let present = !winners.is_empty() && winners.iter().all(|&&(_, _, p)| p);
+        if present {
+            groups.entry(*group).or_default().insert(*user);
+        }
+    }
+
+    // ==================== Reduce Label & Write-Once AppTag ====================
+    let mut label = None;
+    let label_winners = maximal_tier_filtered(&dag, &label_events);
+    if let Some(best) = label_winners.iter().min_by_key(|ev| ev.0) {
+        label = best.2.clone();
+    }
+
+    let mut app_tag = None;
+    let mut minimal_tags: Vec<&(DomainControlId, String)> = app_tag_events
+        .iter()
+        .filter(|ev| {
+            !app_tag_events
+                .iter()
+                .any(|other| dag.is_strict_ancestor(other.0, ev.0))
+        })
+        .collect();
+    minimal_tags.sort_by_key(|ev| ev.0);
+    if let Some(first) = minimal_tags.first() {
+        app_tag = Some(first.1.clone());
+    }
+
+    // ==================== Reduce Sealed Phases ====================
+    // For each non-preempted phase `p`, find all causal-minimal non-preempted sealing successors `s > p`.
+    // When multiple concurrent sealers seal `p`, intersect their seal sets (order-independent!).
+    let mut sealed_phases: BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>> = BTreeMap::new();
+    for &p in &dag.ordered {
+        if preempted_phases.contains(&p) {
+            continue;
+        }
+        let future_sealers: Vec<DomainControlId> = sealing_nodes
+            .iter()
+            .copied()
+            .filter(|&s| dag.is_strict_ancestor(p, s))
+            .collect();
+        if future_sealers.is_empty() {
+            continue;
+        }
+        let minimal_sealers: Vec<DomainControlId> = future_sealers
+            .iter()
+            .copied()
+            .filter(|&s| {
+                !future_sealers
+                    .iter()
+                    .any(|&other| dag.is_strict_ancestor(other, s))
+            })
+            .collect();
+        if minimal_sealers.len() == 1 {
+            let s = minimal_sealers[0];
+            let set = nodes
+                .get(&s)
+                .and_then(|n| n.resolved_seal_set.as_ref())
+                .map_or_else(|| Arc::new(BTreeSet::new()), Arc::clone);
+            sealed_phases.insert(p, set);
+        } else {
+            let mut intersected: Option<BTreeSet<RecordId>> = None;
+            for s in minimal_sealers {
+                let s_set = nodes
+                    .get(&s)
+                    .and_then(|n| n.resolved_seal_set.as_ref())
+                    .map(|a| a.as_ref());
+                match (&mut intersected, s_set) {
+                    (None, Some(set)) => intersected = Some(set.clone()),
+                    (None, None) => intersected = Some(BTreeSet::new()),
+                    (Some(acc), Some(set)) => acc.retain(|rid| set.contains(rid)),
+                    (Some(acc), None) => acc.clear(),
+                }
+            }
+            sealed_phases.insert(p, Arc::new(intersected.unwrap_or_default()));
+        }
+    }
+
+    EvaluatedCone {
+        current_owner,
+        owner_epoch: current_owner_epoch,
+        features,
+        domain_roots,
+        members,
+        groups,
+        join_grants,
+        label,
+        app_tag,
+        sealed_phases,
+        preempted_phases,
+        pending_seal_chunks,
+        effective_removals,
+        node_tiers,
+        tip_parent_anchors,
+    }
+}
+
+impl DomainState {
+    pub const fn genesis(&self) -> &DomainGenesisV1 {
+        &self.genesis
+    }
+
+    pub const fn genesis_id(&self) -> DomainControlId {
+        self.genesis_id
+    }
+
+    pub const fn tips(&self) -> &BTreeSet<DomainControlId> {
+        &self.tips
+    }
+
+    /// Returns a canonical bounded parent set covering current DAG tips (up to `MAX_DOMAIN_CONTROL_PARENTS`)
+    /// along with the next `depth` (`max(parent.depth) + 1`).
+    pub fn next_parents_and_depth(
+        &self,
+    ) -> (
+        BoundedCanonicalSet<DomainControlId, MAX_DOMAIN_CONTROL_PARENTS>,
+        u64,
+    ) {
+        let mut tip_list: Vec<(bool, u64, DomainControlId)> = self
+            .tips
+            .iter()
+            .filter_map(|&id| {
+                self.nodes.get(&id).map(|n| {
+                    let is_active = !self.head_eval.preempted_phases.contains(&id);
+                    (is_active, n.record.depth, id)
+                })
+            })
+            .collect();
+        // Prefer active tips with highest depth, then smallest id.
+        tip_list.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        tip_list.truncate(MAX_DOMAIN_CONTROL_PARENTS);
+        let max_depth = tip_list.iter().map(|(_, d, _)| *d).max().unwrap_or(0);
+        let ids: Vec<DomainControlId> = tip_list.into_iter().map(|(_, _, id)| id).collect();
+        let parents =
+            BoundedCanonicalSet::try_new(ids).unwrap_or_else(|_| BoundedCanonicalSet::empty());
+        (parents, max_depth.saturating_add(1))
+    }
+
+    /// Canonical primary tip of the control DAG: prefers non-preempted tips with highest
+    /// `(owner_epoch, depth)`, tie-breaking by smallest `DomainControlId`.
+    pub fn head(&self) -> DomainControlId {
+        let mut best: Option<(bool, u64, u64, DomainControlId)> = None;
+        for &cid in &self.tips {
+            if let Some(node) = self.nodes.get(&cid) {
+                let active = !self.head_eval.preempted_phases.contains(&cid);
+                let cand = (active, node.record.owner_epoch, node.record.depth, cid);
+                let better = match best {
+                    None => true,
+                    Some(cur) => {
+                        (cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2)
+                            || ((cand.0, cand.1, cand.2) == (cur.0, cur.1, cur.2) && cand.3 < cur.3)
+                    }
+                };
+                if better {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map_or(self.genesis_id, |(_, _, _, id)| id)
+    }
+
+    pub const fn owner_epoch(&self) -> u64 {
+        self.head_eval.owner_epoch
+    }
+
+    pub const fn current_owner(&self) -> UserId {
+        self.head_eval.current_owner
+    }
+
+    pub const fn features(&self) -> DomainFeatureFlags {
+        self.head_eval.features
+    }
+
+    pub fn locked_parent_anchor(&self) -> Option<DomainControlId> {
+        if !self.genesis.is_managed_child() {
+            return None;
+        }
+        self.nodes
+            .get(&self.head())
+            .and_then(|n| n.record.parent_control_anchor)
+            .or_else(|| self.genesis.parent_control_anchor())
+    }
+
+    pub const fn domain_roots(&self) -> &BTreeSet<ObjectId> {
+        &self.head_eval.domain_roots
+    }
+
+    pub const fn members(&self) -> &BTreeMap<UserId, Role> {
+        &self.head_eval.members
+    }
+
+    pub const fn groups(&self) -> &BTreeMap<GroupId, BTreeSet<UserId>> {
+        &self.head_eval.groups
+    }
+
+    pub const fn join_grants(&self) -> &BTreeMap<InvitationId, JoinGrantState> {
+        &self.head_eval.join_grants
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.head_eval.label.as_deref()
+    }
+
+    pub fn app_tag(&self) -> Option<&str> {
+        self.head_eval.app_tag.as_deref()
+    }
+
+    pub const fn sealed_phases(&self) -> &BTreeMap<DomainControlId, Arc<BTreeSet<RecordId>>> {
+        &self.head_eval.sealed_phases
+    }
+
+    pub const fn preempted_phases(&self) -> &BTreeSet<DomainControlId> {
+        &self.head_eval.preempted_phases
+    }
+
+    pub fn is_phase_preempted(&self, cid: DomainControlId) -> bool {
+        self.head_eval.preempted_phases.contains(&cid)
+    }
+
+    pub fn control_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn has_control(&self, cid: DomainControlId) -> bool {
+        self.nodes.contains_key(&cid)
+    }
+
+    pub fn depth_of(&self, cid: DomainControlId) -> Option<u64> {
+        self.nodes.get(&cid).map(|n| n.record.depth)
+    }
+
+    pub fn control_record_by_id(&self, cid: DomainControlId) -> Option<&DomainControlRecordV1> {
+        self.nodes.get(&cid).map(|n| &n.record)
+    }
+
+    /// Returns all admitted control records in deterministic topological `(depth, cid)` order.
+    pub fn control_records_topo(&self) -> Vec<&DomainControlRecordV1> {
+        let mut entries: Vec<(u64, DomainControlId, &DomainControlRecordV1)> = self
+            .nodes
+            .values()
+            .map(|n| (n.record.depth, n.id, &n.record))
+            .collect();
+        entries.sort_by_key(|(d, id, _)| (*d, *id));
+        entries.into_iter().map(|(_, _, r)| r).collect()
+    }
+
+    pub fn control_ids_topo(&self) -> Vec<DomainControlId> {
+        let mut entries: Vec<(u64, DomainControlId)> = self
+            .nodes
+            .values()
+            .map(|n| (n.record.depth, n.id))
+            .collect();
+        entries.sort_unstable();
+        entries.into_iter().map(|(_, id)| id).collect()
+    }
+
+    pub fn is_ancestor_or_eq(
+        &self,
+        ancestor: DomainControlId,
+        descendant: DomainControlId,
+    ) -> bool {
+        if ancestor == descendant {
+            return self.nodes.contains_key(&ancestor);
+        }
+        if !self.nodes.contains_key(&ancestor) || !self.nodes.contains_key(&descendant) {
+            return false;
+        }
+        let anc_depth = self.nodes.get(&ancestor).map_or(0, |n| n.record.depth);
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![descendant];
+        while let Some(cur) = stack.pop() {
+            if cur == ancestor {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&cur)
+                && node.record.depth > anc_depth
+            {
+                for &p in node.record.parents.iter() {
+                    if !visited.contains(&p) {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns the set of currently unsealed, non-preempted phases in the causal past of `parents`.
+    pub fn unsealed_ancestor_phases(
+        &self,
+        parents: &[DomainControlId],
+    ) -> BTreeSet<DomainControlId> {
+        let past = collect_past(&self.nodes, parents.iter().copied());
+        past.into_iter()
+            .filter(|cid| {
+                !self.head_eval.sealed_phases.contains_key(cid)
+                    && !self.head_eval.preempted_phases.contains(cid)
+            })
+            .collect()
+    }
+
+    pub fn all_historical_members(&self) -> impl Iterator<Item = UserId> + '_ {
+        self.ever_members.iter().copied()
+    }
+
+    pub fn was_user_ever_member(&self, user: UserId) -> bool {
+        self.ever_members.contains(&user)
+    }
+
+    pub fn parent_anchor_at(&self, cid: DomainControlId) -> Option<Option<DomainControlId>> {
+        self.nodes.get(&cid).map(|n| n.record.parent_control_anchor)
+    }
+
+    pub fn epoch_at(&self, cid: DomainControlId) -> Option<u64> {
+        self.nodes.get(&cid).map(|n| n.record.owner_epoch)
+    }
+
+    fn eval_at_seeds(
+        &self,
+        seeds: impl IntoIterator<Item = DomainControlId>,
+        parent: Option<&DomainState>,
+    ) -> Option<EvaluatedCone> {
+        let seed_vec: Vec<DomainControlId> = seeds.into_iter().collect();
+        if seed_vec.is_empty() || !seed_vec.iter().all(|id| self.nodes.contains_key(id)) {
+            return None;
+        }
+        let cone = collect_past(&self.nodes, seed_vec);
+        Some(evaluate_cone(
+            &self.genesis,
+            self.genesis_id,
+            &self.nodes,
+            &cone,
+            parent,
+        ))
+    }
+
+    /// Sovereign `Owner` of this domain at causal control node `cid`.
+    pub fn owner_at(&self, cid: DomainControlId) -> Option<UserId> {
+        if self.tips.len() == 1 && self.tips.contains(&cid) {
+            return Some(self.head_eval.current_owner);
+        }
+        self.eval_at_seeds([cid], None).map(|e| e.current_owner)
+    }
+
+    /// Sovereign `Owner` of this domain at the causal union of `anchors`.
+    pub fn owner_at_anchors(&self, anchors: &BTreeSet<DomainControlId>) -> Option<UserId> {
+        if anchors == &self.tips {
+            return Some(self.head_eval.current_owner);
+        }
+        self.eval_at_seeds(anchors.iter().copied(), None)
+            .map(|e| e.current_owner)
+    }
+
+    /// Sovereign `owner_epoch` of this domain at causal control node `cid`.
+    pub fn owner_epoch_at(&self, cid: DomainControlId) -> Option<u64> {
+        if self.tips.len() == 1 && self.tips.contains(&cid) {
+            return Some(self.head_eval.owner_epoch);
+        }
+        self.eval_at_seeds([cid], None).map(|e| e.owner_epoch)
+    }
+
+    /// Sovereign `owner_epoch` of this domain at the causal union of `anchors`.
+    pub fn owner_epoch_at_anchors(&self, anchors: &BTreeSet<DomainControlId>) -> Option<u64> {
+        if anchors == &self.tips {
+            return Some(self.head_eval.owner_epoch);
+        }
+        self.eval_at_seeds(anchors.iter().copied(), None)
+            .map(|e| e.owner_epoch)
+    }
+
+    /// Local member role at causal control node `cid` (for a `Root` domain, or raw child local role).
+    pub fn member_role_at(&self, cid: DomainControlId, user: UserId) -> Option<Role> {
+        if self.tips.len() == 1 && self.tips.contains(&cid) {
+            return self.head_eval.members.get(&user).copied();
+        }
+        self.eval_at_seeds([cid], None)?.members.get(&user).copied()
+    }
+
+    pub fn member_role_at_anchors(
+        &self,
+        anchors: &BTreeSet<DomainControlId>,
+        user: UserId,
+    ) -> Option<Role> {
+        if anchors == &self.tips {
+            return self.head_eval.members.get(&user).copied();
+        }
+        self.eval_at_seeds(anchors.iter().copied(), None)?
+            .members
+            .get(&user)
+            .copied()
+    }
+
+    pub fn is_user_in_group_at(&self, cid: DomainControlId, group: GroupId, user: UserId) -> bool {
+        if self.tips.len() == 1 && self.tips.contains(&cid) {
+            return self
+                .head_eval
+                .groups
+                .get(&group)
+                .is_some_and(|m| m.contains(&user));
+        }
+        self.eval_at_seeds([cid], None)
+            .and_then(|e| e.groups.get(&group).map(|m| m.contains(&user)))
+            .unwrap_or(false)
+    }
+
+    /// Evaluates current live effective role (`LocalAuth(head) ∩ LiveParentAuth(head)` for
+    /// `ManagedChild`, immediately reflecting parent revocations & ownership transfers).
+    pub fn effective_role(&self, user: UserId, parent: Option<&DomainState>) -> Option<Role> {
+        let local_role = *self.head_eval.members.get(&user)?;
+        if !self.genesis.is_managed_child() {
+            return Some(local_role);
+        }
+        let parent_state = parent?;
+        let parent_role = *parent_state.head_eval.members.get(&user)?;
+        if user != parent_state.current_owner() {
+            let locked_past = collect_past(
+                &parent_state.nodes,
+                self.head_eval.tip_parent_anchors.iter().copied(),
+            );
+            for (&rem_cid, rem_users) in &parent_state.head_eval.effective_removals {
+                if !locked_past.contains(&rem_cid) && rem_users.contains(&user) {
+                    return None;
+                }
+            }
+        }
+        Some(local_role.intersect(parent_role))
+    }
+
+    /// Evaluates `EffectiveAuth(child) = LocalAuth(child) ∩ EffectiveAuth(parent)` strictly
+    /// at the historical `policy_phase` and its locked `parent_control_anchor`.
+    pub fn effective_role_at_phase(
+        &self,
+        user: UserId,
+        phase: DomainControlId,
+        parent: Option<&DomainState>,
+    ) -> Option<Role> {
+        let node = self.nodes.get(&phase)?;
+        if self.head_eval.preempted_phases.contains(&phase) {
+            return None;
+        }
+        let local_role = if self.tips.len() == 1 && self.tips.contains(&phase) {
+            *self.head_eval.members.get(&user)?
+        } else {
+            let eval = self.eval_at_seeds([phase], parent)?;
+            if eval.preempted_phases.contains(&phase) {
+                return None;
+            }
+            *eval.members.get(&user)?
+        };
+        match (parent, node.record.parent_control_anchor) {
+            (Some(parent_state), Some(anchor)) => {
+                let parent_role = parent_state.member_role_at(anchor, user)?;
+                Some(local_role.intersect(parent_role))
+            }
+            (None, None) => Some(local_role),
+            _ => None,
+        }
+    }
+
+    /// Checks whether `user` was revoked in any non-preempted node in `past(new_anchor) \ past(old_anchors)`
+    /// or is absent at `new_anchor`. Returns `Ok(true)` iff continuously a member across the interval.
+    pub fn is_continuously_member_across_anchors(
+        &self,
+        user: UserId,
+        old_anchors: &BTreeSet<DomainControlId>,
+        new_anchor: DomainControlId,
+    ) -> Result<bool, KernelError> {
+        if !self.nodes.contains_key(&new_anchor)
+            || !old_anchors.iter().all(|a| self.nodes.contains_key(a))
+        {
+            return Err(KernelError::MissingParentControlAnchor);
+        }
+        for &old in old_anchors {
+            if !self.is_ancestor_or_eq(old, new_anchor) {
+                return Err(KernelError::ParentDomainInvalid);
+            }
+        }
+        let new_cone = collect_past(&self.nodes, [new_anchor]);
+        let old_cone = collect_past(&self.nodes, old_anchors.iter().copied());
+        let new_eval = evaluate_cone(&self.genesis, self.genesis_id, &self.nodes, &new_cone, None);
+        if !new_eval.members.contains_key(&user) {
+            return Ok(false);
+        }
+        for (&rem_cid, rem_users) in &new_eval.effective_removals {
+            if !old_cone.contains(&rem_cid) && rem_users.contains(&user) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns current child members stripped by advancing parent anchor from current tip anchors
+    /// to `new_anchor` (catches both direct removal and revoke-then-reinvite across the DAG interval).
+    pub fn users_stripped_by_parent_anchor(
+        &self,
+        parent: &DomainState,
+        new_anchor: DomainControlId,
+    ) -> Result<BTreeSet<UserId>, KernelError> {
+        if !self.genesis.is_managed_child() {
+            return Ok(BTreeSet::new());
+        }
+        self.users_stripped_from_anchors(
+            parent,
+            &self.head_eval.tip_parent_anchors,
+            new_anchor,
+            &self.head_eval.members,
+        )
+    }
+
+    fn users_stripped_from_anchors(
+        &self,
+        parent: &DomainState,
+        old_anchors: &BTreeSet<DomainControlId>,
+        new_anchor: DomainControlId,
+        candidate_members: &BTreeMap<UserId, Role>,
+    ) -> Result<BTreeSet<UserId>, KernelError> {
+        let mut stripped = BTreeSet::new();
+        if !parent.nodes.contains_key(&new_anchor)
+            || !old_anchors.iter().all(|a| parent.nodes.contains_key(a))
+        {
+            return Err(KernelError::MissingParentControlAnchor);
+        }
+        for &old in old_anchors {
+            if !parent.is_ancestor_or_eq(old, new_anchor) {
+                return Err(KernelError::ParentDomainInvalid);
+            }
+        }
+        let new_cone = collect_past(&parent.nodes, [new_anchor]);
+        let old_cone = collect_past(&parent.nodes, old_anchors.iter().copied());
+        let new_eval = evaluate_cone(
+            &parent.genesis,
+            parent.genesis_id,
+            &parent.nodes,
+            &new_cone,
+            None,
+        );
+        let new_parent_owner = new_eval.current_owner;
+        for &u in candidate_members.keys() {
+            if u == new_parent_owner {
+                continue;
+            }
+            if !new_eval.members.contains_key(&u) {
+                stripped.insert(u);
+                continue;
+            }
+            for (&rem_cid, rem_users) in &new_eval.effective_removals {
+                if !old_cone.contains(&rem_cid) && rem_users.contains(&u) {
+                    stripped.insert(u);
+                    break;
+                }
+            }
+        }
+        Ok(stripped)
+    }
+
+    /// True if local node observed parent revoking ANY current child member after this child's
+    /// locked parent anchors (fail-closed pre-rotation barrier).
+    pub fn has_unrotated_parent_revocation(&self, parent: Option<&DomainState>) -> bool {
+        if !self.genesis.is_managed_child() {
+            return false;
+        }
+        let Some(parent_state) = parent else {
+            return false;
+        };
+        if !self
+            .head_eval
+            .tip_parent_anchors
+            .iter()
+            .all(|a| parent_state.nodes.contains_key(a))
+        {
+            return true;
+        }
+        let locked_past = collect_past(
+            &parent_state.nodes,
+            self.head_eval.tip_parent_anchors.iter().copied(),
+        );
+        let parent_owner = parent_state.current_owner();
+        for &u in self.head_eval.members.keys() {
+            if u == parent_owner {
+                continue;
+            }
+            if !parent_state.head_eval.members.contains_key(&u) {
+                return true;
+            }
+            for (&rem_cid, rem_users) in &parent_state.head_eval.effective_removals {
+                if !locked_past.contains(&rem_cid) && rem_users.contains(&u) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn from_genesis(
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+    ) -> Result<Self, KernelError> {
+        Self::from_genesis_with_replay(record, users, parent, false)
+    }
+
+    pub fn from_genesis_with_replay(
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<Self, KernelError> {
+        record.verify_signature()?;
+        let cid = record.control_id();
+        Self::from_genesis_verified_mode(record, cid, users, parent, replay_prefix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_genesis_verified(
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+    ) -> Result<Self, KernelError> {
+        Self::from_genesis_verified_mode(record, cid, users, parent, false)
+    }
+
+    fn from_genesis_verified_mode(
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<Self, KernelError> {
+        record
+            .validate_local_structure()
+            .map_err(|_| KernelError::InvalidControlChain)?;
+        let user_state = users
+            .get(&record.author.user)
+            .ok_or(KernelError::UnknownUser)?;
+        let author_device_ok = if replay_prefix {
+            user_state.was_device_ever_authorized(record.author.device)
+        } else {
+            user_state.is_device_active(record.author.device)
+        };
+        if !author_device_ok {
+            return Err(KernelError::DeviceRetired);
+        }
+        let DomainControlOp::Genesis {
+            spec,
+            initial_members,
+        } = &record.op
+        else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        if spec.domain != record.domain
+            || spec.founder != record.author.user
+            || initial_members.len() > MAX_INITIAL_MEMBERS
+            || initial_members.contains_key(&spec.founder)
+            || record.parent_control_anchor != spec.parent_control_anchor()
+        {
+            return Err(KernelError::InvalidControlChain);
+        }
+
+        // Enforce single-level managed topology & private-channel creation privileges.
+        let mut members = BTreeMap::new();
+        let sovereign_owner = match (spec.topology, parent) {
+            (DomainTopology::Root, None) => {
+                members.insert(spec.founder, Role::Owner);
+                for (&u, &r) in initial_members {
+                    members.insert(u, r.as_role());
+                }
+                spec.founder
+            }
+            (
+                DomainTopology::ManagedChild {
+                    parent_domain,
+                    parent_control_anchor,
+                },
+                Some(parent_state),
+            ) => {
+                if parent_domain == spec.domain
+                    || parent_state.genesis.domain != parent_domain
+                    || parent_state.genesis.is_managed_child()
+                {
+                    return Err(KernelError::ParentDomainInvalid);
+                }
+                if !parent_state.has_control(parent_control_anchor) {
+                    return Err(KernelError::MissingParentControlAnchor);
+                }
+                let Some(founder_parent_role) =
+                    parent_state.member_role_at(parent_control_anchor, spec.founder)
+                else {
+                    return Err(KernelError::Unauthorized);
+                };
+                // Only parent Owner or Manager may create a ManagedChild private channel!
+                if !founder_parent_role.is_manager_or_owner() {
+                    return Err(KernelError::Unauthorized);
+                }
+                let parent_owner = parent_state
+                    .owner_at(parent_control_anchor)
+                    .ok_or(KernelError::MissingParentControlAnchor)?;
+                members.insert(parent_owner, Role::Owner);
+                if spec.founder != parent_owner {
+                    members.insert(spec.founder, Role::Manager);
+                }
+                for (&u, &r) in initial_members {
+                    if u == parent_owner {
+                        return Err(KernelError::Unauthorized);
+                    }
+                    if parent_state
+                        .member_role_at(parent_control_anchor, u)
+                        .is_none()
+                    {
+                        return Err(KernelError::Unauthorized);
+                    }
+                    // Enforce strict subordination for Manager-created channels.
+                    if !can_manage_role_transition(founder_parent_role, None, Some(r.as_role())) {
+                        return Err(KernelError::Unauthorized);
+                    }
+                    members.insert(u, r.as_role());
+                }
+                parent_owner
+            }
+            (DomainTopology::ManagedChild { .. }, None) => {
+                return Err(KernelError::MissingParentControlAnchor);
+            }
+            (DomainTopology::Root, Some(_)) => return Err(KernelError::ParentDomainInvalid),
+        };
+
+        let post_members: BTreeSet<UserId> = members.keys().copied().collect();
+        if let Some(kd) = record.key_distribution.as_deref() {
+            let commit = record
+                .phase_secret_commit
+                .ok_or(KernelError::InvalidControlChain)?;
+            let ctx = RotationContext {
+                domain: record.domain,
+                parents_digest: record.parents_digest(),
+                owner_epoch: 0,
+                requires_rotation: true,
+                invalidates_admin_state: false,
+                owner: sovereign_owner,
+                post_members: post_members.clone(),
+                revoked_users: BTreeSet::new(),
+                added_users: post_members.clone(),
+            };
+            validate_key_distribution_payload(&ctx, commit, kd, users, replay_prefix)?;
+        }
+
+        let genesis = spec.clone();
+        let node = DagNode {
+            id: cid,
+            record,
+            stripped_by_parent_anchor: BTreeSet::new(),
+            resolved_seal_set: None,
+            seals_ancestors: false,
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(cid, node);
+        let tips = BTreeSet::from([cid]);
+        let cone = BTreeSet::from([cid]);
+        let head_eval = evaluate_cone(&genesis, cid, &nodes, &cone, parent);
+        let ever_members = post_members;
+
+        Ok(Self {
+            genesis,
+            genesis_id: cid,
+            nodes,
+            tips,
+            head_eval,
+            ever_members,
+        })
+    }
+
+    pub fn apply_control(
+        &mut self,
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+    ) -> Result<ControlApplyDelta, KernelError> {
+        self.apply_control_mode(record, users, parent, false)
+    }
+
+    pub fn apply_control_mode(
+        &mut self,
+        record: DomainControlRecordV1,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<ControlApplyDelta, KernelError> {
+        let cid = record.control_id();
+        if self.nodes.contains_key(&cid) {
+            return Ok(self.idempotent_delta(cid));
+        }
+        record.verify_signature()?;
+        self.apply_control_verified_mode(record, cid, users, parent, replay_prefix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_control_verified(
+        &mut self,
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<ControlApplyDelta, KernelError> {
+        self.apply_control_verified_mode(record, cid, users, parent, replay_prefix)
+    }
+
+    fn idempotent_delta(&self, cid: DomainControlId) -> ControlApplyDelta {
+        let post_members: BTreeSet<UserId> = self.head_eval.members.keys().copied().collect();
+        let parents_digest = self
+            .nodes
+            .get(&cid)
+            .map_or_else(|| derive_parents_digest(&[]), |n| n.record.parents_digest());
+        ControlApplyDelta {
+            control_id: cid,
+            newly_invalidated_phases: Vec::new(),
+            updated_sealed_phases: BTreeMap::new(),
+            rotation_context: RotationContext {
+                domain: self.genesis.domain,
+                parents_digest,
+                owner_epoch: self.head_eval.owner_epoch,
+                requires_rotation: false,
+                invalidates_admin_state: false,
+                owner: self.head_eval.current_owner,
+                post_members,
+                revoked_users: BTreeSet::new(),
+                added_users: BTreeSet::new(),
+            },
+        }
+    }
+
+    fn resolve_history_seal_against_cone(
+        pending_chunks: &BTreeMap<ContentHash, (SealChunkCount, BTreeMap<u32, Vec<RecordId>>)>,
+        record_seal: Option<&HistorySealV1>,
+    ) -> Result<BTreeSet<RecordId>, KernelError> {
+        let Some(seal) = record_seal else {
+            return Ok(BTreeSet::new());
+        };
+        match seal {
+            HistorySealV1::Inline(set) => Ok(set.iter().copied().collect()),
+            HistorySealV1::Chunked {
+                seal_root,
+                total_chunks,
+            } => {
+                let Some((staged_total, map)) = pending_chunks.get(seal_root) else {
+                    return Err(KernelError::InvalidControlChain);
+                };
+                if *staged_total != *total_chunks {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                let total = total_chunks.get();
+                let cap = usize::try_from(total).unwrap_or(0);
+                let mut ordered_chunks = Vec::with_capacity(cap);
+                for idx in 0..total {
+                    let Some(c) = map.get(&idx) else {
+                        return Err(KernelError::InvalidControlChain);
+                    };
+                    ordered_chunks.push(c.clone());
+                }
+                if derive_history_seal_root(&ordered_chunks) != *seal_root {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                let mut union = BTreeSet::new();
+                for chunk in ordered_chunks {
+                    union.extend(chunk);
+                }
+                Ok(union)
+            }
+        }
+    }
+
+    fn apply_control_verified_mode(
+        &mut self,
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        users: &BTreeMap<UserId, UserControlState>,
+        parent: Option<&DomainState>,
+        replay_prefix: bool,
+    ) -> Result<ControlApplyDelta, KernelError> {
+        if self.nodes.contains_key(&cid) {
+            return Ok(self.idempotent_delta(cid));
+        }
+        record
+            .validate_local_structure()
+            .map_err(|_| KernelError::InvalidControlChain)?;
+        if record.domain != self.genesis.domain {
+            return Err(KernelError::InvalidControlChain);
+        }
+        if matches!(record.op, DomainControlOp::Genesis { .. }) {
+            return Err(KernelError::InvalidControlChain);
+        }
+
+        // Verify all declared causal parents exist and depth == max(parent.depth) + 1.
+        let mut max_parent_depth = 0u64;
+        for &p in record.parents.iter() {
+            let Some(pnode) = self.nodes.get(&p) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            max_parent_depth = max_parent_depth.max(pnode.record.depth);
+        }
+        if record.depth != max_parent_depth.saturating_add(1) {
+            return Err(KernelError::InvalidControlChain);
+        }
+
+        // Verify author's device authorization.
+        let user_state = users
+            .get(&record.author.user)
+            .ok_or(KernelError::UnknownUser)?;
+        let author_device_ok = if replay_prefix {
+            user_state.was_device_ever_authorized(record.author.device)
+        } else {
+            user_state.is_device_active(record.author.device)
+        };
+        if !author_device_ok {
+            return Err(KernelError::DeviceRetired);
+        }
+
+        // Evaluate exact causal past of `record` (fast-path: if `record.parents == self.tips`,
+        // `head_eval` IS already the exact causal past!).
+        let is_head_continuation = record.parents.len() == self.tips.len()
+            && record.parents.iter().all(|p| self.tips.contains(p));
+        let owned_base;
+        let base: &EvaluatedCone = if is_head_continuation {
+            &self.head_eval
+        } else {
+            let past_cone = collect_past(&self.nodes, record.parents.iter().copied());
+            owned_base = evaluate_cone(
+                &self.genesis,
+                self.genesis_id,
+                &self.nodes,
+                &past_cone,
+                parent,
+            );
+            &owned_base
+        };
+
+        // Check parent anchor monotonicity & cascaded stripping for ManagedChild.
+        let mut stripped_by_parent_anchor = BTreeSet::new();
+        let next_owner_after_anchor: UserId;
+        let expected_owner_epoch: u64;
+        if self.genesis.is_managed_child() {
+            if matches!(record.op, DomainControlOp::TransferOwnership { .. }) {
+                return Err(KernelError::ParentDomainInvalid);
+            }
+            let Some(new_anchor) = record.parent_control_anchor else {
+                return Err(KernelError::ParentDomainInvalid);
+            };
+            let Some(parent_state) = parent else {
+                return Err(KernelError::MissingParentControlAnchor);
+            };
+            stripped_by_parent_anchor = self.users_stripped_from_anchors(
+                parent_state,
+                &base.tip_parent_anchors,
+                new_anchor,
+                &base.members,
+            )?;
+            next_owner_after_anchor = parent_state
+                .owner_at(new_anchor)
+                .ok_or(KernelError::MissingParentControlAnchor)?;
+            expected_owner_epoch = parent_state
+                .owner_epoch_at(new_anchor)
+                .ok_or(KernelError::MissingParentControlAnchor)?;
+        } else {
+            if record.parent_control_anchor.is_some() {
+                return Err(KernelError::ParentDomainInvalid);
+            }
+            next_owner_after_anchor = base.current_owner;
+            expected_owner_epoch = if matches!(record.op, DomainControlOp::TransferOwnership { .. })
+            {
+                base.owner_epoch.saturating_add(1)
+            } else {
+                base.owner_epoch
+            };
+        }
+
+        if record.owner_epoch != expected_owner_epoch {
+            return Err(KernelError::InvalidControlChain);
+        }
+
+        // Compute actor's effective role in `base` (after anchor advancement for ManagedChild).
+        let actor_role = if record.author.user == next_owner_after_anchor {
+            Role::Owner
+        } else {
+            if stripped_by_parent_anchor.contains(&record.author.user) {
+                return Err(KernelError::Unauthorized);
+            }
+            let Some(&local_r) = base.members.get(&record.author.user) else {
+                return Err(KernelError::Unauthorized);
+            };
+            if self.genesis.is_managed_child() {
+                let Some(parent_state) = parent else {
+                    return Err(KernelError::MissingParentControlAnchor);
+                };
+                let Some(new_anchor) = record.parent_control_anchor else {
+                    return Err(KernelError::ParentDomainInvalid);
+                };
+                let Some(parent_r) = parent_state.member_role_at(new_anchor, record.author.user)
+                else {
+                    return Err(KernelError::Unauthorized);
+                };
+                local_r.intersect(parent_r)
+            } else {
+                local_r
+            }
+        };
+        if !actor_role.is_manager_or_owner() {
+            return Err(KernelError::Unauthorized);
+        }
+
+        let role_after_strip = |user: UserId| -> Option<Role> {
+            if user == next_owner_after_anchor {
+                Some(Role::Owner)
+            } else if stripped_by_parent_anchor.contains(&user) {
+                None
+            } else {
+                base.members.get(&user).copied().map(|r| {
+                    if r == Role::Owner && user != next_owner_after_anchor {
+                        Role::Manager
+                    } else {
+                        r
+                    }
+                })
+            }
+        };
+
+        // Validate op-specific semantics & compute post-state rotation metadata.
+        let mut seals_ancestors =
+            !stripped_by_parent_anchor.is_empty() || record.history_seal.is_some();
+        let mut invalidates_admin_state = stripped_by_parent_anchor
+            .iter()
+            .any(|u| base.members.get(u).is_some_and(|r| r.is_manager_or_owner()));
+        let mut post_owner = next_owner_after_anchor;
+        let mut post_members: BTreeSet<UserId> = base
+            .members
+            .keys()
+            .copied()
+            .filter(|u| !stripped_by_parent_anchor.contains(u))
+            .collect();
+        post_members.insert(next_owner_after_anchor);
+        let mut revoked_users = stripped_by_parent_anchor.clone();
+        let mut added_users = BTreeSet::new();
+        let mut touched_users = BTreeSet::new();
+
+        match &record.op {
+            DomainControlOp::Genesis { .. } => return Err(KernelError::InvalidControlChain),
+            DomainControlOp::SetMemberRole { user, role } => {
+                let before = role_after_strip(*user);
+                let after = role.as_role();
+                if !can_manage_role_transition(actor_role, before, Some(after)) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let (Some(parent_state), Some(anchor)) = (parent, record.parent_control_anchor)
+                    && parent_state.member_role_at(anchor, *user).is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                if before.is_some_and(|old| old > after) {
+                    seals_ancestors = true;
+                    if before.is_some_and(|old| old.is_manager_or_owner()) {
+                        invalidates_admin_state = true;
+                    }
+                }
+                if before.is_none() {
+                    added_users.insert(*user);
+                }
+                revoked_users.remove(user);
+                post_members.insert(*user);
+                touched_users.insert(*user);
+            }
+            DomainControlOp::RemoveMember { user } => {
+                let before = role_after_strip(*user);
+                if !can_manage_role_transition(actor_role, before, None) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if before.is_some_and(|old| old.is_manager_or_owner()) {
+                    invalidates_admin_state = true;
+                }
+                seals_ancestors = true;
+                post_members.remove(user);
+                revoked_users.insert(*user);
+            }
+            DomainControlOp::AdvanceParentAnchor => {
+                if !self.genesis.is_managed_child() {
+                    return Err(KernelError::ParentDomainInvalid);
+                }
+            }
+            DomainControlOp::SetGroupMember {
+                group,
+                user,
+                present,
+            } => {
+                let target_role = role_after_strip(*user);
+                if !*present {
+                    // Prevent Managers from stripping Owner or peer Managers from groups.
+                    if target_role.is_some_and(|r| (actor_role as u8) <= (r as u8)) {
+                        return Err(KernelError::Unauthorized);
+                    }
+                    if base.groups.get(group).is_some_and(|set| set.contains(user)) {
+                        seals_ancestors = true;
+                    }
+                }
+            }
+            DomainControlOp::SetDomainRoot { .. } => {}
+            DomainControlOp::IssueJoinGrant { grant } => {
+                if grant.issuer != record.author
+                    || !can_manage_role_transition(actor_role, None, Some(grant.role.as_role()))
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                if base.join_grants.contains_key(&grant.grant_id) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+            }
+            DomainControlOp::RevokeJoinGrant { grant_id } => {
+                let Some(grant_state) = base.join_grants.get(grant_id) else {
+                    return Err(KernelError::UnknownObject);
+                };
+                if !can_manage_role_transition(
+                    actor_role,
+                    Some(grant_state.spec().role_as_role()),
+                    None,
+                ) {
+                    return Err(KernelError::Unauthorized);
+                }
+            }
+            DomainControlOp::AdmitByGrant { grant_id, user } => {
+                let state = base
+                    .join_grants
+                    .get(grant_id)
+                    .ok_or(KernelError::Unauthorized)?;
+                state.check_can_admit(*user)?;
+                let before = role_after_strip(*user);
+                let grant_role = state.spec().role_as_role();
+                if !can_manage_role_transition(actor_role, before, Some(grant_role)) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if before.is_some_and(|cur| cur > grant_role) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let (Some(parent_state), Some(anchor)) = (parent, record.parent_control_anchor)
+                    && parent_state.member_role_at(anchor, *user).is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                if !state.spec().include_history {
+                    seals_ancestors = true;
+                }
+                if before.is_none() {
+                    added_users.insert(*user);
+                }
+                revoked_users.remove(user);
+                post_members.insert(*user);
+                touched_users.insert(*user);
+            }
+            DomainControlOp::SetDomainMeta { app_tag, .. } => {
+                if let Some(tag) = app_tag
+                    && (tag.is_empty() || tag.len() > MAX_DOMAIN_APP_TAG_BYTES)
+                {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                if let Some(existing) = &base.app_tag
+                    && app_tag.as_deref() != Some(existing.as_str())
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+            }
+            DomainControlOp::SealHistoryChunk {
+                seal_root, coord, ..
+            } => {
+                if let Some((existing_total, _)) = base.pending_seal_chunks.get(seal_root)
+                    && *existing_total != coord.total()
+                {
+                    return Err(KernelError::InvalidControlChain);
+                }
+            }
+            DomainControlOp::RotatePhase => {
+                seals_ancestors = true;
+                invalidates_admin_state = true;
+            }
+            DomainControlOp::GrantPhaseAccess {
+                target_phase,
+                recipient,
+                ..
+            } => {
+                let past = collect_past(&self.nodes, record.parents.iter().copied());
+                if !past.contains(target_phase) || base.preempted_phases.contains(target_phase) {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                if role_after_strip(recipient.user).is_none()
+                    || self
+                        .effective_role_at_phase(recipient.user, *target_phase, parent)
+                        .is_none()
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                if let Some(target_user) = users.get(&recipient.user) {
+                    let dev_ok = if replay_prefix {
+                        target_user.was_device_ever_authorized(recipient.device)
+                    } else {
+                        target_user.is_device_active(recipient.device)
+                    };
+                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                }
+            }
+            DomainControlOp::TransferOwnership { new_owner } => {
+                if self.genesis.is_managed_child() {
+                    return Err(KernelError::ParentDomainInvalid);
+                }
+                if actor_role != Role::Owner
+                    || *new_owner == base.current_owner
+                    || !base.members.contains_key(new_owner)
+                {
+                    return Err(KernelError::Unauthorized);
+                }
+                post_owner = *new_owner;
+                seals_ancestors = true;
+                invalidates_admin_state = true;
+                touched_users.insert(*new_owner);
+            }
+            DomainControlOp::EnableFeature { flags } => {
+                if actor_role != Role::Owner {
+                    return Err(KernelError::Unauthorized);
+                }
+                if flags.bits() & !DomainFeatureFlags::VALID_MASK != 0 {
+                    return Err(KernelError::UnsupportedFeature);
+                }
+            }
+        }
+
+        // Resolve bounded inline or chunked HistorySeal BEFORE mutating state.
+        let resolved_seal_set = if seals_ancestors {
+            Some(Arc::new(Self::resolve_history_seal_against_cone(
+                &base.pending_seal_chunks,
+                record.history_seal.as_ref(),
+            )?))
+        } else {
+            None
+        };
+
+        let rotation_context = RotationContext {
+            domain: record.domain,
+            parents_digest: record.parents_digest(),
+            owner_epoch: record.owner_epoch,
+            requires_rotation: seals_ancestors || record.key_distribution.is_some(),
+            invalidates_admin_state,
+            owner: post_owner,
+            post_members,
+            revoked_users,
+            added_users,
+        };
+
+        // Validate key distribution strictly via `RotationContext` (enforcing owner coverage
+        // on Inline shards so a Manager can never lock out Owner!).
+        if let Some(kd) = record.key_distribution.as_deref() {
+            let commit = record
+                .phase_secret_commit
+                .ok_or(KernelError::InvalidControlChain)?;
+            validate_key_distribution_payload(&rotation_context, commit, kd, users, replay_prefix)?;
+        }
+
+        // Commit node into DAG and compute exact order-independent delta vs previous `head_eval`.
+        let prev_sealed = self.head_eval.sealed_phases.clone();
+        let prev_preempted = self.head_eval.preempted_phases.clone();
+
+        for &p in record.parents.iter() {
+            self.tips.remove(&p);
+        }
+        self.tips.insert(cid);
+        self.ever_members.extend(touched_users);
+        self.ever_members.insert(post_owner);
+
+        self.nodes.insert(
+            cid,
+            DagNode {
+                id: cid,
+                record,
+                stripped_by_parent_anchor,
+                resolved_seal_set,
+                seals_ancestors,
+            },
+        );
+
+        let all_ids: BTreeSet<DomainControlId> = self.nodes.keys().copied().collect();
+        self.head_eval = evaluate_cone(
+            &self.genesis,
+            self.genesis_id,
+            &self.nodes,
+            &all_ids,
+            parent,
+        );
+
+        let newly_invalidated_phases: Vec<DomainControlId> = self
+            .head_eval
+            .preempted_phases
+            .difference(&prev_preempted)
+            .copied()
+            .collect();
+
+        let mut updated_sealed_phases = BTreeMap::new();
+        for (&phase, allowed) in &self.head_eval.sealed_phases {
+            match prev_sealed.get(&phase) {
+                None => {
+                    updated_sealed_phases.insert(phase, Arc::clone(allowed));
+                }
+                Some(old_allowed) if old_allowed != allowed => {
+                    updated_sealed_phases.insert(phase, Arc::clone(allowed));
+                }
+                Some(_) => {}
+            }
+        }
+
+        Ok(ControlApplyDelta {
+            control_id: cid,
+            newly_invalidated_phases,
+            updated_sealed_phases,
+            rotation_context,
+        })
+    }
+
+    /// Re-evaluates `ManagedChild` projection when parent state advances (e.g., parent owner transfer).
+    pub fn refresh_with_parent(&mut self, parent: Option<&DomainState>) {
+        if !self.genesis.is_managed_child() {
+            return;
+        }
+        let all_ids: BTreeSet<DomainControlId> = self.nodes.keys().copied().collect();
+        self.head_eval = evaluate_cone(
+            &self.genesis,
+            self.genesis_id,
+            &self.nodes,
+            &all_ids,
+            parent,
+        );
+        self.ever_members.insert(self.head_eval.current_owner);
+    }
+}
+
+/// Computes the set of historical `DomainControlId`s within `records` that are strictly
+/// causal DAG ancestors (via `parents`) of a validly signed control record authored by a
+/// currently active device in `users`.
+pub fn certified_replay_prefix_ids(
+    users: &BTreeMap<UserId, UserControlState>,
+    records: &[DomainControlRecordV1],
+) -> BTreeSet<DomainControlId> {
+    let mut by_id: BTreeMap<DomainControlId, Vec<DomainControlId>> = BTreeMap::new();
+    let mut active_tips: Vec<DomainControlId> = Vec::new();
+    for rec in records {
+        let cid = rec.control_id();
+        let active_signed = users
+            .get(&rec.author.user)
+            .is_some_and(|u| u.is_device_active(rec.author.device))
+            && rec.verify_signature().is_ok();
+        by_id.insert(cid, rec.parents.as_slice().to_vec());
+        if active_signed {
+            active_tips.push(cid);
+        }
+    }
+    let mut certified_ancestors = BTreeSet::new();
+    let mut stack: Vec<DomainControlId> = Vec::new();
+    for tip in active_tips {
+        if let Some(parents) = by_id.get(&tip) {
+            for &p in parents {
+                if certified_ancestors.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if let Some(parents) = by_id.get(&cur) {
+            for &p in parents {
+                if certified_ancestors.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    certified_ancestors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_core::DeviceId;
+
+    fn test_users(entries: &[(UserId, &[DeviceId])]) -> BTreeMap<UserId, UserControlState> {
+        let mut users = BTreeMap::new();
+        for &(user, devices) in entries {
+            users.insert(
+                user,
+                UserControlState::from_test_active_devices(user, devices),
+            );
+        }
+        users
+    }
+
+    fn test_ctrl(
+        domain: AccessDomainId,
+        parents: &[DomainControlId],
+        depth: u64,
+        owner_epoch: u64,
+        parent_control_anchor: Option<DomainControlId>,
+        author: DeviceRef,
+        op: DomainControlOp,
+    ) -> DomainControlRecordV1 {
+        DomainControlRecordV1 {
+            domain,
+            parents: BoundedCanonicalSet::try_new(parents.to_vec()).expect("parents"),
+            depth,
+            owner_epoch,
+            parent_control_anchor,
+            author,
+            op,
+            history_seal: None,
+            phase_secret_commit: None,
+            key_distribution: None,
+            signature: Ed25519Signature::from_bytes([0u8; 64]),
+        }
+    }
+
+    #[test]
+    fn role_intersect_and_strict_hierarchy_laws() {
+        let all = [Role::Viewer, Role::Editor, Role::Manager, Role::Owner];
+        for a in all {
+            assert_eq!(a.intersect(a), a);
+            assert_eq!(a.intersect(Role::Owner), a);
+            assert_eq!(a.intersect(Role::Viewer), Role::Viewer);
+            for b in all {
+                assert_eq!(a.intersect(b), b.intersect(a));
+                assert_eq!(a.intersect(b).can_edit(), a.can_edit() && b.can_edit());
+                assert_eq!(
+                    a.intersect(b).is_manager_or_owner(),
+                    a.is_manager_or_owner() && b.is_manager_or_owner()
+                );
+            }
+        }
+        // Manager cannot touch Owner or peer Manager; Owner cannot touch Owner.
+        assert!(!can_manage_role_transition(
+            Role::Manager,
+            Some(Role::Owner),
+            None
+        ));
+        assert!(!can_manage_role_transition(
+            Role::Manager,
+            Some(Role::Manager),
+            Some(Role::Editor)
+        ));
+        assert!(!can_manage_role_transition(
+            Role::Manager,
+            Some(Role::Editor),
+            Some(Role::Manager)
+        ));
+        assert!(can_manage_role_transition(
+            Role::Manager,
+            Some(Role::Editor),
+            Some(Role::Viewer)
+        ));
+        assert!(can_manage_role_transition(
+            Role::Manager,
+            Some(Role::Editor),
+            None
+        ));
+        assert!(can_manage_role_transition(
+            Role::Manager,
+            None,
+            Some(Role::Editor)
+        ));
+        assert!(can_manage_role_transition(
+            Role::Owner,
+            Some(Role::Manager),
+            None
+        ));
+        assert!(!can_manage_role_transition(
+            Role::Owner,
+            Some(Role::Owner),
+            Some(Role::Manager)
+        ));
+        assert!(!can_manage_role_transition(
+            Role::Editor,
+            Some(Role::Viewer),
+            None
+        ));
+    }
+
+    #[test]
+    fn concurrent_managers_min_privilege_and_owner_preemption_converge_in_both_orders() {
+        let owner = UserId::from_bytes([1; 32]);
+        let mgr1 = UserId::from_bytes([2; 32]);
+        let mgr2 = UserId::from_bytes([3; 32]);
+        let bob = UserId::from_bytes([4; 32]);
+        let charlie = UserId::from_bytes([5; 32]);
+
+        let o_dev = DeviceRef {
+            user: owner,
+            device: DeviceId::from_bytes([11; 32]),
+        };
+        let m1_dev = DeviceRef {
+            user: mgr1,
+            device: DeviceId::from_bytes([12; 32]),
+        };
+        let m2_dev = DeviceRef {
+            user: mgr2,
+            device: DeviceId::from_bytes([13; 32]),
+        };
+        let b_dev = DeviceRef {
+            user: bob,
+            device: DeviceId::from_bytes([14; 32]),
+        };
+        let c_dev = DeviceRef {
+            user: charlie,
+            device: DeviceId::from_bytes([15; 32]),
+        };
+        let users = test_users(&[
+            (owner, &[o_dev.device]),
+            (mgr1, &[m1_dev.device]),
+            (mgr2, &[m2_dev.device]),
+            (bob, &[b_dev.device]),
+            (charlie, &[c_dev.device]),
+        ]);
+
+        let dom = AccessDomainId::from_bytes([0xAA; 32]);
+        let c0 = DomainControlId::from_bytes([0x01; 32]);
+        let c_m1_kick_bob = DomainControlId::from_bytes([0x02; 32]);
+        let c_m2_set_bob_viewer = DomainControlId::from_bytes([0x03; 32]);
+        let c_m1_add_charlie = DomainControlId::from_bytes([0x04; 32]);
+        let c_o_fire_m1 = DomainControlId::from_bytes([0x05; 32]);
+
+        let genesis_rec = test_ctrl(
+            dom,
+            &[],
+            0,
+            0,
+            None,
+            o_dev,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: dom,
+                    topology: DomainTopology::Root,
+                    founder: owner,
+                },
+                initial_members: BTreeMap::from([
+                    (mgr1, GrantableRole::Manager),
+                    (mgr2, GrantableRole::Manager),
+                    (bob, GrantableRole::Editor),
+                ]),
+            },
+        );
+        // 1. Peer Manager conflict: M1 kicks Bob || M2 demotes Bob to Viewer -> revocation wins!
+        let m1_kick = test_ctrl(
+            dom,
+            &[c0],
+            1,
+            0,
+            None,
+            m1_dev,
+            DomainControlOp::RemoveMember { user: bob },
+        );
+        let m2_demote = test_ctrl(
+            dom,
+            &[c0],
+            1,
+            0,
+            None,
+            m2_dev,
+            DomainControlOp::SetMemberRole {
+                user: bob,
+                role: GrantableRole::Viewer,
+            },
+        );
+
+        let mut r_a =
+            DomainState::from_genesis_verified(genesis_rec.clone(), c0, &users, None).expect("gen");
+        r_a.apply_control_verified(m1_kick.clone(), c_m1_kick_bob, &users, None, false)
+            .expect("m1");
+        r_a.apply_control_verified(m2_demote.clone(), c_m2_set_bob_viewer, &users, None, false)
+            .expect("m2");
+
+        let mut r_b =
+            DomainState::from_genesis_verified(genesis_rec.clone(), c0, &users, None).expect("gen");
+        r_b.apply_control_verified(m2_demote.clone(), c_m2_set_bob_viewer, &users, None, false)
+            .expect("m2");
+        r_b.apply_control_verified(m1_kick.clone(), c_m1_kick_bob, &users, None, false)
+            .expect("m1");
+
+        assert_eq!(r_a.members(), r_b.members());
+        assert!(
+            !r_a.members().contains_key(&bob),
+            "concurrent kick must beat demote"
+        );
+
+        // 2. Owner preemption: Owner fires M1 concurrently with M1 adding Charlie & kicking Bob!
+        //    M1's entire concurrent branch is preempted -> Bob stays Viewer (from M2), Charlie is NOT added!
+        let m1_add_c = test_ctrl(
+            dom,
+            &[c_m1_kick_bob],
+            2,
+            0,
+            None,
+            m1_dev,
+            DomainControlOp::SetMemberRole {
+                user: charlie,
+                role: GrantableRole::Editor,
+            },
+        );
+        let o_fire_m1 = test_ctrl(
+            dom,
+            &[c0],
+            1,
+            0,
+            None,
+            o_dev,
+            DomainControlOp::RemoveMember { user: mgr1 },
+        );
+
+        let mut x1 = r_a.clone();
+        x1.apply_control_verified(m1_add_c.clone(), c_m1_add_charlie, &users, None, false)
+            .expect("m1_add");
+        let delta_fire = x1
+            .apply_control_verified(o_fire_m1.clone(), c_o_fire_m1, &users, None, false)
+            .expect("o_fire");
+        assert!(delta_fire.newly_invalidated_phases.contains(&c_m1_kick_bob));
+        assert!(
+            delta_fire
+                .newly_invalidated_phases
+                .contains(&c_m1_add_charlie)
+        );
+
+        // Reverse order: Owner fires M1 FIRST, then M1's concurrent branch arrives!
+        let mut x2 =
+            DomainState::from_genesis_verified(genesis_rec, c0, &users, None).expect("gen");
+        x2.apply_control_verified(o_fire_m1, c_o_fire_m1, &users, None, false)
+            .expect("o_fire");
+        x2.apply_control_verified(m2_demote, c_m2_set_bob_viewer, &users, None, false)
+            .expect("m2");
+        x2.apply_control_verified(m1_kick, c_m1_kick_bob, &users, None, false)
+            .expect("m1_kick");
+        x2.apply_control_verified(m1_add_c, c_m1_add_charlie, &users, None, false)
+            .expect("m1_add");
+
+        assert_eq!(x1.members(), x2.members());
+        assert_eq!(x1.preempted_phases(), x2.preempted_phases());
+        assert_eq!(x1.members().get(&bob), Some(&Role::Viewer));
+        assert!(!x1.members().contains_key(&charlie));
+        assert!(!x1.members().contains_key(&mgr1));
+    }
+
+    #[test]
+    fn managed_child_private_channel_sovereignty_and_cascade_revocation() {
+        let p_owner = UserId::from_bytes([1; 32]);
+        let p_mgr = UserId::from_bytes([2; 32]);
+        let p_editor = UserId::from_bytes([3; 32]);
+        let p_viewer = UserId::from_bytes([4; 32]);
+
+        let po_dev = DeviceRef {
+            user: p_owner,
+            device: DeviceId::from_bytes([11; 32]),
+        };
+        let pm_dev = DeviceRef {
+            user: p_mgr,
+            device: DeviceId::from_bytes([12; 32]),
+        };
+        let pe_dev = DeviceRef {
+            user: p_editor,
+            device: DeviceId::from_bytes([13; 32]),
+        };
+        let pv_dev = DeviceRef {
+            user: p_viewer,
+            device: DeviceId::from_bytes([14; 32]),
+        };
+        let users = test_users(&[
+            (p_owner, &[po_dev.device]),
+            (p_mgr, &[pm_dev.device]),
+            (p_editor, &[pe_dev.device]),
+            (p_viewer, &[pv_dev.device]),
+        ]);
+
+        let parent_id = AccessDomainId::from_bytes([0xA0; 32]);
+        let child_id = AccessDomainId::from_bytes([0xB0; 32]);
+        let p0 = DomainControlId::from_bytes([0x10; 32]);
+        let p1 = DomainControlId::from_bytes([0x11; 32]);
+        let p2 = DomainControlId::from_bytes([0x12; 32]);
+        let c0 = DomainControlId::from_bytes([0x20; 32]);
+        let c1 = DomainControlId::from_bytes([0x21; 32]);
+
+        let mut parent = DomainState::from_genesis_verified(
+            test_ctrl(
+                parent_id,
+                &[],
+                0,
+                0,
+                None,
+                po_dev,
+                DomainControlOp::Genesis {
+                    spec: DomainGenesisV1 {
+                        domain: parent_id,
+                        topology: DomainTopology::Root,
+                        founder: p_owner,
+                    },
+                    initial_members: BTreeMap::from([
+                        (p_mgr, GrantableRole::Manager),
+                        (p_editor, GrantableRole::Editor),
+                        (p_viewer, GrantableRole::Viewer),
+                    ]),
+                },
+            ),
+            p0,
+            &users,
+            None,
+        )
+        .expect("parent");
+
+        // Regular Editor or Viewer MUST NOT create a ManagedChild private channel!
+        for bad_dev in [pe_dev, pv_dev] {
+            let res = DomainState::from_genesis_verified(
+                test_ctrl(
+                    child_id,
+                    &[],
+                    0,
+                    0,
+                    Some(p0),
+                    bad_dev,
+                    DomainControlOp::Genesis {
+                        spec: DomainGenesisV1 {
+                            domain: child_id,
+                            topology: DomainTopology::ManagedChild {
+                                parent_domain: parent_id,
+                                parent_control_anchor: p0,
+                            },
+                            founder: bad_dev.user,
+                        },
+                        initial_members: BTreeMap::new(),
+                    },
+                ),
+                c0,
+                &users,
+                Some(&parent),
+            );
+            assert_eq!(res, Err(KernelError::Unauthorized));
+        }
+
+        // Parent Manager CAN create a ManagedChild private channel; parent Owner is automatically Owner!
+        let mut child = DomainState::from_genesis_verified(
+            test_ctrl(
+                child_id,
+                &[],
+                0,
+                0,
+                Some(p0),
+                pm_dev,
+                DomainControlOp::Genesis {
+                    spec: DomainGenesisV1 {
+                        domain: child_id,
+                        topology: DomainTopology::ManagedChild {
+                            parent_domain: parent_id,
+                            parent_control_anchor: p0,
+                        },
+                        founder: p_mgr,
+                    },
+                    initial_members: BTreeMap::from([(p_editor, GrantableRole::Editor)]),
+                },
+            ),
+            c0,
+            &users,
+            Some(&parent),
+        )
+        .expect("mgr child");
+        assert_eq!(child.current_owner(), p_owner);
+        assert_eq!(child.members().get(&p_owner), Some(&Role::Owner));
+        assert_eq!(child.members().get(&p_mgr), Some(&Role::Manager));
+        assert_eq!(child.members().get(&p_editor), Some(&Role::Editor));
+
+        // Parent revokes p_editor then reinvites p_editor: pre-rotation barrier triggers & AdvanceParentAnchor strips!
+        parent
+            .apply_control_verified(
+                test_ctrl(
+                    parent_id,
+                    &[p0],
+                    1,
+                    0,
+                    None,
+                    po_dev,
+                    DomainControlOp::RemoveMember { user: p_editor },
+                ),
+                p1,
+                &users,
+                None,
+                false,
+            )
+            .expect("revoke");
+        parent
+            .apply_control_verified(
+                test_ctrl(
+                    parent_id,
+                    &[p1],
+                    2,
+                    0,
+                    None,
+                    po_dev,
+                    DomainControlOp::SetMemberRole {
+                        user: p_editor,
+                        role: GrantableRole::Editor,
+                    },
+                ),
+                p2,
+                &users,
+                None,
+                false,
+            )
+            .expect("reinvite");
+        assert!(child.has_unrotated_parent_revocation(Some(&parent)));
+        child
+            .apply_control_verified(
+                test_ctrl(
+                    child_id,
+                    &[c0],
+                    1,
+                    0,
+                    Some(p2),
+                    po_dev,
+                    DomainControlOp::AdvanceParentAnchor,
+                ),
+                c1,
+                &users,
+                Some(&parent),
+                false,
+            )
+            .expect("advance");
+        assert!(!child.members().contains_key(&p_editor));
+        assert!(!child.has_unrotated_parent_revocation(Some(&parent)));
+    }
+
+    #[test]
+    fn root_transfer_ownership_and_enable_feature_invariants() {
+        let alice = UserId::from_bytes([1; 32]);
+        let bob = UserId::from_bytes([2; 32]);
+        let a_dev = DeviceRef {
+            user: alice,
+            device: DeviceId::from_bytes([11; 32]),
+        };
+        let b_dev = DeviceRef {
+            user: bob,
+            device: DeviceId::from_bytes([12; 32]),
+        };
+        let users = test_users(&[(alice, &[a_dev.device]), (bob, &[b_dev.device])]);
+        let dom = AccessDomainId::from_bytes([0xCC; 32]);
+        let c0 = DomainControlId::from_bytes([0x01; 32]);
+        let c1 = DomainControlId::from_bytes([0x02; 32]);
+        let c2 = DomainControlId::from_bytes([0x03; 32]);
+
+        let mut state = DomainState::from_genesis_verified(
+            test_ctrl(
+                dom,
+                &[],
+                0,
+                0,
+                None,
+                a_dev,
+                DomainControlOp::Genesis {
+                    spec: DomainGenesisV1 {
+                        domain: dom,
+                        topology: DomainTopology::Root,
+                        founder: alice,
+                    },
+                    initial_members: BTreeMap::from([(bob, GrantableRole::Manager)]),
+                },
+            ),
+            c0,
+            &users,
+            None,
+        )
+        .expect("gen");
+
+        // Manager cannot EnableFeature or TransferOwnership.
+        assert_eq!(
+            state.apply_control_verified(
+                test_ctrl(
+                    dom,
+                    &[c0],
+                    1,
+                    0,
+                    None,
+                    b_dev,
+                    DomainControlOp::EnableFeature {
+                        flags: DomainFeatureFlags::SHARDED_HPKE_V1,
+                    },
+                ),
+                c1,
+                &users,
+                None,
+                false,
+            ),
+            Err(KernelError::Unauthorized)
+        );
+        assert_eq!(
+            state.apply_control_verified(
+                test_ctrl(
+                    dom,
+                    &[c0],
+                    1,
+                    1,
+                    None,
+                    b_dev,
+                    DomainControlOp::TransferOwnership { new_owner: alice },
+                ),
+                c1,
+                &users,
+                None,
+                false,
+            ),
+            Err(KernelError::Unauthorized)
+        );
+
+        // Owner transfers sovereignty to Bob (epoch 0 -> 1); Bob becomes Owner, Alice becomes Manager!
+        let d1 = state
+            .apply_control_verified(
+                test_ctrl(
+                    dom,
+                    &[c0],
+                    1,
+                    1,
+                    None,
+                    a_dev,
+                    DomainControlOp::TransferOwnership { new_owner: bob },
+                ),
+                c1,
+                &users,
+                None,
+                false,
+            )
+            .expect("transfer");
+        assert!(d1.rotation_context.invalidates_admin_state);
+        assert_eq!(state.current_owner(), bob);
+        assert_eq!(state.owner_epoch(), 1);
+        assert_eq!(state.members().get(&alice), Some(&Role::Manager));
+
+        // New Owner Bob can EnableFeature at epoch 1.
+        state
+            .apply_control_verified(
+                test_ctrl(
+                    dom,
+                    &[c1],
+                    2,
+                    1,
+                    None,
+                    b_dev,
+                    DomainControlOp::EnableFeature {
+                        flags: DomainFeatureFlags::SHARDED_HPKE_V1
+                            .union(DomainFeatureFlags::ZSTD_BLOBS_V1),
+                    },
+                ),
+                c2,
+                &users,
+                None,
+                false,
+            )
+            .expect("enable");
+        assert!(
+            state
+                .features()
+                .contains(DomainFeatureFlags::SHARDED_HPKE_V1)
+        );
+        assert!(state.features().contains(DomainFeatureFlags::ZSTD_BLOBS_V1));
+    }
+}
