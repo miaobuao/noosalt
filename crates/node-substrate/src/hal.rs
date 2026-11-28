@@ -5,11 +5,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
 
 use bytes::Bytes;
-pub use replica_kernel::{BlobChunkId, EndpointId, TopicId};
+pub use replica_kernel::{
+    BlobChunkId, EndpointId, STORAGE_VERSION_V1, StorageGateAction, StorageGateError,
+    StorageVersionDecision, TopicId, check_storage_version, decode_storage_version,
+    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate,
+};
 use zeroize::Zeroizing;
 
 pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -18,9 +22,27 @@ pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum HalError {
     Net(String),
     Store(String),
+    Corrupt(String),
     Busy(String),
     Key(String),
+    VersionTooNew {
+        found: Option<NonZeroU64>,
+        supported: NonZeroU64,
+    },
     Closed,
+}
+
+/// Converts a pure [`StorageGateError`] into a domain-agnostic [`HalError`], preserving typed
+/// downgrade detection (`VersionTooNew`) and marking missing/malformed headers as corrupt.
+pub fn storage_gate_error_to_hal(context: &str, err: StorageGateError) -> HalError {
+    match err {
+        StorageGateError::TooNew { found, supported } => HalError::VersionTooNew {
+            found: Some(found),
+            supported,
+        },
+        StorageGateError::MissingVersionOnNonEmptyStore
+        | StorageGateError::CorruptVersionHeader => HalError::Corrupt(format!("{context}: {err}")),
+    }
 }
 
 impl fmt::Display for HalError {
@@ -123,11 +145,16 @@ pub trait RawNetPort: Send + Sync {
     fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()>;
 }
 
-/// Strict namespace separation: `Kernel(u8)` writable ONLY by L2 `LocalNode`; `Fabric(u8)` for L3.
+/// Strict namespace separation:
+/// - `Kernel(u8)` is owned exclusively by `LocalNode` (substrate internal buckets).
+/// - `Fabric(u8)` is owned exclusively by `peer-fabric` (`FabricBucket`).
+/// - `TransportSecret` is isolated for sealed transport endpoint seeds so bootstrap code can
+///   never collide with `Kernel` or `Fabric` buckets.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum KvNamespace {
     Kernel(u8),
     Fabric(u8),
+    TransportSecret,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

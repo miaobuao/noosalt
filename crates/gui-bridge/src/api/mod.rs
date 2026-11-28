@@ -1293,7 +1293,8 @@ pub async fn update_client_preferences(
     preferences: dto::ClientPreferencesDto,
 ) -> Result<dto::ClientPreferencesDto, ClientErrorDto> {
     ensure_bootstrapped();
-    rs_accounts::update_client_preferences(root_dir, preferences.into())
+    let validated = preferences.try_into().map_err(ClientErrorDto::from)?;
+    rs_accounts::update_client_preferences(root_dir, validated)
         .await
         .map(Into::into)
         .map_err(Into::into)

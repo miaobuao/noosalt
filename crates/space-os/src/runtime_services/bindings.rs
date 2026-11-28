@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsPath};
 
 use super::manifest::{CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WORKBENCH, validate_package_id};
-use crate::vfs::{LocalFsBackend, SchemaVersionV1};
+use crate::vfs::LocalFsBackend;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BindingScope {
@@ -56,7 +56,7 @@ pub struct BindingEntry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct StoredBinding {
+struct StoredBinding {
     pub match_kind: BindingMatchKind,
     pub key: String,
     pub target_package_id: String,
@@ -71,9 +71,7 @@ pub(crate) struct StoredBinding {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct BindingsDoc {
-    #[serde(default)]
-    pub schema_version: SchemaVersionV1,
+struct BindingsDoc {
     #[serde(default)]
     pub bindings: Vec<StoredBinding>,
 }
@@ -82,12 +80,9 @@ async fn read_local_doc(
     local_fs: &LocalFsBackend,
     path: &VfsPath,
 ) -> Result<BindingsDoc, VfsError> {
-    match local_fs.read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| VfsError::Backend(format!("corrupt bindings table: {e}"))),
-        Err(VfsError::NotFound) => Ok(BindingsDoc::default()),
-        Err(e) => Err(e),
-    }
+    local_fs
+        .read_versioned_json(path, "corrupt bindings table")
+        .await
 }
 
 async fn write_local_doc(
@@ -95,11 +90,7 @@ async fn write_local_doc(
     path: &VfsPath,
     doc: &BindingsDoc,
 ) -> Result<(), VfsError> {
-    if let Some(parent) = path.parent() {
-        local_fs.ensure_dir_all(&parent).await?;
-    }
-    let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
-    local_fs.write(path, &bytes).await
+    local_fs.write_versioned_json(path, doc).await
 }
 
 pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> Result<String, VfsError> {

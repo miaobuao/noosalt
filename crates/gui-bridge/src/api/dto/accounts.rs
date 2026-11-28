@@ -410,31 +410,42 @@ impl From<model::ClientPreferences> for ClientPreferencesDto {
             theme_mode: v.theme_mode.into(),
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
-            ui_scale_pct: v.ui_scale_pct,
-            dock_opacity_pct: v.dock_opacity_pct,
-            dock_blur_px: v.dock_blur_px,
-            window_opacity_pct: v.window_opacity_pct,
-            window_blur_px: v.window_blur_px,
+            ui_scale_pct: v.ui_scale_pct.get(),
+            dock_opacity_pct: v.dock_opacity_pct.get(),
+            dock_blur_px: v.dock_blur_px.get(),
+            window_opacity_pct: v.window_opacity_pct.get(),
+            window_blur_px: v.window_blur_px.get(),
             wallpaper_fit: v.wallpaper_fit.into(),
-            wallpaper_dim_pct: v.wallpaper_dim_pct,
+            wallpaper_dim_pct: v.wallpaper_dim_pct.get(),
         }
     }
 }
 
-impl From<ClientPreferencesDto> for model::ClientPreferences {
-    fn from(v: ClientPreferencesDto) -> Self {
-        Self {
+impl TryFrom<ClientPreferencesDto> for model::ClientPreferences {
+    type Error = space_os::runtime_services::ClientError;
+
+    fn try_from(v: ClientPreferencesDto) -> Result<Self, Self::Error> {
+        Ok(Self {
             theme_mode: v.theme_mode.into(),
             locale: v.locale.into(),
             ui_scale_mode: v.ui_scale_mode.into(),
-            ui_scale_pct: v.ui_scale_pct,
-            dock_opacity_pct: v.dock_opacity_pct,
-            dock_blur_px: v.dock_blur_px,
-            window_opacity_pct: v.window_opacity_pct,
-            window_blur_px: v.window_blur_px,
+            ui_scale_pct: model::UiScalePct::try_new(v.ui_scale_pct, "ui_scale_pct")?,
+            dock_opacity_pct: model::DockOpacityPct::try_new(
+                v.dock_opacity_pct,
+                "dock_opacity_pct",
+            )?,
+            dock_blur_px: model::DockBlurPx::try_new(v.dock_blur_px, "dock_blur_px")?,
+            window_opacity_pct: model::WindowOpacityPct::try_new(
+                v.window_opacity_pct,
+                "window_opacity_pct",
+            )?,
+            window_blur_px: model::WindowBlurPx::try_new(v.window_blur_px, "window_blur_px")?,
             wallpaper_fit: v.wallpaper_fit.into(),
-            wallpaper_dim_pct: v.wallpaper_dim_pct,
-        }
+            wallpaper_dim_pct: model::WallpaperDimPct::try_new(
+                v.wallpaper_dim_pct,
+                "wallpaper_dim_pct",
+            )?,
+        })
     }
 }
 

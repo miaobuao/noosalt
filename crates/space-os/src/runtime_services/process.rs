@@ -27,16 +27,12 @@ use super::instances::{
     VisibleResumeOutcome, WmEvent,
 };
 use super::manifest::{
-    Actor, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_COMPOSITOR, CAP_DOMAINS_MANAGE,
-    CAP_DOMAINS_READ, CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
-    CAP_NET_HTTP, CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH,
-    CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SPACES_MOUNT_APPS, CAP_SPACES_MOUNT_FILES,
-    CAP_SPACES_MOUNT_OWN_DATA, CAP_SPACES_READ, CAP_WM, CONTRACT_SURFACE_WORKBENCH, ContextDomain,
-    DomainKind, LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, UnitActivation, UnitKind,
-    UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime,
-    http_host_matches_pattern, is_reserved_system_package, load_safe_icon_data_url,
-    topic_pattern_matches, validate_app_mount_point, validate_capability_mutual_exclusion,
-    validate_event_topic, validate_package_id,
+    Actor, ApprovedMount, CAP_SERVICE_BACKGROUND, CONTRACT_SURFACE_WORKBENCH, ContextDomain,
+    DomainKind, LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, SystemCapability,
+    UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries,
+    guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
+    load_safe_icon_data_url, parse_capability_set, topic_pattern_matches, validate_app_mount_point,
+    validate_capability_mutual_exclusion, validate_event_topic, validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
 use super::open::{
@@ -52,9 +48,8 @@ use super::package::{
 use super::sys_tree::SysTree;
 use crate::projectors::NodeKind;
 use crate::vfs::{
-    LocalFsBackend, SchemaVersionV1, SpaceResourceBackend, SpaceStreamingWriteTarget,
-    SpaceVfsBackend, anchor_files_subpath, ensure_app_data_dir, map_fabric_err,
-    resolve_app_data_dir,
+    LocalFsBackend, SpaceResourceBackend, SpaceStreamingWriteTarget, SpaceVfsBackend,
+    anchor_files_subpath, ensure_app_data_dir, map_fabric_err, resolve_app_data_dir,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -486,7 +481,7 @@ pub struct AppProcess {
     pub namespace: Arc<Namespace>,
     space_mounts: RwLock<Vec<BoundSpaceMount>>,
     open_handles: RwLock<Vec<BoundOpenFile>>,
-    capabilities: BTreeSet<String>,
+    capabilities: BTreeSet<SystemCapability>,
     http_hosts: Vec<String>,
     next_handle_seq: AtomicU64,
 }
@@ -505,12 +500,15 @@ impl AppProcess {
         &self.http_hosts
     }
 
-    pub fn has_capability(&self, capability: &str) -> bool {
-        self.capabilities.contains(capability)
+    pub fn has_capability(&self, capability: SystemCapability) -> bool {
+        self.capabilities.contains(&capability)
     }
 
     pub fn capabilities(&self) -> Vec<String> {
-        self.capabilities.iter().cloned().collect()
+        self.capabilities
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect()
     }
 
     pub fn require_space(&self) -> Result<SpaceId, VfsError> {
@@ -533,7 +531,7 @@ impl AppProcess {
         if self.namespace.is_invalidated() {
             return Err(VfsError::SessionInvalidated);
         }
-        if self.has_capability(CAP_NET_HTTP) {
+        if self.has_capability(SystemCapability::NetHttp) {
             return Ok(Arc::new(Namespace::masked_view(
                 Arc::clone(&self.namespace),
                 [VfsPath::parse("/var")?, VfsPath::parse("/data")?],
@@ -1111,12 +1109,12 @@ enum CrossSpaceMountMode {
 }
 
 impl CrossSpaceMountMode {
-    fn from_caps(caps: &BTreeSet<String>) -> Option<Self> {
-        if caps.contains(CAP_SPACES_MOUNT_FILES) {
+    fn from_caps(caps: &BTreeSet<SystemCapability>) -> Option<Self> {
+        if caps.contains(&SystemCapability::SpacesMountFiles) {
             Some(Self::Files)
-        } else if caps.contains(CAP_SPACES_MOUNT_APPS) {
+        } else if caps.contains(&SystemCapability::SpacesMountApps) {
             Some(Self::Apps)
-        } else if caps.contains(CAP_SPACES_MOUNT_OWN_DATA) {
+        } else if caps.contains(&SystemCapability::SpacesMountOwnData) {
             Some(Self::OwnData)
         } else {
             None
@@ -1160,8 +1158,6 @@ fn default_https_scheme() -> String {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 struct HttpHostApprovalsDoc {
-    #[serde(default)]
-    schema_version: SchemaVersionV1,
     #[serde(default)]
     approvals: Vec<HttpHostApprovalKey>,
 }
@@ -1590,7 +1586,7 @@ impl ProcessManager {
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
                 .filter(|p| {
-                    !p.has_capability(CAP_COMPOSITOR)
+                    !p.has_capability(SystemCapability::Compositor)
                         && (p.space == Some(space) || p.context_domain == domain)
                 })
                 .map(|p| p.pid)
@@ -1709,12 +1705,16 @@ impl ProcessManager {
         ));
         let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
 
-        let granted_caps: BTreeSet<String> = pkg.approved_capabilities.iter().cloned().collect();
+        let granted_caps =
+            parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
+                .map_err(|_| VfsError::PermissionDenied)?;
         validate_capability_mutual_exclusion(&granted_caps)
             .map_err(|_| VfsError::PermissionDenied)?;
         let ns = Arc::new(Namespace::new());
 
-        if granted_caps.contains(CAP_WM) || granted_caps.contains(CAP_SHELL_EXEC) {
+        if granted_caps.contains(&SystemCapability::Wm)
+            || granted_caps.contains(&SystemCapability::ShellExec)
+        {
             ns.bind(
                 VfsPath::parse("/sys")?,
                 self.sys.backend().clone(),
@@ -1930,7 +1930,7 @@ impl ProcessManager {
         let entry_html = String::from_utf8(entry_bytes)
             .map_err(|_| VfsError::InvalidInput("app entry HTML must be UTF-8".into()))?;
         let mounts = ns.mounts()?;
-        let caps_vec: Vec<String> = granted_caps.iter().cloned().collect();
+        let caps_vec: Vec<String> = granted_caps.iter().map(|c| c.as_str().to_owned()).collect();
 
         let proc_arc = Arc::new(AppProcess {
             pid,
@@ -1989,7 +1989,9 @@ impl ProcessManager {
 
     pub fn ensure_workbench(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if proc_ref.has_capability(CAP_WM) && proc_ref.has_capability(CAP_COMPOSITOR) {
+        if proc_ref.has_capability(SystemCapability::Wm)
+            && proc_ref.has_capability(SystemCapability::Compositor)
+        {
             Ok(proc_ref)
         } else {
             Err(VfsError::PermissionDenied)
@@ -1998,7 +2000,7 @@ impl ProcessManager {
 
     pub fn ensure_spaces_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if proc_ref.has_capability(CAP_SPACES_READ) {
+        if proc_ref.has_capability(SystemCapability::SpacesRead) {
             Ok(proc_ref)
         } else {
             Err(VfsError::PermissionDenied)
@@ -2442,7 +2444,10 @@ impl ProcessManager {
             .processes
             .read()
             .ok()
-            .and_then(|map| map.get(&pid).map(|p| p.has_capability(CAP_COMPOSITOR)))
+            .and_then(|map| {
+                map.get(&pid)
+                    .map(|p| p.has_capability(SystemCapability::Compositor))
+            })
             .unwrap_or(false);
         if is_compositor {
             // Workbench crash MUST preserve all surviving session apps for DE recovery handoff.
@@ -2479,8 +2484,8 @@ impl ProcessManager {
         target_space: Option<SpaceId>,
     ) -> Result<Vec<PackageSummary>, VfsError> {
         let proc_ref = self.process(pid)?;
-        let is_wm = proc_ref.has_capability(CAP_WM);
-        if !is_wm && !proc_ref.has_capability(CAP_PKG_READ) {
+        let is_wm = proc_ref.has_capability(SystemCapability::Wm);
+        if !is_wm && !proc_ref.has_capability(SystemCapability::PkgRead) {
             return Err(VfsError::PermissionDenied);
         }
         let space = match target_space {
@@ -2599,8 +2604,8 @@ impl ProcessManager {
         if let Some(raw_src) = source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             let src_space = parse_space_id_hex(raw_src)?;
             if src_space != own_space
-                && !(proc_ref.has_capability(CAP_SPACES_MOUNT_APPS)
-                    || proc_ref.has_capability(CAP_PKG_MANAGE))
+                && !(proc_ref.has_capability(SystemCapability::SpacesMountApps)
+                    || proc_ref.has_capability(SystemCapability::PkgManage))
             {
                 return Err(VfsError::PermissionDenied);
             }
@@ -2832,7 +2837,9 @@ impl ProcessManager {
 
     pub async fn list_bindings_for_pid(&self, pid: u64) -> Result<Vec<BindingEntry>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_capability(CAP_BINDINGS_MANAGE) || proc_ref.has_capability(CAP_WM)) {
+        if !(proc_ref.has_capability(SystemCapability::BindingsManage)
+            || proc_ref.has_capability(SystemCapability::Wm))
+        {
             return Err(VfsError::PermissionDenied);
         }
         self.list_bindings(proc_ref.require_space()?).await
@@ -3137,7 +3144,7 @@ impl ProcessManager {
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
         let allowed_parent = info.parent_domain == Some(own_space.default_domain())
-            || (proc_ref.has_capability(CAP_SPACES_MOUNT_OWN_DATA)
+            || (proc_ref.has_capability(SystemCapability::SpacesMountOwnData)
                 && info
                     .parent_domain
                     .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
@@ -3166,7 +3173,7 @@ impl ProcessManager {
             && matches!(info.local_role, Some(role) if role.can_edit());
         // A1: Mounting a child domain writable requires explicit PID CAP_DOMAINS_MANAGE,
         // never CAP_DOMAINS_READ alone!
-        let pid_can_write_domains = proc_ref.has_capability(CAP_DOMAINS_MANAGE);
+        let pid_can_write_domains = proc_ref.has_capability(SystemCapability::DomainsManage);
         let effective_writable = writable && can_write && pid_can_write_domains;
         let norm_mp = mp.as_str().to_owned();
         {
@@ -3253,7 +3260,7 @@ impl ProcessManager {
         raw_action: &str,
         force_chooser: bool,
     ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, SpaceId, bool), VfsError> {
-        if !caller.has_capability(CAP_INTENT_OPEN) {
+        if !caller.has_capability(SystemCapability::IntentOpen) {
             return Err(VfsError::PermissionDenied);
         }
         let action = match raw_action.trim().to_ascii_lowercase().as_str() {
@@ -3356,14 +3363,16 @@ impl ProcessManager {
     ) -> Result<CommittedOpen, VfsError> {
         let caller = self.process(caller_pid)?;
         let desktop = self.process(desktop_pid)?;
-        if !caller.has_capability(CAP_INTENT_OPEN) || !desktop.has_capability(CAP_WM) {
+        if !caller.has_capability(SystemCapability::IntentOpen)
+            || !desktop.has_capability(SystemCapability::Wm)
+        {
             return Err(VfsError::PermissionDenied);
         }
         let caller_space = caller.require_space()?;
-        let is_session_workbench = desktop.has_capability(CAP_COMPOSITOR);
+        let is_session_workbench = desktop.has_capability(SystemCapability::Compositor);
         if save_binding.is_some()
-            && !(desktop.has_capability(CAP_BINDINGS_MANAGE)
-                || caller.has_capability(CAP_BINDINGS_MANAGE))
+            && !(desktop.has_capability(SystemCapability::BindingsManage)
+                || caller.has_capability(SystemCapability::BindingsManage))
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -3653,7 +3662,7 @@ impl ProcessManager {
         target_space_hex: Option<&str>,
     ) -> Result<OpenTargetInfo, VfsError> {
         let caller = self.process(caller_pid)?;
-        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+        if !caller.has_capability(SystemCapability::IntentSaveAs) {
             return Err(VfsError::PermissionDenied);
         }
         let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
@@ -3715,7 +3724,7 @@ impl ProcessManager {
         target_space_hex: Option<&str>,
     ) -> Result<SaveAsStreamTarget, VfsError> {
         let caller = self.process(caller_pid)?;
-        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+        if !caller.has_capability(SystemCapability::IntentSaveAs) {
             return Err(VfsError::PermissionDenied);
         }
         let target_space = Self::resolve_target_space_opt(&caller, target_space_hex)?;
@@ -3757,7 +3766,7 @@ impl ProcessManager {
         let target_space = target.target_space;
         let preflight = async {
             let caller = self.process(caller_pid)?;
-            if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+            if !caller.has_capability(SystemCapability::IntentSaveAs) {
                 return Err(VfsError::PermissionDenied);
             }
             if !self.space_is_writable(target_space).await? {
@@ -3823,7 +3832,7 @@ impl ProcessManager {
 
     pub fn ensure_wm(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_WM) {
+        if !proc_ref.has_capability(SystemCapability::Wm) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3831,7 +3840,7 @@ impl ProcessManager {
 
     pub fn ensure_bindings_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_BINDINGS_MANAGE) {
+        if !proc_ref.has_capability(SystemCapability::BindingsManage) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3839,7 +3848,7 @@ impl ProcessManager {
 
     pub fn ensure_pkg_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_PKG_MANAGE) {
+        if !proc_ref.has_capability(SystemCapability::PkgManage) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3847,7 +3856,9 @@ impl ProcessManager {
 
     pub fn ensure_pkg_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_capability(CAP_PKG_READ) || proc_ref.has_capability(CAP_PKG_MANAGE)) {
+        if !(proc_ref.has_capability(SystemCapability::PkgRead)
+            || proc_ref.has_capability(SystemCapability::PkgManage))
+        {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3855,8 +3866,8 @@ impl ProcessManager {
 
     pub fn ensure_members_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_capability(CAP_MEMBERS_READ)
-            || proc_ref.has_capability(CAP_MEMBERS_MANAGE))
+        if !(proc_ref.has_capability(SystemCapability::MembersRead)
+            || proc_ref.has_capability(SystemCapability::MembersManage))
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -3865,7 +3876,7 @@ impl ProcessManager {
 
     pub fn ensure_members_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_MEMBERS_MANAGE) {
+        if !proc_ref.has_capability(SystemCapability::MembersManage) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3896,7 +3907,9 @@ impl ProcessManager {
                 .try_into()
                 .map_err(|_| VfsError::InvalidInput("space_hex must be 32 bytes".into()))?;
             let space = SpaceId::from_bytes(arr);
-            if proc_ref.space != Some(space) && !proc_ref.has_capability(CAP_SPACES_READ) {
+            if proc_ref.space != Some(space)
+                && !proc_ref.has_capability(SystemCapability::SpacesRead)
+            {
                 return Err(VfsError::PermissionDenied);
             }
             return Ok(space);
@@ -3920,7 +3933,7 @@ impl ProcessManager {
     /// `:manage` does NOT implicitly grant `:read`; callers needing both must declare both.
     pub fn ensure_domains_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_DOMAINS_READ) {
+        if !proc_ref.has_capability(SystemCapability::DomainsRead) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3928,8 +3941,8 @@ impl ProcessManager {
 
     pub fn ensure_domains_any(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !(proc_ref.has_capability(CAP_DOMAINS_READ)
-            || proc_ref.has_capability(CAP_DOMAINS_MANAGE))
+        if !(proc_ref.has_capability(SystemCapability::DomainsRead)
+            || proc_ref.has_capability(SystemCapability::DomainsManage))
         {
             return Err(VfsError::PermissionDenied);
         }
@@ -3938,7 +3951,7 @@ impl ProcessManager {
 
     pub fn ensure_domains_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_DOMAINS_MANAGE) {
+        if !proc_ref.has_capability(SystemCapability::DomainsManage) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -3946,22 +3959,14 @@ impl ProcessManager {
 
     async fn load_http_approvals(&self) -> Result<HttpHostApprovalsDoc, VfsError> {
         let path = VfsPath::parse(HTTP_HOST_APPROVALS_PATH)?;
-        match self.local_fs.read(&path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| VfsError::Backend(format!("corrupt http host approvals: {e}"))),
-            Err(VfsError::NotFound) => Ok(HttpHostApprovalsDoc::default()),
-            Err(e) => Err(e),
-        }
+        self.local_fs
+            .read_versioned_json(&path, "corrupt http host approvals")
+            .await
     }
 
     async fn save_http_approvals(&self, doc: &HttpHostApprovalsDoc) -> Result<(), VfsError> {
-        self.local_fs
-            .ensure_dir_all(&VfsPath::parse("/net")?)
-            .await?;
-        let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
-        self.local_fs
-            .write(&VfsPath::parse(HTTP_HOST_APPROVALS_PATH)?, &bytes)
-            .await
+        let path = VfsPath::parse(HTTP_HOST_APPROVALS_PATH)?;
+        self.local_fs.write_versioned_json(&path, doc).await
     }
 
     fn approval_key_for_process(
@@ -3999,7 +4004,7 @@ impl ProcessManager {
         port: u16,
     ) -> Result<HttpHostPolicyDecision, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_NET_HTTP) {
+        if !proc_ref.has_capability(SystemCapability::NetHttp) {
             return Ok(HttpHostPolicyDecision::Denied {
                 reason: "process lacks sys.net@1:http capability".into(),
             });
@@ -4090,7 +4095,7 @@ impl ProcessManager {
         persist: bool,
     ) -> Result<ApprovedHttpHostInfo, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_NET_HTTP) {
+        if !proc_ref.has_capability(SystemCapability::NetHttp) {
             return Err(VfsError::PermissionDenied);
         }
         let norm_host = normalize_approval_host(host)?;
@@ -4202,7 +4207,7 @@ impl ProcessManager {
 
     pub fn ensure_pubsub_watch(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_PUBSUB_WATCH) {
+        if !proc_ref.has_capability(SystemCapability::PubsubWatch) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
@@ -4210,7 +4215,7 @@ impl ProcessManager {
 
     pub fn ensure_pubsub_ephemeral(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_capability(CAP_PUBSUB_EPHEMERAL) {
+        if !proc_ref.has_capability(SystemCapability::PubsubEphemeral) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)

@@ -21,7 +21,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use node_substrate::hal::{
     BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
-    RawStorePort,
+    RawStorePort, STORAGE_VERSION_V1, StorageGateAction, evaluate_numeric_storage_gate,
+    storage_gate_error_to_hal,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -32,6 +33,7 @@ fn ns_parts(ns: KvNamespace) -> (u8, u8) {
     match ns {
         KvNamespace::Kernel(b) => (0, b),
         KvNamespace::Fabric(b) => (1, b),
+        KvNamespace::TransportSecret => (2, 0),
     }
 }
 
@@ -281,11 +283,15 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
         let existing_objects: i64 = tx
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
             .map_err(map_sql_err)?;
-        if existing_objects != 0 {
+        let is_empty = existing_objects == 0;
+        let StorageGateAction::Bootstrap(_) =
+            evaluate_numeric_storage_gate(Some(u64::from(user_ver)), is_empty, STORAGE_VERSION_V1)
+                .map_err(|err| storage_gate_error_to_hal("sqlite store", err))?
+        else {
             return Err(HalError::Store(
-                "refusing to bootstrap non-empty foreign SQLite database".into(),
+                "unexpected SQLite bootstrap gate state".into(),
             ));
-        }
+        };
         tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS kv_store (
                  ns_kind INTEGER NOT NULL,
@@ -307,10 +313,21 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
         ))
         .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;
-    } else if app_id != APPLICATION_ID || user_ver != SCHEMA_USER_VERSION {
-        return Err(HalError::Store(format!(
+    } else if app_id != APPLICATION_ID {
+        return Err(HalError::Corrupt(format!(
             "unexpected SQLite header (application_id={app_id:#x}, user_version={user_ver})"
         )));
+    } else {
+        match evaluate_numeric_storage_gate(Some(u64::from(user_ver)), false, STORAGE_VERSION_V1)
+            .map_err(|err| storage_gate_error_to_hal("sqlite store", err))?
+        {
+            StorageGateAction::Ready => {}
+            StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. } => {
+                return Err(HalError::Corrupt(format!(
+                    "unsupported SQLite user_version={user_ver} (expected {STORAGE_VERSION_V1})"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -330,6 +347,18 @@ fn sync_parent_dir(dir: &Path) -> Result<(), HalError> {
 }
 
 fn map_sql_err(err: rusqlite::Error) -> HalError {
+    if let Some(code) = err.sqlite_error_code() {
+        use rusqlite::ErrorCode;
+        match code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
+                return HalError::Busy(format!("sqlite busy: {err}"));
+            }
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {
+                return HalError::Corrupt(format!("sqlite corrupt: {err}"));
+            }
+            _ => {}
+        }
+    }
     HalError::Store(format!("sqlite: {err}"))
 }
 
@@ -880,7 +909,7 @@ impl RawStorePort for SqliteRawStore {
                 let raw = r.map_err(map_sql_err)?;
                 let arr: [u8; 32] = raw
                     .try_into()
-                    .map_err(|_| HalError::Store("corrupt 32B chunk_id in blob_chunks".into()))?;
+                    .map_err(|_| HalError::Corrupt("corrupt 32B chunk_id in blob_chunks".into()))?;
                 out.push(BlobChunkId::from_bytes(arr));
             }
             Ok(out)
@@ -908,7 +937,7 @@ impl RawStorePort for SqliteRawStore {
                 let (raw, blen) = r.map_err(map_sql_err)?;
                 let arr: [u8; 32] = raw
                     .try_into()
-                    .map_err(|_| HalError::Store("corrupt 32B chunk_id in blob_chunks".into()))?;
+                    .map_err(|_| HalError::Corrupt("corrupt 32B chunk_id in blob_chunks".into()))?;
                 let cid = BlobChunkId::from_bytes(arr);
                 let size = u64::try_from(blen).unwrap_or(0);
                 if size == 0 {
@@ -1082,5 +1111,105 @@ mod tests {
         }
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_store_rejects_newer_user_version_as_version_too_new() {
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "spacekernel-sqlite-ver-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Fresh bootstrap writes APPLICATION_ID + user_version = 1 and reopens cleanly.
+        let store = SqliteRawStore::open(&dir).expect("fresh open");
+        drop(store);
+        let reopened = SqliteRawStore::open(&dir).expect("reopen v1");
+        drop(reopened);
+
+        // 2. Bumping user_version to 2 on a valid APPLICATION_ID database reports VersionTooNew.
+        let db_path = dir.join("substrate.sqlite3");
+        {
+            let conn = Connection::open(&db_path).expect("raw sqlite open");
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .expect("bump user_version");
+        }
+        let err = match SqliteRawStore::open(&dir) {
+            Ok(_) => panic!("user_version=2 must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            HalError::VersionTooNew {
+                found: Some(NonZeroU64::new(2).expect("nz")),
+                supported: STORAGE_VERSION_V1,
+            }
+        );
+
+        // 3. Corrupted user_version = 0 with valid APPLICATION_ID reports Corrupt error (not TooNew).
+        {
+            let conn = Connection::open(&db_path).expect("raw sqlite open");
+            conn.execute_batch("PRAGMA user_version = 0;")
+                .expect("zero user_version");
+        }
+        let err_zero = match SqliteRawStore::open(&dir) {
+            Ok(_) => panic!("user_version=0 must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(err_zero, HalError::Corrupt(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transport_secret_namespace_is_isolated_from_kernel_and_fabric() {
+        let store = SqliteRawStore::open_in_memory().expect("in-memory sqlite");
+        let key = b"endpoint_secret_v1".to_vec();
+        store
+            .commit_batch(vec![
+                KvWriteOp::Put {
+                    ns: KvNamespace::TransportSecret,
+                    key: key.clone(),
+                    value: Bytes::from_static(b"secret-val"),
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Fabric(9),
+                    key: key.clone(),
+                    value: Bytes::from_static(b"fabric-val"),
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Kernel(0),
+                    key: key.clone(),
+                    value: Bytes::from_static(b"kernel-val"),
+                },
+            ])
+            .await
+            .expect("commit");
+        assert_eq!(
+            store
+                .get(KvNamespace::TransportSecret, &key)
+                .await
+                .expect("get transport"),
+            Some(Bytes::from_static(b"secret-val"))
+        );
+        assert_eq!(
+            store
+                .get(KvNamespace::Fabric(9), &key)
+                .await
+                .expect("get fabric"),
+            Some(Bytes::from_static(b"fabric-val"))
+        );
+        assert_eq!(
+            store
+                .get(KvNamespace::Kernel(0), &key)
+                .await
+                .expect("get kernel"),
+            Some(Bytes::from_static(b"kernel-val"))
+        );
     }
 }

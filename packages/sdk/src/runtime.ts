@@ -64,6 +64,7 @@ const VALID_ERROR_CODES: ReadonlySet<SpaceKernelErrorCode> = new Set<SpaceKernel
   "KeyHostUnavailable",
   "StorageBusy",
   "StorageCorrupt",
+  "StorageVersionTooNew",
   "StorageError",
   "MissingObject",
   "NetworkError",

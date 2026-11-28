@@ -34,7 +34,7 @@ use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{
-    ApprovedMount, CAP_INTENT_SAVE_AS, DomainKind, LaunchType, UnitActivation, UnitKind,
+    ApprovedMount, DomainKind, LaunchType, SystemCapability, UnitActivation, UnitKind,
 };
 use super::member_profiles;
 use super::model::*;
@@ -3061,7 +3061,7 @@ pub async fn sys_write_save_as_chunk(
         let caller = pm
             .process(caller_pid)
             .map_err(|e| ClientError::from_vfs("save as chunk pid", &e))?;
-        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+        if !caller.has_capability(SystemCapability::IntentSaveAs) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "permission denied: sys.intent@1:save_as required",

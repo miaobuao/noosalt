@@ -26,7 +26,7 @@ use bytes::Bytes;
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use node_substrate::hal::{
     BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
-    RawStorePort,
+    RawStorePort, STORAGE_VERSION_V1,
 };
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex as AsyncMutex;
@@ -40,6 +40,7 @@ const DB_PREFIX: &str = "spacekernel-rawstore-v1:";
 const LOCK_PREFIX: &str = "spacekernel-rawstore-writer-v1:";
 const REGISTRY_DB_PREFIX: &str = "spacekernel-registry-v1:";
 const REGISTRY_LOCK_PREFIX: &str = "spacekernel-registry-lock-v1:";
+const IDB_SCHEMA_VERSION: u32 = 1;
 const STORE_KV: &str = "kv_store";
 const STORE_BLOBS: &str = "blob_chunks";
 const STORE_REGISTRY: &str = "registry";
@@ -376,7 +377,7 @@ async fn open_registry_idb(root_key: &str) -> Result<DbCloseGuard, HalError> {
     let factory = idb_factory()?;
     let name = format!("{REGISTRY_DB_PREFIX}{root_key}");
     let request: IdbOpenDbRequest = factory
-        .open_with_u32(&name, 1)
+        .open_with_u32(&name, IDB_SCHEMA_VERSION)
         .map_err(|_| HalError::Store("registry indexedDB open failed".into()))?;
     let req_up = request.clone();
     let on_upgrade = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
@@ -402,11 +403,15 @@ async fn open_registry_idb(root_key: &str) -> Result<DbCloseGuard, HalError> {
             .map_err(|_| HalError::Store("registry indexedDB open result invalid".into()));
         resolve_oneshot(&slot_ok, res);
     });
+    let req_err = request.clone();
     let slot_err = Rc::clone(&slot);
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
         resolve_oneshot(
             &slot_err,
-            Err(HalError::Store("registry indexedDB open error".into())),
+            Err(idb_open_error_to_hal(
+                &req_err,
+                "registry indexedDB open error",
+            )),
         );
     });
     request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
@@ -471,6 +476,7 @@ fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
     match ns {
         KvNamespace::Kernel(b) => format!("k:{b:02x}:{}", hex::encode(key)),
         KvNamespace::Fabric(b) => format!("f:{b:02x}:{}", hex::encode(key)),
+        KvNamespace::TransportSecret => format!("t:00:{}", hex::encode(key)),
     }
 }
 
@@ -478,21 +484,22 @@ fn decode_kv_idb_key(raw: &str) -> Result<(KvNamespace, Vec<u8>), HalError> {
     let mut parts = raw.splitn(3, ':');
     let kind = parts
         .next()
-        .ok_or_else(|| HalError::Store("missing kv key kind".into()))?;
+        .ok_or_else(|| HalError::Corrupt("missing kv key kind".into()))?;
     let bucket_hex = parts
         .next()
-        .ok_or_else(|| HalError::Store("missing kv key bucket".into()))?;
+        .ok_or_else(|| HalError::Corrupt("missing kv key bucket".into()))?;
     let key_hex = parts
         .next()
-        .ok_or_else(|| HalError::Store("missing kv key body".into()))?;
+        .ok_or_else(|| HalError::Corrupt("missing kv key body".into()))?;
     let bucket = u8::from_str_radix(bucket_hex, 16)
-        .map_err(|_| HalError::Store("invalid kv bucket hex".into()))?;
+        .map_err(|_| HalError::Corrupt("invalid kv bucket hex".into()))?;
     let ns = match kind {
         "k" => KvNamespace::Kernel(bucket),
         "f" => KvNamespace::Fabric(bucket),
-        _ => return Err(HalError::Store("unknown kv namespace prefix".into())),
+        "t" if bucket == 0 => KvNamespace::TransportSecret,
+        _ => return Err(HalError::Corrupt("unknown kv namespace prefix".into())),
     };
-    let key = hex::decode(key_hex).map_err(|_| HalError::Store("invalid kv key hex".into()))?;
+    let key = hex::decode(key_hex).map_err(|_| HalError::Corrupt("invalid kv key hex".into()))?;
     Ok((ns, key))
 }
 
@@ -663,6 +670,18 @@ fn observe_request(
     )
 }
 
+fn idb_open_error_to_hal(req: &IdbOpenDbRequest, fallback: &str) -> HalError {
+    if let Ok(Some(err)) = req.error()
+        && err.name() == "VersionError"
+    {
+        return HalError::VersionTooNew {
+            found: None,
+            supported: STORAGE_VERSION_V1,
+        };
+    }
+    HalError::Store(fallback.into())
+}
+
 fn idb_factory() -> Result<IdbFactory, HalError> {
     let global = js_sys::global();
     let val = Reflect::get(&global, &JsValue::from_str("indexedDB"))
@@ -677,7 +696,7 @@ fn idb_factory() -> Result<IdbFactory, HalError> {
 async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
     let factory = idb_factory()?;
     let request: IdbOpenDbRequest = factory
-        .open_with_u32(name, 1)
+        .open_with_u32(name, IDB_SCHEMA_VERSION)
         .map_err(|_| HalError::Store("indexedDB open failed".into()))?;
 
     let req_up = request.clone();
@@ -709,11 +728,12 @@ async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
             .map_err(|_| HalError::Store("indexedDB open result invalid".into()));
         resolve_oneshot(&slot_ok, res);
     });
+    let req_err = request.clone();
     let slot_err = Rc::clone(&slot);
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
         resolve_oneshot(
             &slot_err,
-            Err(HalError::Store("indexedDB open error".into())),
+            Err(idb_open_error_to_hal(&req_err, "indexedDB open error")),
         );
     });
     request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
@@ -836,7 +856,7 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
     let kv_keys = Array::from(&kv_keys_val);
     let kv_vals = Array::from(&kv_vals_val);
     if kv_keys.length() != kv_vals.length() {
-        return Err(HalError::Store(
+        return Err(HalError::Corrupt(
             "corrupt IDB kv_store key/value count mismatch".into(),
         ));
     }
@@ -844,12 +864,11 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
         let k_str = kv_keys
             .get(i)
             .as_string()
-            .ok_or_else(|| HalError::Store("corrupt non-string key in IDB kv_store".into()))?;
+            .ok_or_else(|| HalError::Corrupt("corrupt non-string key in IDB kv_store".into()))?;
         let (ns, key) = decode_kv_idb_key(&k_str)?;
-        let arr = kv_vals
-            .get(i)
-            .dyn_into::<Uint8Array>()
-            .map_err(|_| HalError::Store("corrupt non-Uint8Array value in IDB kv_store".into()))?;
+        let arr = kv_vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
+            HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
+        })?;
         mirror.kv.insert((ns, key), Bytes::from(arr.to_vec()));
     }
 
@@ -858,11 +877,12 @@ async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
         let k_str = blob_keys
             .get(i)
             .as_string()
-            .ok_or_else(|| HalError::Store("corrupt non-string key in IDB blob_chunks".into()))?;
-        let raw = hex::decode(&k_str).map_err(|_| HalError::Store("invalid blob id hex".into()))?;
+            .ok_or_else(|| HalError::Corrupt("corrupt non-string key in IDB blob_chunks".into()))?;
+        let raw =
+            hex::decode(&k_str).map_err(|_| HalError::Corrupt("invalid blob id hex".into()))?;
         let arr32: [u8; 32] = raw
             .try_into()
-            .map_err(|_| HalError::Store("invalid blob id len".into()))?;
+            .map_err(|_| HalError::Corrupt("invalid blob id len".into()))?;
         mirror.blob_ids.insert(BlobChunkId::from_bytes(arr32));
     }
     Ok(mirror)
@@ -893,7 +913,7 @@ async fn read_blob_chunk_from_idb(
     }
     let u8arr = val
         .dyn_into::<Uint8Array>()
-        .map_err(|_| HalError::Store("corrupt non-Uint8Array value in IDB blob_chunks".into()))?;
+        .map_err(|_| HalError::Corrupt("corrupt non-Uint8Array value in IDB blob_chunks".into()))?;
     Ok(Some(Bytes::from(u8arr.to_vec())))
 }
 

@@ -13,6 +13,7 @@ pub enum ClientErrorCode {
     KeyHostUnavailable,
     StorageBusy,
     StorageCorrupt,
+    StorageVersionTooNew,
     StorageError,
     MissingObject,
     NetworkError,
@@ -136,20 +137,14 @@ pub fn map_node_error_code(err: &NodeError) -> ClientErrorCode {
         NodeError::SessionNotFound => ClientErrorCode::NotFound,
         NodeError::QuotaExceeded => ClientErrorCode::Conflict,
         NodeError::IndeterminateCommit(_) => ClientErrorCode::StorageError,
-        NodeError::Hal(hal) => {
-            let text = hal.to_string().to_ascii_lowercase();
-            if text.contains("busy") || text.contains("locked by another") {
-                ClientErrorCode::StorageBusy
-            } else if text.contains("key(") || text.contains("keychain") {
-                ClientErrorCode::KeyHostUnavailable
-            } else if text.contains("net(") || text.contains("closed") {
-                ClientErrorCode::NetworkError
-            } else if text.contains("corrupt") {
-                ClientErrorCode::StorageCorrupt
-            } else {
-                ClientErrorCode::StorageError
-            }
-        }
+        NodeError::Hal(hal) => match hal {
+            HalError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
+            HalError::Busy(_) => ClientErrorCode::StorageBusy,
+            HalError::Corrupt(_) => ClientErrorCode::StorageCorrupt,
+            HalError::Store(_) => ClientErrorCode::StorageError,
+            HalError::Key(_) => ClientErrorCode::KeyHostUnavailable,
+            HalError::Net(_) | HalError::Closed => ClientErrorCode::NetworkError,
+        },
     }
 }
 
@@ -177,6 +172,7 @@ pub fn map_vfs_error_code(err: &VfsError) -> ClientErrorCode {
         VfsError::NotADirectory => ClientErrorCode::NotADirectory,
         VfsError::IsADirectory => ClientErrorCode::IsADirectory,
         VfsError::InvalidPath | VfsError::InvalidInput(_) => ClientErrorCode::InvalidInput,
+        VfsError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
         VfsError::Backend(_) => ClientErrorCode::Internal,
     }
 }

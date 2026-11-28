@@ -314,6 +314,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errStorageCorrupt => 'Local storage integrity check failed.';
 
   @override
+  String get errStorageVersionTooNew =>
+      'Local workspace data was created by a newer version. Please update the app.';
+
+  @override
   String get errStorageError => 'Local storage operation failed.';
 
   @override

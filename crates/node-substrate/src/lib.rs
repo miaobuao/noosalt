@@ -26,7 +26,9 @@ pub use engine::{
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
     KeyPort, KeyRange, KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawNetPort,
-    RawStorePort,
+    RawStorePort, STORAGE_VERSION_V1, StorageGateAction, StorageGateError, StorageVersionDecision,
+    check_storage_version, decode_storage_version, encode_storage_version,
+    evaluate_numeric_storage_gate, evaluate_storage_gate, storage_gate_error_to_hal,
 };
 
 // Transparent re-export of L1/L0 pure value handles.
@@ -95,6 +97,7 @@ pub async fn load_or_create_sealed_seed_32(
     let (ns_kind, ns_bucket) = match ns {
         KvNamespace::Kernel(b) => (0u8, b),
         KvNamespace::Fabric(b) => (1u8, b),
+        KvNamespace::TransportSecret => (2u8, 0u8),
     };
     let mut aad = Vec::with_capacity(30 + key.len());
     aad.extend_from_slice(b"spacekernel/sealed-seed/v1:");
@@ -103,13 +106,13 @@ pub async fn load_or_create_sealed_seed_32(
     aad.extend_from_slice(key);
     if let Some(bytes) = store.get(ns, key).await? {
         let boxed = AeadBox::from_canonical_bytes(&bytes)
-            .map_err(|_| HalError::Store("corrupt sealed 32-byte seed".into()))?;
+            .map_err(|_| HalError::Corrupt("corrupt sealed 32-byte seed".into()))?;
         let plain = Zeroizing::new(
             aead_decrypt(&sym_key, &boxed, &aad)
                 .map_err(|_| HalError::Key("failed to unseal 32-byte seed".into()))?,
         );
         if plain.len() != 32 {
-            return Err(HalError::Store(format!(
+            return Err(HalError::Corrupt(format!(
                 "corrupt unsealed 32-byte seed (got {} bytes)",
                 plain.len()
             )));

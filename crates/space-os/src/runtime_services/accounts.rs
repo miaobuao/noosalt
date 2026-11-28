@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use peer_fabric::{
     DecodeError, Decoder, DeviceId, DeviceRef, Encoder, EnrolleePairingPhase, NodeIdentityStatus,
-    SchemaVersion, UserId, WireValue,
+    STORAGE_VERSION_V1, SchemaVersion, StorageGateAction, StorageGateError, UserId, WireValue,
+    evaluate_numeric_storage_gate,
 };
 use unicode_normalization::UnicodeNormalization;
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -22,9 +23,8 @@ use super::error::{ClientError, ClientErrorCode};
 use super::host;
 use super::model::{
     AccountIdentityInfo, AccountNodeState, AccountSessionInfo, AccountsWorkspace, ClientLocale,
-    ClientPreferences, ClientThemeMode, ClientUiScaleMode, MAX_DOCK_BLUR_PX, MAX_DOCK_OPACITY_PCT,
-    MAX_UI_SCALE_PCT, MAX_WALLPAPER_DIM_PCT, MAX_WINDOW_BLUR_PX, MAX_WINDOW_OPACITY_PCT,
-    MIN_DOCK_OPACITY_PCT, MIN_UI_SCALE_PCT, MIN_WINDOW_OPACITY_PCT, WallpaperFit,
+    ClientPreferences, ClientThemeMode, ClientUiScaleMode, DockBlurPx, DockOpacityPct, UiScalePct,
+    WallpaperDimPct, WallpaperFit, WindowBlurPx, WindowOpacityPct,
 };
 
 const ACCOUNT_ID_BYTES: usize = 16;
@@ -36,26 +36,245 @@ const REGISTRY_LOCK_NAME: &str = ".accounts-v1.lock";
 #[cfg(not(target_arch = "wasm32"))]
 const ACCOUNTS_DIR_NAME: &str = "accounts";
 
+/// Strongly typed 128-bit local account slot identifier (canonical 32-char lowercase hex on wire).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct AccountId([u8; ACCOUNT_ID_BYTES]);
+
+impl AccountId {
+    fn parse_lower_hex_strict(raw: &str) -> Result<Self, DecodeError> {
+        if !is_valid_lower_hex(raw, ACCOUNT_ID_BYTES) {
+            return Err(DecodeError::InvalidValue);
+        }
+        let decoded = hex::decode(raw).map_err(|_| DecodeError::InvalidValue)?;
+        let bytes: [u8; ACCOUNT_ID_BYTES] =
+            decoded.try_into().map_err(|_| DecodeError::InvalidValue)?;
+        Ok(Self(bytes))
+    }
+
+    fn parse_input(raw: &str) -> Result<Self, ClientError> {
+        Self::parse_lower_hex_strict(raw)
+            .map_err(|_| ClientError::invalid_input(format!("invalid account_id '{raw}'")))
+    }
+
+    fn generate() -> Result<Self, ClientError> {
+        let mut raw = [0_u8; ACCOUNT_ID_BYTES];
+        getrandom::fill(&mut raw).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+        Ok(Self(raw))
+    }
+
+    fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl std::fmt::Display for AccountId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AccountBinding {
     pub root_dir: String,
     pub root_key: String,
-    pub account_id: String,
+    pub account_id: AccountId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AccountRegistryRecord {
-    account_id: String,
+    account_id: AccountId,
     label: Option<String>,
     subject: Option<DeviceRef>,
     created_at_ms: u64,
 }
 
+/// Invariant-preserving account registry (`version = 1`):
+/// - `accounts` is always non-empty with unique `AccountId`s and unique bound `UserId`s.
+/// - `active_index` is always a valid index into `accounts`, making empty registries or
+///   dangling `active_account_id` pointers unrepresentable by construction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AccountRegistryV1 {
-    active_account_id: String,
+    active_index: usize,
     accounts: Vec<AccountRegistryRecord>,
     preferences: ClientPreferences,
+}
+
+impl AccountRegistryV1 {
+    fn single(first: AccountRegistryRecord, preferences: ClientPreferences) -> Self {
+        Self {
+            active_index: 0,
+            accounts: vec![first],
+            preferences,
+        }
+    }
+
+    fn from_parts(
+        active_account_id: AccountId,
+        accounts: Vec<AccountRegistryRecord>,
+        preferences: ClientPreferences,
+    ) -> Result<Self, DecodeError> {
+        if accounts.is_empty() {
+            return Err(DecodeError::InvalidValue);
+        }
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_users = BTreeSet::new();
+        let mut active_index = None;
+        for (idx, record) in accounts.iter().enumerate() {
+            if !seen_ids.insert(record.account_id) {
+                return Err(DecodeError::InvalidValue);
+            }
+            if let Some(subj) = record.subject
+                && !seen_users.insert(subj.user)
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            if record.account_id == active_account_id {
+                active_index = Some(idx);
+            }
+        }
+        let active_index = active_index.ok_or(DecodeError::InvalidValue)?;
+        Ok(Self {
+            active_index,
+            accounts,
+            preferences,
+        })
+    }
+
+    fn active_account_id(&self) -> AccountId {
+        self.accounts[self.active_index].account_id
+    }
+
+    fn accounts(&self) -> &[AccountRegistryRecord] {
+        &self.accounts
+    }
+
+    fn preferences(&self) -> ClientPreferences {
+        self.preferences
+    }
+
+    fn set_preferences(&mut self, preferences: ClientPreferences) -> bool {
+        if self.preferences == preferences {
+            return false;
+        }
+        self.preferences = preferences;
+        true
+    }
+
+    fn find(&self, id: AccountId) -> Option<&AccountRegistryRecord> {
+        self.accounts.iter().find(|r| r.account_id == id)
+    }
+
+    fn contains(&self, id: AccountId) -> bool {
+        self.find(id).is_some()
+    }
+
+    fn set_active(&mut self, id: AccountId) -> Result<bool, ClientError> {
+        let Some(idx) = self.accounts.iter().position(|r| r.account_id == id) else {
+            return Err(ClientError::not_found(format!("unknown account_id '{id}'")));
+        };
+        if self.active_index == idx {
+            return Ok(false);
+        }
+        self.active_index = idx;
+        Ok(true)
+    }
+
+    fn set_label(&mut self, id: AccountId, label: Option<String>) -> Result<bool, ClientError> {
+        let Some(slot) = self.accounts.iter_mut().find(|r| r.account_id == id) else {
+            return Err(ClientError::not_found(format!("unknown account_id '{id}'")));
+        };
+        if slot.label == label {
+            return Ok(false);
+        }
+        slot.label = label;
+        Ok(true)
+    }
+
+    fn set_subject(
+        &mut self,
+        id: AccountId,
+        subject: DeviceRef,
+        only_if_none: bool,
+    ) -> Result<bool, ClientError> {
+        if let Some(conflict) = self
+            .accounts
+            .iter()
+            .find(|r| r.account_id != id && r.subject.is_some_and(|s| s.user == subject.user))
+        {
+            return Err(ClientError::duplicate_account(format!(
+                "identity {} is already registered in account {}",
+                hex::encode(subject.user.as_bytes()),
+                conflict.account_id
+            )));
+        }
+        let Some(slot) = self.accounts.iter_mut().find(|r| r.account_id == id) else {
+            return Err(ClientError::not_found(format!("unknown account_id '{id}'")));
+        };
+        if only_if_none && slot.subject.is_some() {
+            return Ok(false);
+        }
+        if slot.subject == Some(subject) {
+            return Ok(false);
+        }
+        slot.subject = Some(subject);
+        Ok(true)
+    }
+
+    fn push_unique_blank(
+        &mut self,
+        label: Option<String>,
+    ) -> Result<AccountRegistryRecord, ClientError> {
+        let mut candidate = new_blank_record(label.clone())?;
+        while self.contains(candidate.account_id) {
+            candidate = new_blank_record(label.clone())?;
+        }
+        self.accounts.push(candidate.clone());
+        Ok(candidate)
+    }
+
+    fn prune_ids_or_seed_blank(
+        &mut self,
+        pruned_ids: &BTreeSet<AccountId>,
+    ) -> Result<Option<AccountId>, ClientError> {
+        let prev_active = self.active_account_id();
+        self.accounts
+            .retain(|r| !pruned_ids.contains(&r.account_id));
+        if self.accounts.is_empty() {
+            let blank = new_blank_record(None)?;
+            let blank_id = blank.account_id;
+            self.accounts.push(blank);
+            self.active_index = 0;
+            return Ok(Some(blank_id));
+        }
+        self.active_index = self
+            .accounts
+            .iter()
+            .position(|r| r.account_id == prev_active)
+            .unwrap_or(0);
+        Ok(None)
+    }
+
+    fn remove_or_seed_blank(&mut self, id: AccountId) -> Result<Option<AccountId>, ClientError> {
+        let prev_active = self.active_account_id();
+        let prev_len = self.accounts.len();
+        self.accounts.retain(|r| r.account_id != id);
+        if self.accounts.len() == prev_len {
+            return Err(ClientError::not_found(format!("unknown account_id '{id}'")));
+        }
+        if self.accounts.is_empty() {
+            let blank = new_blank_record(None)?;
+            let blank_id = blank.account_id;
+            self.accounts.push(blank);
+            self.active_index = 0;
+            return Ok(Some(blank_id));
+        }
+        self.active_index = self
+            .accounts
+            .iter()
+            .position(|r| r.account_id == prev_active)
+            .unwrap_or(0);
+        Ok(None)
+    }
 }
 
 fn encode_opt_text(encoder: &mut Encoder, value: Option<&str>) {
@@ -165,13 +384,13 @@ impl WireValue for ClientPreferences {
         self.theme_mode.encode(encoder);
         self.locale.encode(encoder);
         self.ui_scale_mode.encode(encoder);
-        encoder.unsigned(u64::from(self.ui_scale_pct));
-        encoder.unsigned(u64::from(self.dock_opacity_pct));
-        encoder.unsigned(u64::from(self.dock_blur_px));
-        encoder.unsigned(u64::from(self.window_opacity_pct));
-        encoder.unsigned(u64::from(self.window_blur_px));
+        encoder.unsigned(u64::from(self.ui_scale_pct.get()));
+        encoder.unsigned(u64::from(self.dock_opacity_pct.get()));
+        encoder.unsigned(u64::from(self.dock_blur_px.get()));
+        encoder.unsigned(u64::from(self.window_opacity_pct.get()));
+        encoder.unsigned(u64::from(self.window_blur_px.get()));
         self.wallpaper_fit.encode(encoder);
-        encoder.unsigned(u64::from(self.wallpaper_dim_pct));
+        encoder.unsigned(u64::from(self.wallpaper_dim_pct.get()));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -179,37 +398,31 @@ impl WireValue for ClientPreferences {
         let theme_mode = ClientThemeMode::decode(decoder)?;
         let locale = ClientLocale::decode(decoder)?;
         let ui_scale_mode = ClientUiScaleMode::decode(decoder)?;
-        let raw_pct = decoder.unsigned()?;
-        let ui_scale_pct = u16::try_from(raw_pct).map_err(|_| DecodeError::InvalidValue)?;
-        if !(MIN_UI_SCALE_PCT..=MAX_UI_SCALE_PCT).contains(&ui_scale_pct) {
-            return Err(DecodeError::InvalidValue);
-        }
-        let dock_opacity_pct =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if !(MIN_DOCK_OPACITY_PCT..=MAX_DOCK_OPACITY_PCT).contains(&dock_opacity_pct) {
-            return Err(DecodeError::InvalidValue);
-        }
-        let dock_blur_px =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if dock_blur_px > MAX_DOCK_BLUR_PX {
-            return Err(DecodeError::InvalidValue);
-        }
-        let window_opacity_pct =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if !(MIN_WINDOW_OPACITY_PCT..=MAX_WINDOW_OPACITY_PCT).contains(&window_opacity_pct) {
-            return Err(DecodeError::InvalidValue);
-        }
-        let window_blur_px =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if window_blur_px > MAX_WINDOW_BLUR_PX {
-            return Err(DecodeError::InvalidValue);
-        }
+        let ui_scale_pct = u16::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| UiScalePct::try_new(v, "ui_scale_pct").ok())
+            .ok_or(DecodeError::InvalidValue)?;
+        let dock_opacity_pct = u8::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| DockOpacityPct::try_new(v, "dock_opacity_pct").ok())
+            .ok_or(DecodeError::InvalidValue)?;
+        let dock_blur_px = u8::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| DockBlurPx::try_new(v, "dock_blur_px").ok())
+            .ok_or(DecodeError::InvalidValue)?;
+        let window_opacity_pct = u8::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| WindowOpacityPct::try_new(v, "window_opacity_pct").ok())
+            .ok_or(DecodeError::InvalidValue)?;
+        let window_blur_px = u8::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| WindowBlurPx::try_new(v, "window_blur_px").ok())
+            .ok_or(DecodeError::InvalidValue)?;
         let wallpaper_fit = WallpaperFit::decode(decoder)?;
-        let wallpaper_dim_pct =
-            u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        if wallpaper_dim_pct > MAX_WALLPAPER_DIM_PCT {
-            return Err(DecodeError::InvalidValue);
-        }
+        let wallpaper_dim_pct = u8::try_from(decoder.unsigned()?)
+            .ok()
+            .and_then(|v| WallpaperDimPct::try_new(v, "wallpaper_dim_pct").ok())
+            .ok_or(DecodeError::InvalidValue)?;
         Ok(Self {
             theme_mode,
             locale,
@@ -228,7 +441,7 @@ impl WireValue for ClientPreferences {
 impl WireValue for AccountRegistryRecord {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(5);
-        encoder.text(&self.account_id);
+        encoder.text(&self.account_id.to_hex());
         encode_opt_text(encoder, self.label.as_deref());
         let user_hex = self.subject.map(|s| hex::encode(s.user.as_bytes()));
         let device_hex = self.subject.map(|s| hex::encode(s.device.as_bytes()));
@@ -239,10 +452,8 @@ impl WireValue for AccountRegistryRecord {
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(5)?;
-        let account_id = decoder.text(64)?;
-        if !is_valid_lower_hex(&account_id, ACCOUNT_ID_BYTES) {
-            return Err(DecodeError::InvalidValue);
-        }
+        let raw_account_id = decoder.text(64)?;
+        let account_id = AccountId::parse_lower_hex_strict(&raw_account_id)?;
         let raw_label = decode_opt_text(decoder, 256)?;
         let label = match normalize_account_label_strict(raw_label.as_deref()) {
             Ok(Some(norm)) if raw_label.as_deref() == Some(norm.as_str()) => Some(norm),
@@ -288,7 +499,7 @@ impl WireValue for AccountRegistryV1 {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(4);
         SchemaVersion.encode(encoder);
-        encoder.text(&self.active_account_id);
+        encoder.text(&self.active_account_id().to_hex());
         encoder.array(self.accounts.len() as u64);
         for record in &self.accounts {
             record.encode(encoder);
@@ -299,38 +510,18 @@ impl WireValue for AccountRegistryV1 {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
-        let active_account_id = decoder.text(64)?;
-        if !is_valid_lower_hex(&active_account_id, ACCOUNT_ID_BYTES) {
-            return Err(DecodeError::InvalidValue);
-        }
+        let raw_active_id = decoder.text(64)?;
+        let active_account_id = AccountId::parse_lower_hex_strict(&raw_active_id)?;
         let len = decoder.bounded_array_len_max(256)?;
         if len == 0 {
             return Err(DecodeError::InvalidValue);
         }
-        let mut accounts = Vec::new();
-        let mut seen_ids = BTreeSet::new();
-        let mut seen_users = BTreeSet::new();
+        let mut accounts = Vec::with_capacity(len);
         for _ in 0..len {
-            let record = AccountRegistryRecord::decode(decoder)?;
-            if !seen_ids.insert(record.account_id.clone()) {
-                return Err(DecodeError::InvalidValue);
-            }
-            if let Some(subj) = record.subject
-                && !seen_users.insert(subj.user)
-            {
-                return Err(DecodeError::InvalidValue);
-            }
-            accounts.push(record);
-        }
-        if !seen_ids.contains(&active_account_id) {
-            return Err(DecodeError::InvalidValue);
+            accounts.push(AccountRegistryRecord::decode(decoder)?);
         }
         let preferences = ClientPreferences::decode(decoder)?;
-        Ok(Self {
-            active_account_id,
-            accounts,
-            preferences,
-        })
+        Self::from_parts(active_account_id, accounts, preferences)
     }
 }
 
@@ -367,15 +558,6 @@ fn is_valid_lower_hex(value: &str, expected_bytes: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_account_id(account_id: &str) -> Result<(), ClientError> {
-    if !is_valid_lower_hex(account_id, ACCOUNT_ID_BYTES) {
-        return Err(ClientError::invalid_input(format!(
-            "invalid account_id '{account_id}'"
-        )));
-    }
-    Ok(())
-}
-
 fn normalize_account_label_strict(raw: Option<&str>) -> Result<Option<String>, ClientError> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -397,12 +579,6 @@ pub fn normalize_account_label(raw: Option<String>) -> Result<Option<String>, Cl
     normalize_account_label_strict(raw.as_deref())
 }
 
-fn generate_account_id() -> Result<String, ClientError> {
-    let mut raw = [0_u8; ACCOUNT_ID_BYTES];
-    getrandom::fill(&mut raw).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
-    Ok(hex::encode(raw))
-}
-
 pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -413,7 +589,7 @@ pub(crate) fn now_epoch_ms() -> u64 {
 
 fn new_blank_record(label: Option<String>) -> Result<AccountRegistryRecord, ClientError> {
     Ok(AccountRegistryRecord {
-        account_id: generate_account_id()?,
+        account_id: AccountId::generate()?,
         label: normalize_account_label(label)?,
         subject: None,
         created_at_ms: now_epoch_ms(),
@@ -422,14 +598,13 @@ fn new_blank_record(label: Option<String>) -> Result<AccountRegistryRecord, Clie
 
 fn initial_registry() -> Result<AccountRegistryV1, ClientError> {
     let first = new_blank_record(None)?;
-    Ok(AccountRegistryV1 {
-        active_account_id: first.account_id.clone(),
-        accounts: vec![first],
-        preferences: ClientPreferences::default(),
-    })
+    Ok(AccountRegistryV1::single(
+        first,
+        ClientPreferences::default(),
+    ))
 }
 
-fn resolve_account_key_file(key_file: Option<&str>, account_id: &str) -> Option<String> {
+fn resolve_account_key_file(key_file: Option<&str>, account_id: AccountId) -> Option<String> {
     key_file
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -482,20 +657,20 @@ fn resolve_root(root_dir: &str) -> Result<ResolvedRoot, ClientError> {
     }
 }
 
-fn account_binding(root: &ResolvedRoot, account_id: &str) -> AccountBinding {
+fn account_binding(root: &ResolvedRoot, account_id: AccountId) -> AccountBinding {
     AccountBinding {
         root_dir: root.dir_str.clone(),
         root_key: root.key.clone(),
-        account_id: account_id.to_owned(),
+        account_id,
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn account_data_dir_path(root: &Path, account_id: &str) -> PathBuf {
-    root.join(ACCOUNTS_DIR_NAME).join(account_id)
+fn account_data_dir_path(root: &Path, account_id: AccountId) -> PathBuf {
+    root.join(ACCOUNTS_DIR_NAME).join(account_id.to_hex())
 }
 
-fn account_data_dir(root: &ResolvedRoot, account_id: &str) -> String {
+fn account_data_dir(root: &ResolvedRoot, account_id: AccountId) -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
         account_data_dir_path(&root.path, account_id)
@@ -509,6 +684,38 @@ fn account_data_dir(root: &ResolvedRoot, account_id: &str) -> String {
 }
 
 fn decode_registry_bytes(bytes: &[u8]) -> Result<AccountRegistryV1, ClientError> {
+    // Inspect the CBOR array header and leading version integer BEFORE checking V1 array arity,
+    // so a newer registry format with a different field count still reports `StorageVersionTooNew`
+    // rather than failing as corrupt bytes.
+    let mut probe = Decoder::new(bytes);
+    if let Ok(len) = probe.bounded_array_len_max(64)
+        && len >= 1
+        && let Ok(raw_ver) = probe.unsigned()
+    {
+        match evaluate_numeric_storage_gate(Some(raw_ver), false, STORAGE_VERSION_V1) {
+            Ok(StorageGateAction::Ready) => {}
+            Ok(StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. })
+            | Err(
+                StorageGateError::MissingVersionOnNonEmptyStore
+                | StorageGateError::CorruptVersionHeader,
+            ) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageCorrupt,
+                    format!(
+                        "unsupported accounts registry version {raw_ver} (expected {STORAGE_VERSION_V1})"
+                    ),
+                ));
+            }
+            Err(StorageGateError::TooNew { found, supported }) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageVersionTooNew,
+                    format!(
+                        "accounts registry version {found} is newer than supported version {supported}"
+                    ),
+                ));
+            }
+        }
+    }
     AccountRegistryV1::from_canonical_bytes(bytes).map_err(|e| {
         ClientError::new(
             ClientErrorCode::StorageCorrupt,
@@ -719,7 +926,7 @@ fn make_session_info(
     node_state: AccountNodeState,
 ) -> AccountSessionInfo {
     AccountSessionInfo {
-        account_id: record.account_id.clone(),
+        account_id: record.account_id.to_hex(),
         label: record.label.clone(),
         identity: record.subject.map(|subj| AccountIdentityInfo {
             user_hex: hex::encode(subj.user.as_bytes()),
@@ -731,14 +938,14 @@ fn make_session_info(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn native_account_store_exists(root: &Path, account_id: &str) -> bool {
+fn native_account_store_exists(root: &Path, account_id: AccountId) -> bool {
     let dir = account_data_dir_path(root, account_id);
     dir.join("substrate.sqlite3").exists()
 }
 
 async fn purge_account_storage(
     root: &ResolvedRoot,
-    account_id: &str,
+    account_id: AccountId,
     key_file: Option<&str>,
 ) -> Result<(), ClientError> {
     let data_dir = account_data_dir(root, account_id);
@@ -755,12 +962,12 @@ async fn open_or_reuse_account_node(
     bind_addr: Option<&str>,
     no_relay: bool,
 ) -> Result<u64, ClientError> {
-    let binding = account_binding(root, &record.account_id);
+    let binding = account_binding(root, record.account_id);
     let node_id = if let Some(existing_id) = host::find_open_node_for_binding(&binding)? {
         existing_id
     } else {
-        let data_dir = account_data_dir(root, &record.account_id);
-        let acct_key_file = resolve_account_key_file(key_file, &record.account_id);
+        let data_dir = account_data_dir(root, record.account_id);
+        let acct_key_file = resolve_account_key_file(key_file, record.account_id);
         host::open_node_with_binding(
             data_dir,
             acct_key_file,
@@ -821,39 +1028,35 @@ pub async fn open_accounts_workspace(
             let mut reg = load_or_create_registry(&root).await?;
             let initial_reg = reg.clone();
 
-            let mut sessions = Vec::with_capacity(reg.accounts.len());
+            let mut sessions = Vec::with_capacity(reg.accounts().len());
             let mut pruned_ids = BTreeSet::new();
-            let total = reg.accounts.len();
+            let total = reg.accounts().len();
 
-            let mut to_open: Vec<(usize, AccountRegistryRecord, bool)> = Vec::with_capacity(total);
-            for idx in 0..total {
-                let record = reg.accounts[idx].clone();
-                let is_active = record.account_id == reg.active_account_id;
+            let mut to_open: Vec<(AccountRegistryRecord, bool)> = Vec::with_capacity(total);
+            for record in reg.accounts().iter().cloned() {
+                let is_active = record.account_id == reg.active_account_id();
                 let base_prune_eligible = !is_active && record.subject.is_none();
 
                 #[cfg(not(target_arch = "wasm32"))]
                 if base_prune_eligible
                     && (total - pruned_ids.len()) > 1
-                    && host::find_open_node_for_binding(&account_binding(
-                        &root,
-                        &record.account_id,
-                    ))?
-                    .is_none()
-                    && !native_account_store_exists(&root.path, &record.account_id)
-                    && purge_account_storage(&root, &record.account_id, key_file.as_deref())
+                    && host::find_open_node_for_binding(&account_binding(&root, record.account_id))?
+                        .is_none()
+                    && !native_account_store_exists(&root.path, record.account_id)
+                    && purge_account_storage(&root, record.account_id, key_file.as_deref())
                         .await
                         .is_ok()
                 {
-                    pruned_ids.insert(record.account_id.clone());
+                    pruned_ids.insert(record.account_id);
                     continue;
                 }
 
-                to_open.push((idx, record, base_prune_eligible));
+                to_open.push((record, base_prune_eligible));
             }
 
             let open_futures = to_open
                 .into_iter()
-                .map(|(idx, mut record, base_prune_eligible)| {
+                .map(|(mut record, base_prune_eligible)| {
                     let root = &root;
                     let key_file = key_file.as_deref();
                     let bind_addr = bind_addr.as_deref();
@@ -866,12 +1069,12 @@ pub async fn open_accounts_workspace(
                             no_relay,
                         )
                         .await;
-                        (idx, record, base_prune_eligible, res)
+                        (record, base_prune_eligible, res)
                     }
                 });
             let opened = n0_future::join_all(open_futures).await;
 
-            for (idx, record, base_prune_eligible, res) in opened {
+            for (record, base_prune_eligible, res) in opened {
                 let can_prune_candidate = base_prune_eligible && (total - pruned_ids.len()) > 1;
                 match res {
                     Ok(node_id) => {
@@ -888,22 +1091,26 @@ pub async fn open_accounts_workspace(
 
                         if is_still_blank_idle
                             && host::close_node(node_id).await.is_ok()
-                            && purge_account_storage(&root, &record.account_id, key_file.as_deref())
+                            && purge_account_storage(&root, record.account_id, key_file.as_deref())
                                 .await
                                 .is_ok()
                         {
-                            pruned_ids.insert(record.account_id.clone());
+                            pruned_ids.insert(record.account_id);
                             continue;
                         }
 
-                        reg.accounts[idx] = record.clone();
+                        if let Some(subj) = record.subject {
+                            reg.set_subject(record.account_id, subj, false)?;
+                        }
                         sessions.push(make_session_info(
                             &record,
                             AccountNodeState::Open { node_id },
                         ));
                     }
                     Err(err) => {
-                        reg.accounts[idx] = record.clone();
+                        if let Some(subj) = record.subject {
+                            reg.set_subject(record.account_id, subj, false)?;
+                        }
                         sessions.push(make_session_info(
                             &record,
                             AccountNodeState::Failed { error: err },
@@ -913,56 +1120,30 @@ pub async fn open_accounts_workspace(
             }
 
             if !pruned_ids.is_empty() {
-                reg.accounts.retain(|r| !pruned_ids.contains(&r.account_id));
+                let _ = reg.prune_ids_or_seed_blank(&pruned_ids)?;
             }
 
             if reg != initial_reg {
                 let updated = reg.clone();
                 update_registry(&root, move |current| {
-                    let mut target = match current {
+                    let target = match current {
                         Some(mut cur) => {
-                            cur.accounts.retain(|r| !pruned_ids.contains(&r.account_id));
-                            for rec in &updated.accounts {
+                            if !pruned_ids.is_empty() {
+                                let _ = cur.prune_ids_or_seed_blank(&pruned_ids)?;
+                            }
+                            for rec in updated.accounts() {
                                 if let Some(rec_subj) = rec.subject {
-                                    let collides = cur.accounts.iter().any(|other| {
-                                        other.account_id != rec.account_id
-                                            && other
-                                                .subject
-                                                .is_some_and(|s| s.user == rec_subj.user)
-                                    });
-                                    if collides {
-                                        return Err(ClientError::duplicate_account(format!(
-                                            "identity {} is already registered in another account",
-                                            hex::encode(rec_subj.user.as_bytes())
-                                        )));
-                                    }
-                                    if let Some(slot) = cur
-                                        .accounts
-                                        .iter_mut()
-                                        .find(|r| r.account_id == rec.account_id)
-                                        && slot.subject.is_none()
-                                    {
-                                        slot.subject = Some(rec_subj);
+                                    match cur.set_subject(rec.account_id, rec_subj, true) {
+                                        Ok(_) => {}
+                                        Err(err) if err.code == ClientErrorCode::NotFound => {}
+                                        Err(err) => return Err(err),
                                     }
                                 }
-                            }
-                            if !cur
-                                .accounts
-                                .iter()
-                                .any(|r| r.account_id == cur.active_account_id)
-                                && let Some(first) = cur.accounts.first()
-                            {
-                                cur.active_account_id = first.account_id.clone();
                             }
                             cur
                         }
                         None => updated,
                     };
-                    if target.accounts.is_empty() {
-                        let blank = new_blank_record(None)?;
-                        target.active_account_id = blank.account_id.clone();
-                        target.accounts.push(blank);
-                    }
                     Ok((Some(target), ()))
                 })
                 .await?;
@@ -970,9 +1151,9 @@ pub async fn open_accounts_workspace(
 
             Ok(AccountsWorkspace {
                 root_dir: root.dir_str,
-                active_account_id: reg.active_account_id,
+                active_account_id: reg.active_account_id().to_hex(),
                 accounts: sessions,
-                preferences: reg.preferences,
+                preferences: reg.preferences(),
             })
         })
         .await
@@ -997,15 +1178,7 @@ pub async fn create_account_slot(
                     Some(existing) => existing,
                     None => initial_registry()?,
                 };
-                let mut candidate = new_blank_record(normalized_label.clone())?;
-                while reg
-                    .accounts
-                    .iter()
-                    .any(|r| r.account_id == candidate.account_id)
-                {
-                    candidate = new_blank_record(normalized_label.clone())?;
-                }
-                reg.accounts.push(candidate.clone());
+                let candidate = reg.push_unique_blank(normalized_label.clone())?;
                 Ok((Some(reg), candidate))
             })
             .await?;
@@ -1041,7 +1214,7 @@ pub async fn reopen_account(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<AccountSessionInfo, ClientError> {
-    validate_account_id(&account_id)?;
+    let account_id = AccountId::parse_input(&account_id)?;
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1049,13 +1222,9 @@ pub async fn reopen_account(
             let reg = read_registry(&root)
                 .await?
                 .ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-            let mut record = reg
-                .accounts
-                .into_iter()
-                .find(|r| r.account_id == account_id)
-                .ok_or_else(|| {
-                    ClientError::not_found(format!("unknown account_id '{account_id}'"))
-                })?;
+            let mut record = reg.find(account_id).cloned().ok_or_else(|| {
+                ClientError::not_found(format!("unknown account_id '{account_id}'"))
+            })?;
             let prev = record.clone();
             match open_or_reuse_account_node(
                 &root,
@@ -1067,22 +1236,20 @@ pub async fn reopen_account(
             .await
             {
                 Ok(node_id) => {
-                    if record != prev {
-                        let rec_id = record.account_id.clone();
-                        let subj = record.subject;
+                    if record != prev
+                        && let Some(subj) = record.subject
+                    {
+                        let rec_id = record.account_id;
                         update_registry(&root, move |current| {
                             let Some(mut cur) = current else {
                                 return Ok((None, ()));
                             };
-                            if let Some(slot) =
-                                cur.accounts.iter_mut().find(|r| r.account_id == rec_id)
-                                && slot.subject.is_none()
-                                && subj.is_some()
-                            {
-                                slot.subject = subj;
-                                return Ok((Some(cur), ()));
+                            match cur.set_subject(rec_id, subj, true) {
+                                Ok(true) => Ok((Some(cur), ())),
+                                Ok(false) => Ok((None, ())),
+                                Err(err) if err.code == ClientErrorCode::NotFound => Ok((None, ())),
+                                Err(err) => Err(err),
                             }
-                            Ok((None, ()))
                         })
                         .await?;
                     }
@@ -1106,7 +1273,7 @@ pub async fn set_active_account(
     root_dir: String,
     account_id: String,
 ) -> Result<String, ClientError> {
-    validate_account_id(&account_id)?;
+    let account_id = AccountId::parse_input(&account_id)?;
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1114,16 +1281,12 @@ pub async fn set_active_account(
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-                if !reg.accounts.iter().any(|r| r.account_id == account_id) {
-                    return Err(ClientError::not_found(format!(
-                        "unknown account_id '{account_id}'"
-                    )));
+                let changed = reg.set_active(account_id)?;
+                if changed {
+                    Ok((Some(reg), account_id.to_hex()))
+                } else {
+                    Ok((None, account_id.to_hex()))
                 }
-                if reg.active_account_id == account_id {
-                    return Ok((None, account_id));
-                }
-                reg.active_account_id = account_id.clone();
-                Ok((Some(reg), account_id))
             })
             .await
         })
@@ -1137,7 +1300,7 @@ pub async fn rename_account(
     account_id: String,
     label: Option<String>,
 ) -> Result<Option<String>, ClientError> {
-    validate_account_id(&account_id)?;
+    let account_id = AccountId::parse_input(&account_id)?;
     let normalized = normalize_account_label(label)?;
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
@@ -1146,18 +1309,12 @@ pub async fn rename_account(
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-                let slot = reg
-                    .accounts
-                    .iter_mut()
-                    .find(|r| r.account_id == account_id)
-                    .ok_or_else(|| {
-                        ClientError::not_found(format!("unknown account_id '{account_id}'"))
-                    })?;
-                if slot.label == normalized {
-                    return Ok((None, normalized));
+                let changed = reg.set_label(account_id, normalized.clone())?;
+                if changed {
+                    Ok((Some(reg), normalized))
+                } else {
+                    Ok((None, normalized))
                 }
-                slot.label = normalized.clone();
-                Ok((Some(reg), normalized))
             })
             .await
         })
@@ -1173,7 +1330,7 @@ pub async fn remove_account(
     bind_addr: Option<String>,
     no_relay: bool,
 ) -> Result<AccountsWorkspace, ClientError> {
-    validate_account_id(&account_id)?;
+    let account_id = AccountId::parse_input(&account_id)?;
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1181,48 +1338,31 @@ pub async fn remove_account(
             let reg = read_registry(&root)
                 .await?
                 .ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-            if !reg.accounts.iter().any(|r| r.account_id == account_id) {
+            if !reg.contains(account_id) {
                 return Err(ClientError::not_found(format!(
                     "unknown account_id '{account_id}'"
                 )));
             }
 
-            let binding = account_binding(&root, &account_id);
+            let binding = account_binding(&root, account_id);
             close_nodes_for_binding(&binding).await?;
-            purge_account_storage(&root, &account_id, key_file.as_deref()).await?;
+            purge_account_storage(&root, account_id, key_file.as_deref()).await?;
 
-            let (mut updated_reg, created_replacement_id) =
-                update_registry(&root, move |current| {
-                    let mut reg = current
-                        .ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-                    let prev_len = reg.accounts.len();
-                    reg.accounts.retain(|r| r.account_id != account_id);
-                    if reg.accounts.len() == prev_len {
-                        return Err(ClientError::not_found(format!(
-                            "unknown account_id '{account_id}'"
-                        )));
-                    }
-                    let mut created_replacement_id = None;
-                    if reg.accounts.is_empty() {
-                        let blank = new_blank_record(None)?;
-                        let blank_id = blank.account_id.clone();
-                        reg.active_account_id = blank_id.clone();
-                        reg.accounts.push(blank);
-                        created_replacement_id = Some(blank_id);
-                    } else if reg.active_account_id == account_id {
-                        reg.active_account_id = reg.accounts[0].account_id.clone();
-                    }
-                    Ok((Some(reg.clone()), (reg, created_replacement_id)))
-                })
-                .await?;
+            let (updated_reg, created_replacement_id) = update_registry(&root, move |current| {
+                let mut reg =
+                    current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
+                let created_replacement_id = reg.remove_or_seed_blank(account_id)?;
+                Ok((Some(reg.clone()), (reg, created_replacement_id)))
+            })
+            .await?;
 
-            let mut sessions = Vec::with_capacity(updated_reg.accounts.len());
-            for record in &mut updated_reg.accounts {
-                let b = account_binding(&root, &record.account_id);
-                if created_replacement_id.as_deref() == Some(record.account_id.as_str()) {
+            let mut sessions = Vec::with_capacity(updated_reg.accounts().len());
+            for mut record in updated_reg.accounts().iter().cloned() {
+                let b = account_binding(&root, record.account_id);
+                if created_replacement_id == Some(record.account_id) {
                     match open_or_reuse_account_node(
                         &root,
-                        record,
+                        &mut record,
                         key_file.as_deref(),
                         bind_addr.as_deref(),
                         no_relay,
@@ -1230,11 +1370,11 @@ pub async fn remove_account(
                     .await
                     {
                         Ok(node_id) => sessions.push(make_session_info(
-                            record,
+                            &record,
                             AccountNodeState::Open { node_id },
                         )),
                         Err(err) => sessions.push(make_session_info(
-                            record,
+                            &record,
                             AccountNodeState::Failed { error: err },
                         )),
                     }
@@ -1251,15 +1391,15 @@ pub async fn remove_account(
                         Some(node_id) => AccountNodeState::Open { node_id },
                         None => AccountNodeState::Closed,
                     };
-                    sessions.push(make_session_info(record, node_state));
+                    sessions.push(make_session_info(&record, node_state));
                 }
             }
 
             Ok(AccountsWorkspace {
                 root_dir: root.dir_str,
-                active_account_id: updated_reg.active_account_id,
+                active_account_id: updated_reg.active_account_id().to_hex(),
                 accounts: sessions,
-                preferences: updated_reg.preferences,
+                preferences: updated_reg.preferences(),
             })
         })
         .await
@@ -1271,37 +1411,6 @@ pub async fn update_client_preferences(
     root_dir: String,
     preferences: ClientPreferences,
 ) -> Result<ClientPreferences, ClientError> {
-    if !(MIN_UI_SCALE_PCT..=MAX_UI_SCALE_PCT).contains(&preferences.ui_scale_pct) {
-        return Err(ClientError::invalid_input(format!(
-            "ui_scale_pct must be between {MIN_UI_SCALE_PCT} and {MAX_UI_SCALE_PCT}"
-        )));
-    }
-    if !(MIN_DOCK_OPACITY_PCT..=MAX_DOCK_OPACITY_PCT).contains(&preferences.dock_opacity_pct) {
-        return Err(ClientError::invalid_input(format!(
-            "dock_opacity_pct must be between {MIN_DOCK_OPACITY_PCT} and {MAX_DOCK_OPACITY_PCT}"
-        )));
-    }
-    if preferences.dock_blur_px > MAX_DOCK_BLUR_PX {
-        return Err(ClientError::invalid_input(format!(
-            "dock_blur_px must be between 0 and {MAX_DOCK_BLUR_PX}"
-        )));
-    }
-    if !(MIN_WINDOW_OPACITY_PCT..=MAX_WINDOW_OPACITY_PCT).contains(&preferences.window_opacity_pct)
-    {
-        return Err(ClientError::invalid_input(format!(
-            "window_opacity_pct must be between {MIN_WINDOW_OPACITY_PCT} and {MAX_WINDOW_OPACITY_PCT}"
-        )));
-    }
-    if preferences.window_blur_px > MAX_WINDOW_BLUR_PX {
-        return Err(ClientError::invalid_input(format!(
-            "window_blur_px must be between 0 and {MAX_WINDOW_BLUR_PX}"
-        )));
-    }
-    if preferences.wallpaper_dim_pct > MAX_WALLPAPER_DIM_PCT {
-        return Err(ClientError::invalid_input(format!(
-            "wallpaper_dim_pct must be between 0 and {MAX_WALLPAPER_DIM_PCT}"
-        )));
-    }
     host::run_on_runtime(async move {
         let root = resolve_root(&root_dir)?;
         let root_key = root.key.clone();
@@ -1309,10 +1418,9 @@ pub async fn update_client_preferences(
             update_registry(&root, move |current| {
                 let mut reg =
                     current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-                if reg.preferences == preferences {
+                if !reg.set_preferences(preferences) {
                     return Ok((None, preferences));
                 }
-                reg.preferences = preferences;
                 Ok((Some(reg), preferences))
             })
             .await
@@ -1359,7 +1467,7 @@ pub(crate) async fn ensure_no_duplicate_user(
     let target_user_hex = hex::encode(user.as_bytes());
     let root = resolve_root(&binding.root_dir)?;
     if let Some(reg) = read_registry(&root).await? {
-        for record in &reg.accounts {
+        for record in reg.accounts() {
             if record.account_id != binding.account_id
                 && record.subject.is_some_and(|s| s.user == user)
             {
@@ -1401,34 +1509,18 @@ pub(crate) async fn record_bound_identity(
     let Some(binding) = host::get_node_binding(node_id)? else {
         return Ok(());
     };
-    let user_hex = hex::encode(subject.user.as_bytes());
     let root = resolve_root(&binding.root_dir)?;
     let root_key = root.key.clone();
     with_root_lock(&root_key, async move {
         update_registry(&root, move |current| {
             let mut reg =
                 current.ok_or_else(|| ClientError::not_found("accounts registry not found"))?;
-            if let Some(conflict) = reg.accounts.iter().find(|r| {
-                r.account_id != binding.account_id
-                    && r.subject.is_some_and(|s| s.user == subject.user)
-            }) {
-                return Err(ClientError::duplicate_account(format!(
-                    "identity {user_hex} is already registered in account {}",
-                    conflict.account_id
-                )));
+            let changed = reg.set_subject(binding.account_id, subject, false)?;
+            if changed {
+                Ok((Some(reg), ()))
+            } else {
+                Ok((None, ()))
             }
-            let slot = reg
-                .accounts
-                .iter_mut()
-                .find(|r| r.account_id == binding.account_id)
-                .ok_or_else(|| {
-                    ClientError::not_found(format!("unknown account_id '{}'", binding.account_id))
-                })?;
-            if slot.subject == Some(subject) {
-                return Ok((None, ()));
-            }
-            slot.subject = Some(subject);
-            Ok((Some(reg), ()))
         })
         .await
     })
@@ -1441,17 +1533,19 @@ mod tests {
 
     #[test]
     fn registry_cbor_roundtrip_and_strict_validation() {
-        let a1 = "0123456789abcdef0123456789abcdef".to_owned();
-        let a2 = "fedcba9876543210fedcba9876543210".to_owned();
+        let a1_hex = "0123456789abcdef0123456789abcdef";
+        let a2_hex = "fedcba9876543210fedcba9876543210";
+        let a1 = AccountId::parse_input(a1_hex).expect("a1");
+        let a2 = AccountId::parse_input(a2_hex).expect("a2");
         let subj1 = DeviceRef {
             user: UserId::from_bytes([0x11_u8; 32]),
             device: DeviceId::from_bytes([0x22_u8; 32]),
         };
-        let reg = AccountRegistryV1 {
-            active_account_id: a2.clone(),
-            accounts: vec![
+        let reg = AccountRegistryV1::from_parts(
+            a2,
+            vec![
                 AccountRegistryRecord {
-                    account_id: a1.clone(),
+                    account_id: a1,
                     label: Some("Work".to_owned()),
                     subject: Some(subj1),
                     created_at_ms: 1_700_000_000_001,
@@ -1463,31 +1557,42 @@ mod tests {
                     created_at_ms: 1_700_000_000_002,
                 },
             ],
-            preferences: ClientPreferences {
+            ClientPreferences {
                 theme_mode: ClientThemeMode::Dark,
                 locale: ClientLocale::ZhCn,
                 ui_scale_mode: ClientUiScaleMode::Manual,
-                ui_scale_pct: 125,
-                dock_opacity_pct: 72,
-                dock_blur_px: 24,
-                window_opacity_pct: 85,
-                window_blur_px: 18,
+                ui_scale_pct: UiScalePct::new_const(125),
+                dock_opacity_pct: DockOpacityPct::new_const(72),
+                dock_blur_px: DockBlurPx::new_const(24),
+                window_opacity_pct: WindowOpacityPct::new_const(85),
+                window_blur_px: WindowBlurPx::new_const(18),
                 wallpaper_fit: WallpaperFit::Contain,
-                wallpaper_dim_pct: 15,
+                wallpaper_dim_pct: WallpaperDimPct::new_const(15),
             },
-        };
+        )
+        .expect("valid registry");
         let bytes = reg.to_canonical_bytes();
         let decoded = AccountRegistryV1::from_canonical_bytes(&bytes).expect("decode registry");
         assert_eq!(decoded, reg);
 
-        let mut dup_user = reg;
-        dup_user.accounts[1].subject = Some(subj1);
-        assert!(AccountRegistryV1::from_canonical_bytes(&dup_user.to_canonical_bytes()).is_err());
+        // Constructing a registry with a duplicate UserId or missing active account must fail closed.
+        let mut dup_accounts = reg.accounts().to_vec();
+        dup_accounts[1].subject = Some(subj1);
+        assert!(AccountRegistryV1::from_parts(a2, dup_accounts, reg.preferences()).is_err());
+        assert!(
+            AccountRegistryV1::from_parts(
+                AccountId::parse_input("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("a3"),
+                reg.accounts().to_vec(),
+                reg.preferences(),
+            )
+            .is_err()
+        );
+        assert!(AccountRegistryV1::from_parts(a1, Vec::new(), reg.preferences()).is_err());
 
         // Malformed wire record with user_hex present and device_hex absent must be rejected on decode.
         let mut enc = Encoder::default();
         enc.array(5);
-        enc.text(&a1);
+        enc.text(a1_hex);
         encode_opt_text(&mut enc, None);
         encode_opt_text(&mut enc, Some(&hex::encode(subj1.user.as_bytes())));
         encode_opt_text(&mut enc, None);
@@ -1525,9 +1630,9 @@ mod tests {
             if let Ok(reg) = AccountRegistryV1::from_canonical_bytes(slice) {
                 assert_eq!(reg.to_canonical_bytes().as_slice(), slice);
                 assert!(
-                    reg.accounts
+                    reg.accounts()
                         .iter()
-                        .any(|a| a.account_id == reg.active_account_id)
+                        .any(|a| a.account_id == reg.active_account_id())
                 );
             }
             if let Ok(rec) = AccountRegistryRecord::from_canonical_bytes(slice) {
@@ -1555,19 +1660,19 @@ mod tests {
         }
 
         // Mutate a valid encoded AccountRegistryV1 across truncations and bit flips.
-        let valid = AccountRegistryV1 {
-            active_account_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            accounts: vec![AccountRegistryRecord {
-                account_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        let id = AccountId::parse_input("0123456789abcdef0123456789abcdef").expect("id");
+        let valid = AccountRegistryV1::single(
+            AccountRegistryRecord {
+                account_id: id,
                 label: Some("Primary".to_owned()),
                 subject: Some(DeviceRef {
                     user: UserId::from_bytes([0x11; 32]),
                     device: DeviceId::from_bytes([0x22; 32]),
                 }),
                 created_at_ms: 1_750_000_000_000,
-            }],
-            preferences: ClientPreferences::default(),
-        };
+            },
+            ClientPreferences::default(),
+        );
         let encoded = valid.to_canonical_bytes();
         check_bijection(&encoded);
         for trunc in 0..encoded.len() {
@@ -1580,5 +1685,29 @@ mod tests {
                 check_bijection(&mutated);
             }
         }
+    }
+
+    #[test]
+    fn decode_registry_bytes_detects_newer_version_regardless_of_array_arity() {
+        // Simulate a future v2 account registry with 5 array elements instead of v1's 4.
+        let mut enc_v2 = Encoder::default();
+        enc_v2.array(5);
+        enc_v2.unsigned(2);
+        enc_v2.text("0123456789abcdef0123456789abcdef");
+        enc_v2.array(0);
+        enc_v2.array(0);
+        enc_v2.text("future-v2-field");
+        let err_v2 = decode_registry_bytes(&enc_v2.into_bytes()).expect_err("v2 must fail");
+        assert_eq!(err_v2.code, ClientErrorCode::StorageVersionTooNew);
+
+        // Version 0 and truncated/non-CBOR bytes report StorageCorrupt, not StorageVersionTooNew.
+        let mut enc_v0 = Encoder::default();
+        enc_v0.array(4);
+        enc_v0.unsigned(0);
+        let err_v0 = decode_registry_bytes(&enc_v0.into_bytes()).expect_err("v0 must fail");
+        assert_eq!(err_v0.code, ClientErrorCode::StorageCorrupt);
+
+        let err_garbage = decode_registry_bytes(b"not-cbor").expect_err("garbage must fail");
+        assert_eq!(err_garbage.code, ClientErrorCode::StorageCorrupt);
     }
 }

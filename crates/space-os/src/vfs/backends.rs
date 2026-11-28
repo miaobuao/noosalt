@@ -50,6 +50,10 @@ pub fn map_fabric_err(err: FabricError) -> VfsError {
         FabricError::Node(n) => match n {
             peer_fabric::NodeError::Locked => VfsError::PermissionDenied,
             peer_fabric::NodeError::Kernel(k) => map_fabric_err(FabricError::Rejected(k)),
+            peer_fabric::NodeError::Hal(peer_fabric::HalError::VersionTooNew {
+                found,
+                supported,
+            }) => VfsError::VersionTooNew { found, supported },
             other => VfsError::Backend(format!("{other:?}")),
         },
         FabricError::Transport(s) => VfsError::Backend(s),

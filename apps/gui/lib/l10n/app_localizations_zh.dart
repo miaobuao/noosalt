@@ -298,6 +298,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errStorageCorrupt => '本地存储完整性校验失败。';
 
   @override
+  String get errStorageVersionTooNew => '本地工作区数据由更新版本创建，请升级应用后再试。';
+
+  @override
   String get errStorageError => '本地存储操作失败。';
 
   @override

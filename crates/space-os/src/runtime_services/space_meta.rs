@@ -6,7 +6,7 @@ use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
-use crate::vfs::SchemaVersionV1;
+use crate::vfs::VersionedJson;
 
 pub const SPACE_MANIFEST_PATH: &str = "/etc/space.json";
 pub const SPACE_ICONS_DIR: &str = "/share/icons";
@@ -16,24 +16,42 @@ const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
 /// Space-level declarative manifest stored at `/etc/space.json` on the domain's physical root.
 /// Only stores metadata references (such as `icon` pointing to `/share/icons/...`),
 /// preserving unknown future keys via `extra` when updating `schema_version = 1`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Deliberately does NOT implement `serde::Deserialize` directly so callers cannot bypass
+/// [`VersionedJson::decode_v1`] via raw `serde_json::from_slice`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SpaceManifest {
-    #[serde(default)]
-    pub schema_version: SchemaVersionV1,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpaceManifestWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl SpaceManifest {
     pub fn parse_validated(bytes: &[u8]) -> Result<Self, VfsError> {
-        serde_json::from_slice(bytes)
-            .map_err(|e| VfsError::InvalidInput(format!("invalid space.json: {e}")))
+        let wire: SpaceManifestWire = VersionedJson::decode_v1(bytes, "invalid space.json")
+            .map_err(|e| match e {
+                err @ VfsError::VersionTooNew { .. } => err,
+                other => VfsError::InvalidInput(other.to_string()),
+            })?;
+        Ok(Self {
+            icon: wire.icon,
+            extra: wire.extra,
+        })
     }
 
     pub fn to_pretty_bytes(&self) -> Result<Vec<u8>, VfsError> {
-        serde_json::to_vec_pretty(self).map_err(|e| VfsError::Backend(e.to_string()))
+        let wire = SpaceManifestWire {
+            icon: self.icon.clone(),
+            extra: self.extra.clone(),
+        };
+        VersionedJson::encode_pretty_v1(&wire)
     }
 }
 
@@ -840,7 +858,11 @@ pub async fn set_space_icon(
     let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/logo.{ext}"))?;
 
     let mut manifest = match backend.read(&manifest_path).await {
-        Ok(existing) => SpaceManifest::parse_validated(&existing).unwrap_or_default(),
+        Ok(existing) => match SpaceManifest::parse_validated(&existing) {
+            Ok(doc) => doc,
+            Err(err @ VfsError::VersionTooNew { .. }) => return Err(err),
+            Err(_) => SpaceManifest::default(),
+        },
         Err(VfsError::NotFound) => SpaceManifest::default(),
         Err(err) => return Err(err),
     };
@@ -897,13 +919,17 @@ pub async fn clear_space_icon(
         Err(err) => return Err(err),
     };
 
-    let Ok(mut manifest) = SpaceManifest::parse_validated(&raw) else {
-        match backend.remove(&manifest_path).await {
-            Ok(()) | Err(VfsError::NotFound) => {}
-            Err(err) => return Err(err),
+    let mut manifest = match SpaceManifest::parse_validated(&raw) {
+        Ok(doc) => doc,
+        Err(err @ VfsError::VersionTooNew { .. }) => return Err(err),
+        Err(_) => {
+            match backend.remove(&manifest_path).await {
+                Ok(()) | Err(VfsError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+            cache.invalidate(space);
+            return Ok(());
         }
-        cache.invalidate(space);
-        return Ok(());
     };
 
     let managed_icon = manifest
@@ -1187,6 +1213,47 @@ mod tests {
 
         let evil_utf8_attr = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect data-x="中文" fill="url(https://evil.example/a.svg)"/></svg>"#;
         assert!(validate_safe_svg(evil_utf8_attr.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn space_manifest_v2_refuses_overwrite_or_deletion_on_icon_mutation() {
+        use std::num::NonZeroU64;
+
+        let backend = space_vfs::MemoryBackend::new();
+        let etc = VfsPath::parse("/etc").unwrap();
+        backend.mkdir(&etc).await.unwrap();
+        let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).unwrap();
+        let v2_bytes = br#"{"schema_version":2,"futureField":"keep-me"}"#;
+        backend.write(&manifest_path, v2_bytes).await.unwrap();
+
+        let cache = SpaceIconCache::default();
+        let space = SpaceId::from_bytes([0x99; 32]);
+        let valid_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
+
+        let set_err = set_space_icon(space, &backend, &cache, "logo.svg", valid_svg)
+            .await
+            .expect_err("set_space_icon must refuse v2 manifest");
+        assert_eq!(
+            set_err,
+            VfsError::VersionTooNew {
+                found: Some(NonZeroU64::new(2).unwrap()),
+                supported: NonZeroU64::MIN,
+            }
+        );
+
+        let clear_err = clear_space_icon(space, &backend, &cache)
+            .await
+            .expect_err("clear_space_icon must refuse v2 manifest");
+        assert_eq!(
+            clear_err,
+            VfsError::VersionTooNew {
+                found: Some(NonZeroU64::new(2).unwrap()),
+                supported: NonZeroU64::MIN,
+            }
+        );
+
+        // The v2 manifest must remain completely untouched.
+        assert_eq!(backend.read(&manifest_path).await.unwrap(), v2_bytes);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

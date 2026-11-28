@@ -50,6 +50,7 @@ enum ClientErrorCodeDto {
   keyHostUnavailable,
   storageBusy,
   storageCorrupt,
+  storageVersionTooNew,
   storageError,
   missingObject,
   networkError,
