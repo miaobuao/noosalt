@@ -1,7 +1,7 @@
-//! L0 Core Primitives:
+//! Core protocol primitives:
 //! - Pure Rust deterministic RFC 8949 CBOR, strong typed IDs, and domain-separated cryptography.
 //! - Strictly isolated `blob_compression` module (the sole workspace boundary allowed to link
-//!   `zstd` / `zstd-sys`, exclusively serving L1 `Blob` `DataChunk` transparent compression).
+//!   `zstd` / `zstd-sys`, exclusively serving encrypted blob data-chunk transparent compression).
 #![cfg_attr(
     not(test),
     deny(
@@ -46,7 +46,6 @@ pub use ids::{
     Ed25519VerifyingId, EndpointId, GroupId, HpkePublicKey, IdentityProfileId, InvitationId,
     ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
     RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId,
-    WriteGrantId,
 };
 pub use reconcile::{
     MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,

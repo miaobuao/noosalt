@@ -137,9 +137,7 @@ pub fn resolve_open_candidates(
     let action = req.action;
     let mut candidates = Vec::new();
     for pkg in installed {
-        if pkg.provides.iter().any(|p| p == CONTRACT_SURFACE_WM)
-            && pkg.file_handlers.is_empty()
-        {
+        if pkg.provides.iter().any(|p| p == CONTRACT_SURFACE_WM) && pkg.file_handlers.is_empty() {
             continue;
         }
         let mut best: Option<(MatchTier, String, String)> = None;

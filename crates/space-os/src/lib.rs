@@ -23,13 +23,12 @@ mod kani_proofs;
 
 pub use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
-    BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, ChildTakeoverGrant, DagPolicy,
-    DeviceRef, DomainControlId, DomainControlOp, DomainGenesisSpec, DomainVisibility,
-    EphemeralChannel, EphemeralClass, EphemeralMessage, EphemeralPayload, EphemeralPublishRequest,
-    EphemeralTarget, FabricError, FabricEvent, FabricFacade, GrantableRole, GroupId, InlinePayload,
-    LocalWorkReason, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectScope, RecordId,
-    RecordSummaryPage, RetentionRef, Role, StorageEpoch, SubkeyClaimV1, SubkeyId, TakeoverProof,
-    TipsPageLimit, TipsQuery, TypeId, UserId, WritePolicy,
+    BlobCompressionV1, BlobRef, BoundedCanonicalSet, CanonicalSet, DagPolicy, DeviceRef,
+    DomainControlId, DomainControlOp, DomainGenesisSpec, EphemeralChannel, EphemeralClass,
+    EphemeralMessage, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricError,
+    FabricEvent, FabricFacade, GrantableRole, GroupId, InlinePayload, LocalWorkReason, ObjectFlags,
+    ObjectGenesisV1, ObjectId, ObjectScope, RecordId, RecordSummaryPage, RetentionRef, Role,
+    StorageEpoch, SubkeyClaimV1, SubkeyId, TipsPageLimit, TipsQuery, TypeId, UserId, WritePolicy,
 };
 pub use projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,

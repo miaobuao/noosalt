@@ -204,18 +204,13 @@ pub enum UserDropPayloadV1 {
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
         root_object: Option<ObjectId>,
     },
-    /// Asynchronous single-object `WriteGrant` delivery.
-    WriteGrantDelivery {
-        domain: AccessDomainId,
-        control_record: Box<DomainControlRecordV1>,
-    },
     /// Offline management approval proposal or signed decision.
     GovernanceProposal {
         domain: AccessDomainId,
         proposal_id: RecordId,
         payload: Vec<u8>,
     },
-    /// Rotated `PhaseSecret` distribution for active members after revocation / rotation (S3).
+    /// Rotated `PhaseSecret` distribution for active members after revocation / rotation.
     PhaseSecretUpdate {
         domain: AccessDomainId,
         domain_controls: Vec<DomainControlRecordV1>,
@@ -250,16 +245,6 @@ impl WireValue for UserDropPayloadV1 {
                 }
                 encoder.option(root_object.as_ref());
             }
-            Self::WriteGrantDelivery {
-                domain,
-                control_record,
-            } => {
-                encoder.array(4);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(1);
-                domain.encode(encoder);
-                control_record.encode(encoder);
-            }
             Self::GovernanceProposal {
                 domain,
                 proposal_id,
@@ -267,7 +252,7 @@ impl WireValue for UserDropPayloadV1 {
             } => {
                 encoder.array(5);
                 SchemaVersion.encode(encoder);
-                encoder.unsigned(2);
+                encoder.unsigned(1);
                 domain.encode(encoder);
                 proposal_id.encode(encoder);
                 encoder.bytes(payload);
@@ -279,7 +264,7 @@ impl WireValue for UserDropPayloadV1 {
             } => {
                 encoder.array(5);
                 SchemaVersion.encode(encoder);
-                encoder.unsigned(3);
+                encoder.unsigned(2);
                 domain.encode(encoder);
                 encoder.array(domain_controls.len() as u64);
                 for dc in domain_controls {
@@ -337,23 +322,12 @@ impl WireValue for UserDropPayloadV1 {
                     root_object,
                 })
             }
-            (1, 4) => {
-                let domain = AccessDomainId::decode(decoder)?;
-                let control_record = Box::new(DomainControlRecordV1::decode(decoder)?);
-                if control_record.domain != domain {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::WriteGrantDelivery {
-                    domain,
-                    control_record,
-                })
-            }
-            (2, 5) => Ok(Self::GovernanceProposal {
+            (1, 5) => Ok(Self::GovernanceProposal {
                 domain: AccessDomainId::decode(decoder)?,
                 proposal_id: RecordId::decode(decoder)?,
                 payload: decoder.bounded_bytes(MAX_DROP_ENVELOPE_BYTES)?,
             }),
-            (3, 5) => {
+            (2, 5) => {
                 let domain = AccessDomainId::decode(decoder)?;
                 let nc = decoder.bounded_array_len_max(512)?;
                 let mut domain_controls = Vec::new();
@@ -3014,54 +2988,6 @@ impl crate::engine::FabricNode {
                     });
                 Ok(UserPayloadApplyOutcome::Applied { made_progress })
             }
-            UserDropPayloadV1::WriteGrantDelivery {
-                domain,
-                control_record,
-            } => {
-                // Enforce strict domain binding!
-                if control_record.domain != *domain {
-                    return Ok(UserPayloadApplyOutcome::Rejected);
-                }
-                match self
-                    .node
-                    .apply_domain_control((**control_record).clone())
-                    .await
-                {
-                    Ok(head) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "watch channel may have no subscribers"
-                        )]
-                        let _ =
-                            self.events_tx
-                                .send(crate::facade::FabricEvent::DomainControlUpdated {
-                                    domain: *domain,
-                                    head,
-                                });
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "watch channel may have no subscribers"
-                        )]
-                        let _ = self.events_tx.send(
-                            crate::facade::FabricEvent::DropUserPayloadReceived {
-                                parent_domain: user_env.parent_domain,
-                                uploader: user_env.uploader,
-                                payload: Box::new(payload),
-                            },
-                        );
-                        Ok(UserPayloadApplyOutcome::Applied {
-                            made_progress: true,
-                        })
-                    }
-                    Err(NodeError::Kernel(
-                        node_substrate::KernelError::UnknownDomain
-                        | node_substrate::KernelError::InvalidControlChain
-                        | node_substrate::KernelError::MissingParentControlAnchor,
-                    )) => Ok(UserPayloadApplyOutcome::PendingDependency),
-                    Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => Err(err.into()),
-                    Err(_) => Ok(UserPayloadApplyOutcome::Rejected),
-                }
-            }
             UserDropPayloadV1::GovernanceProposal { .. } => {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -4117,9 +4043,8 @@ mod tests {
     };
     use node_substrate::{
         AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DeviceIdentity,
-        DomainVisibility, EndpointId, GrantableRole, InlinePayload, LocalNode, ObjectFlags,
-        ObjectGenesisV1, RecordPayloadV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
-        WritePolicy,
+        EndpointId, GrantableRole, InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1,
+        RecordPayloadV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
     };
 
     use super::{DropEnvelopeV1, derive_domain_drop_bucket};
@@ -4197,14 +4122,13 @@ mod tests {
         alice_fab
             .create_domain(DomainGenesisSpec {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
             })
             .await
             .expect("create domain");
         let dom = alice_local.domain_state(domain).expect("s").expect("e");
-        for dc in dom.control_records() {
+        for dc in dom.control_records_topo() {
             bob_local
                 .apply_domain_control(dc.clone())
                 .await
@@ -4252,7 +4176,8 @@ mod tests {
             .await
             .expect("rec2");
         let rec2 = alice_local
-            .get_record(domain, rec2_id)
+            .get_record_async(domain, rec2_id)
+            .await
             .expect("r2")
             .expect("ex")
             .0;
@@ -4294,11 +4219,19 @@ mod tests {
         }
         assert!(saw_gap, "Must emit DropGapDetected on live seq=2 gap");
         assert!(
-            bob_local.get_record(domain, rec1_id).expect("r1").is_some(),
+            bob_local
+                .get_record_async(domain, rec1_id)
+                .await
+                .expect("r1")
+                .is_some(),
             "Fallback Sync must pull missing rec1"
         );
         assert!(
-            bob_local.get_record(domain, rec2_id).expect("r2").is_some(),
+            bob_local
+                .get_record_async(domain, rec2_id)
+                .await
+                .expect("r2")
+                .is_some(),
             "Staged rec2 must automatically drain and admit after fallback Sync pulls rec1"
         );
         assert!(bob_fab.pending_drop_dependencies().is_empty());

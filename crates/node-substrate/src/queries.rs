@@ -1,0 +1,1309 @@
+//! Bounded paginated queries over hot control state and LRU-accelerated normalized KV rows,
+//! plus `NS_KEY_SHARDS` sharded HPKE storage and O(log S) user-range lookup.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
+
+use bytes::Bytes;
+use replica_kernel::{
+    AccessDomainId, BlobChunkId, CanonicalSet, CipherObjectV1, DeviceId, DeviceRef, DeviceStatus,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, EndpointId,
+    HpkePublicKey, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadStateV1, ObjectId, PhaseSecret, RecordId,
+    RecordPlaintextV1, RefScope, Role, SignedRecordV1, UserControlRecordV1, UserId, WireValue,
+    can_user_edit_object, open_manifest_branch,
+};
+
+use crate::hal::{HalError, KvWriteOp};
+use crate::lifecycle::{LocalNode, NodeError};
+use crate::store_schema::{
+    NS_BLOB_REFCOUNTS, NS_KEY_SHARDS, NS_OBJECTS, NS_PHASE_RECORDS, NS_RECORD_INDEX, NS_RECORDS,
+    NS_REJECTED_RECORDS, StoredRecordRowV1, blob_refcount_key, decode_key_shard_bundle,
+    encode_key_shard_bundle, key_shard_key, key_shard_prefix, parse_phase_record_key,
+    phase_record_prefix, record_index_key, record_object_prefix, unseal_object_head_row,
+};
+
+/// Bounded pagination limit (`1..=256`, default `64`) for `LocalNode::read_tips`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TipsPageLimit(NonZeroU16);
+
+impl TipsPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for TipsPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TipsQuery {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub cursor: Option<RecordId>,
+    pub limit: TipsPageLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordSummary {
+    pub record_id: RecordId,
+    pub causal_height: u64,
+    pub scope: RefScope,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordSummaryPage {
+    items: Vec<RecordSummary>,
+    next_cursor: Option<RecordId>,
+    snapshot_rev: u64,
+}
+
+impl RecordSummaryPage {
+    pub fn new(items: Vec<RecordSummary>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|s| s.record_id)
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[RecordSummary] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<RecordId> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<RecordSummary>, Option<RecordId>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
+/// Hard-capped page limit for `query_object_records_async` (`1..=256`, default `64`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ObjectRecordPageLimit(NonZeroU16);
+
+impl ObjectRecordPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for ObjectRecordPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ObjectRecordCursor {
+    pub causal_height: u64,
+    pub record_id: RecordId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectRecordQuery {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub cursor: Option<ObjectRecordCursor>,
+    pub limit: ObjectRecordPageLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedObjectRecordPage {
+    items: Vec<AdmittedObjectRecord>,
+    next_cursor: Option<ObjectRecordCursor>,
+    snapshot_rev: u64,
+}
+
+impl AdmittedObjectRecordPage {
+    pub fn new(items: Vec<AdmittedObjectRecord>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|r| ObjectRecordCursor {
+                causal_height: r.causal_height,
+                record_id: r.record_id,
+            })
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[AdmittedObjectRecord] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<ObjectRecordCursor> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<AdmittedObjectRecord>, Option<ObjectRecordCursor>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
+/// Hard-capped page limit for `query_domain_members` (`1..=256`, default `64`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RosterPageLimit(NonZeroU16);
+
+impl RosterPageLimit {
+    pub const MAX: u16 = 256;
+    pub const DEFAULT: Self = Self(NonZeroU16::MIN.saturating_add(63));
+
+    pub const fn new(raw: u16) -> Option<Self> {
+        let Some(nz) = NonZeroU16::new(raw) else {
+            return None;
+        };
+        if nz.get() > Self::MAX {
+            return None;
+        }
+        Some(Self(nz))
+    }
+
+    pub const fn clamped(raw: u16) -> Self {
+        let clamped = if raw == 0 {
+            1
+        } else if raw > Self::MAX {
+            Self::MAX
+        } else {
+            raw
+        };
+        match NonZeroU16::new(clamped) {
+            Some(nz) => Self(nz),
+            None => Self::DEFAULT,
+        }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
+impl Default for RosterPageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RosterPageQuery {
+    pub domain: AccessDomainId,
+    pub cursor: Option<UserId>,
+    pub limit: RosterPageLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainRosterPage {
+    items: Vec<(UserId, Role)>,
+    next_cursor: Option<UserId>,
+    snapshot_rev: u64,
+}
+
+impl DomainRosterPage {
+    pub fn new(items: Vec<(UserId, Role)>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|(u, _)| *u)
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[(UserId, Role)] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<UserId> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<(UserId, Role)>, Option<UserId>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserDeviceStatus {
+    ManagementHost,
+    Active,
+    Retired,
+}
+
+impl UserDeviceStatus {
+    pub const fn is_management_host(self) -> bool {
+        matches!(self, Self::ManagementHost)
+    }
+
+    pub const fn is_retired(self) -> bool {
+        matches!(self, Self::Retired)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserDeviceSummary {
+    pub device: DeviceId,
+    pub endpoint: Option<EndpointId>,
+    pub status: UserDeviceStatus,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedObjectRecord {
+    pub record_id: RecordId,
+    pub signed: SignedRecordV1,
+    pub plaintext: RecordPlaintextV1,
+    pub causal_height: u64,
+    pub scope: RefScope,
+}
+
+impl LocalNode {
+    // ==================== Hot Control-Plane Queries ====================
+
+    pub fn user_devices(&self, user: UserId) -> Result<Vec<UserDeviceSummary>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&user) else {
+            return Ok(Vec::new());
+        };
+        let mgmt_host = st.management_host();
+        Ok(st
+            .devices()
+            .iter()
+            .map(|(&device, dev_status)| match dev_status {
+                DeviceStatus::Active { endpoint, .. } => UserDeviceSummary {
+                    device,
+                    endpoint: *endpoint,
+                    status: if mgmt_host == Some(device) {
+                        UserDeviceStatus::ManagementHost
+                    } else {
+                        UserDeviceStatus::Active
+                    },
+                },
+                DeviceStatus::Retired => UserDeviceSummary {
+                    device,
+                    endpoint: None,
+                    status: UserDeviceStatus::Retired,
+                },
+            })
+            .collect())
+    }
+
+    pub fn user_control_records(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .users
+            .get(&user)
+            .map(|st| st.records().to_vec())
+            .unwrap_or_default())
+    }
+
+    pub fn all_user_controls(&self) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let mut out = Vec::new();
+        for st in guard.users.values() {
+            out.extend(st.records().iter().cloned());
+        }
+        Ok(out)
+    }
+
+    pub fn is_device_active(&self, device: DeviceRef) -> Result<bool, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .users
+            .get(&device.user)
+            .is_some_and(|st| st.is_device_active(device.device)))
+    }
+
+    pub fn user_active_device_hpke_keys(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<(DeviceId, HpkePublicKey)>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&user) else {
+            return Ok(Vec::new());
+        };
+        Ok(st
+            .devices()
+            .iter()
+            .filter_map(|(&dev_id, &status)| match status {
+                DeviceStatus::Active { hpke_pubkey, .. } => Some((dev_id, hpke_pubkey)),
+                DeviceStatus::Retired => None,
+            })
+            .collect())
+    }
+
+    pub fn active_device_hpke_key(
+        &self,
+        dev: DeviceRef,
+    ) -> Result<Option<HpkePublicKey>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(st) = guard.users.get(&dev.user) else {
+            return Ok(None);
+        };
+        Ok(st.active_device_hpke_key(dev.device))
+    }
+
+    pub fn domain_state(&self, domain: AccessDomainId) -> Result<Option<DomainState>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.domains.get(&domain).cloned())
+    }
+
+    pub fn list_domains(&self) -> Result<Vec<AccessDomainId>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.domains.keys().copied().collect())
+    }
+
+    pub fn domain_control_records(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<DomainControlRecordV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .domains
+            .get(&domain)
+            .map(|d| d.control_records_topo().into_iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    pub fn domain_phase_secret(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<Option<PhaseSecret>, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        Ok(guard.phase_secrets.get(&(domain, phase)).cloned())
+    }
+
+    pub fn domain_all_phase_secrets(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<BTreeMap<DomainControlId, PhaseSecret>, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let start = (domain, DomainControlId::from_bytes([0u8; 32]));
+        let end = (domain, DomainControlId::from_bytes([0xFF; 32]));
+        Ok(guard
+            .phase_secrets
+            .range(start..=end)
+            .map(|(&(_, cid), sec)| (cid, sec.clone()))
+            .collect())
+    }
+
+    pub fn effective_role(
+        &self,
+        domain: AccessDomainId,
+        user: UserId,
+    ) -> Result<Option<Role>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(None);
+        };
+        let parent = guard.parent_domain_of(dom);
+        Ok(dom.effective_role(user, parent))
+    }
+
+    /// Evaluates `user`'s historical effective role at `policy_phase` in `domain` (including
+    /// parent-domain authority intersection for managed child domains).
+    pub fn effective_role_at_phase(
+        &self,
+        domain: AccessDomainId,
+        user: UserId,
+        phase: DomainControlId,
+    ) -> Result<Option<Role>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(None);
+        };
+        let parent = guard.parent_domain_of(dom);
+        Ok(dom.effective_role_at_phase(user, phase, parent))
+    }
+
+    pub fn is_publish_blocked_by_barrier(&self, domain: AccessDomainId) -> Result<bool, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(false);
+        };
+        let parent = guard.parent_domain_of(dom);
+        Ok(dom.has_unrotated_parent_revocation(parent))
+    }
+
+    pub fn query_domain_members(
+        &self,
+        query: RosterPageQuery,
+    ) -> Result<DomainRosterPage, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.domains.get(&query.domain) else {
+            return Err(KernelError::UnknownDomain.into());
+        };
+        let parent_state = guard.parent_domain_of(dom);
+        let limit = usize::from(query.limit.get());
+        let mut items = Vec::with_capacity(limit.min(dom.members().len()));
+        let mut has_more = false;
+        let range = match query.cursor {
+            Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        for (&u, _) in dom.members().range(range) {
+            let Some(eff) = dom.effective_role(u, parent_state) else {
+                continue;
+            };
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            items.push((u, eff));
+        }
+        Ok(DomainRosterPage::new(items, has_more, guard.snapshot_rev))
+    }
+
+    pub fn list_local_works(&self) -> Result<Vec<LocalWorkEntry>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard.local_works.clone())
+    }
+
+    fn collect_domain_control_chain_users(dom: &DomainState, out_users: &mut BTreeSet<UserId>) {
+        out_users.insert(dom.genesis().founder);
+        out_users.insert(dom.current_owner());
+        for rec in dom.control_records_topo() {
+            out_users.insert(rec.author.user);
+            match &rec.op {
+                DomainControlOp::TransferOwnership { new_owner } => {
+                    out_users.insert(*new_owner);
+                }
+                DomainControlOp::GrantPhaseAccess { recipient, .. } => {
+                    out_users.insert(recipient.user);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn domain_member_user_controls(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut users = BTreeSet::new();
+        users.insert(unlocked.local_device.user_id());
+        if let Some(dom) = guard.domains.get(&domain) {
+            Self::collect_domain_control_chain_users(dom, &mut users);
+            for &u in dom.members().keys() {
+                users.insert(u);
+            }
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                Self::collect_domain_control_chain_users(pdom, &mut users);
+            }
+        }
+        let mut out = Vec::new();
+        for u in users {
+            if let Some(st) = guard.users.get(&u) {
+                out.extend(st.records().iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn domain_essential_bootstrap_user_controls(
+        &self,
+        domain: AccessDomainId,
+        extra_users: &[UserId],
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut users = BTreeSet::new();
+        users.insert(unlocked.local_device.user_id());
+        for &u in extra_users {
+            users.insert(u);
+        }
+        if let Some(dom) = guard.domains.get(&domain) {
+            Self::collect_domain_control_chain_users(dom, &mut users);
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                Self::collect_domain_control_chain_users(pdom, &mut users);
+            }
+        }
+        let mut out = Vec::new();
+        for u in users {
+            if let Some(st) = guard.users.get(&u) {
+                out.extend(st.records().iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn active_domain_recipient_devices(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<(DeviceRef, HpkePublicKey)>, NodeError> {
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(Vec::new());
+        };
+        let parent = guard.parent_domain_of(dom);
+        let mut recipients = Vec::new();
+        for &user in dom.members().keys() {
+            if dom.effective_role(user, parent).is_none() {
+                continue;
+            }
+            if let Some(ustate) = guard.users.get(&user) {
+                for (&dev_id, &status) in ustate.devices() {
+                    if let DeviceStatus::Active { hpke_pubkey, .. } = status {
+                        recipients.push((
+                            DeviceRef {
+                                user,
+                                device: dev_id,
+                            },
+                            hpke_pubkey,
+                        ));
+                    }
+                }
+            }
+        }
+        recipients.sort_by_key(|(d, _)| *d);
+        Ok(recipients)
+    }
+
+    // ==================== Sharded HPKE Key Distribution Storage ====================
+
+    pub async fn store_key_distribution_shards(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        shards: &[(KeyShardV1, KeyShardInclusionProofV1)],
+    ) -> Result<(), NodeError> {
+        if shards.is_empty() {
+            return Ok(());
+        }
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+        let mut ops = Vec::with_capacity(shards.len());
+        let mut ranges = Vec::with_capacity(shards.len());
+        for (shard, proof) in shards {
+            ops.push(KvWriteOp::Put {
+                ns: NS_KEY_SHARDS,
+                key: key_shard_key(domain, phase, shard.shard_index()),
+                value: Bytes::from(encode_key_shard_bundle(shard, proof)),
+            });
+            ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
+        }
+        self.persist_batch_durable(ops).await?;
+
+        ranges.sort_by_key(|(first, _, _)| *first);
+        let mut guard = self.lock_inner()?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked.key_shard_ranges.insert((domain, phase), ranges);
+        }
+        Ok(())
+    }
+
+    async fn ensure_key_shard_ranges_cached(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<Vec<(UserId, UserId, u32)>, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            if let Some(ranges) = unlocked.key_shard_ranges.get(&(domain, phase)) {
+                return Ok(ranges.clone());
+            }
+        }
+        let rows =
+            Self::scan_prefix_all(&self.store, NS_KEY_SHARDS, key_shard_prefix(domain, phase))
+                .await?;
+        let mut rebuilt_ranges = Vec::with_capacity(rows.len());
+        for (_, raw) in rows {
+            let (shard, _proof) = decode_key_shard_bundle(&raw)?;
+            rebuilt_ranges.push((shard.first_user(), shard.last_user(), shard.shard_index()));
+        }
+        rebuilt_ranges.sort_by_key(|(first, _, _)| *first);
+        let mut guard = self.lock_inner()?;
+        if let Ok(unlocked) = guard.unlocked_mut() {
+            unlocked
+                .key_shard_ranges
+                .insert((domain, phase), rebuilt_ranges.clone());
+        }
+        Ok(rebuilt_ranges)
+    }
+
+    pub async fn has_key_shards_for_phase(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<bool, NodeError> {
+        let ranges = self.ensure_key_shard_ranges_cached(domain, phase).await?;
+        Ok(!ranges.is_empty())
+    }
+
+    pub async fn find_key_shard_for_user(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        user: UserId,
+    ) -> Result<Option<(KeyShardV1, KeyShardInclusionProofV1)>, NodeError> {
+        let ranges = self.ensure_key_shard_ranges_cached(domain, phase).await?;
+        let pos = ranges.partition_point(|(_, last, _)| *last < user);
+        let Some(&(_, _, shard_idx)) = ranges
+            .get(pos)
+            .filter(|(first, last, _)| *first <= user && user <= *last)
+        else {
+            return Ok(None);
+        };
+        let key = key_shard_key(domain, phase, shard_idx);
+        let Some(raw) = self.store.get(NS_KEY_SHARDS, &key).await? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_key_shard_bundle(&raw)?))
+    }
+
+    // ==================== LRU-Accelerated Normalized KV Object & Record Queries ====================
+
+    pub async fn can_user_edit_object(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        user: UserId,
+    ) -> Result<bool, NodeError> {
+        let Some(head) = self.load_object_head_cached(domain, object).await? else {
+            return Ok(false);
+        };
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(false);
+        };
+        let parent = guard.parent_domain_of(dom);
+        Ok(can_user_edit_object(dom, parent, &head.genesis, user))
+    }
+
+    pub async fn read_tips(&self, query: TipsQuery) -> Result<RecordSummaryPage, NodeError> {
+        let snapshot_rev = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            guard.snapshot_rev
+        };
+        let Some(head) = self
+            .load_object_head_cached(query.domain, query.object)
+            .await?
+        else {
+            return Ok(RecordSummaryPage::new(Vec::new(), false, snapshot_rev));
+        };
+        let limit = usize::from(query.limit.get());
+        let tip_range = match query.cursor {
+            Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
+            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+        };
+        let mut selected = Vec::with_capacity(limit.min(head.tips().len()));
+        let mut has_more = false;
+        for &rid in head.tips().range(tip_range) {
+            if selected.len() == limit {
+                has_more = true;
+                break;
+            }
+            selected.push(rid);
+        }
+        let mut items = Vec::with_capacity(selected.len());
+        for rid in selected {
+            let (height, scope) = match self
+                .load_record_meta_cached(query.domain, query.object, rid)
+                .await?
+            {
+                Some(meta) => (meta.causal_height, meta.scope),
+                None => (0, RefScope::Object),
+            };
+            items.push(RecordSummary {
+                record_id: rid,
+                causal_height: height,
+                scope,
+            });
+        }
+        Ok(RecordSummaryPage::new(items, has_more, snapshot_rev))
+    }
+
+    pub async fn get_record_async(
+        &self,
+        domain: AccessDomainId,
+        record_id: RecordId,
+    ) -> Result<Option<(SignedRecordV1, RecordPlaintextV1, RefScope, u64)>, NodeError> {
+        if self
+            .store
+            .get(NS_REJECTED_RECORDS, record_id.as_bytes())
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(oid_raw) = self
+            .store
+            .get(NS_RECORD_INDEX, &record_index_key(domain, record_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let oid_bytes: [u8; 32] = oid_raw.as_ref().try_into().map_err(|_| {
+            NodeError::Hal(HalError::Corrupt(
+                "corrupt record index object length".into(),
+            ))
+        })?;
+        let object = ObjectId::from_bytes(oid_bytes);
+        let Some(row) = self
+            .load_record_row_verified(domain, object, record_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let secret = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            guard
+                .phase_secrets
+                .get(&(domain, row.signed.context.policy_phase))
+                .cloned()
+                .ok_or(KernelError::MissingPhaseSecret)?
+        };
+        let pt = row.signed.open_plaintext(&secret)?;
+        Ok(Some((
+            row.signed,
+            pt,
+            row.meta.scope,
+            row.meta.causal_height,
+        )))
+    }
+
+    pub async fn object_records_async(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Vec<AdmittedObjectRecord>, NodeError> {
+        let (store_id, master_key, phase_secrets) = {
+            let guard = self.lock_inner()?;
+            let mk = guard.unlocked()?.master_key.clone();
+            let start = (domain, DomainControlId::from_bytes([0u8; 32]));
+            let end = (domain, DomainControlId::from_bytes([0xFF; 32]));
+            let secrets: BTreeMap<DomainControlId, PhaseSecret> = guard
+                .phase_secrets
+                .range(start..=end)
+                .map(|(&(_, p), s)| (p, s.clone()))
+                .collect();
+            (guard.store_id, mk, secrets)
+        };
+        let raw_rows = Self::scan_prefix_all(
+            &self.store,
+            NS_RECORDS,
+            record_object_prefix(domain, object),
+        )
+        .await?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (key, raw) in raw_rows {
+            if key.len() != 96 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt record row key length".into(),
+                )));
+            }
+            let mut rid_bytes = [0u8; 32];
+            rid_bytes.copy_from_slice(&key[64..96]);
+            let rid = RecordId::from_bytes(rid_bytes);
+            let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            row.verify_authenticated(&master_key, &store_id, domain, object, rid)?;
+            let secret = phase_secrets
+                .get(&row.signed.context.policy_phase)
+                .ok_or(KernelError::MissingPhaseSecret)?;
+            let pt = row.signed.open_plaintext(secret)?;
+            out.push(AdmittedObjectRecord {
+                record_id: rid,
+                signed: row.signed,
+                plaintext: pt,
+                causal_height: row.meta.causal_height,
+                scope: row.meta.scope,
+            });
+        }
+        out.sort_by_key(|r| (r.causal_height, r.record_id));
+        Ok(out)
+    }
+
+    pub async fn query_object_records_async(
+        &self,
+        query: ObjectRecordQuery,
+    ) -> Result<AdmittedObjectRecordPage, NodeError> {
+        let snapshot_rev = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            guard.snapshot_rev
+        };
+        let all = self
+            .object_records_async(query.domain, query.object)
+            .await?;
+        let limit = usize::from(query.limit.get());
+        let mut items = Vec::with_capacity(limit.min(all.len()));
+        let mut has_more = false;
+        for rec in all {
+            if let Some(cur) = query.cursor
+                && (rec.causal_height, rec.record_id) <= (cur.causal_height, cur.record_id)
+            {
+                continue;
+            }
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            items.push(rec);
+        }
+        Ok(AdmittedObjectRecordPage::new(items, has_more, snapshot_rev))
+    }
+
+    pub async fn domain_records_async(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<SignedRecordV1>, NodeError> {
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let mk = guard.unlocked()?.master_key.clone();
+            (guard.store_id, mk)
+        };
+        let raw_rows =
+            Self::scan_prefix_all(&self.store, NS_RECORDS, domain.as_bytes().to_vec()).await?;
+        let mut recs = Vec::with_capacity(raw_rows.len());
+        for (key, raw) in raw_rows {
+            if key.len() != 96 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt record row key length".into(),
+                )));
+            }
+            let mut oid_bytes = [0u8; 32];
+            let mut rid_bytes = [0u8; 32];
+            oid_bytes.copy_from_slice(&key[32..64]);
+            rid_bytes.copy_from_slice(&key[64..96]);
+            let object = ObjectId::from_bytes(oid_bytes);
+            let rid = RecordId::from_bytes(rid_bytes);
+            let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            row.verify_authenticated(&master_key, &store_id, domain, object, rid)?;
+            recs.push((row.meta.causal_height, rid, row.signed));
+        }
+        recs.sort_by_key(|(h, rid, _)| (*h, *rid));
+        Ok(recs.into_iter().map(|(_, _, r)| r).collect())
+    }
+
+    pub async fn domain_record_ids_in_scope_async(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<BTreeSet<RecordId>, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        let mut ids = BTreeSet::new();
+        match scope_objects {
+            None => {
+                let rows =
+                    Self::scan_prefix_all(&self.store, NS_RECORD_INDEX, domain.as_bytes().to_vec())
+                        .await?;
+                for (key, _) in rows {
+                    if key.len() != 64 {
+                        return Err(NodeError::Hal(HalError::Corrupt(
+                            "corrupt record index key length".into(),
+                        )));
+                    }
+                    let mut rid_bytes = [0u8; 32];
+                    rid_bytes.copy_from_slice(&key[32..64]);
+                    ids.insert(RecordId::from_bytes(rid_bytes));
+                }
+            }
+            Some(subset) => {
+                for &obj_id in subset.iter() {
+                    let rows = Self::scan_prefix_all(
+                        &self.store,
+                        NS_RECORDS,
+                        record_object_prefix(domain, obj_id),
+                    )
+                    .await?;
+                    for (key, _) in rows {
+                        if key.len() != 96 {
+                            return Err(NodeError::Hal(HalError::Corrupt(
+                                "corrupt record row key length".into(),
+                            )));
+                        }
+                        let mut rid_bytes = [0u8; 32];
+                        rid_bytes.copy_from_slice(&key[64..96]);
+                        ids.insert(RecordId::from_bytes(rid_bytes));
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub async fn admitted_records_in_phase_async(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Result<CanonicalSet<RecordId>, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        let rows = Self::scan_prefix_all(
+            &self.store,
+            NS_PHASE_RECORDS,
+            phase_record_prefix(domain, phase),
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let (d, p, _oid, rid) = parse_phase_record_key(&key)?;
+            if d == domain && p == phase {
+                out.push(rid);
+            }
+        }
+        Ok(CanonicalSet::new(out))
+    }
+
+    /// Enumerates every admitted record in unsealed phases of `domain` (either across all
+    /// currently unsealed phases when `up_to_parents` is empty/None, or restricted to the exact
+    /// unsealed ancestor cone of `up_to_parents`).
+    pub async fn admitted_records_in_unsealed_phases_async(
+        &self,
+        domain: AccessDomainId,
+        up_to_parents: Option<&[DomainControlId]>,
+    ) -> Result<Vec<RecordId>, NodeError> {
+        let target_phases: Vec<DomainControlId> = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            let Some(dom) = guard.domains.get(&domain) else {
+                return Ok(Vec::new());
+            };
+            match up_to_parents {
+                Some(parents) if !parents.is_empty() => {
+                    dom.unsealed_ancestor_phases(parents).into_iter().collect()
+                }
+                _ => dom
+                    .control_ids_topo()
+                    .into_iter()
+                    .filter(|cid| {
+                        !dom.sealed_phases().contains_key(cid) && !dom.is_phase_preempted(*cid)
+                    })
+                    .collect(),
+            }
+        };
+        let mut rids = BTreeSet::new();
+        for phase in target_phases {
+            let rows = Self::scan_prefix_all(
+                &self.store,
+                NS_PHASE_RECORDS,
+                phase_record_prefix(domain, phase),
+            )
+            .await?;
+            for (key, _) in rows {
+                let (d, p, _oid, rid) = parse_phase_record_key(&key)?;
+                if d == domain && p == phase {
+                    rids.insert(rid);
+                }
+            }
+        }
+        Ok(rids.into_iter().collect())
+    }
+
+    /// Loads all verified `ObjectHeadStateV1` rows for `domain` (or a specific object subset).
+    async fn load_domain_heads_in_scope(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<Vec<ObjectHeadStateV1>, NodeError> {
+        match scope_objects {
+            Some(set) => {
+                let mut out = Vec::with_capacity(set.len());
+                for &oid in set.iter() {
+                    if let Some(head) = self.load_object_head_cached(domain, oid).await? {
+                        out.push(head);
+                    }
+                }
+                Ok(out)
+            }
+            None => {
+                let (store_id, master_key) = {
+                    let guard = self.lock_inner()?;
+                    let mk = guard.unlocked()?.master_key.clone();
+                    (guard.store_id, mk)
+                };
+                let rows =
+                    Self::scan_prefix_all(&self.store, NS_OBJECTS, domain.as_bytes().to_vec())
+                        .await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (key, raw) in rows {
+                    if key.len() != 64 {
+                        return Err(NodeError::Hal(HalError::Corrupt(
+                            "corrupt object head key length".into(),
+                        )));
+                    }
+                    let mut oid_bytes = [0u8; 32];
+                    oid_bytes.copy_from_slice(&key[32..64]);
+                    let oid = ObjectId::from_bytes(oid_bytes);
+                    out.push(unseal_object_head_row(
+                        &master_key,
+                        &store_id,
+                        domain,
+                        oid,
+                        &raw,
+                    )?);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub async fn domain_owns_blob_chunk_async(
+        &self,
+        domain: AccessDomainId,
+        chunk: BlobChunkId,
+    ) -> Result<bool, NodeError> {
+        {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+        }
+        // O(1) fast path via `NS_BLOB_REFCOUNTS`.
+        if self
+            .store
+            .get(NS_BLOB_REFCOUNTS, &blob_refcount_key(domain, chunk))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // Slow path for Merkle B-tree manifest branches / leaf data chunks under tree roots.
+        let heads = self.load_domain_heads_in_scope(domain, None).await?;
+        let mut stack: Vec<ManifestBranchRef> = Vec::new();
+        for head in heads {
+            stack.extend(head.live_manifest_roots());
+        }
+        let mut visited = BTreeSet::new();
+        while let Some(branch_ref) = stack.pop() {
+            if branch_ref.chunk_id() == chunk {
+                return Ok(true);
+            }
+            if !visited.insert(branch_ref.chunk_id()) {
+                continue;
+            }
+            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(domain, &branch_ref, &obj) else {
+                continue;
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    if chunks.iter().any(|c| c.chunk_id() == chunk) {
+                        return Ok(true);
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        if child.chunk_id() == chunk {
+                            return Ok(true);
+                        }
+                        if !visited.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn domain_live_blob_closure_async(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<Option<BTreeSet<BlobChunkId>>, NodeError> {
+        let heads = self
+            .load_domain_heads_in_scope(domain, scope_objects)
+            .await?;
+        let mut closure = BTreeSet::new();
+        let mut roots = Vec::new();
+        let mut seen_roots = BTreeSet::new();
+        for head in heads {
+            closure.extend(head.live_blob_chunks());
+            for root in head.live_manifest_roots() {
+                if seen_roots.insert(root.chunk_id()) {
+                    roots.push(root);
+                }
+            }
+        }
+        if !roots.is_empty() {
+            let Some(expanded) = self.expand_manifest_roots_for_gc(&roots).await? else {
+                return Ok(None);
+            };
+            closure.extend(expanded);
+        }
+        Ok(Some(closure))
+    }
+
+    pub async fn missing_blob_chunks_for_domain(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
+        let heads = self
+            .load_domain_heads_in_scope(domain, scope_objects)
+            .await?;
+        let mut immediate_ids = BTreeSet::new();
+        let mut roots = Vec::new();
+        let mut seen_roots = BTreeSet::new();
+        for head in heads {
+            immediate_ids.extend(head.live_blob_chunks());
+            for root in head.live_manifest_roots() {
+                if seen_roots.insert(root.chunk_id()) {
+                    roots.push(root);
+                }
+            }
+        }
+
+        let mut missing = BTreeSet::new();
+        if !immediate_ids.is_empty() {
+            let id_vec: Vec<BlobChunkId> = immediate_ids.iter().copied().collect();
+            let present = self.store.has_blob_chunks(&id_vec).await?;
+            for cid in immediate_ids {
+                if !present.contains(&cid) {
+                    missing.insert(cid);
+                }
+            }
+        }
+
+        let mut stack = roots;
+        let mut visited = BTreeSet::new();
+        while let Some(branch_ref) = stack.pop() {
+            if !visited.insert(branch_ref.chunk_id()) {
+                continue;
+            }
+            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(domain, &branch_ref, &obj) else {
+                missing.insert(branch_ref.chunk_id());
+                continue;
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    let leaf_ids: Vec<BlobChunkId> = chunks.iter().map(|c| c.chunk_id()).collect();
+                    let present = self.store.has_blob_chunks(&leaf_ids).await?;
+                    for cid in leaf_ids {
+                        if !present.contains(&cid) {
+                            missing.insert(cid);
+                        }
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        if !visited.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    pub async fn load_object_head_async(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Option<ObjectHeadStateV1>, NodeError> {
+        self.load_object_head_cached(domain, object).await
+    }
+}

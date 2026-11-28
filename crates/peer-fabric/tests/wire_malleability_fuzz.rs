@@ -4,18 +4,18 @@
 
 use node_substrate::{
     AccessDomainId, BlobChunkId, BlobRef, CeremonySecret, ChunkDescriptor, ChunkEncoding,
-    ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherObjectV1, ColdRecordMeta, DeviceId,
-    DeviceRef, DomainBootstrapBundle, DomainControlId, DomainGenesisV1, DomainTopology, EndpointId,
+    ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherObjectV1, DeviceId, DeviceRef,
+    DomainBootstrapBundle, DomainControlId, DomainGenesisV1, DomainTopology, EndpointId,
     GrantAudience, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeKeyPair,
     InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
-    JoinGrantSpec, KernelCheckpointV1, KeyDistributionPayloadV1, KeyShardEntryV1,
-    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectCheckpointV1, ObjectGenesisV1, ObjectNonce,
-    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
-    PhaseSecret, RangeFingerprint, RangeNodeDigest, ReconcileBound, ReconcileMessageV1,
-    ReconcileRangePayload, ReconcileRangeV1, RecordId, RecoveryAssistBundleV1, RecoveryCard,
-    RecoveryWireReq, RecoveryWireResp, RefScope, SpaceId, UserId, WriteGrantSpec,
-    derive_phase_secret_commit, seal_manifest_branch, seal_sharded_key_distribution,
+    JoinGrantSpec, KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1,
+    KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef,
+    ObjectGenesisV1, ObjectNonce, PairingBundleV1, PairingCeremonyId, PairingOfferV1,
+    PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint, RangeNodeDigest,
+    ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1, RecordId,
+    RecoveryAssistBundleV1, RecoveryCard, RecoveryWireReq, RecoveryWireResp, RefScope, SpaceId,
+    UserId, derive_parents_digest, derive_phase_secret_commit, seal_manifest_branch,
+    seal_sharded_key_distribution,
 };
 use peer_fabric::{
     AckCoverageKind, AckScope, CustodianCoverage, DeviceIdentity, DomainControlRecordV1,
@@ -110,7 +110,6 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<DomainGenesisV1>(data);
     assert_canonical_bijection::<DomainTopology>(data);
     assert_canonical_bijection::<HistorySealV1>(data);
-    assert_canonical_bijection::<WriteGrantSpec>(data);
     assert_canonical_bijection::<ObjectGenesisV1>(data);
     assert_canonical_bijection::<HandshakeHello>(data);
     assert_canonical_bijection::<HandshakeAuth>(data);
@@ -135,9 +134,6 @@ fn check_all_wire_decoders(data: &[u8]) {
     assert_canonical_bijection::<KeyDistributionPayloadV1>(data);
     assert_canonical_bijection::<RefScope>(data);
     assert_canonical_bijection::<LocalWorkEntry>(data);
-    assert_canonical_bijection::<ColdRecordMeta>(data);
-    assert_canonical_bijection::<ObjectCheckpointV1>(data);
-    assert_canonical_bijection::<KernelCheckpointV1>(data);
 
     if let Ok(card) = RecoveryCard::import(data) {
         assert_eq!(card.expose_bytes().as_bytes(), data);
@@ -321,12 +317,21 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         ));
     }
     let mut eph = 0u64;
-    let ext_sealed = seal_sharded_key_distribution(dom, 5, 1, &secret, commit, &recipients, || {
-        eph += 1;
-        let mut s = [0u8; 32];
-        s[0..8].copy_from_slice(&eph.to_le_bytes());
-        s
-    })
+    let parents_digest_ext = derive_parents_digest(&[phase]);
+    let ext_sealed = seal_sharded_key_distribution(
+        dom,
+        parents_digest_ext,
+        1,
+        &secret,
+        commit,
+        &recipients,
+        || {
+            eph += 1;
+            let mut s = [0u8; 32];
+            s[0..8].copy_from_slice(&eph.to_le_bytes());
+            s
+        },
+    )
     .expect("seal external");
     mutate_and_check_canonical(&ext_sealed.payload, &mut rng);
     let (ref shard0, ref proof0) = ext_sealed.shards[0];
@@ -334,9 +339,17 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
     mutate_and_check_canonical(shard0, &mut rng);
     mutate_and_check_canonical(proof0, &mut rng);
 
-    let inline_sealed =
-        seal_sharded_key_distribution(dom, 6, 1, &secret, commit, &recipients[..3], || [0xCC; 32])
-            .expect("seal inline");
+    let parents_digest_inline = derive_parents_digest(&[DomainControlId::from_bytes([0x23; 32])]);
+    let inline_sealed = seal_sharded_key_distribution(
+        dom,
+        parents_digest_inline,
+        2,
+        &secret,
+        commit,
+        &recipients[..3],
+        || [0xCC; 32],
+    )
+    .expect("seal inline");
     assert!(inline_sealed.payload.to_canonical_bytes().len() > 300);
     mutate_and_check_canonical(&inline_sealed.payload, &mut rng);
 

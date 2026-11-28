@@ -1,0 +1,703 @@
+//! Fine-grained normalized ACID KV schema, row-level AEAD / MAC authentication,
+//! and bounded LRU read caches over `RawStorePort` (`KvNamespace::Kernel`).
+//!
+//! Eliminates custom WAL, monolithic dual-slot checkpoints, and cold-record mirrors:
+//! every object head (`NS_OBJECTS`) and admitted record (`NS_RECORDS`) is its own
+//! independently authenticated KV row, lifting any global object-count ceiling.
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use replica_kernel::{
+    AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, Decoder, DeviceIdentity,
+    DomainControlId, Encoder, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
+    LocalWorkReason, MAX_MERGEABLE_PARENTS, ObjectHeadStateV1, ObjectId, ObjectNonce, PhaseSecret,
+    RecordId, RecordMetaV1, SchemaVersion, SignedRecordV1, SymmetricKey, UserId, WireValue,
+    aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash,
+};
+use zeroize::Zeroizing;
+
+use crate::gc::{RetentionPin, decode_pin_payload, encode_pin_payload};
+use crate::hal::{HalError, KvNamespace};
+use crate::lifecycle::NodeError;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KernelBucket {
+    Meta = 0,
+    Users = 1,
+    Domains = 2,
+    PhaseSecrets = 3,
+    Objects = 4,
+    Records = 5,
+    PhaseRecords = 6,
+    RecordIndex = 7,
+    BlobRefcounts = 8,
+    PendingDeps = 9,
+    LocalWorks = 10,
+    RetentionPins = 11,
+    KeyShards = 12,
+    SealedLocalKv = 13,
+    RejectedRecords = 14,
+}
+
+pub(crate) const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
+pub(crate) const NS_USERS: KvNamespace = KvNamespace::Kernel(KernelBucket::Users as u8);
+pub(crate) const NS_DOMAINS: KvNamespace = KvNamespace::Kernel(KernelBucket::Domains as u8);
+pub(crate) const NS_PHASE_SECRETS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::PhaseSecrets as u8);
+pub(crate) const NS_OBJECTS: KvNamespace = KvNamespace::Kernel(KernelBucket::Objects as u8);
+pub(crate) const NS_RECORDS: KvNamespace = KvNamespace::Kernel(KernelBucket::Records as u8);
+pub(crate) const NS_PHASE_RECORDS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::PhaseRecords as u8);
+pub(crate) const NS_RECORD_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::RecordIndex as u8);
+pub(crate) const NS_BLOB_REFCOUNTS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::BlobRefcounts as u8);
+pub(crate) const NS_PENDING_DEPS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::PendingDeps as u8);
+pub(crate) const NS_LOCAL_WORKS: KvNamespace = KvNamespace::Kernel(KernelBucket::LocalWorks as u8);
+pub(crate) const NS_RETENTION_PINS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::RetentionPins as u8);
+pub(crate) const NS_KEY_SHARDS: KvNamespace = KvNamespace::Kernel(KernelBucket::KeyShards as u8);
+pub(crate) const NS_SEALED_LOCAL_KV: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::SealedLocalKv as u8);
+pub(crate) const NS_REJECTED_RECORDS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::RejectedRecords as u8);
+
+pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
+pub(crate) const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
+pub(crate) const META_KEY_KERNEL_STORE_VERSION: &[u8] = b"kernel_store_version";
+pub(crate) const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
+
+const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
+const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
+const AAD_PHASE_SECRET: &[u8] = b"spacekernel/substrate/phase-secret/v1";
+const AAD_OBJECT_HEAD: &[u8] = b"spacekernel/substrate/object-head/v1";
+const MAC_RECORD_ROW: &[u8] = b"spacekernel/substrate/record-row-mac/v1";
+
+pub(crate) const MAX_COALESCED_ADMIT_BATCH: usize = 64;
+
+/// Bounded LRU read cache policy for `LocalNode` (zero impact on durability or object capacity).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachePolicy {
+    pub max_cached_objects: usize,
+    pub max_cached_records: usize,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            max_cached_objects: 4_096,
+            max_cached_records: 16_384,
+        }
+    }
+}
+
+/// Pure deterministic bounded LRU cache backed by `BTreeMap` + monotonic touch tick.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedLruCache<K: Ord + Copy, V> {
+    cap: usize,
+    tick: u64,
+    entries: BTreeMap<K, (u64, V)>,
+    order: BTreeMap<u64, K>,
+}
+
+impl<K: Ord + Copy, V> BoundedLruCache<K, V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_capacity(&mut self, cap: usize) {
+        self.cap = cap;
+        self.evict_excess();
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let old_tick = self.entries.get(key).map(|(t, _)| *t)?;
+        self.order.remove(&old_tick);
+        self.tick = self.tick.saturating_add(1);
+        let new_tick = self.tick;
+        if let Some((t, val)) = self.entries.get_mut(key) {
+            *t = new_tick;
+            self.order.insert(new_tick, *key);
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some((old_tick, _)) = self.entries.remove(&key) {
+            self.order.remove(&old_tick);
+        }
+        self.tick = self.tick.saturating_add(1);
+        let t = self.tick;
+        self.entries.insert(key, (t, value));
+        self.order.insert(t, key);
+        self.evict_excess();
+    }
+
+    pub fn remove(&mut self, key: &K) {
+        if let Some((old_tick, _)) = self.entries.remove(key) {
+            self.order.remove(&old_tick);
+        }
+    }
+
+    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut keep: F) {
+        let mut drop_keys = Vec::new();
+        for (k, (_, v)) in &self.entries {
+            if !keep(k, v) {
+                drop_keys.push(*k);
+            }
+        }
+        for k in drop_keys {
+            self.remove(&k);
+        }
+    }
+
+    fn evict_excess(&mut self) {
+        while self.entries.len() > self.cap {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+}
+
+// ==================== Deterministic Fixed-Width Key Encoders ====================
+
+pub(crate) fn user_control_key(user: UserId, seq: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(40);
+    k.extend_from_slice(user.as_bytes());
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+pub(crate) fn domain_control_key(
+    domain: AccessDomainId,
+    depth: u64,
+    cid: DomainControlId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(72);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(&depth.to_be_bytes());
+    k.extend_from_slice(cid.as_bytes());
+    k
+}
+
+pub(crate) fn phase_secret_key(domain: AccessDomainId, phase: DomainControlId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(phase.as_bytes());
+    k
+}
+
+pub(crate) fn object_head_key(domain: AccessDomainId, object: ObjectId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k
+}
+
+pub(crate) fn record_row_key(
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(96);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k.extend_from_slice(record_id.as_bytes());
+    k
+}
+
+pub(crate) fn record_object_prefix(domain: AccessDomainId, object: ObjectId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k
+}
+
+pub(crate) fn phase_record_key(
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    object: ObjectId,
+    record_id: RecordId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(128);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(phase.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k.extend_from_slice(record_id.as_bytes());
+    k
+}
+
+pub(crate) fn phase_record_prefix(domain: AccessDomainId, phase: DomainControlId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(phase.as_bytes());
+    k
+}
+
+pub(crate) fn parse_phase_record_key(
+    key: &[u8],
+) -> Result<(AccessDomainId, DomainControlId, ObjectId, RecordId), NodeError> {
+    if key.len() != 128 {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt phase_record key length".into(),
+        )));
+    }
+    let mut d = [0u8; 32];
+    let mut p = [0u8; 32];
+    let mut o = [0u8; 32];
+    let mut r = [0u8; 32];
+    d.copy_from_slice(&key[0..32]);
+    p.copy_from_slice(&key[32..64]);
+    o.copy_from_slice(&key[64..96]);
+    r.copy_from_slice(&key[96..128]);
+    Ok((
+        AccessDomainId::from_bytes(d),
+        DomainControlId::from_bytes(p),
+        ObjectId::from_bytes(o),
+        RecordId::from_bytes(r),
+    ))
+}
+
+pub(crate) fn record_index_key(domain: AccessDomainId, record_id: RecordId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(record_id.as_bytes());
+    k
+}
+
+pub(crate) fn blob_refcount_key(domain: AccessDomainId, chunk: BlobChunkId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(chunk.as_bytes());
+    k
+}
+
+pub(crate) fn key_shard_key(
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    shard_index: u32,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(68);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(phase.as_bytes());
+    k.extend_from_slice(&shard_index.to_be_bytes());
+    k
+}
+
+pub(crate) fn key_shard_prefix(domain: AccessDomainId, phase: DomainControlId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(phase.as_bytes());
+    k
+}
+
+// ==================== Row-Level AEAD & MAC Authentication ====================
+
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn encode_u64_meta(val: u64) -> Bytes {
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    enc.unsigned(val);
+    Bytes::from(enc.into_bytes())
+}
+
+pub(crate) fn decode_u64_meta(bytes: &[u8]) -> Result<u64, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let v = dec.unsigned().map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    Ok(v)
+}
+
+pub(crate) fn encode_retention_pin(pin: &RetentionPin) -> Vec<u8> {
+    encode_pin_payload(pin)
+}
+
+pub(crate) fn decode_retention_pin(bytes: &[u8]) -> Result<RetentionPin, NodeError> {
+    decode_pin_payload(bytes)
+}
+
+fn device_identity_aad(store_id: &[u8; 32]) -> [u8; 32] {
+    let mut h = Vec::with_capacity(AAD_SEALED_DEVICE.len() + 32);
+    h.extend_from_slice(AAD_SEALED_DEVICE);
+    h.extend_from_slice(store_id);
+    *derive_content_hash(&h).as_bytes()
+}
+
+pub(crate) fn local_kv_aad(store_id: &[u8; 32], key: &[u8]) -> [u8; 32] {
+    let mut h = Vec::with_capacity(AAD_SEALED_LOCAL_KV.len() + 32 + key.len());
+    h.extend_from_slice(AAD_SEALED_LOCAL_KV);
+    h.extend_from_slice(store_id);
+    h.extend_from_slice(key);
+    *derive_content_hash(&h).as_bytes()
+}
+
+pub(crate) fn seal_device_identity(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    nonce: [u8; 24],
+    user_id: UserId,
+    device_seed: &[u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    let mut pt = Zeroizing::new(Vec::with_capacity(64));
+    pt.extend_from_slice(user_id.as_bytes());
+    pt.extend_from_slice(device_seed);
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = device_identity_aad(store_id);
+    let boxed =
+        aead_encrypt(&key, ObjectNonce::from_bytes(nonce), &aad, &pt).map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(enc.into_bytes())
+}
+
+pub(crate) fn unseal_device_identity(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    bytes: &[u8],
+) -> Result<DeviceIdentity, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = device_identity_aad(store_id);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(KernelError::from)?);
+    if pt.len() != 64 {
+        return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into());
+    }
+    let mut user_bytes = [0u8; 32];
+    let mut seed_bytes = Zeroizing::new([0u8; 32]);
+    user_bytes.copy_from_slice(&pt[..32]);
+    seed_bytes.copy_from_slice(&pt[32..64]);
+    Ok(DeviceIdentity::from_seed(
+        UserId::from_bytes(user_bytes),
+        *seed_bytes,
+    ))
+}
+
+fn phase_secret_aad(
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+) -> [u8; 32] {
+    domain_separated_hash(
+        AAD_PHASE_SECRET,
+        &[store_id, domain.as_bytes(), phase.as_bytes()],
+    )
+}
+
+pub(crate) fn seal_phase_secret_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    nonce: [u8; 24],
+    secret: &PhaseSecret,
+) -> Result<Bytes, NodeError> {
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = phase_secret_aad(store_id, domain, phase);
+    let boxed = aead_encrypt(
+        &key,
+        ObjectNonce::from_bytes(nonce),
+        &aad,
+        secret.expose_secret(),
+    )
+    .map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(Bytes::from(enc.into_bytes()))
+}
+
+pub(crate) fn unseal_phase_secret_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    phase: DomainControlId,
+    bytes: &[u8],
+) -> Result<PhaseSecret, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = phase_secret_aad(store_id, domain, phase);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(KernelError::from)?);
+    let raw: [u8; 32] = pt
+        .as_slice()
+        .try_into()
+        .map_err(|_| KernelError::Decode(replica_kernel::DecodeError::InvalidValue))?;
+    Ok(PhaseSecret::from_bytes(raw))
+}
+
+fn object_head_aad(store_id: &[u8; 32], domain: AccessDomainId, object: ObjectId) -> [u8; 32] {
+    domain_separated_hash(
+        AAD_OBJECT_HEAD,
+        &[store_id, domain.as_bytes(), object.as_bytes()],
+    )
+}
+
+/// Seals one `ObjectHeadStateV1` row under `(master_key, store_id, domain, object)` AEAD.
+pub(crate) fn seal_object_head_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    nonce: [u8; 24],
+    head: &ObjectHeadStateV1,
+) -> Result<Bytes, NodeError> {
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = object_head_aad(store_id, head.domain, head.object);
+    let pt = Zeroizing::new(head.to_canonical_bytes());
+    let boxed =
+        aead_encrypt(&key, ObjectNonce::from_bytes(nonce), &aad, &pt).map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(Bytes::from(enc.into_bytes()))
+}
+
+/// Unseals and verifies row-key binding of one `NS_OBJECTS` row.
+pub(crate) fn unseal_object_head_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    expected_domain: AccessDomainId,
+    expected_object: ObjectId,
+    bytes: &[u8],
+) -> Result<ObjectHeadStateV1, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = object_head_aad(store_id, expected_domain, expected_object);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(|_| {
+        NodeError::Hal(HalError::Corrupt(
+            "corrupt or transplanted object head row".into(),
+        ))
+    })?);
+    let head = ObjectHeadStateV1::from_canonical_bytes(&pt).map_err(KernelError::from)?;
+    if head.domain != expected_domain || head.object != expected_object {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "object head row domain/object mismatch".into(),
+        )));
+    }
+    Ok(head)
+}
+
+/// Authenticated row persisted in `NS_RECORDS[(domain, object, record_id)]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredRecordRowV1 {
+    pub signed: SignedRecordV1,
+    pub meta: RecordMetaV1,
+    pub auth_tag: [u8; 32],
+}
+
+fn compute_record_row_mac(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+    meta: &RecordMetaV1,
+) -> [u8; 32] {
+    let meta_bytes = meta.to_canonical_bytes();
+    domain_separated_hash(
+        MAC_RECORD_ROW,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            record_id.as_bytes(),
+            &meta_bytes,
+        ],
+    )
+}
+
+impl StoredRecordRowV1 {
+    pub fn new_authenticated(
+        master_key: &[u8; 32],
+        store_id: &[u8; 32],
+        signed: SignedRecordV1,
+        meta: RecordMetaV1,
+    ) -> Self {
+        let auth_tag = compute_record_row_mac(
+            master_key,
+            store_id,
+            meta.domain,
+            meta.object,
+            meta.record_id,
+            &meta,
+        );
+        Self {
+            signed,
+            meta,
+            auth_tag,
+        }
+    }
+
+    pub fn verify_authenticated(
+        &self,
+        master_key: &[u8; 32],
+        store_id: &[u8; 32],
+        expected_domain: AccessDomainId,
+        expected_object: ObjectId,
+        expected_rid: RecordId,
+    ) -> Result<(), NodeError> {
+        let actual_rid = self.signed.record_id();
+        if actual_rid != expected_rid
+            || self.meta.record_id != expected_rid
+            || self.signed.context.domain != expected_domain
+            || self.meta.domain != expected_domain
+            || self.signed.context.object != expected_object
+            || self.meta.object != expected_object
+            || self.meta.author != self.signed.context.author
+            || self.meta.policy_phase != self.signed.context.policy_phase
+        {
+            return Err(NodeError::Hal(HalError::Corrupt(
+                "corrupt record row binding mismatch".into(),
+            )));
+        }
+        let expected_tag = compute_record_row_mac(
+            master_key,
+            store_id,
+            expected_domain,
+            expected_object,
+            expected_rid,
+            &self.meta,
+        );
+        if !ct_eq_32(&self.auth_tag, &expected_tag) {
+            return Err(NodeError::Hal(HalError::Corrupt(
+                "corrupt record row mac mismatch".into(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl WireValue for StoredRecordRowV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.signed.encode(encoder);
+        self.meta.encode(encoder);
+        encoder.bytes(&self.auth_tag);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, replica_kernel::DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            signed: SignedRecordV1::decode(decoder)?,
+            meta: RecordMetaV1::decode(decoder)?,
+            auth_tag: decoder.fixed_bytes()?,
+        })
+    }
+}
+
+/// Persisted `NS_PENDING_DEPS[RecordId]` row enabling crash-safe GC gating & dependency cascades.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredPendingDepV1 {
+    pub domain: AccessDomainId,
+    pub policy_phase: DomainControlId,
+    pub missing_parents: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }>,
+}
+
+impl WireValue for StoredPendingDepV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        self.policy_phase.encode(encoder);
+        self.missing_parents.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, replica_kernel::DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            domain: AccessDomainId::decode(decoder)?,
+            policy_phase: DomainControlId::decode(decoder)?,
+            missing_parents: BoundedCanonicalSet::decode(decoder)?,
+        })
+    }
+}
+
+pub(crate) fn encode_key_shard_bundle(
+    shard: &KeyShardV1,
+    proof: &KeyShardInclusionProofV1,
+) -> Vec<u8> {
+    let mut enc = Encoder::with_capacity(256);
+    enc.array(3);
+    SchemaVersion.encode(&mut enc);
+    shard.encode(&mut enc);
+    proof.encode(&mut enc);
+    enc.into_bytes()
+}
+
+pub(crate) fn decode_key_shard_bundle(
+    raw: &[u8],
+) -> Result<(KeyShardV1, KeyShardInclusionProofV1), NodeError> {
+    let mut dec = Decoder::new(raw);
+    dec.array(3).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let shard = KeyShardV1::decode(&mut dec).map_err(KernelError::from)?;
+    let proof = KeyShardInclusionProofV1::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    Ok((shard, proof))
+}
+
+pub(crate) fn encode_local_work(entry: &LocalWorkEntry) -> Bytes {
+    let mut enc = Encoder::with_capacity(256);
+    enc.array(3);
+    SchemaVersion.encode(&mut enc);
+    entry.reason.encode(&mut enc);
+    entry.record.encode(&mut enc);
+    Bytes::from(enc.into_bytes())
+}
+
+pub(crate) fn decode_local_work(raw: &[u8]) -> Result<LocalWorkEntry, NodeError> {
+    let mut dec = Decoder::new(raw);
+    dec.array(3).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let reason = LocalWorkReason::decode(&mut dec).map_err(KernelError::from)?;
+    let record = SignedRecordV1::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    Ok(LocalWorkEntry { reason, record })
+}

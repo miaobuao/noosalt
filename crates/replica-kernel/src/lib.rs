@@ -1,7 +1,7 @@
-//! L1 Verifiable Pure Synchronous Kernel:
+//! Pure synchronous deterministic single-step security kernel:
 //! - 100% pure synchronous, zero `Future`/`async`, zero IO, zero clocks, zero `HashMap`/`HashSet`.
 //! - Four orthogonal primitives (`Identity`, `AccessDomain`, `Blob`, `CausalObject`)
-//!   + single semantic admission entry (`Kernel::accept_record`).
+//!   + stateless single-step verification (`verify_and_plan_accept`, `plan_object_eviction`).
 #![cfg_attr(
     not(test),
     deny(
@@ -12,18 +12,25 @@
     )
 )]
 
+pub mod authority;
 pub mod blob;
 pub mod causal;
 pub mod ceremony;
-pub mod checkpoint;
-pub mod domain;
 pub mod error;
 pub mod identity;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod key_distribution;
+pub mod memory_replica;
 pub mod recovery;
 
+pub use authority::{
+    ControlApplyDelta, DomainControlOp, DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1,
+    DomainState, DomainTopology, GrantableRole, HistorySealV1, MAX_DOMAIN_APP_TAG_BYTES,
+    MAX_DOMAIN_CONTROL_PARENTS, MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS,
+    MAX_INLINE_SEAL_RECORDS, Role, SealChunkCoord, SealChunkCount, can_manage_role_transition,
+    certified_replay_prefix_ids, derive_history_seal_root,
+};
 pub use blob::{
     BlobManifestV1, BlobRef, ChunkDescriptor, ChunkEncoding, ChunkKey, CipherHeaderV1, CipherKind,
     CipherObjectV1, MANIFEST_BRANCH_FANOUT, MAX_BLOB_CHUNKS, MAX_ENCODED_CHUNK_BYTES,
@@ -33,33 +40,23 @@ pub use blob::{
     seal_manifest_branch, verify_manifest_branch_header_binding,
 };
 pub use causal::{
-    AcceptOutcome, AdmissionOrigin, BaseWritePolicy, BatchPrepareOutcome, ColdLookupRequest,
-    ColdSealRecordMeta, DagPolicy, GcMarkState, GcStepOutcome, InlinePayload, Kernel, LeaseId,
-    LocalWorkEntry, LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectFlags,
-    ObjectGenesisV1, ObjectLease, ObjectState, PreparedBatchAccept, PreparedRecordAccept,
-    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
-    RefScope, RetentionPin, RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy,
+    AcceptOutcome, AcceptPlan, AdmissionContextView, AdmissionOrigin, BaseWritePolicy, DagPolicy,
+    InlinePayload, LocalWorkEntry, LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES,
+    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_OBJECT_GENESIS_IDS, MAX_OBJECT_HEAD_ACTIVE_SCOPES,
+    MAX_OBJECT_HEAD_TIPS, MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectEvictionDelta,
+    ObjectFlags, ObjectGenesisV1, ObjectHeadStateV1, RecordAcceptDelta, RecordAdmissionState,
+    RecordBodyV1, RecordContextV1, RecordMetaV1, RecordPayloadV1, RecordPlaintextV1, RefScope,
+    RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy, can_user_edit_object,
+    check_base_write_policy, evaluate_base_write_policy, plan_object_eviction,
     validate_external_payload_retention, validate_genesis_retention_refs,
-    validate_no_compression_flag,
+    validate_no_compression_flag, validate_phase_secret, verify_and_plan_accept,
 };
 pub use ceremony::{
     CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN,
     InvitationBundleV1, InvitationEntrypoint, InvitationWireReq, InvitationWireResp,
-    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, PAIRING_ALPN, PUBLIC_READ_ALPN,
-    PairingBundleV1, PairingOfferV1, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
-    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap,
-    seal_pairing_bootstrap,
-};
-pub use checkpoint::{
-    ColdRecordMeta, KernelCheckpointV1, MAX_CHECKPOINT_HOT_RECORDS_PER_OBJ, ObjectCheckpointV1,
-    cold_record_fingerprint, xor_digest_in_place,
-};
-pub use domain::{
-    ChildTakeoverGrant, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainState,
-    DomainTopology, DomainVisibility, GrantableRole, HistorySealV1, MAX_HISTORY_SEAL_CHUNKS,
-    MAX_INITIAL_MEMBERS, MAX_INLINE_SEAL_RECORDS, Role, SealChunkCoord, SealChunkCount,
-    TakeoverProof, WriteGrantSpec, derive_history_seal_root,
+    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, PAIRING_ALPN, PairingBundleV1,
+    PairingOfferV1, PairingWireReq, PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1,
+    RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap, seal_pairing_bootstrap,
 };
 pub use error::KernelError;
 pub use identity::{
@@ -71,12 +68,14 @@ pub use key_distribution::{
     KEY_DIST_INLINE_MAX_RECIPIENTS, KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS,
     KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
     KeyShardV1, MAX_KEY_SHARD_MERKLE_DEPTH, MAX_KEY_SHARDS, MAX_RECIPIENTS_PER_KEY_SHARD,
-    RangeNodeDigest, SealedKeyDistribution, build_key_shard_merkle_tree,
+    RangeNodeDigest, RotationContext, SealedKeyDistribution, build_key_shard_merkle_tree,
     combine_range_merkle_children, compute_key_distribution_plan_root,
-    derive_grant_phase_access_aad, derive_key_distribution_aad, open_grant_phase_access_envelope,
-    open_key_distribution_shard, partition_recipients_into_shards,
-    seal_grant_phase_access_envelope, seal_sharded_key_distribution,
+    derive_grant_phase_access_aad, derive_key_distribution_aad, derive_parents_digest,
+    open_grant_phase_access_envelope, open_key_distribution_shard,
+    partition_recipients_into_shards, seal_grant_phase_access_envelope,
+    seal_sharded_key_distribution, validate_key_distribution_payload,
 };
+pub use memory_replica::MemoryReplica;
 pub use recovery::{
     Argon2idParams, CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE, ENCRYPTED_CARD_ARMOR_PREFIX,
     EncryptedRecoveryCard, EncryptedRecoveryCardPreview, MAX_RECOVERY_HINT_BYTES,
@@ -85,7 +84,7 @@ pub use recovery::{
     RecoveryWords,
 };
 
-// Transparent re-export of L0 pure value handles.
+// Transparent re-export of core value handles.
 pub use protocol_core::{
     AccessDomainId, AeadBox, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, BoundedCanonicalSet, CanonicalSet, ChunkFingerprint, ChunkLogicalLen,
@@ -97,7 +96,7 @@ pub use protocol_core::{
     ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordId, RecoveryCardId,
     RecoveryPublicKey, STORAGE_VERSION_V1, SchemaVersion, SigningKeyPair, SpaceId, StorageEpoch,
     StorageGateAction, StorageGateError, StorageVersionDecision, SubkeyId, SymmetricKey, TopicId,
-    TypeId, UserId, WireValue, WriteGrantId, aead_decrypt, aead_decrypt_detached, aead_encrypt,
+    TypeId, UserId, WireValue, aead_decrypt, aead_decrypt_detached, aead_encrypt,
     check_storage_version, decode_storage_version, derive_content_hash, derive_phase_secret_commit,
     derive_topic_keys, domain_separated_hash, encode_storage_version,
     evaluate_numeric_storage_gate, evaluate_storage_gate, hpke_seal, reconcile_step, split_fastcdc,

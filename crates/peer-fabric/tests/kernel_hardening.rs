@@ -2,7 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,12 +11,12 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
     BoundedCanonicalSet, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
-    DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId, GrantAudience, GrantableRole,
-    HistorySealV1, InlinePayload, InvitationId, JoinGrantSpec, KernelError, LocalNode, NodeError,
-    ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1,
-    RecordPlaintextV1, RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch,
-    TakeoverProof, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WriteGrantId,
-    WriteGrantSpec, WritePolicy, derive_history_seal_root, derive_phase_secret_commit,
+    DomainGenesisV1, DomainTopology, EndpointId, GrantAudience, GrantableRole, HistorySealV1,
+    InlinePayload, InvitationId, JoinGrantSpec, KernelError, LocalNode, NodeError, ObjectFlags,
+    ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
+    RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, TypeId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
+    derive_phase_secret_commit,
 };
 use peer_fabric::{
     DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
@@ -86,7 +86,6 @@ async fn blob_index_key_works_with_include_history_false_and_non_rotation_ops() 
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -262,14 +261,13 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     let dom = AccessDomainId::from_bytes([0xB2; 32]);
     let dc0 = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -279,7 +277,7 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     );
     let dc1 = DomainControlRecordV1::sign(
         dom,
-        Some(dc0.control_id()),
+        BoundedCanonicalSet::singleton(dc0.control_id()).expect("s"),
         1,
         0,
         None,
@@ -318,7 +316,7 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     // the hash-chained historical prefix `[dc0, dc1]` becomes replayable under certified batch sync!
     let dc2 = DomainControlRecordV1::sign(
         dom,
-        Some(dc1.control_id()),
+        BoundedCanonicalSet::singleton(dc1.control_id()).expect("s"),
         2,
         0,
         None,
@@ -339,18 +337,18 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
 }
 
 #[tokio::test]
-async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
+async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(4003, 1_700_000_000_000));
 
     let u_parent = UserIdentity::from_seed([0x31; 32]);
     let d_parent = DeviceIdentity::from_seed(u_parent.user_id(), [0x41; 32]);
-    let u_owner = UserIdentity::from_seed([0x32; 32]);
-    let d_owner = DeviceIdentity::from_seed(u_owner.user_id(), [0x42; 32]);
-    let u_succ = UserIdentity::from_seed([0x33; 32]);
-    let d_succ = DeviceIdentity::from_seed(u_succ.user_id(), [0x43; 32]);
-    let u_arb = UserIdentity::from_seed([0x34; 32]);
-    let d_arb = DeviceIdentity::from_seed(u_arb.user_id(), [0x44; 32]);
+    let u_mgr_a = UserIdentity::from_seed([0x32; 32]);
+    let d_mgr_a = DeviceIdentity::from_seed(u_mgr_a.user_id(), [0x42; 32]);
+    let u_mgr_b = UserIdentity::from_seed([0x33; 32]);
+    let d_mgr_b = DeviceIdentity::from_seed(u_mgr_b.user_id(), [0x43; 32]);
+    let u_member = UserIdentity::from_seed([0x34; 32]);
+    let d_member = DeviceIdentity::from_seed(u_member.user_id(), [0x44; 32]);
 
     let ucs = vec![
         UserControlRecordV1::sign(
@@ -362,27 +360,27 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             },
         ),
         UserControlRecordV1::sign(
-            &u_owner,
+            &u_mgr_a,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_owner.device_id(),
-                hpke_pubkey: d_owner.hpke_public_key(),
+                device: d_mgr_a.device_id(),
+                hpke_pubkey: d_mgr_a.hpke_public_key(),
             },
         ),
         UserControlRecordV1::sign(
-            &u_succ,
+            &u_mgr_b,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_succ.device_id(),
-                hpke_pubkey: d_succ.hpke_public_key(),
+                device: d_mgr_b.device_id(),
+                hpke_pubkey: d_mgr_b.hpke_public_key(),
             },
         ),
         UserControlRecordV1::sign(
-            &u_arb,
+            &u_member,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_arb.device_id(),
-                hpke_pubkey: d_arb.hpke_public_key(),
+                device: d_member.device_id(),
+                hpke_pubkey: d_member.hpke_public_key(),
             },
         ),
     ];
@@ -392,71 +390,87 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
 
     let p0 = DomainControlRecordV1::sign(
         p_dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: p_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: u_parent.user_id(),
             },
             initial_members: BTreeMap::from([
-                (u_owner.user_id(), GrantableRole::Editor),
-                (u_succ.user_id(), GrantableRole::Editor),
-                (u_arb.user_id(), GrantableRole::Editor),
+                (u_mgr_a.user_id(), GrantableRole::Manager),
+                (u_mgr_b.user_id(), GrantableRole::Manager),
+                (u_member.user_id(), GrantableRole::Editor),
             ]),
         },
         &d_parent,
     );
     let p0_id = p0.control_id();
+    // Parent Owner creates ManagedChild with parent's current owner as sovereign owner.
     let c0 = DomainControlRecordV1::sign(
         c_dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         Some(p0_id),
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: c_dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::ManagedChild {
                     parent_domain: p_dom,
                     parent_control_anchor: p0_id,
                 },
-                founder: u_owner.user_id(),
+                founder: u_parent.user_id(),
             },
             initial_members: BTreeMap::from([
-                (u_succ.user_id(), GrantableRole::Editor),
-                (u_arb.user_id(), GrantableRole::Editor),
+                (u_mgr_a.user_id(), GrantableRole::Manager),
+                (u_mgr_b.user_id(), GrantableRole::Manager),
+                (u_member.user_id(), GrantableRole::Editor),
             ]),
         },
-        &d_owner,
+        &d_parent,
     );
     let c0_id = c0.control_id();
-    let c1 = DomainControlRecordV1::sign(
+
+    // Two concurrent Managers act offline from c0, creating a 2-tip control DAG!
+    let c1_a = DomainControlRecordV1::sign(
         c_dom,
-        Some(c0_id),
+        BoundedCanonicalSet::singleton(c0_id).expect("s"),
         1,
         0,
         Some(p0_id),
-        DomainControlOp::SetDesignatedSuccessor {
-            successor: Some(d_succ.device_ref()),
+        DomainControlOp::SetDomainMeta {
+            label: Some("Branch A".into()),
+            app_tag: None,
         },
-        &d_owner,
+        &d_mgr_a,
     );
-    let c1_id = c1.control_id();
-    // Owner stages chunked HistorySeal BEFORE FreezeEpoch, then seals epoch 0 with a
-    // terminal certified FreezeEpoch. No further same-epoch control op is allowed afterwards.
+    let c1_b = DomainControlRecordV1::sign_with_seal(
+        c_dom,
+        BoundedCanonicalSet::singleton(c0_id).expect("s"),
+        1,
+        0,
+        Some(p0_id),
+        DomainControlOp::RemoveMember {
+            user: u_member.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &d_mgr_b,
+    );
+    let c1_a_id = c1_a.control_id();
+    let c1_b_id = c1_b.control_id();
+
+    // Owner stages a chunked HistorySeal and merges both concurrent tips with RotatePhase.
     let chunk_recs: Vec<node_substrate::RecordId> = Vec::new();
     let seal_root = derive_history_seal_root(&[chunk_recs]);
     let total_chunks = SealChunkCount::new(1).expect("nz");
     let coord = SealChunkCoord::new(0, total_chunks).expect("coord");
     let c_chunk = DomainControlRecordV1::sign(
         c_dom,
-        Some(c1_id),
+        BoundedCanonicalSet::singleton(c1_a_id).expect("s"),
         2,
         0,
         Some(p0_id),
@@ -465,95 +479,63 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
             coord,
             records: BoundedCanonicalSet::default(),
         },
-        &d_owner,
+        &d_parent,
     );
     let c_chunk_id = c_chunk.control_id();
-    let c_freeze = DomainControlRecordV1::sign_with_seal(
+    let c_merge = DomainControlRecordV1::sign_with_seal(
         c_dom,
-        Some(c_chunk_id),
+        BoundedCanonicalSet::try_new(vec![c_chunk_id, c1_b_id]).expect("merge parents"),
         3,
         0,
         Some(p0_id),
-        DomainControlOp::FreezeEpoch {
-            designated_successor: Some(d_succ.device_ref()),
-        },
+        DomainControlOp::RotatePhase,
         Some(HistorySealV1::Chunked {
             seal_root,
             total_chunks,
         }),
-        &d_owner,
-    );
-    let c_freeze_id = c_freeze.control_id();
-    // Same-epoch control op AFTER FreezeEpoch MUST be hard-rejected!
-    let illegal_after_freeze = DomainControlRecordV1::sign(
-        c_dom,
-        Some(c_freeze_id),
-        4,
-        0,
-        Some(p0_id),
-        DomainControlOp::SetDomainMeta {
-            label: Some("Must Reject After FreezeEpoch".into()),
-            app_tag: None,
-        },
-        &d_owner,
-    );
-
-    let p1 = DomainControlRecordV1::sign(
-        p_dom,
-        Some(p0_id),
-        1,
-        0,
-        None,
-        DomainControlOp::RemoveMember {
-            user: u_owner.user_id(),
-        },
         &d_parent,
     );
-    // Parent grants single-seat takeover to d_arb on the certified FreezeEpoch base `c_freeze_id`.
-    let p2 = DomainControlRecordV1::sign(
+
+    // Parent Owner transfers Root Space ownership to u_mgr_a (owner_epoch = 1).
+    let p1_transfer = DomainControlRecordV1::sign_with_seal(
         p_dom,
-        Some(p1.control_id()),
+        BoundedCanonicalSet::singleton(p0_id).expect("s"),
+        1,
+        1,
+        None,
+        DomainControlOp::TransferOwnership {
+            new_owner: u_mgr_a.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &d_parent,
+    );
+    let p1_id = p1_transfer.control_id();
+    // Stale owner_epoch replay MUST fail!
+    let p1_stale_epoch = DomainControlRecordV1::sign_with_seal(
+        p_dom,
+        BoundedCanonicalSet::singleton(p1_id).expect("s"),
         2,
-        0,
+        1,
         None,
-        DomainControlOp::AuthorizeChildTakeover {
-            child_domain: c_dom,
-            target_owner_epoch: NonZeroU64::MIN,
-            base_control: c_freeze_id,
-            successor: d_arb.device_ref(),
-        },
-        &d_parent,
-    );
-    let p2_id = p2.control_id();
-
-    // Unilateral / wrong-device claim by advisory d_succ MUST be rejected; ONLY parent-authorized d_arb succeeds.
-    let take_wrong_succ = DomainControlRecordV1::sign_with_seal(
-        c_dom,
-        Some(c_freeze_id),
-        4,
-        1,
-        Some(p2_id),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p2_id),
+        DomainControlOp::TransferOwnership {
+            new_owner: u_mgr_b.user_id(),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
-        &d_succ,
+        &d_mgr_a,
     );
-    let take_arb = DomainControlRecordV1::sign_with_seal(
+    // New parent Owner advances child parent_control_anchor and immediately inherits child sovereignty!
+    let c_advance = DomainControlRecordV1::sign(
         c_dom,
-        Some(c_freeze_id),
+        BoundedCanonicalSet::singleton(c_merge.control_id()).expect("s"),
         4,
         1,
-        Some(p2_id),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p2_id),
-        },
-        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
-        &d_arb,
+        Some(p1_id),
+        DomainControlOp::AdvanceParentAnchor,
+        &d_mgr_a,
     );
 
     let node_a = LocalNode::boot_from_store(
-        d_arb.clone(),
+        d_mgr_a.clone(),
         hub.register_endpoint(EndpointId::from_bytes([0xE1; 32])),
         Arc::new(InMemoryRawStore::new()),
         Arc::new(InMemoryKey::from_seed([0xE1; 32])),
@@ -562,7 +544,7 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
     .await
     .expect("node_a");
     let node_b = LocalNode::boot_from_store(
-        d_arb.clone(),
+        d_mgr_a.clone(),
         hub.register_endpoint(EndpointId::from_bytes([0xE2; 32])),
         Arc::new(InMemoryRawStore::new()),
         Arc::new(InMemoryKey::from_seed([0xE2; 32])),
@@ -574,155 +556,55 @@ async fn takeover_full_fold_convergence_and_frozen_chunked_seal() {
         node_a.apply_user_control(uc.clone()).await.expect("a uc");
         node_b.apply_user_control(uc.clone()).await.expect("b uc");
     }
-    // Order A: child FreezeEpoch arrives BEFORE parent revocation & grant.
-    for dc in [&p0, &c0, &c1, &c_chunk, &c_freeze] {
+
+    // Order A: branch A before branch B, child ops before parent TransferOwnership.
+    for dc in [
+        &p0,
+        &c0,
+        &c1_a,
+        &c1_b,
+        &c_chunk,
+        &c_merge,
+        &p1_transfer,
+        &c_advance,
+    ] {
         node_a.apply_domain_control(dc.clone()).await.expect("a dc");
     }
     assert!(
         node_a
-            .apply_domain_control(illegal_after_freeze.clone())
+            .apply_domain_control(p1_stale_epoch.clone())
             .await
             .is_err(),
-        "FreezeEpoch MUST reject any subsequent same-epoch control op"
+        "stale owner_epoch TransferOwnership MUST fail"
     );
-    for dc in [&p1, &p2] {
-        node_a.apply_domain_control(dc.clone()).await.expect("a p");
-    }
-    assert!(
-        node_a
-            .apply_domain_control(take_wrong_succ.clone())
-            .await
-            .is_err(),
-        "wrong device (advisory d_succ != granted d_arb) MUST fail"
-    );
-    node_a
-        .apply_domain_control(take_arb.clone())
-        .await
-        .expect("a arb");
 
-    // Order B: parent revocation & grant arrive BEFORE historical pre-revocation child ops (c1, c_chunk, c_freeze)!
-    for dc in [&p0, &c0, &p1, &p2, &c1, &c_chunk, &c_freeze] {
+    // Order B: branch B before branch A, parent TransferOwnership arrives BEFORE child merge!
+    for dc in [
+        &p0,
+        &c0,
+        &p1_transfer,
+        &c1_b,
+        &c1_a,
+        &c_chunk,
+        &c_merge,
+        &c_advance,
+    ] {
         node_b.apply_domain_control(dc.clone()).await.expect("b dc");
     }
-    assert!(
-        node_b
-            .apply_domain_control(illegal_after_freeze)
-            .await
-            .is_err()
-    );
-    assert!(node_b.apply_domain_control(take_wrong_succ).await.is_err());
-    node_b.apply_domain_control(take_arb).await.expect("b arb");
+    assert!(node_b.apply_domain_control(p1_stale_epoch).await.is_err());
+
+    let pa = node_a.domain_state(p_dom).expect("pa").expect("pa");
+    let pb = node_b.domain_state(p_dom).expect("pb").expect("pb");
+    assert_eq!(pa.current_owner(), u_mgr_a.user_id());
+    assert_eq!(pb.current_owner(), u_mgr_a.user_id());
 
     let sa = node_a.domain_state(c_dom).expect("sa").expect("sa");
     let sb = node_b.domain_state(c_dom).expect("sb").expect("sb");
-    assert_eq!(sa.current_owner(), u_arb.user_id());
-    assert_eq!(sb.current_owner(), u_arb.user_id());
+    assert_eq!(sa.current_owner(), u_mgr_a.user_id());
+    assert_eq!(sb.current_owner(), u_mgr_a.user_id());
     assert_eq!(sa.members(), sb.members());
     assert_eq!(sa.head(), sb.head());
-
-    // Adversarial rollback check: child Owner removes u_arb in C1 (NO FreezeEpoch), parent
-    // revokes Owner in P1 and blindly grants takeover to u_arb on historical C0 -> MUST BE REJECTED
-    // in BOTH arrival orders (C1 before P1, and P1 before C1).
-    let c_dom_2 = AccessDomainId::from_bytes([0xC3; 32]);
-    let c2_gen = DomainControlRecordV1::sign(
-        c_dom_2,
-        None,
-        0,
-        0,
-        Some(p0_id),
-        DomainControlOp::Genesis {
-            spec: DomainGenesisV1 {
-                domain: c_dom_2,
-                visibility: DomainVisibility::PrivateEncrypted,
-                topology: DomainTopology::ManagedChild {
-                    parent_domain: p_dom,
-                    parent_control_anchor: p0_id,
-                },
-                founder: u_owner.user_id(),
-            },
-            initial_members: BTreeMap::from([(u_arb.user_id(), GrantableRole::Editor)]),
-        },
-        &d_owner,
-    );
-    let c2_gen_id = c2_gen.control_id();
-    let c2_rm_arb = DomainControlRecordV1::sign_with_seal(
-        c_dom_2,
-        Some(c2_gen_id),
-        1,
-        0,
-        Some(p0_id),
-        DomainControlOp::RemoveMember {
-            user: u_arb.user_id(),
-        },
-        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
-        &d_owner,
-    );
-    let p3_stale_grant = DomainControlRecordV1::sign(
-        p_dom,
-        Some(p2_id),
-        3,
-        0,
-        None,
-        DomainControlOp::AuthorizeChildTakeover {
-            child_domain: c_dom_2,
-            target_owner_epoch: NonZeroU64::MIN,
-            base_control: c2_gen_id,
-            successor: d_arb.device_ref(),
-        },
-        &d_parent,
-    );
-    let p3_id = p3_stale_grant.control_id();
-    let forged_rollback_takeover = DomainControlRecordV1::sign_with_seal(
-        c_dom_2,
-        Some(c2_gen_id),
-        1,
-        1,
-        Some(p3_id),
-        DomainControlOp::ClaimTakeover {
-            proof: TakeoverProof::new(p3_id),
-        },
-        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
-        &d_arb,
-    );
-
-    let node_c = LocalNode::boot_from_store(
-        d_arb.clone(),
-        hub.register_endpoint(EndpointId::from_bytes([0xE3; 32])),
-        Arc::new(InMemoryRawStore::new()),
-        Arc::new(InMemoryKey::from_seed([0xE3; 32])),
-        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
-    )
-    .await
-    .expect("node_c");
-    for uc in &ucs {
-        node_c.apply_user_control(uc.clone()).await.expect("c uc");
-    }
-    // Even BEFORE seeing c2_rm_arb, uncertified base `c2_gen_id` MUST reject takeover!
-    for dc in [&p0, &c2_gen, &p1, &p2, &p3_stale_grant] {
-        node_c.apply_domain_control(dc.clone()).await.expect("c dc");
-    }
-    assert!(
-        node_c
-            .apply_domain_control(forged_rollback_takeover.clone())
-            .await
-            .is_err(),
-        "uncertified historical base_control MUST be rejected even before C1 arrives"
-    );
-    // Historical pre-revocation C1 (anchored at P0) STILL replays cleanly after P1, preserving Frozen = true!
-    node_c
-        .apply_domain_control(c2_rm_arb)
-        .await
-        .expect("historical pre-revocation C1 replays deterministically");
-    assert!(
-        node_c
-            .apply_domain_control(forged_rollback_takeover)
-            .await
-            .is_err(),
-        "revoked member u_arb MUST NEVER take over after C1 arrives"
-    );
-    let sc = node_c.domain_state(c_dom_2).expect("sc").expect("sc");
-    assert!(sc.is_frozen());
-    assert!(!sc.members().contains_key(&u_arb.user_id()));
+    assert!(!sa.members().contains_key(&u_member.user_id()));
 }
 
 #[tokio::test]
@@ -758,14 +640,13 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
     let commit = derive_phase_secret_commit(dom, &good_sec);
     let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: user.user_id(),
             },
@@ -816,7 +697,7 @@ async fn locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret() 
 }
 
 #[tokio::test]
-async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
+async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(4005, 1_700_000_000_000));
     let owner_u = UserIdentity::from_seed([0x61; 32]);
@@ -858,14 +739,13 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     let dom = AccessDomainId::from_bytes([0x6B; 32]);
     let dc0 = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: owner_u.user_id(),
             },
@@ -885,7 +765,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     // Owner cannot self-downgrade via SetMemberRole!
     let self_downgrade = DomainControlRecordV1::sign(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
@@ -904,7 +784,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     let mgr_grant_id = InvitationId::from_bytes([0x6D; 32]);
     let mgr_escalate = DomainControlRecordV1::sign(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
@@ -931,7 +811,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     let viewer_grant_id = InvitationId::from_bytes([0x6E; 32]);
     let issue_viewer = DomainControlRecordV1::sign(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
@@ -950,7 +830,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     let c1 = node.apply_domain_control(issue_viewer).await.expect("c1");
     let demote_mgr = DomainControlRecordV1::sign(
         dom,
-        Some(c1),
+        BoundedCanonicalSet::singleton(c1).expect("s"),
         2,
         0,
         None,
@@ -982,7 +862,6 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             parents: BoundedCanonicalSet::default(),
             policy_phase: node_substrate::DomainControlId::from_bytes([0xFA; 32]),
             author: outsider_d.device_ref(),
-            write_grant: None,
         },
         &RecordPlaintextV1::genesis(
             StorageEpoch(0),
@@ -1010,31 +889,27 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
         "non-member bogus policy_phase must not paralyze GC"
     );
 
-    // WriteGrant granted at c2, used for R1 at c2, then revoked at c3 sealing {R0, R1};
+    // viewer_u promoted to Editor at c2, writes R1 at c2, then removed at c3 sealing {R0, R1};
     // replaying R1 AFTER c3 MUST still admit R1!
     let obj_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.file").expect("type"),
         dag_policy: DagPolicy::mergeable(16).expect("cap"),
-        write_policy: WritePolicy::Direct(BaseWritePolicy::AuthorOnly),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
         flags: ObjectFlags::NONE,
         creator_user: owner_u.user_id(),
         creation_nonce: [0x71; 32],
         initial_content_root: None,
     };
     let oid = obj_spec.derive_object_id(dom);
-    let wg_id = WriteGrantId::from_bytes([0x72; 32]);
     let dc2 = DomainControlRecordV1::sign(
         dom,
-        Some(c1),
+        BoundedCanonicalSet::singleton(c1).expect("s"),
         2,
         0,
         None,
-        DomainControlOp::IssueWriteGrant {
-            grant: WriteGrantSpec {
-                grant_id: wg_id,
-                object: oid,
-                grantee: viewer_u.user_id(),
-            },
+        DomainControlOp::SetMemberRole {
+            user: viewer_u.user_id(),
+            role: GrantableRole::Editor,
         },
         &owner_d,
     );
@@ -1050,7 +925,6 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             parents: BoundedCanonicalSet::default(),
             policy_phase: c2,
             author: owner_d.device_ref(),
-            write_grant: None,
         },
         &RecordPlaintextV1::genesis(
             StorageEpoch(0),
@@ -1065,7 +939,7 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     )
     .expect("r0");
     let payload1 = RecordPayloadV1::Inline(
-        InlinePayload::new(b"delegated-write-before-revoke".to_vec()).expect("p1"),
+        InlinePayload::new(b"editor-write-before-revoke".to_vec()).expect("p1"),
     );
     let r1 = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
@@ -1074,7 +948,6 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
             parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("s"),
             policy_phase: c2,
             author: viewer_d.device_ref(),
-            write_grant: Some(wg_id),
         },
         &RecordPlaintextV1::append(
             StorageEpoch(0),
@@ -1089,14 +962,16 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     )
     .expect("r1");
 
-    // Revoke WriteGrant at c3 while sealing {r0, r1} BEFORE r1 is even admitted!
+    // Remove viewer_u at c3 while sealing {r0, r1} BEFORE r1 is even admitted!
     let dc3 = DomainControlRecordV1::sign_with_seal(
         dom,
-        Some(c2),
+        BoundedCanonicalSet::singleton(c2).expect("s"),
         3,
         0,
         None,
-        DomainControlOp::RevokeWriteGrant { grant_id: wg_id },
+        DomainControlOp::RemoveMember {
+            user: viewer_u.user_id(),
+        },
         Some(HistorySealV1::Inline(
             BoundedCanonicalSet::try_new(vec![r0.record_id(), r1.record_id()]).expect("seal"),
         )),
@@ -1113,7 +988,157 @@ async fn pending_dep_pruning_write_grant_snapshot_and_role_guards() {
     assert!(matches!(
         node.admit_record_with_fabric_ops(r1, AdmissionOrigin::Remote, Vec::new())
             .await
-            .expect("admit r1 after grant revoked"),
+            .expect("admit r1 after member removed"),
         AcceptOutcome::Admitted { .. }
     ));
+}
+
+#[tokio::test]
+async fn fabric_multi_manager_dag_sync_auto_merges_on_owner_and_exposes_effective_role_at_phase() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(4006, 1_700_000_000_000));
+
+    let (owner_u, _owner_d, owner_ep, owner_local, owner_fab, t_o) =
+        boot_pair(&hub, &env, [0x91; 32], [0xA1; 32], [0xB1; 32], [0xC1; 32]).await;
+    let (mgr_a_u, _mgr_a_d, mgr_a_ep, mgr_a_local, mgr_a_fab, t_a) =
+        boot_pair(&hub, &env, [0x92; 32], [0xA2; 32], [0xB2; 32], [0xC2; 32]).await;
+    let (mgr_b_u, _mgr_b_d, mgr_b_ep, mgr_b_local, mgr_b_fab, t_b) =
+        boot_pair(&hub, &env, [0x93; 32], [0xA3; 32], [0xB3; 32], [0xC3; 32]).await;
+    let (ed_u, _ed_d, _ed_ep, ed_local, _ed_fab, t_e) =
+        boot_pair(&hub, &env, [0x94; 32], [0xA4; 32], [0xB4; 32], [0xC4; 32]).await;
+
+    for (src_u, src_local) in [
+        (&owner_u, &owner_local),
+        (&mgr_a_u, &mgr_a_local),
+        (&mgr_b_u, &mgr_b_local),
+        (&ed_u, &ed_local),
+    ] {
+        for uc in src_local.user_control_records(src_u.user_id()).expect("uc") {
+            for dst in [&owner_local, &mgr_a_local, &mgr_b_local] {
+                let _ = dst.apply_user_control(uc.clone()).await;
+            }
+        }
+    }
+
+    let dom = AccessDomainId::from_bytes([0xD4; 32]);
+    owner_fab
+        .create_domain(DomainGenesisSpec {
+            domain: dom,
+            parent_domain: None,
+            initial_members: BTreeMap::from([
+                (mgr_a_u.user_id(), GrantableRole::Manager),
+                (mgr_b_u.user_id(), GrantableRole::Manager),
+                (ed_u.user_id(), GrantableRole::Editor),
+            ]),
+        })
+        .await
+        .expect("create dom");
+    let phase0 = owner_local
+        .domain_state(dom)
+        .expect("ds")
+        .expect("some")
+        .head();
+
+    // Sync genesis to both Managers.
+    mgr_a_fab
+        .sync_with_peer(owner_ep, dom)
+        .await
+        .expect("a sync 0");
+    mgr_b_fab
+        .sync_with_peer(owner_ep, dom)
+        .await
+        .expect("b sync 0");
+
+    // Partition all three nodes; Mgr A demotes Editor to Viewer while Mgr B sets domain meta!
+    hub.set_partition(owner_ep, mgr_a_ep, true);
+    hub.set_partition(owner_ep, mgr_b_ep, true);
+    hub.set_partition(mgr_a_ep, mgr_b_ep, true);
+
+    let phase_a = mgr_a_fab
+        .apply_domain_control(
+            dom,
+            DomainControlOp::SetMemberRole {
+                user: ed_u.user_id(),
+                role: GrantableRole::Viewer,
+            },
+        )
+        .await
+        .expect("mgr_a demote");
+    let phase_b = mgr_b_fab
+        .apply_domain_control(
+            dom,
+            DomainControlOp::SetDomainMeta {
+                label: Some("Concurrent Branch B".into()),
+                app_tag: None,
+            },
+        )
+        .await
+        .expect("mgr_b meta");
+    assert_ne!(phase_a, phase_b);
+
+    // Heal partitions: Managers syncing with each other converge on the 2-tip DAG WITHOUT
+    // ping-ponging auto-merge commits; Owner syncing with both auto-merges into a single tip!
+    hub.set_partition(owner_ep, mgr_a_ep, false);
+    hub.set_partition(owner_ep, mgr_b_ep, false);
+    hub.set_partition(mgr_a_ep, mgr_b_ep, false);
+
+    mgr_a_fab
+        .sync_with_peer(mgr_b_ep, dom)
+        .await
+        .expect("mgr_a sync mgr_b");
+    assert_eq!(
+        mgr_a_local
+            .domain_state(dom)
+            .expect("ds")
+            .expect("some")
+            .tips()
+            .len(),
+        2,
+        "Managers MUST NOT auto-merge concurrent tips (prevents ping-pong)"
+    );
+
+    owner_fab
+        .sync_with_peer(mgr_a_ep, dom)
+        .await
+        .expect("owner syncs diverged DAG and auto-merges");
+    let owner_state = owner_local.domain_state(dom).expect("ds").expect("some");
+    assert_eq!(
+        owner_state.tips().len(),
+        1,
+        "Owner MUST automatically merge multi-tip DAG into a single unified RotatePhase tip"
+    );
+
+    // Sync merged tip back to Managers and verify historical `effective_role_at_phase`!
+    mgr_b_fab
+        .sync_with_peer(owner_ep, dom)
+        .await
+        .expect("mgr_b sync merged");
+    assert_eq!(
+        mgr_b_local
+            .domain_state(dom)
+            .expect("ds")
+            .expect("some")
+            .head(),
+        owner_state.head()
+    );
+    assert_eq!(
+        owner_fab
+            .effective_role_at_phase(dom, ed_u.user_id(), phase0)
+            .await
+            .expect("role at phase0"),
+        Some(node_substrate::Role::Editor),
+        "Historical role at phase0 MUST remain Editor"
+    );
+    assert_eq!(
+        owner_fab
+            .effective_role_at_phase(dom, ed_u.user_id(), owner_state.head())
+            .await
+            .expect("role at merged head"),
+        Some(node_substrate::Role::Viewer),
+        "Role at merged head MUST reflect Mgr A's demotion to Viewer"
+    );
+
+    for t in t_o.into_iter().chain(t_a).chain(t_b).chain(t_e) {
+        t.abort();
+    }
 }

@@ -14,9 +14,9 @@ use node_substrate::hal::{EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet, DagPolicy,
-    DeviceIdentity, DomainVisibility, EndpointId, GrantableRole, InlinePayload, LocalNode,
-    ObjectFlags, ObjectGenesisV1, RecordPayloadV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy,
+    DeviceIdentity, EndpointId, GrantableRole, InlinePayload, LocalNode, ObjectFlags,
+    ObjectGenesisV1, RecordPayloadV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WritePolicy,
 };
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy,
@@ -222,7 +222,6 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::from([
                     (cust.user.user_id(), GrantableRole::Editor),
@@ -295,7 +294,8 @@ async fn drop_custodian_quota_expiry_wall_clock_and_reboot_chaos_dst() {
                     last_rid = rid;
                     let signed = alice
                         .local
-                        .domain_records(dom)
+                        .domain_records_async(dom)
+                        .await
                         .expect("recs")
                         .into_iter()
                         .find(|r| r.record_id() == rid)
@@ -500,7 +500,6 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
             .fab
             .create_domain(DomainGenesisSpec {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 parent_domain: None,
                 initial_members: BTreeMap::from([
                     (cust.user.user_id(), GrantableRole::Editor),
@@ -582,7 +581,8 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
         tip_a = rid1;
         let rec1 = alice
             .local
-            .domain_records(dom)
+            .domain_records_async(dom)
+            .await
             .expect("r")
             .into_iter()
             .find(|r| r.record_id() == rid1)
@@ -654,7 +654,8 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
             tip_a = rid;
             let rec = alice
                 .local
-                .domain_records(dom)
+                .domain_records_async(dom)
+                .await
                 .expect("r")
                 .into_iter()
                 .find(|r| r.record_id() == rid)
@@ -721,14 +722,16 @@ async fn fabric_drop_gap_partition_reboot_and_blob_convergence_chaos_dst() {
 
         let recs_a: BTreeSet<_> = alice
             .local
-            .domain_records(dom)
+            .domain_records_async(dom)
+            .await
             .expect("ra")
             .into_iter()
             .map(|r| r.record_id())
             .collect();
         let recs_b: BTreeSet<_> = bob
             .local
-            .domain_records(dom)
+            .domain_records_async(dom)
+            .await
             .expect("rb")
             .into_iter()
             .map(|r| r.record_id())
@@ -810,7 +813,6 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .fab
         .create_domain(DomainGenesisSpec {
             domain: dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (cust.user.user_id(), GrantableRole::Editor),
@@ -869,7 +871,8 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .expect("r1");
     let rec1 = alice
         .local
-        .domain_records(dom)
+        .domain_records_async(dom)
+        .await
         .expect("recs")
         .into_iter()
         .find(|r| r.record_id() == rid1)
@@ -906,7 +909,8 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
         .expect("r2");
     let rec2 = alice
         .local
-        .domain_records(dom)
+        .domain_records_async(dom)
+        .await
         .expect("recs")
         .into_iter()
         .find(|r| r.record_id() == rid2)
@@ -958,7 +962,8 @@ async fn drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot() 
     bob.fab.reconcile_obligations().await.expect("reconcile");
     let bob_rids: BTreeSet<_> = bob
         .local
-        .domain_records(dom)
+        .domain_records_async(dom)
+        .await
         .expect("bob recs")
         .into_iter()
         .map(|r| r.record_id())
@@ -1010,7 +1015,6 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
         .fab
         .create_domain(DomainGenesisSpec {
             domain: dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(cust.user.user_id(), GrantableRole::Editor)]),
         })
@@ -1071,7 +1075,7 @@ async fn drop_custodian_indeterminate_commit_recover_from_store_preserves_seq_an
         .await
         .expect("r2");
 
-    let recs = alice.local.domain_records(dom).expect("recs");
+    let recs = alice.local.domain_records_async(dom).await.expect("recs");
     let rec1 = recs
         .iter()
         .find(|r| r.record_id() == rid1)
@@ -1195,7 +1199,6 @@ async fn paginated_object_records_and_domain_members_exceeding_max_page_size() {
         .fab
         .create_domain(DomainGenesisSpec {
             domain: dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members,
         })

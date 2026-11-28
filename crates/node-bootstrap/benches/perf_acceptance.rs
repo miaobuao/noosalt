@@ -32,17 +32,19 @@ mod native {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
+    use bytes::Bytes;
     use driver_storage::SqliteRawStore;
     use node_bootstrap::{BootstrapNet, boot_with_ports};
+    use node_substrate::hal::RawStorePort;
     use node_substrate::mem_hal::{
         DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
     };
     use node_substrate::{
         AccessDomainId, AdmissionOrigin, BlobCompressionPolicy, BlobCompressionPreset,
-        BoundedCanonicalSet, DeviceIdentity, EndpointId, EnvPort, GrantableRole, InlinePayload,
-        LocalNode, ObjectFlags, ObjectGenesisV1, PhaseSecret, RecordContextV1, RecordId,
-        RecordPayloadV1, RecordPlaintextV1, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId,
-        UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+        BoundedCanonicalSet, CachePolicy, DeviceIdentity, EndpointId, EnvPort, GrantableRole,
+        InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PhaseSecret, RecordContextV1,
+        RecordId, RecordPayloadV1, RecordPlaintextV1, SignedRecordV1, StorageEpoch, SubkeyClaimV1,
+        TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
     };
     use peer_fabric::{
         DropTtlMs, FabricFacade, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags, StorageClass,
@@ -54,10 +56,10 @@ mod native {
     };
     use replica_kernel::{
         BaseWritePolicy, BlobRef, CipherObjectV1, DagPolicy, DomainControlOp,
-        DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility, Kernel,
-        KeyDistributionPayloadV1, ManifestBranchNodeV1, ObjectId, RefScope, RetentionRef,
-        SealedChunk, open_chunk, open_key_distribution_shard, seal_chunk, seal_manifest_branch,
-        seal_sharded_key_distribution,
+        DomainControlRecordV1, DomainGenesisV1, DomainTopology, KeyDistributionPayloadV1,
+        ManifestBranchNodeV1, MemoryReplica, ObjectId, RefScope, RetentionRef, SealedChunk,
+        derive_parents_digest, open_chunk, open_key_distribution_shard, seal_chunk,
+        seal_manifest_branch, seal_sharded_key_distribution,
     };
     use space_os::vfs::{LocalFsBackend, SpaceVfsBackend};
     use space_os::{
@@ -326,7 +328,7 @@ mod native {
     fn setup_kernel_with_members(
         member_count: usize,
     ) -> (
-        Kernel,
+        MemoryReplica,
         UserIdentity,
         DeviceIdentity,
         AccessDomainId,
@@ -334,7 +336,7 @@ mod native {
         PhaseSecret,
         Vec<UserIdentity>,
     ) {
-        let mut kernel = Kernel::default();
+        let mut kernel = MemoryReplica::default();
         let owner = UserIdentity::from_seed([1; 32]);
         let owner_dev = DeviceIdentity::from_seed(owner.user_id(), [11; 32]);
         let uc0 = UserControlRecordV1::sign(
@@ -350,14 +352,13 @@ mod native {
         let domain = AccessDomainId::from_bytes([42; 32]);
         let genesis = DomainGenesisV1 {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             topology: DomainTopology::Root,
             founder: owner.user_id(),
         };
         let phase_secret = PhaseSecret::from_bytes([88; 32]);
         let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
             domain,
-            None,
+            BoundedCanonicalSet::empty(),
             0,
             0,
             None,
@@ -369,7 +370,7 @@ mod native {
             Some(derive_phase_secret_commit(domain, &phase_secret)),
             &owner_dev,
         );
-        let mut head = kernel.apply_domain_control(dc0).expect("dc0");
+        let mut head = kernel.apply_domain_control(dc0).expect("dc0").control_id;
         kernel
             .register_phase_secret(domain, head, phase_secret.clone())
             .expect("reg phase secret");
@@ -379,7 +380,7 @@ mod native {
             let u = UserIdentity::from_seed(seed32(55, i as u64));
             let dc = DomainControlRecordV1::sign(
                 domain,
-                Some(head),
+                BoundedCanonicalSet::singleton(head).expect("parent"),
                 i as u64,
                 0,
                 None,
@@ -389,7 +390,10 @@ mod native {
                 },
                 &owner_dev,
             );
-            head = kernel.apply_domain_control(dc).expect("add member");
+            head = kernel
+                .apply_domain_control(dc)
+                .expect("add member")
+                .control_id;
             members.push(u);
         }
 
@@ -426,7 +430,6 @@ mod native {
                 }
                 let child_genesis = DomainGenesisV1 {
                     domain: child_domain,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     topology: DomainTopology::ManagedChild {
                         parent_domain,
                         parent_control_anchor: parent_head,
@@ -436,7 +439,7 @@ mod native {
                 let child_secret = PhaseSecret::from_bytes([89; 32]);
                 let child_dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
                     child_domain,
-                    None,
+                    BoundedCanonicalSet::empty(),
                     0,
                     0,
                     Some(parent_head),
@@ -448,7 +451,10 @@ mod native {
                     Some(derive_phase_secret_commit(child_domain, &child_secret)),
                     &owner_dev,
                 );
-                let child_head = kernel.apply_domain_control(child_dc0).expect("child dc0");
+                let child_head = kernel
+                    .apply_domain_control(child_dc0)
+                    .expect("child dc0")
+                    .control_id;
                 kernel
                     .register_phase_secret(child_domain, child_head, child_secret)
                     .expect("child secret");
@@ -458,7 +464,7 @@ mod native {
                     let extra = UserIdentity::from_seed(seed32(77, j));
                     let dc = DomainControlRecordV1::sign(
                         parent_domain,
-                        Some(parent_head),
+                        BoundedCanonicalSet::singleton(parent_head).expect("parent"),
                         (member_count as u64) + 1 + j,
                         0,
                         None,
@@ -468,7 +474,10 @@ mod native {
                         },
                         &owner_dev,
                     );
-                    parent_head = kernel.apply_domain_control(dc).expect("extra parent add");
+                    parent_head = kernel
+                        .apply_domain_control(dc)
+                        .expect("extra parent add")
+                        .control_id;
                 }
 
                 let checks = 500u64;
@@ -488,7 +497,7 @@ mod native {
             }
         }
 
-        // 2. Kernel::accept_record scaling inside a 200-member domain (N = 500, 1500)
+        // 2. MemoryReplica::accept_record scaling inside a 200-member domain (N = 500, 1500)
         for n in [500usize, 1_500] {
             let (mut kernel, owner, owner_dev, domain, head, phase_secret, _) =
                 setup_kernel_with_members(200);
@@ -518,7 +527,6 @@ mod native {
                     author: owner_dev.device_ref(),
                     policy_phase: head,
                     parents: BoundedCanonicalSet::empty(),
-                    write_grant: None,
                 },
                 &genesis_pt,
                 &phase_secret,
@@ -556,7 +564,6 @@ mod native {
                         author: owner_dev.device_ref(),
                         policy_phase: head,
                         parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
-                        write_grant: None,
                     },
                     &pt,
                     &phase_secret,
@@ -579,25 +586,6 @@ mod native {
                 n as u64,
                 t0.elapsed().as_secs_f64(),
             ));
-
-            // 3. Conservative GC mark+sweep on this kernel
-            if n == 500 {
-                let stored: std::collections::BTreeSet<BlobChunkId> = (0..500u64)
-                    .map(|i| BlobChunkId::from_bytes(seed32(91, i)))
-                    .collect();
-                let gc_iters = 50u64;
-                let t0 = Instant::now();
-                for _ in 0..gc_iters {
-                    let res = kernel.step_conservative_gc(&stored, 1, 1000, 10_000);
-                    std::hint::black_box(res);
-                }
-                rows.push(BenchRow::from_ops(
-                    "kernel",
-                    "conservative_gc_500_chunks",
-                    gc_iters,
-                    t0.elapsed().as_secs_f64(),
-                ));
-            }
         }
     }
 
@@ -635,14 +623,13 @@ mod native {
             let domain = AccessDomainId::from_bytes([50; 32]);
             let dom_genesis = DomainGenesisV1 {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: owner.user_id(),
             };
             let secret = PhaseSecret::from_bytes([6; 32]);
             let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
                 domain,
-                None,
+                BoundedCanonicalSet::empty(),
                 0,
                 0,
                 None,
@@ -685,7 +672,6 @@ mod native {
                     author: dev.device_ref(),
                     policy_phase: head,
                     parents: BoundedCanonicalSet::empty(),
-                    write_grant: None,
                 },
                 &gen_pt,
                 &secret,
@@ -725,7 +711,6 @@ mod native {
                         author: dev.device_ref(),
                         policy_phase: head,
                         parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
-                        write_grant: None,
                     },
                     &pt,
                     &secret,
@@ -787,10 +772,13 @@ mod native {
                     t0.elapsed().as_secs_f64(),
                 ));
 
-                // Point lookup get_record x 200
+                // Point lookup get_record_async x 200
                 let t0 = Instant::now();
                 for _ in 0..200 {
-                    let r = node.get_record(domain, target_rid).expect("get_record");
+                    let r = node
+                        .get_record_async(domain, target_rid)
+                        .await
+                        .expect("get_record");
                     assert!(r.is_some());
                 }
                 rows.push(BenchRow::from_ops(
@@ -803,7 +791,7 @@ mod native {
                 node.release_object_lease(lease).expect("release lease");
                 drop(node);
 
-                // Cold boot from real SQLite disk with 300 WAL records + 16 MiB blobs
+                // Cold boot from real SQLite disk with 300 persisted KV records + 16 MiB blobs
                 let t0 = Instant::now();
                 let sqlite2 = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen sqlite"));
                 let net2 = hub.register_endpoint(EndpointId::from_bytes([2; 32]));
@@ -817,7 +805,13 @@ mod native {
                 )
                 .await
                 .expect("cold boot");
-                std::hint::black_box(booted.domain_record_ids(domain).expect("ids").len());
+                std::hint::black_box(
+                    booted
+                        .domain_record_ids_in_scope_async(domain, None)
+                        .await
+                        .expect("ids")
+                        .len(),
+                );
                 rows.push(BenchRow::from_ops(
                     "substrate",
                     "sqlite_cold_boot_300rec_16mib",
@@ -827,7 +821,7 @@ mod native {
             }
         }
 
-        // 3. In-memory LocalNode ingest scaling (isolates Kernel::clone() from disk fsync)
+        // 3. In-memory LocalNode ingest scaling + conservative GC mark scaling
         for n in [200usize, 600, 1_500] {
             let store = Arc::new(InMemoryRawStore::new());
             let hub = InMemoryNetHub::new();
@@ -839,7 +833,7 @@ mod native {
             let node = LocalNode::boot_from_store(
                 dev.clone(),
                 net,
-                store,
+                Arc::clone(&store) as Arc<dyn RawStorePort>,
                 key,
                 Arc::clone(&env) as Arc<dyn EnvPort>,
             )
@@ -857,14 +851,13 @@ mod native {
             let domain = AccessDomainId::from_bytes([51; 32]);
             let dom_genesis = DomainGenesisV1 {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: owner.user_id(),
             };
             let secret = PhaseSecret::from_bytes([7; 32]);
             let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
                 domain,
-                None,
+                BoundedCanonicalSet::empty(),
                 0,
                 0,
                 None,
@@ -907,7 +900,6 @@ mod native {
                     author: dev.device_ref(),
                     policy_phase: head,
                     parents: BoundedCanonicalSet::empty(),
-                    write_grant: None,
                 },
                 &gen_pt,
                 &secret,
@@ -947,7 +939,6 @@ mod native {
                         author: dev.device_ref(),
                         policy_phase: head,
                         parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
-                        write_grant: None,
                     },
                     &pt,
                     &secret,
@@ -971,6 +962,34 @@ mod native {
                 n as u64,
                 t0.elapsed().as_secs_f64(),
             ));
+
+            // Conservative GC mark pass over 500 stored blob chunks
+            if n == 600 {
+                let stored: Vec<(BlobChunkId, Bytes)> = (0..500u64)
+                    .map(|i| {
+                        (
+                            BlobChunkId::from_bytes(seed32(91, i)),
+                            Bytes::from_static(b"gc-bench-chunk"),
+                        )
+                    })
+                    .collect();
+                store
+                    .put_blob_chunks(stored)
+                    .await
+                    .expect("put bench chunks");
+                let gc_iters = 50u64;
+                let t0 = Instant::now();
+                for _ in 0..gc_iters {
+                    let res = node.step_gc_mark_only(10_000).await.expect("gc mark");
+                    std::hint::black_box(res);
+                }
+                rows.push(BenchRow::from_ops(
+                    "substrate",
+                    "conservative_gc_500_chunks",
+                    gc_iters,
+                    t0.elapsed().as_secs_f64(),
+                ));
+            }
         }
     }
 
@@ -1043,7 +1062,7 @@ mod native {
             .domain_state(domain)
             .expect("dom")
             .expect("exists");
-        for dc in dom.control_records() {
+        for dc in dom.control_records_topo() {
             bob.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -1111,7 +1130,7 @@ mod native {
             let next_seq = dom_snap.control_count() as u64;
             let dc = DomainControlRecordV1::sign(
                 domain,
-                Some(head),
+                BoundedCanonicalSet::singleton(head).expect("parent"),
                 next_seq,
                 0,
                 None,
@@ -1202,7 +1221,6 @@ mod native {
                 author: dev.device_ref(),
                 policy_phase: phase,
                 parents: BoundedCanonicalSet::empty(),
-                write_grant: None,
             },
             &gen_pt,
             &secret,
@@ -1268,7 +1286,6 @@ mod native {
                     author: dev.device_ref(),
                     policy_phase: phase,
                     parents: BoundedCanonicalSet::singleton(prev).expect("p"),
-                    write_grant: None,
                 },
                 &pt,
                 &secret,
@@ -1348,7 +1365,6 @@ mod native {
                 author: dev.device_ref(),
                 policy_phase: phase,
                 parents: BoundedCanonicalSet::empty(),
-                write_grant: None,
             },
             &gpt,
             &secret,
@@ -1381,7 +1397,6 @@ mod native {
                     author: dev.device_ref(),
                     policy_phase: phase,
                     parents: BoundedCanonicalSet::singleton(prev).expect("p"),
-                    write_grant: None,
                 },
                 &pt,
                 &secret,
@@ -1523,16 +1538,20 @@ mod native {
             t0.elapsed().as_secs_f64(),
         ));
 
-        // Also benchmark LocalNode::get_record & domain_owns_blob_chunk across 80+ objects
+        // Also benchmark LocalNode::get_record_async & domain_owns_blob_chunk_async across 80+ objects
         let last_rid = local
-            .domain_record_ids(domain)
+            .domain_record_ids_in_scope_async(domain, None)
+            .await
             .expect("ids")
             .into_iter()
             .next_back()
             .expect("at least one record");
         let t0 = Instant::now();
         for _ in 0..500 {
-            let found = local.get_record(domain, last_rid).expect("get_record");
+            let found = local
+                .get_record_async(domain, last_rid)
+                .await
+                .expect("get_record");
             assert!(found.is_some());
         }
         rows.push(BenchRow::from_ops(
@@ -1546,7 +1565,8 @@ mod native {
         let t0 = Instant::now();
         for _ in 0..500 {
             let owned = local
-                .domain_owns_blob_chunk(domain, missing_chunk)
+                .domain_owns_blob_chunk_async(domain, missing_chunk)
+                .await
                 .expect("owns");
             assert!(!owned);
         }
@@ -1592,7 +1612,7 @@ mod native {
 
     async fn bench_bigdata_scaling(rows: &mut Vec<BenchRow>) {
         // 1. Real SQLite disk Group Commit (`admit_record_batch` of 300 records in 1 fsync)
-        //    + Compacted AEAD Checkpoint Cold Boot (truncating WAL + cold tiering).
+        //    + Normalized KV Cold Boot + Bounded LRU Cold Read under tight `CachePolicy`.
         {
             let dir = TempDirGuard::new("bigdata-group-commit");
             let sqlite = Arc::new(SqliteRawStore::open(&dir.path).expect("open sqlite"));
@@ -1622,14 +1642,13 @@ mod native {
             let secret = PhaseSecret::from_bytes([0xB2; 32]);
             let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
                 domain,
-                None,
+                BoundedCanonicalSet::empty(),
                 0,
                 0,
                 None,
                 DomainControlOp::Genesis {
                     spec: DomainGenesisV1 {
                         domain,
-                        visibility: DomainVisibility::PrivateEncrypted,
                         topology: DomainTopology::Root,
                         founder: owner.user_id(),
                     },
@@ -1670,7 +1689,6 @@ mod native {
                     author: dev.device_ref(),
                     policy_phase: phase,
                     parents: BoundedCanonicalSet::empty(),
-                    write_grant: None,
                 },
                 &gen_pt,
                 &secret,
@@ -1683,12 +1701,13 @@ mod native {
                 .await
                 .expect("admit gen");
 
-            node.set_compaction_policy(node_substrate::CompactionPolicy {
-                wal_compaction_interval: 0,
-                hot_record_cap: usize::MAX,
+            node.set_cache_policy(CachePolicy {
+                max_cached_objects: 4_096,
+                max_cached_records: 16_384,
             })
-            .expect("disable auto compaction for raw baseline");
+            .expect("set baseline cache policy");
 
+            let mut all_rids = Vec::with_capacity(2_000);
             let mut batch = Vec::with_capacity(300);
             for i in 0..300u64 {
                 let subkey = SubkeyClaimV1 {
@@ -1716,7 +1735,6 @@ mod native {
                         author: dev.device_ref(),
                         policy_phase: phase,
                         parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
-                        write_grant: None,
                     },
                     &pt,
                     &secret,
@@ -1725,6 +1743,7 @@ mod native {
                 )
                 .expect("rec");
                 prev_id = rec.record_id();
+                all_rids.push(prev_id);
                 batch.push(rec);
             }
 
@@ -1739,7 +1758,7 @@ mod native {
                 t0.elapsed().as_secs_f64(),
             ));
 
-            // Append 1,700 more records (2,000 total) to measure raw WAL replay vs compacted checkpoint + cold boot!
+            // Append 1,700 more records (2,000 total) to measure cold boot + disk-backed LRU reads!
             let mut extra_batch = Vec::with_capacity(1_700);
             for i in 300..2_000u64 {
                 let subkey = SubkeyClaimV1 {
@@ -1767,7 +1786,6 @@ mod native {
                         author: dev.device_ref(),
                         policy_phase: phase,
                         parents: BoundedCanonicalSet::singleton(prev_id).expect("parent"),
-                        write_grant: None,
                     },
                     &pt,
                     &secret,
@@ -1776,6 +1794,7 @@ mod native {
                 )
                 .expect("rec");
                 prev_id = rec.record_id();
+                all_rids.push(prev_id);
                 extra_batch.push(rec);
             }
             node.admit_record_batch(extra_batch, AdmissionOrigin::Local, Vec::new())
@@ -1783,58 +1802,56 @@ mod native {
                 .expect("admit 1700 more");
             drop(node);
 
-            // Cold boot BEFORE compaction (replaying all 2,000 WAL records from SQLite disk)
-            let sqlite_raw = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen raw"));
+            // Cold boot from real SQLite disk with 2,000 normalized KV record rows (metadata-only boot)
+            let sqlite_boot = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen sqlite"));
             let t0 = Instant::now();
-            let booted_raw = LocalNode::boot_from_store(
+            let booted = LocalNode::boot_from_store(
                 dev.clone(),
                 hub.register_endpoint(EndpointId::from_bytes([42; 32])),
-                sqlite_raw,
+                sqlite_boot,
                 Arc::new(InMemoryKey::from_seed([42; 32])),
                 Arc::clone(&env) as Arc<dyn EnvPort>,
             )
             .await
-            .expect("raw wal boot 2000");
-            std::hint::black_box(booted_raw.domain_record_ids(domain).expect("ids").len());
+            .expect("cold boot 2000");
+            std::hint::black_box(
+                booted
+                    .domain_record_ids_in_scope_async(domain, None)
+                    .await
+                    .expect("ids")
+                    .len(),
+            );
             rows.push(BenchRow::from_ops(
                 "bigdata",
-                "sqlite_raw_wal_boot_2000rec",
+                "sqlite_cold_boot_2000rec",
                 1,
                 t0.elapsed().as_secs_f64(),
             ));
 
-            // Now evict cold records (hot_record_cap=32) + compact AEAD checkpoint + truncate WAL!
-            booted_raw
-                .set_compaction_policy(node_substrate::CompactionPolicy {
-                    wal_compaction_interval: 0,
-                    hot_record_cap: 32,
+            // Constrain LRU read cache to exercise real disk-backed point reads across 2,000 persisted rows
+            booted
+                .set_cache_policy(CachePolicy {
+                    max_cached_objects: 1,
+                    max_cached_records: 32,
                 })
-                .expect("set policy");
-            booted_raw
-                .compact_checkpoint()
-                .await
-                .expect("compact checkpoint");
-            drop(booted_raw);
-
-            // Cold boot AFTER compaction (1 AEAD checkpoint decrypt + 32 hot records, 0 WAL tail!)
-            let sqlite_cp = Arc::new(SqliteRawStore::open(&dir.path).expect("reopen cp"));
+                .expect("set tight cache policy");
+            let lru_reads = 200u64;
             let t0 = Instant::now();
-            let booted_cp = LocalNode::boot_from_store(
-                dev.clone(),
-                hub.register_endpoint(EndpointId::from_bytes([43; 32])),
-                sqlite_cp,
-                Arc::new(InMemoryKey::from_seed([42; 32])),
-                Arc::clone(&env) as Arc<dyn EnvPort>,
-            )
-            .await
-            .expect("compacted boot 2000");
-            std::hint::black_box(booted_cp.domain_record_ids(domain).expect("ids").len());
+            for i in 0..lru_reads {
+                let rid = all_rids[((i as usize) * 10) % all_rids.len()];
+                let rec = booted
+                    .get_record_async(domain, rid)
+                    .await
+                    .expect("lru disk read");
+                assert!(rec.is_some());
+            }
             rows.push(BenchRow::from_ops(
                 "bigdata",
-                "sqlite_compacted_boot_2000rec",
-                1,
+                "sqlite_lru_cold_read_2000rec",
+                lru_reads,
                 t0.elapsed().as_secs_f64(),
             ));
+            drop(booted);
         }
 
         // 2. Large-file Merkle B-Tree Manifest (height-2 over 140 chunks: 128 + 12 leaf branches + root):
@@ -1976,14 +1993,13 @@ mod native {
             init_members.insert(bob_u.user_id(), GrantableRole::Editor);
             let dc0 = DomainControlRecordV1::sign_with_seal_and_commit(
                 domain,
-                None,
+                BoundedCanonicalSet::empty(),
                 0,
                 0,
                 None,
                 DomainControlOp::Genesis {
                     spec: DomainGenesisV1 {
                         domain,
-                        visibility: DomainVisibility::PrivateEncrypted,
                         topology: DomainTopology::Root,
                         founder: alice_u.user_id(),
                     },
@@ -2026,7 +2042,6 @@ mod native {
                     author: alice_d.device_ref(),
                     policy_phase: phase,
                     parents: BoundedCanonicalSet::empty(),
-                    write_grant: None,
                 },
                 &gen_pt,
                 &secret,
@@ -2057,7 +2072,6 @@ mod native {
                         author: alice_d.device_ref(),
                         policy_phase: phase,
                         parents: BoundedCanonicalSet::singleton(prev).expect("p"),
-                        write_grant: None,
                     },
                     &pt,
                     &secret,
@@ -2127,14 +2141,22 @@ mod native {
                 }
             }
 
+            let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0xE0; 32])]);
             let mut eph_ctr = 0u64;
             let t0 = Instant::now();
-            let sealed =
-                seal_sharded_key_distribution(dom, 1, 0, &secret, commit, &recipients, || {
+            let sealed = seal_sharded_key_distribution(
+                dom,
+                parents_digest,
+                0,
+                &secret,
+                commit,
+                &recipients,
+                || {
                     eph_ctr += 1;
                     seed32(0xE9, eph_ctr)
-                })
-                .expect("seal 10k");
+                },
+            )
+            .expect("seal 10k");
             rows.push(BenchRow::from_ops(
                 "bigdata",
                 "sharded_hpke_seal_10k_recips",
@@ -2169,7 +2191,7 @@ mod native {
                 let sec = open_key_distribution_shard(
                     &sample_dev,
                     dom,
-                    1,
+                    parents_digest,
                     0,
                     commit,
                     plan_root,

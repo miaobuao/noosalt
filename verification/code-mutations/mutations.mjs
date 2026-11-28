@@ -1,8 +1,9 @@
 /**
- * Declarative cross-layer Rust security code-level mutation catalog.
+ * Declarative cross-crate Rust security code-level mutation catalog.
  *
- * Every mutant here deletes or weakens a REAL production security gate in Rust
- * across L1 (`replica-kernel`), L2 (`node-substrate`), L3 (`peer-fabric`), and L4 (`space-os`).
+ * Every mutant here deletes or weakens a REAL production security gate in Rust across
+ * `protocol-core`, `replica-kernel`, `node-substrate`, `driver-storage`, `peer-fabric`,
+ * and `space-os`.
  *
  * Acceptance law:
  * - Every `before` anchor MUST match EXACTLY ONCE in its target file (no stale or ambiguous anchors).
@@ -10,418 +11,67 @@
  * - If any mutant SURVIVES, our real Rust test suite has a coverage blind spot on that security invariant.
  */
 export const CODE_SECURITY_MUTATIONS = [
+  // ==================== protocol-core ====================
   {
-    id: 'l1-off-policy-reuses-compressed-dedup',
-    layer: 'L1',
+    id: 'rbsr-idlist-bounds-validation-bypass',
+    layer: 'protocol-core',
+    invariant: 'ReconcileMessageV1 MUST reject IdList entries falling outside their range [lower, upper)',
+    file: 'crates/protocol-core/src/reconcile.rs',
+    before: `                    if !ReconcileBound::contains_id(prev_upper, range.upper, id) {
+                        return Err(DecodeError::InvalidValue);
+                    }`,
+    after: `                    if false && !ReconcileBound::contains_id(prev_upper, range.upper, id) {
+                        return Err(DecodeError::InvalidValue);
+                    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+    ],
+  },
+  {
+    id: 'storage-version-gate-too-new-bypass',
+    layer: 'protocol-core',
+    invariant: 'evaluate_numeric_storage_gate MUST fail closed on future storage versions instead of accepting downgrade',
+    file: 'crates/protocol-core/src/version.rs',
+    before: `            StorageVersionDecision::TooNew { found, supported } => {
+                Err(StorageGateError::TooNew { found, supported })
+            }`,
+    after: `            StorageVersionDecision::TooNew { .. } => Ok(StorageGateAction::Ready),`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'protocol-core',
+      '--locked',
+      '--lib',
+      'evaluate_storage_gate_enforces_empty_store_and_fail_closed_invariants',
+    ],
+  },
+
+  // ==================== replica-kernel: blob & Merkle B-tree ====================
+  {
+    id: 'off-policy-reuses-compressed-dedup',
+    layer: 'replica-kernel',
     invariant: 'BlobCompressionPolicy::Off MUST NEVER reuse compressed dedup chunks',
     file: 'crates/replica-kernel/src/blob.rs',
     before: 'BlobCompressionPolicy::Off => existing.compression() == BlobCompressionV1::None,',
     after: 'BlobCompressionPolicy::Off => true,',
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
-  },
-  {
-    id: 'l1-managers-only-allows-editors',
-    layer: 'L1',
-    invariant: 'BaseWritePolicy::ManagersOnly MUST reject plain Editors',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: 'BaseWritePolicy::ManagersOnly => role.is_manager_or_owner(),',
-    after: 'BaseWritePolicy::ManagersOnly => role.can_edit(),',
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
-  },
-  {
-    id: 'l1-no-compression-flag-bypass',
-    layer: 'L1',
-    invariant: 'ObjectFlags::NO_COMPRESSION MUST reject Zstd chunks',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: `    if !flags.contains(ObjectFlags::NO_COMPRESSION) {
-        return Ok(());
-    }`,
-    after: `    if true || !flags.contains(ObjectFlags::NO_COMPRESSION) {
-        return Ok(());
-    }`,
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
-  },
-  {
-    id: 'l1-external-payload-retention-bypass',
-    layer: 'L1',
-    invariant: 'External(BlobRef) payload MUST be bound in retained_refs',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: `    if let Some(RecordPayloadV1::External(blob)) = payload
-        && !retained_refs
-            .iter()
-            .any(|r| matches!(r, RetentionRef::Blob(b) if b == blob))
-    {
-        return Err(KernelError::MissingPayloadRetentionRef);
-    }`,
-    after: `    if false {
-        let _ = (payload, retained_refs);
-        return Err(KernelError::MissingPayloadRetentionRef);
-    }`,
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
-  },
-  {
-    id: 'l1-edit-delta-freeze-barrier-bypass',
-    layer: 'L1',
-    invariant: 'Frozen or unrotated-revocation domains MUST block live edits',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: `        if dom.is_frozen() || dom.has_unrotated_parent_revocation(parent) {
-            return false;
-        }`,
-    after: `        if false && (dom.is_frozen() || dom.has_unrotated_parent_revocation(parent)) {
-            return false;
-        }`,
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib'],
-  },
-  {
-    id: 'l3-inbound-edit-delta-policy-bypass',
-    layer: 'L3',
-    invariant: 'Inbound EphemeralClass::EditDelta MUST verify object-level WritePolicy',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                            if !self
-                                .node
-                                .can_user_edit_object(domain, obj_id, author.user)?
-                            {
-                                return Ok(followups);
-                            }`,
-    after: `                            if false
-                                && !self
-                                    .node
-                                    .can_user_edit_object(domain, obj_id, author.user)?
-                            {
-                                return Ok(followups);
-                            }`,
-    cargoArgs: ['test', '-p', 'peer-fabric', '--locked', '--test', 'fabric_hardening'],
-  },
-  {
-    id: 'l4-pubsub-watch-parent-mount-bypass',
-    layer: 'L4',
-    invariant: 'pubsub.watch includeParent MUST require an active parent domain mount',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
-    before: 'let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);',
-    after: 'let has_parent_mount = true || proc_ref.has_domain_mount(conn.space.default_domain(), false);',
-    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
-  },
-  {
-    id: 'l4-vfs-capability-check-bypass',
-    layer: 'L4',
-    invariant: 'ProcessNamespace VFS operations MUST enforce revocation epoch & capability set',
-    file: 'crates/space-os/src/vfs/mod.rs',
-    before: `        if !self.allowed_caps.contains(&cap) {
-            return Err(VfsError::PermissionDenied);
-        }`,
-    after: `        if false && !self.allowed_caps.contains(&cap) {
-            return Err(VfsError::PermissionDenied);
-        }`,
-    cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
-  },
-  {
-    id: 'l1-genesis-extra-retained-refs-bypass',
-    layer: 'L1',
-    invariant: 'Genesis retained_refs MUST strictly equal {} or {Blob(blob)}',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: `        None | Some(RecordPayloadV1::Inline(_)) => {
-            if !retained_refs.is_empty() {
-                return Err(KernelError::InvalidGenesisRetentionRefs);
-            }
-        }`,
-    after: `        None | Some(RecordPayloadV1::Inline(_)) => {
-            let _ = retained_refs;
-        }`,
-    cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib', 'genesis_retained_refs_exact_equality'],
-  },
-  {
-    id: 'l1-takeover-uncertified-base-bypass',
-    layer: 'L1',
-    invariant: 'ClaimTakeover MUST require a terminal FreezeEpoch certified head',
-    file: 'crates/replica-kernel/src/domain.rs',
-    before: `        if base_cid != self.head() || !is_epoch_sealed || !self.head_entry().is_freeze_base {
-            return Err(KernelError::TakeoverBaseNotCertified);
-        }`,
-    after: `        if base_cid != self.head() {
-            return Err(KernelError::TakeoverBaseNotCertified);
-        }`,
     cargoArgs: [
       'test',
       '-p',
       'replica-kernel',
       '--locked',
       '--lib',
-      'historical_base_control_cannot_rollback_child_revocation_in_any_order',
-    ],
-  },
-  {
-    id: 'l2-indeterminate-commit-gate-bypass',
-    layer: 'L2',
-    invariant: 'IndeterminateCommit latch MUST block subsequent writes and GC Sweep until recover_from_store()',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `        if let Some(reason) = guard.as_ref() {
-            return Err(NodeError::IndeterminateCommit(reason.clone()));
-        }`,
-    after: `        if false && guard.is_some() {
-            return Err(NodeError::IndeterminateCommit(String::new()));
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'space-os',
-      '--locked',
-      '--test',
-      'vertical_slice',
-      'kernel_hardening_and_persist_before_commit',
-    ],
-  },
-  {
-    id: 'l4-project-dir-invalid-op-parent-supersession-bypass',
-    layer: 'L4',
-    invariant: 'project_dir MUST consume same-scope parents even on invalid DirOpV1 so L4 visible ⊆ L1 retained',
-    file: 'crates/space-os/src/projectors.rs',
-    before: `        // Unconditionally mirror L1 Same-Scope Parent Supersession BEFORE decoding \`DirOpV1\`!
-        // Even if a Byzantine record carries invalid CBOR, illegal entry name bytes, mismatched
-        // \`entry_subkey\`, or missing \`retained_refs\`, L1 has ALREADY superseded its same-scope
-        // parents and released their old \`RetentionRef\` edges. Consuming them here guarantees
-        // \`L4 visible ⊆ L1 retained\` (no visible directory entry can ever point to GC'd data).
-        if let RefScope::Subkey(sid) = rec.scope {
-            let expected_scope = RefScope::Subkey(sid);
-            let sup = superseded_by_subkey.entry(sid).or_default();
-            for &p in rec.signed.context.parents.iter() {
-                if scope_by_rid.get(&p) == Some(&expected_scope) {
-                    sup.insert(p);
-                }
-            }
-        }`,
-    after: `        if false {
-            let _ = (&rec.scope, &scope_by_rid, &mut superseded_by_subkey);
-        }`,
-    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'projectors::tests'],
-  },
-  {
-    id: 'l1-alternate-genesis-tips-divergence',
-    layer: 'L1',
-    invariant: 'Any non-genesis Append MUST supersede all alternate Genesis encapsulations from tips',
-    file: 'crates/replica-kernel/src/causal.rs',
-    before: `                for &gid in &obj.genesis_record_ids {
-                    obj.tips.remove(&gid);
-                    if scope == RefScope::Object`,
-    after: `                for &gid in &obj.genesis_record_ids {
-                    if scope == RefScope::Object`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'replica-kernel',
-      '--locked',
-      '--test',
-      'exhaustive_convergence',
-      'history_seal_retroactive_reconciliation_and_gc_converge_across_all_arrival_permutations',
-    ],
-  },
-  {
-    id: 'l1-app-tag-write-once-bypass',
-    layer: 'L1',
-    invariant: 'SetDomainMeta.app_tag MUST remain write-once once initialized',
-    file: 'crates/replica-kernel/src/domain.rs',
-    before: `                if let Some(existing) = &self.app_tag {
-                    if app_tag.as_deref() != Some(existing.as_str()) {
-                        return Err(KernelError::Unauthorized);
-                    }
-                }`,
-    after: `                if let Some(existing) = &self.app_tag {
-                    let _ = existing;
-                    next_app_tag = app_tag.clone();
-                }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'replica-kernel',
-      '--locked',
-      '--lib',
-      'domain_meta_app_tag_bounds_non_empty_and_write_once',
-    ],
-  },
-  {
-    id: 'l4-domains-app-tag-isolation-bypass',
-    layer: 'L4',
-    invariant: 'mount_child_domain MUST enforce matching PackageRef domain_local_key app_tag',
-    file: 'crates/space-os/src/runtime_services/process.rs',
-    before: `        let expected_tag = proc_ref.package_ref.domain_local_key();
-        if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
-            return Err(VfsError::PermissionDenied);
-        }`,
-    after: `        let expected_tag = proc_ref.package_ref.domain_local_key();
-        if false && info.app_tag.as_deref() != Some(expected_tag.as_str()) {
-            return Err(VfsError::PermissionDenied);
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'space-os',
-      '--locked',
-      '--test',
-      'abi_security_hardening',
-      'a1_mount_child_domain_writable_requires_domains_manage_capability',
-    ],
-  },
-  {
-    id: 'ceremony-invitation-endpoint-binding-bypass',
-    layer: 'L3',
-    invariant: 'Inbound invitation claim MUST bind claimer_endpoint == transport_peer',
-    file: 'crates/peer-fabric/src/ceremonies.rs',
-    before: `        if req.claimer_endpoint != transport_peer {
-            return Err(FabricError::Unauthorized);
-        }`,
-    after: `        if false && req.claimer_endpoint != transport_peer {
-            return Err(FabricError::Unauthorized);
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'ceremonies_adversarial_fuzz',
-      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
-    ],
-  },
-  {
-    id: 'ceremony-invitation-spec-equality-bypass',
-    layer: 'L3',
-    invariant: 'Inbound invitation claim MUST match the exact on-chain JoinGrantSpec',
-    file: 'crates/peer-fabric/src/ceremonies.rs',
-    before: `        if on_chain_grant.is_revoked() || *on_chain_grant.spec() != req.invitation.grant {
-            return Err(FabricError::Unauthorized);
-        }`,
-    after: `        if on_chain_grant.is_revoked() {
-            return Err(FabricError::Unauthorized);
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'ceremonies_adversarial_fuzz',
-      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
-    ],
-  },
-  {
-    id: 'ceremony-pairing-offer-ttl-bypass',
-    layer: 'L3',
-    invariant: 'approve_pairing MUST reject expired pairing offers past PAIRING_OFFER_TTL_MS',
-    file: 'crates/peer-fabric/src/ceremonies.rs',
-    before: `            guard
-                .approver_pairings
-                .retain(|_, e| now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS);
-            let entry = guard
-                .approver_pairings
-                .get_mut(&ceremony)
-                .ok_or(FabricError::Unauthorized)?;`,
-    after: `            let _ = now_mono;
-            let entry = guard
-                .approver_pairings
-                .get_mut(&ceremony)
-                .ok_or(FabricError::Unauthorized)?;`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'ceremonies_adversarial_fuzz',
-      'pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz',
-    ],
-  },
-  {
-    id: 'drop-watermark-cursor-range-bypass',
-    layer: 'L3',
-    invariant: 'Custodian Drop watermark MUST scan strictly above subscriber start_after cursor',
-    file: 'crates/peer-fabric/src/drop.rs',
-    before: `        let mut min_seq: Option<NonZeroU64> = None;
-        let mut max_seq: Option<NonZeroU64> = None;
-        if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {`,
-    after: `        let mut min_seq: Option<NonZeroU64> = None;
-        let mut max_seq: Option<NonZeroU64> = None;
-        let _ = start_after;
-        if let Some(start_seq) = NonZeroU64::new(1) {`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'fabric_drop_chaos_dst',
-      'drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot',
-    ],
-  },
-  {
-    id: 'projector-log-edit-impersonation-bypass',
-    layer: 'L4',
-    invariant: 'project_log MUST reject MutateEvent::Edit from non-owner users to prevent author impersonation',
-    file: 'crates/space-os/src/projectors.rs',
-    before: `                if matches!(op, LogMutationOp::Edit(_))
-                    && target_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }`,
-    after: `                if false
-                    && matches!(op, LogMutationOp::Edit(_))
-                    && target_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'space-os',
-      '--locked',
-      '--test',
-      'projector_byzantine_dag_fuzz',
-      'project_log_byzantine_impersonation_and_permutation_convergence_fuzz',
-    ],
-  },
-  {
-    id: 'storage-foreign-sqlite-db-bootstrap-bypass',
-    layer: 'L2',
-    invariant: 'SqliteRawStore::open MUST refuse bootstrapping non-empty foreign SQLite databases',
-    file: 'crates/driver-storage/src/sqlite.rs',
-    before: `        let is_empty = existing_objects == 0;`,
-    after: `        let is_empty = true || existing_objects == 0;`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'driver-storage',
-      '--locked',
-      '--test',
-      'sqlite_storage_torture',
-      'sqlite_corruption_foreign_db_and_truncated_wal_torture',
-    ],
-  },
-  {
-    id: 'checkpoint-ciphertext-hash-bypass',
-    layer: 'L2',
-    invariant: 'Checkpoint recovery MUST verify active slot ciphertext hash before unsealing',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `            if observed_hash != ptr.ciphertext_hash {
-                return Err(NodeError::Hal(HalError::Corrupt(
-                    "checkpoint ciphertext hash mismatch".into(),
-                )));
-            }`,
-    after: `            if false && observed_hash != ptr.ciphertext_hash {
-                return Err(NodeError::Hal(HalError::Corrupt(
-                    "checkpoint ciphertext hash mismatch".into(),
-                )));
-            }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_tamper_slot_swap_and_crash_fault_injection_fuzz',
+      'seal_chunk_off_policy_rejects_compressed_dedup_and_enforces_domain_phase_isolation',
     ],
   },
   {
     id: 'manifest-branch-kind-confusion-bypass',
-    layer: 'L1',
+    layer: 'replica-kernel',
     invariant: 'open_manifest_branch MUST reject CipherKind::DataChunk substituted for ManifestBranch',
     file: 'crates/replica-kernel/src/blob.rs',
     before: `    if header.kind() != CipherKind::ManifestBranch
@@ -446,7 +96,7 @@ export const CODE_SECURITY_MUTATIONS = [
   },
   {
     id: 'manifest-branch-all-uncompressed-bypass',
-    layer: 'L1',
+    layer: 'replica-kernel',
     invariant: 'open_manifest_branch MUST enforce inductive all_uncompressed integrity to prevent NO_COMPRESSION bypass',
     file: 'crates/replica-kernel/src/blob.rs',
     before: `    if branch_ref.all_uncompressed() && !actual_all_uncompressed {
@@ -466,57 +116,228 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'rbsr-idlist-bounds-validation-bypass',
-    layer: 'L0',
-    invariant: 'ReconcileMessageV1 MUST reject IdList entries falling outside their range [lower, upper)',
-    file: 'crates/protocol-core/src/reconcile.rs',
-    before: `                    if !ReconcileBound::contains_id(prev_upper, range.upper, id) {
-                        return Err(DecodeError::InvalidValue);
-                    }`,
-    after: `                    if false && !ReconcileBound::contains_id(prev_upper, range.upper, id) {
-                        return Err(DecodeError::InvalidValue);
-                    }`,
+    id: 'open-manifest-branch-chunk-id-bypass',
+    layer: 'replica-kernel',
+    invariant: 'open_manifest_branch MUST verify CipherObjectV1 content hash matches ManifestBranchRef::chunk_id',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if object.id() != branch_ref.chunk_id() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }`,
+    after: `    if false && object.id() != branch_ref.chunk_id() {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::AeadDecryptFailed,
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'open-manifest-branch-summary-conservation-bypass',
+    layer: 'replica-kernel',
+    invariant: 'open_manifest_branch MUST enforce exact height and 64-bit subtree length conservation',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if actual_height != branch_ref.height()
+        || sum_logical != branch_ref.subtree_logical_length()
+        || sum_physical != branch_ref.subtree_physical_length()
+    {
+        return Err(KernelError::InvalidBlobRange);
+    }`,
+    after: `    if false
+        && (actual_height != branch_ref.height()
+            || sum_logical != branch_ref.subtree_logical_length()
+            || sum_physical != branch_ref.subtree_physical_length())
+    {
+        return Err(KernelError::InvalidBlobRange);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+
+  // ==================== replica-kernel: causal admission & eviction ====================
+  {
+    id: 'managers-only-allows-editors',
+    layer: 'replica-kernel',
+    invariant: 'BaseWritePolicy::ManagersOnly MUST reject plain Editors',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: 'BaseWritePolicy::ManagersOnly => role.is_manager_or_owner(),',
+    after: 'BaseWritePolicy::ManagersOnly => role.can_edit(),',
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'genesis_enforces_base_write_policy_rejects_editor_managers_only_and_unauthorized_group',
+    ],
+  },
+  {
+    id: 'genesis-base-write-policy-bypass',
+    layer: 'replica-kernel',
+    invariant: 'Genesis admission MUST enforce BaseWritePolicy via check_base_write_policy so Editors cannot forge ManagersOnly or unauthorized Group objects',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `            if !check_base_write_policy(
+                domain,
+                phase,
+                parent_domain,
+                spec.write_policy.base(),
+                record.context.author.user,
+                spec.creator_user,
+            ) {
+                return AcceptPlan::Rejected {
+                    record_id,
+                    err: KernelError::Unauthorized,
+                };
+            }`,
+    after: `            if false
+                && !check_base_write_policy(
+                    domain,
+                    phase,
+                    parent_domain,
+                    spec.write_policy.base(),
+                    record.context.author.user,
+                    spec.creator_user,
+                )
+            {
+                return AcceptPlan::Rejected {
+                    record_id,
+                    err: KernelError::Unauthorized,
+                };
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'genesis_enforces_base_write_policy_rejects_editor_managers_only_and_unauthorized_group',
+    ],
+  },
+  {
+    id: 'no-compression-flag-bypass',
+    layer: 'replica-kernel',
+    invariant: 'ObjectFlags::NO_COMPRESSION MUST reject Zstd chunks',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `    if !flags.contains(ObjectFlags::NO_COMPRESSION) {
+        return Ok(());
+    }`,
+    after: `    if true || !flags.contains(ObjectFlags::NO_COMPRESSION) {
+        return Ok(());
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_fuzz',
+      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
+    ],
+  },
+  {
+    id: 'external-payload-retention-bypass',
+    layer: 'replica-kernel',
+    invariant: 'External(BlobRef) payload MUST be bound in retained_refs',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `    if let Some(RecordPayloadV1::External(blob)) = payload
+        && !retained_refs
+            .iter()
+            .any(|r| matches!(r, RetentionRef::Blob(b) if b == blob))
+    {
+        return Err(KernelError::MissingPayloadRetentionRef);
+    }`,
+    after: `    if false {
+        let _ = (payload, retained_refs);
+        return Err(KernelError::MissingPayloadRetentionRef);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'vertical_slice',
+      'kernel_hardening_and_persist_before_commit',
+    ],
+  },
+  {
+    id: 'phase-secret-commit-binding-bypass',
+    layer: 'replica-kernel',
+    invariant: 'validate_phase_secret MUST reject any candidate PhaseSecret whose hash disagrees with signed phase_secret_commit',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `    if let Some(expected_commit) = ctrl_rec.phase_secret_commit
+        && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit
+    {
+        return Err(KernelError::Unauthorized);
+    }`,
+    after: `    if false
+        && let Some(expected_commit) = ctrl_rec.phase_secret_commit
+        && derive_phase_secret_commit(domain.genesis().domain, secret) != expected_commit
+    {
+        return Err(KernelError::Unauthorized);
+    }`,
     cargoArgs: [
       'test',
       '-p',
       'peer-fabric',
       '--locked',
       '--test',
-      'rbsr_sync_adversarial',
-      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+      'kernel_hardening',
+      'locked_node_blocks_reinit_adopt_and_gc_and_commit_binds_phase_secret',
     ],
   },
   {
-    id: 'rbsr-fetch-records-aoi-scope-bypass',
-    layer: 'L3',
-    invariant: 'PeerLinkReq::FetchRecords MUST strictly enforce shared AOI intersection before serving records',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                        if !shared_s.contains(&rec.context.object) {
-                            continue;
-                        }`,
-    after: `                        if false && !shared_s.contains(&rec.context.object) {
-                            continue;
-                        }`,
+    id: 'preempted-phase-record-admission-bypass',
+    layer: 'replica-kernel',
+    invariant: 'verify_and_plan_accept MUST reject remote records targeting an Owner-preempted control phase',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `    if domain.is_phase_preempted(record.context.policy_phase) {
+        return match origin {`,
+    after: `    if false && domain.is_phase_preempted(record.context.policy_phase) {
+        return match origin {`,
     cargoArgs: [
       'test',
       '-p',
       'peer-fabric',
       '--locked',
       '--test',
-      'rbsr_sync_adversarial',
-      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+      'security_hardening',
+      'manager_privilege_boundaries_grant_immutability_and_owner_fork_preemption',
     ],
   },
   {
-    id: 'key-shard-merkle-root-check-bypass',
-    layer: 'L1',
-    invariant: 'KeyShardInclusionProofV1 MUST reject any shard or Merkle proof whose reconstructed root differs from signed shards_root',
-    file: 'crates/replica-kernel/src/key_distribution.rs',
-    before: `        if current.hash != expected_root {
-            return Err(KernelError::ContentRootMismatch);
+    id: 'plan-object-eviction-preempted-phase-bypass',
+    layer: 'replica-kernel',
+    invariant: 'plan_object_eviction MUST retroactively evict admitted records whose control phase is newly preempted by Owner',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `        let phase_preempted = invalidated_phases.contains(&meta.policy_phase);
+        let excluded_by_seal = updated_sealed_phases
+            .get(&meta.policy_phase)
+            .is_some_and(|allowed| !allowed.contains(&rid));
+        if phase_preempted || excluded_by_seal {
+            evicted.insert(rid);
         }`,
-    after: `        if false && current.hash != expected_root {
-            return Err(KernelError::ContentRootMismatch);
+    after: `        let _phase_preempted = invalidated_phases.contains(&meta.policy_phase);
+        let excluded_by_seal = updated_sealed_phases
+            .get(&meta.policy_phase)
+            .is_some_and(|allowed| !allowed.contains(&rid));
+        if excluded_by_seal {
+            evicted.insert(rid);
         }`,
     cargoArgs: [
       'test',
@@ -524,31 +345,208 @@ export const CODE_SECURITY_MUTATIONS = [
       'peer-fabric',
       '--locked',
       '--test',
-      'sharded_key_distribution_scale',
-      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+      'security_hardening',
+      'manager_privilege_boundaries_grant_immutability_and_owner_fork_preemption',
     ],
   },
   {
-    id: 'peer-link-member-gate-bypass',
-    layer: 'L3',
-    invariant: 'PeerLink unified pre-dispatch domain membership gate MUST reject non-members on all domain RPCs',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `        if let Some(target_domain) = req.member_gated_domain()
-            && self
-                .node
-                .effective_role(target_domain, peer.user)?
-                .is_none()
+    id: 'alternate-genesis-tips-divergence',
+    layer: 'replica-kernel',
+    invariant: 'Any non-genesis Append MUST supersede all alternate Genesis encapsulations from tips',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `            for &gid in &updated_head.genesis_record_ids {
+                updated_head.tips.remove(&gid);
+            }`,
+    after: `            for &gid in &updated_head.genesis_record_ids {
+                let _ = gid;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--test',
+      'exhaustive_convergence',
+      'history_seal_retroactive_reconciliation_converges_across_all_5040_permutations',
+    ],
+  },
+
+  // ==================== replica-kernel: two-tier strict-hierarchy authority ====================
+  {
+    id: 'strict-hierarchy-rank-before-bypass',
+    layer: 'replica-kernel',
+    invariant: 'can_manage_role_transition MUST enforce actor_rank > target_before rank so Managers cannot demote or remove peer Managers or Owners',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `    let before_ok = match target_before {
+        Some(r) => actor_rank > (r as u8),
+        None => true,
+    };`,
+    after: `    let before_ok = match target_before {
+        Some(r) => actor_rank >= (r as u8),
+        None => true,
+    };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'role_intersect_and_strict_hierarchy_laws',
+    ],
+  },
+  {
+    id: 'strict-hierarchy-rank-after-bypass',
+    layer: 'replica-kernel',
+    invariant: 'can_manage_role_transition MUST enforce actor_rank > target_after rank so Managers cannot elevate members to Manager',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `    let after_ok = match target_after {
+        Some(r) => actor_rank > (r as u8),
+        None => true,
+    };`,
+    after: `    let after_ok = match target_after {
+        Some(r) => actor_rank >= (r as u8),
+        None => true,
+    };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'role_intersect_and_strict_hierarchy_laws',
+    ],
+  },
+  {
+    id: 'owner-tier1-preemption-revoked-manager-bypass',
+    layer: 'replica-kernel',
+    invariant: 'Owner revocation or demotion of a Manager MUST deterministically preempt concurrent branches authored by that Manager',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `        if let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
+            && rev_nodes.iter().any(|&w| dag.is_concurrent(id, w))
         {
-            return Ok(PeerLinkResp::Unauthorized);
+            preempted_phases.insert(id);
+            node_tiers.remove(&id);
         }`,
     after: `        if false
-            && let Some(target_domain) = req.member_gated_domain()
-            && self
-                .node
-                .effective_role(target_domain, peer.user)?
-                .is_none()
+            && let Some(rev_nodes) = owner_manager_revocations.get(&node.record.author.user)
+            && rev_nodes.iter().any(|&w| dag.is_concurrent(id, w))
         {
-            return Ok(PeerLinkResp::Unauthorized);
+            preempted_phases.insert(id);
+            node_tiers.remove(&id);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'concurrent_managers_min_privilege_and_owner_preemption_converge_in_both_orders',
+    ],
+  },
+  {
+    id: 'managed-child-creator-role-bypass',
+    layer: 'replica-kernel',
+    invariant: 'ManagedChild Genesis MUST require the founder to hold Owner or Manager role in the parent domain',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                // Only parent Owner or Manager may create a ManagedChild private channel!
+                if !founder_parent_role.is_manager_or_owner() {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    after: `                if false && !founder_parent_role.is_manager_or_owner() {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'managed_child_private_channel_sovereignty_and_cascade_revocation',
+    ],
+  },
+  {
+    id: 'parent-revocation-barrier-interval-bypass',
+    layer: 'replica-kernel',
+    invariant: 'has_unrotated_parent_revocation MUST block live child writes across parent revoke-then-reinvite intervals until anchor rotation',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            for (&rem_cid, rem_users) in &parent_state.head_eval.effective_removals {
+                if !locked_past.contains(&rem_cid) && rem_users.contains(&u) {
+                    return true;
+                }
+            }`,
+    after: `            for (&rem_cid, rem_users) in &parent_state.head_eval.effective_removals {
+                if false && !locked_past.contains(&rem_cid) && rem_users.contains(&u) {
+                    return true;
+                }
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'managed_child_private_channel_sovereignty_and_cascade_revocation',
+    ],
+  },
+  {
+    id: 'managed-child-reinvite-interval-strip-bypass',
+    layer: 'replica-kernel',
+    invariant: 'AdvanceParentAnchor MUST strip child members revoked and re-invited in the parent across the anchor interval',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            for (&rem_cid, rem_users) in &new_eval.effective_removals {
+                if !old_cone.contains(&rem_cid) && rem_users.contains(&u) {
+                    stripped.insert(u);
+                    break;
+                }
+            }`,
+    after: `            for (&rem_cid, rem_users) in &new_eval.effective_removals {
+                if false && !old_cone.contains(&rem_cid) && rem_users.contains(&u) {
+                    stripped.insert(u);
+                    break;
+                }
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'managed_child_private_channel_sovereignty_and_cascade_revocation',
+    ],
+  },
+  {
+    id: 'transfer-ownership-root-only-bypass',
+    layer: 'replica-kernel',
+    invariant: 'TransferOwnership MUST be rejected with ParentDomainInvalid on ManagedChild domains',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `        if self.genesis.is_managed_child() {
+            if matches!(record.op, DomainControlOp::TransferOwnership { .. }) {
+                return Err(KernelError::ParentDomainInvalid);
+            }`,
+    after: `        if self.genesis.is_managed_child() {
+            if false && matches!(record.op, DomainControlOp::TransferOwnership { .. }) {
+                return Err(KernelError::ParentDomainInvalid);
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'security_hardening',
+      'protocol_hierarchy_seal_eviction_and_consistency_invariants',
+    ],
+  },
+  {
+    id: 'transfer-ownership-epoch-monotonicity-bypass',
+    layer: 'replica-kernel',
+    invariant: 'DomainState MUST enforce strict owner_epoch monotonicity and reject stale-epoch TransferOwnership replays',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `        if record.owner_epoch != expected_owner_epoch {
+            return Err(KernelError::InvalidControlChain);
+        }`,
+    after: `        if false && record.owner_epoch != expected_owner_epoch {
+            return Err(KernelError::InvalidControlChain);
         }`,
     cargoArgs: [
       'test',
@@ -556,20 +554,25 @@ export const CODE_SECURITY_MUTATIONS = [
       'peer-fabric',
       '--locked',
       '--test',
-      'rbsr_sync_adversarial',
-      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+      'security_hardening',
+      'protocol_hierarchy_seal_eviction_and_consistency_invariants',
     ],
   },
   {
-    id: 'fetch-key-shard-self-only-bypass',
-    layer: 'L3',
-    invariant: 'PeerLinkReq::FetchKeyShard MUST enforce self-only user scope to block cross-user enumeration',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                if peer.user != user {
-                    return Ok(PeerLinkResp::Unauthorized);
+    id: 'transfer-ownership-owner-only-bypass',
+    layer: 'replica-kernel',
+    invariant: 'TransferOwnership MUST reject non-Owner actors attempting to transfer domain sovereignty',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                if actor_role != Role::Owner
+                    || *new_owner == base.current_owner
+                    || !base.members.contains_key(new_owner)
+                {
+                    return Err(KernelError::Unauthorized);
                 }`,
-    after: `                if false && peer.user != user {
-                    return Ok(PeerLinkResp::Unauthorized);
+    after: `                if *new_owner == base.current_owner
+                    || !base.members.contains_key(new_owner)
+                {
+                    return Err(KernelError::Unauthorized);
                 }`,
     cargoArgs: [
       'test',
@@ -577,16 +580,38 @@ export const CODE_SECURITY_MUTATIONS = [
       'peer-fabric',
       '--locked',
       '--test',
-      'sharded_key_distribution_scale',
-      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+      'security_hardening',
+      'manager_privilege_boundaries_grant_immutability_and_owner_fork_preemption',
+    ],
+  },
+  {
+    id: 'enable-feature-owner-only-bypass',
+    layer: 'replica-kernel',
+    invariant: 'EnableFeature MUST reject non-Owner actors attempting to enable domain protocol features',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            DomainControlOp::EnableFeature { flags } => {
+                if actor_role != Role::Owner {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    after: `            DomainControlOp::EnableFeature { flags } => {
+                if false && actor_role != Role::Owner {
+                    return Err(KernelError::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'root_transfer_ownership_and_enable_feature_invariants',
     ],
   },
   {
     id: 'grant-phase-access-current-member-bypass',
-    layer: 'L1',
+    layer: 'replica-kernel',
     invariant: 'DomainState MUST reject GrantPhaseAccess targeting a currently removed user even for a historical phase',
-    file: 'crates/replica-kernel/src/domain.rs',
-    before: `                if member_role_after_strip(&recipient.user).is_none()
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                if role_after_strip(recipient.user).is_none()
                     || self
                         .effective_role_at_phase(recipient.user, *target_phase, parent)
                         .is_none()
@@ -611,17 +636,17 @@ export const CODE_SECURITY_MUTATIONS = [
   },
   {
     id: 'grant-phase-access-late-joiner-bypass',
-    layer: 'L1',
+    layer: 'replica-kernel',
     invariant: 'DomainState MUST reject GrantPhaseAccess targeting a historical phase predating a late-joining member',
-    file: 'crates/replica-kernel/src/domain.rs',
-    before: `                if member_role_after_strip(&recipient.user).is_none()
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                if role_after_strip(recipient.user).is_none()
                     || self
                         .effective_role_at_phase(recipient.user, *target_phase, parent)
                         .is_none()
                 {
                     return Err(KernelError::Unauthorized);
                 }`,
-    after: `                if member_role_after_strip(&recipient.user).is_none() {
+    after: `                if role_after_strip(recipient.user).is_none() {
                     return Err(KernelError::Unauthorized);
                 }`,
     cargoArgs: [
@@ -635,55 +660,323 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'rbsr-reconcile-aoi-intersection-bypass',
-    layer: 'L3',
-    invariant: 'PeerLinkReq::Reconcile MUST intersect local AOI with remote AOI to prevent out-of-AOI record ID disclosure',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                let shared_s = local_aoi.intersect(&remote_aoi);
-
-                let needs_rebuild = match cached_reconcile.as_ref() {`,
-    after: `                let _ = local_aoi;
-                let shared_s = remote_aoi.clone();
-
-                let needs_rebuild = match cached_reconcile.as_ref() {`,
+    id: 'domain-key-dist-requires-commit-bypass',
+    layer: 'replica-kernel',
+    invariant: 'DomainControlRecordV1 MUST reject key_distribution without a matching phase_secret_commit',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }`,
+    after: `        if false && self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }`,
     cargoArgs: [
       'test',
       '-p',
       'peer-fabric',
       '--locked',
       '--test',
-      'rbsr_sync_adversarial',
-      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+      'sharded_key_distribution_scale',
+      'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
+    ],
+  },
+
+  // ==================== replica-kernel: sharded key distribution ====================
+  {
+    id: 'key-shard-merkle-root-check-bypass',
+    layer: 'replica-kernel',
+    invariant: 'KeyShardInclusionProofV1 MUST reject any shard or Merkle proof whose reconstructed root differs from signed shards_root',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `        if current.hash != expected_root {
+            return Err(KernelError::ContentRootMismatch);
+        }`,
+    after: `        if false && current.hash != expected_root {
+            return Err(KernelError::ContentRootMismatch);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
     ],
   },
   {
-    id: 'sync-controls-push-only-authz-bypass',
-    layer: 'L3',
-    invariant: 'PeerLinkReq::SyncControls push_only MUST verify active domain membership before acknowledging',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                // Check peer's effective authorization in \`domain\` BEFORE acknowledging push_only OR
-                // disclosing any local state!
-                if self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }`,
-    after: `                if !push_only && self.node.effective_role(domain, peer.user)?.is_none() {
-                    return Ok(PeerLinkResp::Unauthorized);
-                }`,
+    id: 'key-shard-commit-verification-bypass',
+    layer: 'replica-kernel',
+    invariant: 'open_key_distribution_shard MUST verify decrypted PhaseSecret matches signed phase_secret_commit',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `    if protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    after: `    if false && protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
     cargoArgs: [
       'test',
       '-p',
       'peer-fabric',
       '--locked',
       '--test',
-      'rbsr_sync_adversarial',
-      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
+    ],
+  },
+  {
+    id: 'open-grant-phase-access-commit-bypass',
+    layer: 'replica-kernel',
+    invariant: 'open_grant_phase_access_envelope MUST verify decrypted PhaseSecret against expected_commit when present',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `    if let Some(commit) = expected_commit
+        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
+    {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    after: `    if false
+        && let Some(commit) = expected_commit
+        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
+    {
+        return Err(KernelError::ContentRootMismatch);
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
+    ],
+  },
+  {
+    id: 'key-dist-inline-device-active-bypass',
+    layer: 'replica-kernel',
+    invariant: 'validate_key_distribution_payload MUST reject Inline key-distribution shards targeting retired or unauthorized devices',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `            if !dev_ok {
+                return Err(KernelError::DeviceRetired);
+            }`,
+    after: `            if false && !dev_ok {
+                return Err(KernelError::DeviceRetired);
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
+    ],
+  },
+
+  // ==================== node-substrate: normalized ACID KV, GC & blob store ====================
+  {
+    id: 'indeterminate-commit-gate-bypass',
+    layer: 'node-substrate',
+    invariant: 'IndeterminateCommit latch MUST block subsequent writes and GC Sweep until recover_from_store()',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `        if let Some(reason) = guard.as_ref() {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }`,
+    after: `        if false && guard.is_some() {
+            return Err(NodeError::IndeterminateCommit(String::new()));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'indeterminate_commit_fault_matrix_blocks_writes_and_gc_until_recovery',
+    ],
+  },
+  {
+    id: 'kernel-store-unversioned-nonempty-bootstrap-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::open_store MUST refuse bootstrapping a non-empty kernel store missing META_KEY_KERNEL_STORE_VERSION',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+                if !store
+                    .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
+                    .await?
+                    .entries()
+                    .is_empty()
+                {
+                    empty = false;
+                    break;
+                }
+            }`,
+    after: `            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+                if false
+                    && !store
+                        .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
+                        .await?
+                        .entries()
+                        .is_empty()
+                {
+                    empty = false;
+                    break;
+                }
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'fine_grained_kv_group_commit_tamper_and_scale',
+      'storage_version_gate_enforces_v1_and_rejects_future_or_unversioned_stores',
+    ],
+  },
+  {
+    id: 'object-head-row-aead-fail-closed-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::load_object_head_cached MUST fail closed on corrupt or cross-object transplanted NS_OBJECTS rows',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `        let head = unseal_object_head_row(&master_key, &store_id, domain, object, &raw)?;`,
+    after: `        let Ok(head) = unseal_object_head_row(&master_key, &store_id, domain, object, &raw) else {
+            return Ok(None);
+        };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'fine_grained_kv_group_commit_tamper_and_scale',
+      'offline_row_tamper_and_cross_object_row_transplant_are_rejected_fail_closed',
+    ],
+  },
+  {
+    id: 'record-row-auth-verification-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::load_record_row_verified MUST verify NS_RECORDS row binding and store_id-bound MAC on every read',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `        let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+        row.verify_authenticated(&master_key, &store_id, domain, object, record_id)?;`,
+    after: `        let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+        let _ = (&master_key, &store_id, domain, object, record_id);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'fine_grained_kv_group_commit_tamper_and_scale',
+      'offline_row_tamper_and_cross_object_row_transplant_are_rejected_fail_closed',
+    ],
+  },
+  {
+    id: 'phase-secret-row-aead-cold-boot-fail-closed-bypass',
+    layer: 'node-substrate',
+    invariant: 'Cold boot MUST fail closed when any persisted NS_PHASE_SECRETS AEAD row is corrupted or tampered',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `                let secret = unseal_phase_secret_row(master_key, store_id, domain, phase, &raw)?;`,
+    after: `                let Ok(secret) = unseal_phase_secret_row(master_key, store_id, domain, phase, &raw)
+                else {
+                    continue;
+                };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'fine_grained_kv_group_commit_tamper_and_scale',
+      'offline_row_tamper_and_cross_object_row_transplant_are_rejected_fail_closed',
+    ],
+  },
+  {
+    id: 'gc-pending-deps-tracking-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode MUST record unresolved pending dependencies so Conservative GC aborts fail-closed',
+    file: 'crates/node-substrate/src/lifecycle.rs',
+    before: `        self.pending_deps.insert(rid, dep);`,
+    after: `        let _ = (rid, dep);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_differential_state_fuzz',
+      'managed_child_parent_sovereignty_cascade_and_pending_seal_eviction',
+    ],
+  },
+  {
+    id: 'finish-gc-sweep-live-object-reverify-bypass',
+    layer: 'node-substrate',
+    invariant: 'finish_gc_sweep MUST re-walk live NS_OBJECTS heads under write_sweep_gate to protect concurrently admitted chunks',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `            if let Some(head) = self.load_object_head_cached(dom_id, obj_id).await? {
+                protected.extend(head.live_blob_chunks());`,
+    after: `            if let Some(head) = self.load_object_head_cached(dom_id, obj_id).await? {
+                let _ = head.live_blob_chunks();`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety',
+    ],
+  },
+  {
+    id: 'gc-retention-pin-protection-bypass',
+    layer: 'node-substrate',
+    invariant: 'Conservative GC MUST protect all chunks referenced by active monotonic-TTL RetentionPins',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `        for pin in self.retention_pins.values() {
+            if pin.is_active(boot_epoch, mono_ms) {
+                protected.extend(pin.protected_chunks.iter().copied());
+            }
+        }`,
+    after: `        for pin in self.retention_pins.values() {
+            if false && pin.is_active(boot_epoch, mono_ms) {
+                protected.extend(pin.protected_chunks.iter().copied());
+            }
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety',
+    ],
+  },
+  {
+    id: 'gc-object-lease-protection-bypass',
+    layer: 'node-substrate',
+    invariant: 'Conservative GC Sweep MUST protect chunks held by concurrent runtime ObjectLeases',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `        for lease in self.object_leases.values() {
+            protected.extend(lease.chunks.iter().copied());
+        }`,
+    after: `        for lease in self.object_leases.values() {
+            let _ = lease;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety',
     ],
   },
   {
     id: 'gc-manifest-branch-fail-closed-bypass',
-    layer: 'L2',
+    layer: 'node-substrate',
     invariant: 'Conservative GC MUST fail closed when a live Merkle B-tree ManifestBranch chunk is missing or corrupt',
-    file: 'crates/node-substrate/src/engine.rs',
+    file: 'crates/node-substrate/src/gc.rs',
     before: `            let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
                 return Ok(None);
             };
@@ -713,271 +1006,24 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'open-manifest-branch-chunk-id-bypass',
-    layer: 'L1',
-    invariant: 'open_manifest_branch MUST verify CipherObjectV1 content hash matches ManifestBranchRef::chunk_id',
-    file: 'crates/replica-kernel/src/blob.rs',
-    before: `    if object.id() != branch_ref.chunk_id() {
-        return Err(KernelError::Core(
-            protocol_core::CoreError::AeadDecryptFailed,
-        ));
-    }`,
-    after: `    if false && object.id() != branch_ref.chunk_id() {
-        return Err(KernelError::Core(
-            protocol_core::CoreError::AeadDecryptFailed,
-        ));
-    }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'blob_merkle_btree_fuzz',
-      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
-    ],
-  },
-  {
-    id: 'open-manifest-branch-summary-conservation-bypass',
-    layer: 'L1',
-    invariant: 'open_manifest_branch MUST enforce exact height and 64-bit subtree length conservation',
-    file: 'crates/replica-kernel/src/blob.rs',
-    before: `    if actual_height != branch_ref.height()
-        || sum_logical != branch_ref.subtree_logical_length()
-        || sum_physical != branch_ref.subtree_physical_length()
-    {
-        return Err(KernelError::InvalidBlobRange);
-    }`,
-    after: `    if false
-        && (actual_height != branch_ref.height()
-            || sum_logical != branch_ref.subtree_logical_length()
-            || sum_physical != branch_ref.subtree_physical_length())
-    {
-        return Err(KernelError::InvalidBlobRange);
-    }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'blob_merkle_btree_fuzz',
-      'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
-    ],
-  },
-  {
-    id: 'checkpoint-slot-aad-binding-bypass',
-    layer: 'L2',
-    invariant: 'Checkpoint slot AEAD AAD MUST bind slot index to block active/inactive slot swap attacks',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `fn checkpoint_slot_aad(store_id: &[u8; 32], slot: u8, commit_seq: u64) -> [u8; 32] {
-    let slot_b = [slot];
-    let seq_b = commit_seq.to_be_bytes();
-    replica_kernel::domain_separated_hash(AAD_CHECKPOINT_SLOT, &[store_id, &slot_b, &seq_b])
-}`,
-    after: `fn checkpoint_slot_aad(store_id: &[u8; 32], _slot: u8, commit_seq: u64) -> [u8; 32] {
-    let seq_b = commit_seq.to_be_bytes();
-    replica_kernel::domain_separated_hash(AAD_CHECKPOINT_SLOT, &[store_id, &seq_b])
-}`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
-    ],
-  },
-  {
-    id: 'cold-record-mac-verification-bypass',
-    layer: 'L2',
-    invariant: 'ColdRecordEntryV1 reads MUST verify constant-time MAC against master_key and store_id',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `        if !ct_eq_32(&self.auth_tag, &expected_tag) {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "corrupt cold record mac mismatch".into(),
-            )));
-        }`,
-    after: `        if false && !ct_eq_32(&self.auth_tag, &expected_tag) {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "corrupt cold record mac mismatch".into(),
-            )));
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
-    ],
-  },
-  {
-    id: 'cold-record-count-verification-bypass',
-    layer: 'L2',
-    invariant: 'load_verified_cold_rows_for_object MUST verify cold_record_count to detect missing or injected cold rows',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `        if observed_cold_count != expected_cold_count
-            || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
-        {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "cold record set digest mismatch (missing or injected cold row)".into(),
-            )));
-        }`,
-    after: `        if false && observed_cold_count != expected_cold_count {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "cold record set digest mismatch (missing or injected cold row)".into(),
-            )));
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
-    ],
-  },
-  {
-    id: 'cold-record-xor-digest-verification-bypass',
-    layer: 'L2',
-    invariant: 'load_verified_cold_rows_for_object MUST verify cold_records_digest to detect count-preserving 1-for-1 cold row swaps',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `        if observed_cold_count != expected_cold_count
-            || !ct_eq_32(&observed_cold_digest, &expected_cold_digest)
-        {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "cold record set digest mismatch (missing or injected cold row)".into(),
-            )));
-        }`,
-    after: `        if observed_cold_count != expected_cold_count {
-            return Err(NodeError::Hal(HalError::Corrupt(
-                "cold record set digest mismatch (missing or injected cold row)".into(),
-            )));
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
-    ],
-  },
-  {
-    id: 'cold-record-object-key-binding-bypass',
-    layer: 'L2',
-    invariant: 'load_verified_cold_rows_for_object MUST bind every cold row KV key to (domain, object, entry.meta.record_id)',
-    file: 'crates/node-substrate/src/engine.rs',
-    before: `            if key != cold_record_key(domain, object, entry.meta.record_id) {
-                return Err(NodeError::Hal(HalError::Corrupt(
-                    "corrupt cold record key mismatch".into(),
-                )));
-            }`,
-    after: `            if false && key != cold_record_key(domain, object, entry.meta.record_id) {
-                return Err(NodeError::Hal(HalError::Corrupt(
-                    "corrupt cold record key mismatch".into(),
-                )));
-            }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'node-substrate',
-      '--locked',
-      '--test',
-      'checkpoint_cold_group_commit_fuzz',
-      'checkpoint_barriers_slot_swap_aad_lock_unlock_subkey_and_cold_tamper',
-    ],
-  },
-  {
-    id: 'key-shard-commit-verification-bypass',
-    layer: 'L1',
-    invariant: 'open_key_distribution_shard MUST verify decrypted PhaseSecret matches signed phase_secret_commit',
-    file: 'crates/replica-kernel/src/key_distribution.rs',
-    before: `    if protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
-        return Err(KernelError::ContentRootMismatch);
-    }`,
-    after: `    if false && protocol_core::derive_phase_secret_commit(domain, &secret) != phase_secret_commit {
-        return Err(KernelError::ContentRootMismatch);
-    }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'sharded_key_distribution_scale',
-      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
-    ],
-  },
-  {
-    id: 'open-grant-phase-access-commit-bypass',
-    layer: 'L1',
-    invariant: 'open_grant_phase_access_envelope MUST verify decrypted PhaseSecret against expected_commit when present',
-    file: 'crates/replica-kernel/src/key_distribution.rs',
-    before: `    if let Some(commit) = expected_commit
-        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
-    {
-        return Err(KernelError::ContentRootMismatch);
-    }`,
-    after: `    if false
-        && let Some(commit) = expected_commit
-        && protocol_core::derive_phase_secret_commit(domain, &secret) != commit
-    {
-        return Err(KernelError::ContentRootMismatch);
-    }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'sharded_key_distribution_scale',
-      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
-    ],
-  },
-  {
-    id: 'domain-key-dist-requires-commit-bypass',
-    layer: 'L1',
-    invariant: 'DomainControlRecordV1 MUST reject key_distribution without a matching phase_secret_commit',
-    file: 'crates/replica-kernel/src/domain.rs',
-    before: `        if self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
-            return Err(DecodeError::InvalidValue);
-        }`,
-    after: `        if false && self.key_distribution.is_some() && self.phase_secret_commit.is_none() {
-            return Err(DecodeError::InvalidValue);
-        }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'sharded_key_distribution_scale',
-      'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
-    ],
-  },
-  {
     id: 'finish-gc-sweep-tree-expansion-bypass',
-    layer: 'L2',
+    layer: 'node-substrate',
     invariant: 'finish_gc_sweep MUST re-expand live Merkle B-tree manifests under write_sweep_gate to block Mark->Sweep TOCTOU',
-    file: 'crates/node-substrate/src/engine.rs',
+    file: 'crates/node-substrate/src/gc.rs',
     before: `        if !manifest_roots.is_empty() {
             let Some(tree_protected) = self.expand_manifest_roots_for_gc(&manifest_roots).await?
             else {
                 return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
             };
-            final_reclaimable.retain(|cid| !tree_protected.contains(cid));`,
+            protected.extend(tree_protected);
+        }`,
     after: `        if false && !manifest_roots.is_empty() {
             let Some(tree_protected) = self.expand_manifest_roots_for_gc(&manifest_roots).await?
             else {
                 return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
             };
-            final_reclaimable.retain(|cid| !tree_protected.contains(cid));`,
+            protected.extend(tree_protected);
+        }`,
     cargoArgs: [
       'test',
       '-p',
@@ -989,31 +1035,10 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'finalize-sync-tree-blob-downgrade-bypass',
-    layer: 'L3',
-    invariant: 'FinalizeSync MUST downgrade DurableAckV1 to RecordsOnly when any live Merkle B-tree branch or chunk is missing',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
-                    None
-                } else if all_blobs_present {`,
-    after: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
-                    None
-                } else if true || all_blobs_present {`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'blob_merkle_btree_sync',
-      'multi_peer_merkle_btree_recursive_backfill_converges_end_to_end',
-    ],
-  },
-  {
     id: 'read-blob-range-plan-chunks-cap-bypass',
-    layer: 'L2',
+    layer: 'node-substrate',
     invariant: 'LocalNode::read_blob_range MUST enforce MAX_READ_BLOB_PLAN_CHUNKS against sub-64 MiB DAG chunk amplification',
-    file: 'crates/node-substrate/src/engine.rs',
+    file: 'crates/node-substrate/src/blob_store.rs',
     before: `                        if plan.len() >= MAX_READ_BLOB_PLAN_CHUNKS {
                             return Err(KernelError::QuotaExceeded.into());
                         }`,
@@ -1032,9 +1057,9 @@ export const CODE_SECURITY_MUTATIONS = [
   },
   {
     id: 'read-blob-range-branch-visits-cap-bypass',
-    layer: 'L2',
+    layer: 'node-substrate',
     invariant: 'LocalNode::read_blob_range MUST enforce MAX_READ_BLOB_BRANCH_VISITS against sub-64 MiB DAG branch amplification',
-    file: 'crates/node-substrate/src/engine.rs',
+    file: 'crates/node-substrate/src/blob_store.rs',
     before: `                    if branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
                         return Err(KernelError::QuotaExceeded.into());
                     }`,
@@ -1052,16 +1077,200 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'sync-controls-uc-scope-bypass',
-    layer: 'L3',
-    invariant: 'PeerLinkReq::SyncControls MUST reject offered UserControl records for users outside the domain scope',
-    file: 'crates/peer-fabric/src/engine.rs',
-    before: `                    if !allowed_uc_users.contains(&uc.user) {
-                        continue;
-                    }`,
-    after: `                    if false && !allowed_uc_users.contains(&uc.user) {
-                        continue;
-                    }`,
+    id: 'blob-physical-quota-check-bypass',
+    layer: 'node-substrate',
+    invariant: 'ChunkQuotaLedger::check_additional_bytes MUST enforce configured physical storage quota fail-closed',
+    file: 'crates/node-substrate/src/blob_store.rs',
+    before: `        if !check_quota_limit(
+            self.stats.physical_bytes,
+            additional_physical,
+            self.physical_quota_bytes,
+        ) {
+            return Err(NodeError::QuotaExceeded);
+        }`,
+    after: `        if false
+            && !check_quota_limit(
+                self.stats.physical_bytes,
+                additional_physical,
+                self.physical_quota_bytes,
+            )
+        {
+            return Err(NodeError::QuotaExceeded);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'streaming_blob_io',
+      'streaming_blob_write_enforces_physical_quota_early_across_concurrent_sessions',
+    ],
+  },
+
+  // ==================== driver-storage ====================
+  {
+    id: 'storage-foreign-sqlite-db-bootstrap-bypass',
+    layer: 'driver-storage',
+    invariant: 'SqliteRawStore::open MUST refuse bootstrapping non-empty foreign SQLite databases',
+    file: 'crates/driver-storage/src/sqlite.rs',
+    before: `        let is_empty = existing_objects == 0;`,
+    after: `        let is_empty = true || existing_objects == 0;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'driver-storage',
+      '--locked',
+      '--test',
+      'sqlite_storage_torture',
+      'sqlite_corruption_foreign_db_and_truncated_wal_torture',
+    ],
+  },
+
+  // ==================== peer-fabric ====================
+  {
+    id: 'inbound-edit-delta-policy-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound EphemeralTarget::EditDelta MUST verify object-level WritePolicy',
+    file: 'crates/peer-fabric/src/gossip.rs',
+    before: `                            if !self
+                                .node
+                                .can_user_edit_object(domain, obj_id, author.user)
+                                .await?
+                            {
+                                return Ok(followups);
+                            }`,
+    after: `                            if false
+                                && !self
+                                    .node
+                                    .can_user_edit_object(domain, obj_id, author.user)
+                                    .await?
+                            {
+                                return Ok(followups);
+                            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'fabric_hardening',
+      'inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pairing_guard',
+    ],
+  },
+  {
+    id: 'ceremony-invitation-endpoint-binding-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound invitation claim MUST bind claimer_endpoint == transport_peer',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `        if req.claimer_endpoint != transport_peer {
+            return Err(FabricError::Unauthorized);
+        }`,
+    after: `        if false && req.claimer_endpoint != transport_peer {
+            return Err(FabricError::Unauthorized);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
+    ],
+  },
+  {
+    id: 'ceremony-invitation-spec-equality-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound invitation claim MUST match the exact on-chain JoinGrantSpec',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `        if on_chain_grant.is_revoked() || *on_chain_grant.spec() != req.invitation.grant {
+            return Err(FabricError::Unauthorized);
+        }`,
+    after: `        if on_chain_grant.is_revoked() {
+            return Err(FabricError::Unauthorized);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz',
+    ],
+  },
+  {
+    id: 'ceremony-pairing-offer-ttl-bypass',
+    layer: 'peer-fabric',
+    invariant: 'approve_pairing MUST reject expired pairing offers past PAIRING_OFFER_TTL_MS',
+    file: 'crates/peer-fabric/src/ceremonies.rs',
+    before: `            guard
+                .approver_pairings
+                .retain(|_, e| now_mono.saturating_sub(e.created_mono_ms) < PAIRING_OFFER_TTL_MS);
+            let entry = guard
+                .approver_pairings
+                .get_mut(&ceremony)
+                .ok_or(FabricError::Unauthorized)?;`,
+    after: `            let _ = now_mono;
+            let entry = guard
+                .approver_pairings
+                .get_mut(&ceremony)
+                .ok_or(FabricError::Unauthorized)?;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'ceremonies_adversarial_fuzz',
+      'pairing_ceremony_concurrent_races_expiry_replay_and_hijack_fuzz',
+    ],
+  },
+  {
+    id: 'drop-watermark-cursor-range-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Custodian Drop watermark MUST scan strictly above subscriber start_after cursor',
+    file: 'crates/peer-fabric/src/drop.rs',
+    before: `        let mut min_seq: Option<NonZeroU64> = None;
+        let mut max_seq: Option<NonZeroU64> = None;
+        if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {`,
+    after: `        let mut min_seq: Option<NonZeroU64> = None;
+        let mut max_seq: Option<NonZeroU64> = None;
+        let _ = start_after;
+        if let Some(start_seq) = NonZeroU64::new(1) {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'fabric_drop_chaos_dst',
+      'drop_heterogeneous_ttl_tail_expiry_gap_survives_partition_and_reboot',
+    ],
+  },
+  {
+    id: 'peer-link-member-gate-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLink unified pre-dispatch domain membership gate MUST reject non-members on all domain RPCs',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `        if let Some(target_domain) = req.member_gated_domain()
+            && self
+                .node
+                .effective_role(target_domain, peer.user)?
+                .is_none()
+        {
+            return Ok(PeerLinkResp::Unauthorized);
+        }`,
+    after: `        if false
+            && let Some(target_domain) = req.member_gated_domain()
+            && self
+                .node
+                .effective_role(target_domain, peer.user)?
+                .is_none()
+        {
+            return Ok(PeerLinkResp::Unauthorized);
+        }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1070,6 +1279,272 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'rbsr_sync_adversarial',
       'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'rbsr-reconcile-aoi-intersection-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::Reconcile MUST intersect local AOI with remote AOI to prevent out-of-AOI record ID disclosure',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                let shared_s = local_aoi.intersect(&remote_aoi);
+
+                let needs_rebuild = match cached_reconcile.as_ref() {`,
+    after: `                let _ = local_aoi;
+                let shared_s = remote_aoi.clone();
+
+                let needs_rebuild = match cached_reconcile.as_ref() {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'rbsr-fetch-records-aoi-scope-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::FetchRecords MUST strictly enforce shared AOI intersection before serving records',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                        if !shared_s.contains(&rec.context.object) {
+                            continue;
+                        }`,
+    after: `                        if false && !shared_s.contains(&rec.context.object) {
+                            continue;
+                        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation',
+    ],
+  },
+  {
+    id: 'finalize-sync-tree-blob-downgrade-bypass',
+    layer: 'peer-fabric',
+    invariant: 'FinalizeSync MUST downgrade DurableAckV1 to RecordsOnly when any live Merkle B-tree branch or chunk is missing',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
+                    None
+                } else if all_blobs_present {`,
+    after: `                let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
+                    None
+                } else if true || all_blobs_present {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'blob_merkle_btree_sync',
+      'multi_peer_merkle_btree_recursive_backfill_converges_end_to_end',
+    ],
+  },
+  {
+    id: 'fetch-chunks-cross-domain-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::FetchChunks MUST verify domain chunk ownership before serving raw blob chunks',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                    if self.node.domain_owns_blob_chunk_async(domain, id).await?
+                        && let Some(raw) = self.node.get_raw_blob_chunk(id).await?`,
+    after: `                    if (true || self.node.domain_owns_blob_chunk_async(domain, id).await?)
+                        && let Some(raw) = self.node.get_raw_blob_chunk(id).await?`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'security_hardening',
+      'fetch_chunks_blocks_cross_domain_chunk_oracle',
+    ],
+  },
+  {
+    id: 'fetch-key-shard-self-only-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::FetchKeyShard MUST enforce self-only user scope to block cross-user enumeration',
+    file: 'crates/peer-fabric/src/sync.rs',
+    before: `                if peer.user != user {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    after: `                if false && peer.user != user {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'sharded_key_distribution_scale',
+      'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
+    ],
+  },
+  {
+    id: 'sync-controls-push-only-authz-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::SyncControls push_only MUST verify active domain membership before acknowledging',
+    file: 'crates/peer-fabric/src/control_sync.rs',
+    before: `        if self.node.effective_role(domain, peer.user)?.is_none() {
+            return Ok(PeerLinkResp::Unauthorized);
+        }
+
+        if push_only {`,
+    after: `        if !push_only && self.node.effective_role(domain, peer.user)?.is_none() {
+            return Ok(PeerLinkResp::Unauthorized);
+        }
+
+        if push_only {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'sync-controls-uc-scope-bypass',
+    layer: 'peer-fabric',
+    invariant: 'PeerLinkReq::SyncControls MUST reject offered UserControl records for users outside the domain scope',
+    file: 'crates/peer-fabric/src/control_sync.rs',
+    before: `            if !allowed_uc_users.contains(&uc.user) {
+                continue;
+            }`,
+    after: `            if false && !allowed_uc_users.contains(&uc.user) {
+                continue;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'rbsr_sync_adversarial',
+      'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+
+  // ==================== space-os ====================
+  {
+    id: 'pubsub-watch-parent-mount-bypass',
+    layer: 'space-os',
+    invariant: 'pubsub.watch includeParent MUST require an active parent domain mount',
+    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    before: 'let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);',
+    after: 'let has_parent_mount = true || proc_ref.has_domain_mount(conn.space.default_domain(), false);',
+    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
+  },
+  {
+    id: 'vfs-capability-check-bypass',
+    layer: 'space-os',
+    invariant: 'ProcessNamespace VFS operations MUST enforce revocation epoch & capability set',
+    file: 'crates/space-os/src/vfs/mod.rs',
+    before: `        if !self.allowed_caps.contains(&cap) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        if false && !self.allowed_caps.contains(&cap) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: ['test', '-p', 'space-os', '--locked', '--test', 'vertical_slice'],
+  },
+  {
+    id: 'project-dir-invalid-op-parent-supersession-bypass',
+    layer: 'space-os',
+    invariant: 'project_dir MUST consume same-scope parents even on invalid DirOpV1 so projected visible entries remain a subset of kernel-retained refs',
+    file: 'crates/space-os/src/projectors.rs',
+    before: `        if let RefScope::Subkey(sid) = rec.scope {
+            let expected_scope = RefScope::Subkey(sid);
+            let sup = superseded_by_subkey.entry(sid).or_default();
+            for &p in rec.signed.context.parents.iter() {
+                if scope_by_rid.get(&p) == Some(&expected_scope) {
+                    sup.insert(p);
+                }
+            }
+        }
+
+        let payload = match rec.plaintext.body() {
+            RecordBodyV1::Genesis {
+                initial_payload: Some(RecordPayloadV1::Inline(bytes)),
+                ..
+            }
+            | RecordBodyV1::Append {
+                payload: RecordPayloadV1::Inline(bytes),
+            } => bytes.as_slice(),
+            _ => continue,
+        };
+        let Ok(op) = DirOpV1::from_canonical_bytes(payload) else {`,
+    after: `        if false {
+            let _ = (&rec.scope, &scope_by_rid, &mut superseded_by_subkey);
+        }
+
+        let payload = match rec.plaintext.body() {
+            RecordBodyV1::Genesis {
+                initial_payload: Some(RecordPayloadV1::Inline(bytes)),
+                ..
+            }
+            | RecordBodyV1::Append {
+                payload: RecordPayloadV1::Inline(bytes),
+            } => bytes.as_slice(),
+            _ => continue,
+        };
+        let Ok(op) = DirOpV1::from_canonical_bytes(payload) else {`,
+    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'projectors::tests'],
+  },
+  {
+    id: 'domains-app-tag-isolation-bypass',
+    layer: 'space-os',
+    invariant: 'mount_child_domain MUST enforce matching PackageRef domain_local_key app_tag',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+        if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    after: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+        if false && info.app_tag.as_deref() != Some(expected_tag.as_str()) {
+            return Err(VfsError::PermissionDenied);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'a1_mount_child_domain_writable_requires_domains_manage_capability',
+    ],
+  },
+  {
+    id: 'projector-log-edit-impersonation-bypass',
+    layer: 'space-os',
+    invariant: 'project_log MUST reject MutateEvent::Edit from non-owner users to prevent author impersonation',
+    file: 'crates/space-os/src/projectors.rs',
+    before: `                if matches!(op, LogMutationOp::Edit(_))
+                    && target_subkey.owner_user != rec.signed.context.author.user
+                {
+                    continue;
+                }`,
+    after: `                if false
+                    && matches!(op, LogMutationOp::Edit(_))
+                    && target_subkey.owner_user != rec.signed.context.author.user
+                {
+                    continue;
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'projector_byzantine_dag_fuzz',
+      'project_log_byzantine_impersonation_and_permutation_convergence_fuzz',
     ],
   },
 ];

@@ -35,7 +35,6 @@ pub fn map_fabric_err(err: FabricError) -> VfsError {
         FabricError::Rejected(k) => match k {
             peer_fabric::KernelError::Unauthorized
             | peer_fabric::KernelError::SubkeyUnauthorized
-            | peer_fabric::KernelError::DomainFrozen
             | peer_fabric::KernelError::DeviceRetired => VfsError::PermissionDenied,
             peer_fabric::KernelError::UnknownDomain | peer_fabric::KernelError::UnknownObject => {
                 VfsError::NotFound
@@ -105,6 +104,7 @@ fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
         subkey_id_hex: hex::encode(ev.subkey_id.as_bytes()),
         author_user_hex: hex::encode(ev.author.as_bytes()),
         storage_epoch: u64::from(ev.storage_epoch.0),
+        latest_causal_height: ev.latest_causal_height,
         latest_record_hex: hex::encode(ev.latest_record.as_bytes()),
         active_record_hexes: ev
             .active_records
@@ -419,9 +419,7 @@ impl SpaceVfsBackend {
     async fn is_domain_readonly(&self, domain: AccessDomainId) -> bool {
         match self.fabric.domain_info(domain).await {
             Ok(Some(info)) => {
-                info.frozen
-                    || info.parent_access_blocked
-                    || matches!(info.local_role, None | Some(Role::Viewer))
+                info.parent_access_blocked || matches!(info.local_role, None | Some(Role::Viewer))
             }
             _ => true,
         }
@@ -1763,6 +1761,7 @@ impl VfsBackend for SpaceVfsBackend {
                 subkey_id_hex: hex::encode(sid.as_bytes()),
                 author_user_hex: hex::encode(user.as_bytes()),
                 storage_epoch: 0,
+                latest_causal_height: 0,
                 latest_record_hex: rid_hex.clone(),
                 active_record_hexes: vec![rid_hex],
                 content: VfsLogEventContent::Active(body.to_vec()),
@@ -2353,7 +2352,7 @@ impl MultiSpaceBackend {
             return Err(VfsError::NotFound);
         }
         let effective_writable =
-            self.writable && !info.frozen && !matches!(info.local_role, None | Some(Role::Viewer));
+            self.writable && !matches!(info.local_role, None | Some(Role::Viewer));
         let rest: Vec<&str> = segments.collect();
         let rel = if rest.is_empty() {
             VfsPath::root()
@@ -2414,7 +2413,6 @@ impl VfsBackend for MultiSpaceBackend {
                                 kind: VfsNodeKind::Directory,
                                 size: 0,
                                 readonly: !self.writable
-                                    || info.frozen
                                     || matches!(info.local_role, None | Some(Role::Viewer)),
                                 version_hex: None,
                                 resource_hex: info

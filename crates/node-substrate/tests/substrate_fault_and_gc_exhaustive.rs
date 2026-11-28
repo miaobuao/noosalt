@@ -19,9 +19,9 @@ use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
     ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId,
-    GcStepOutcome, LocalNode, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce,
-    PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, LocalNode,
+    NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce, PhaseSecret,
+    RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
     StorageEpoch, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
 };
 
@@ -97,14 +97,13 @@ fn setup_harness(seed: u8) -> TestHarness {
     let dom_id = AccessDomainId::from_bytes([seed.wrapping_add(4); 32]);
     let dc_gen = DomainControlRecordV1::sign(
         dom_id,
-        None,
+        BoundedCanonicalSet::empty(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom_id,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: user.user_id(),
             },
@@ -168,7 +167,6 @@ fn make_external_genesis_record(h: &TestHarness, tag: u8) -> (SignedRecordV1, Bl
             author: h.device.device_ref(),
             policy_phase: h.phase0,
             parents: BoundedCanonicalSet::empty(),
-            write_grant: None,
         },
         &pt,
         &h.secret0,
@@ -309,8 +307,7 @@ fn indeterminate_commit_fault_matrix_blocks_writes_and_gc_until_recovery() {
                 (StorageFaultMode::FlushAfterDurable, _) => true,
             };
 
-            let admitted_ids: BTreeSet<_> = active_node
-                .domain_records(h.dom_id)
+            let admitted_ids: BTreeSet<_> = block_on(active_node.domain_records_async(h.dom_id))
                 .expect("records")
                 .into_iter()
                 .map(|r| r.record_id())
@@ -373,8 +370,7 @@ fn indeterminate_commit_fault_matrix_blocks_writes_and_gc_until_recovery() {
                 Arc::clone(&h.env) as Arc<dyn EnvPort>,
             ))
             .expect("final cold reboot");
-            let final_ids: BTreeSet<_> = final_node
-                .domain_records(h.dom_id)
+            let final_ids: BTreeSet<_> = block_on(final_node.domain_records_async(h.dom_id))
                 .expect("final records")
                 .into_iter()
                 .map(|r| r.record_id())

@@ -1001,6 +1001,7 @@ pub struct LogEventView {
     pub subkey_id: SubkeyId,
     pub author: UserId,
     pub storage_epoch: StorageEpoch,
+    pub latest_causal_height: u64,
     pub latest_record: RecordId,
     /// All un-superseded records for this event subkey.
     pub active_records: CanonicalSet<RecordId>,
@@ -1055,6 +1056,7 @@ pub fn project_log(
         origin_epoch: StorageEpoch,
         origin_height: u64,
         origin_rid: RecordId,
+        max_height: u64,
         /// Content-bearing versions (`AppendEvent` / `Edit`): `(height, record_id, body, retained_refs)`
         content_versions: Vec<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)>,
         /// Redact versions: `(height, record_id)`
@@ -1111,11 +1113,15 @@ pub fn project_log(
                     origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
+                    max_height: h,
                     content_versions: Vec::new(),
                     redact_versions: Vec::new(),
                     all_rids: BTreeSet::new(),
                     superseded: BTreeSet::new(),
                 });
+                if h > bucket.max_height {
+                    bucket.max_height = h;
+                }
                 let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
                 if !bucket.has_append_origin
                     || candidate_origin
@@ -1152,11 +1158,15 @@ pub fn project_log(
                     origin_epoch: rec.plaintext.storage_epoch(),
                     origin_height: h,
                     origin_rid: rec.record_id,
+                    max_height: h,
                     content_versions: Vec::new(),
                     redact_versions: Vec::new(),
                     all_rids: BTreeSet::new(),
                     superseded: BTreeSet::new(),
                 });
+                if h > bucket.max_height {
+                    bucket.max_height = h;
+                }
                 if !bucket.has_append_origin {
                     let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
                     if candidate_origin
@@ -1217,6 +1227,7 @@ pub fn project_log(
                     subkey_id: sid,
                     author: bucket.claim.owner_user,
                     storage_epoch: bucket.origin_epoch,
+                    latest_causal_height: bucket.max_height,
                     latest_record: redact_rid,
                     active_records,
                     content: LogEventContent::Redacted,
@@ -1243,6 +1254,7 @@ pub fn project_log(
                     subkey_id: sid,
                     author: bucket.claim.owner_user,
                     storage_epoch: bucket.origin_epoch,
+                    latest_causal_height: bucket.max_height,
                     latest_record: winner_rid,
                     active_records,
                     content: LogEventContent::Active {
@@ -1308,7 +1320,6 @@ mod tests {
                         parents,
                     )
                     .expect("parents"),
-                write_grant: None,
             };
             let signed = SignedRecordV1::seal_and_sign(
                 ctx,

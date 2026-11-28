@@ -1,8 +1,8 @@
-//! L2 Node Substrate: single-node durable kernel engine (`engine::LocalNode`)
+//! Single-node durable substrate engine (`LocalNode`) over fine-grained normalized ACID KV rows
 //! and domain-agnostic peripheral HAL ports (`hal::*`).
 //!
-//! Strictly depends ONLY on L1 `replica-kernel` (zero `iroh`, `rusqlite`, `web-sys`,
-//! and zero L3 distributed sync concepts).
+//! Depends strictly on `replica-kernel` with zero network/SQLite/WASM driver dependencies and
+//! zero distributed synchronization concepts.
 #![cfg_attr(
     not(test),
     deny(
@@ -13,16 +13,22 @@
     )
 )]
 
-pub mod engine;
+pub mod admission;
+pub mod blob_store;
+pub mod gc;
 pub mod hal;
+#[cfg(kani)]
+mod kani_proofs;
+pub mod lifecycle;
+pub mod local_kv;
 pub mod mem_hal;
+pub mod queries;
+pub mod store_schema;
 
-pub use engine::{
-    AdmittedObjectRecord, AdmittedObjectRecordPage, BlobStorageStats, BlobWriteSessionId,
-    CompactionPolicy, DomainRosterPage, FabricKv, FabricKvOp, LocalNode, NodeError,
-    NodeLifecycleStatus, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery,
-    RecordSummary, RecordSummaryPage, RetentionPinReceipt, RetentionPinRequest, RosterPageLimit,
-    RosterPageQuery, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
+pub use blob_store::{BlobStorageStats, BlobWriteSessionId};
+pub use gc::{
+    GcMarkState, GcStepOutcome, LeaseId, ObjectLease, RetentionPin, RetentionPinReceipt,
+    RetentionPinRequest, merge_retention_pin_ttl,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
@@ -31,55 +37,64 @@ pub use hal::{
     check_storage_version, decode_storage_version, encode_storage_version,
     evaluate_numeric_storage_gate, evaluate_storage_gate, storage_gate_error_to_hal,
 };
+pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
+pub use local_kv::{FabricKv, FabricKvOp};
+pub use queries::{
+    AdmittedObjectRecord, AdmittedObjectRecordPage, DomainRosterPage, ObjectRecordCursor,
+    ObjectRecordPageLimit, ObjectRecordQuery, RecordSummary, RecordSummaryPage, RosterPageLimit,
+    RosterPageQuery, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
+};
+pub use store_schema::CachePolicy;
 
-// Transparent re-export of L1/L0 pure value handles.
+// Transparent re-export of pure value handles from `replica-kernel`.
 pub use replica_kernel::{
-    AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, Argon2idParams, BaseWritePolicy,
-    BatchPrepareOutcome, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
+    AcceptOutcome, AcceptPlan, AccessDomainId, AdmissionContextView, AdmissionOrigin, AeadBox,
+    Argon2idParams, BaseWritePolicy, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, BlobManifestV1, BlobRef, BoundedCanonicalSet, CLIENT_IDENTITY_PROFILE,
-    CLIENT_PROTOCOL_PROFILE, CanonicalSet, CeremonySecret, ChildTakeoverGrant, ChunkDescriptor,
-    ChunkEncoding, ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherHeaderV1, CipherKind,
-    CipherObjectV1, ColdLookupRequest, ColdRecordMeta, ContentHash, CoreError, DagPolicy,
-    DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef, DeviceStatus, DomainBootstrapBundle,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey,
-    DomainInvitationV1, DomainState, DomainTopology, DomainVisibility, ENCRYPTED_CARD_ARMOR_PREFIX,
-    Ed25519Signature, Ed25519VerifyingId, Encoder, EncryptedRecoveryCard,
-    EncryptedRecoveryCardPreview, EndpointId, FastCdcSplit, GcMarkState, GcStepOutcome,
-    GrantAudience, GrantableRole, GroupId, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeBox,
-    HpkeKeyPair, HpkePublicKey, INVITATION_ALPN, IdentityProfileId, InlinePayload,
-    InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
-    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, KEY_DIST_INLINE_MAX_RECIPIENTS,
-    KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS, KernelCheckpointV1, KernelError,
-    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
-    KeyShardV1, LeaseId, LocalWorkEntry, LocalWorkReason, LogParentCap, MANIFEST_BRANCH_FANOUT,
-    MAX_BLOB_CHUNKS, MAX_CHUNK_BYTES, MAX_ENCODED_CHUNK_BYTES, MAX_HISTORY_SEAL_CHUNKS,
-    MAX_INITIAL_MEMBERS, MAX_INLINE_BLOB_CHUNKS, MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS,
-    MAX_KEY_SHARD_MERKLE_DEPTH, MAX_KEY_SHARDS, MAX_LOG_PARENTS, MAX_MANIFEST_DEPTH,
-    MAX_MERGEABLE_PARENTS, MAX_RECIPIENTS_PER_KEY_SHARD, MAX_RECOVERY_HINT_BYTES,
-    MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS, ManifestBranchNodeV1,
-    ManifestBranchRef, MergeableParentCap, ObjectCheckpointV1, ObjectFlags, ObjectGenesisV1,
-    ObjectId, ObjectLease, ObjectNonce, OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE,
-    PUBLIC_READ_ALPN, PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq,
-    PairingWireResp, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
-    PreparedBatchAccept, ProtocolProfileId, RECOVERY_ALPN, RangeFingerprint, RangeNodeDigest,
-    ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
-    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordAdmissionState,
-    RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId, RecoveryCardScheme,
-    RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase, RecoveryPublicKey,
-    RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionPin, RetentionRef, Role,
-    SchemaVersion, SealChunkCoord, SealChunkCount, SealedKeyDistribution, SignedRecordV1,
-    SigningKeyPair, SpaceId, StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey, TakeoverProof,
+    CLIENT_PROTOCOL_PROFILE, CanonicalSet, CeremonySecret, ChunkDescriptor, ChunkEncoding,
+    ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherHeaderV1, CipherKind, CipherObjectV1,
+    ContentHash, ControlApplyDelta, CoreError, DagPolicy, DecodeError, Decoder, DeviceId,
+    DeviceIdentity, DeviceRef, DeviceStatus, DomainBootstrapBundle, DomainControlId,
+    DomainControlOp, DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1, DomainIndexKey,
+    DomainInvitationV1, DomainState, DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX, Ed25519Signature,
+    Ed25519VerifyingId, Encoder, EncryptedRecoveryCard, EncryptedRecoveryCardPreview, EndpointId,
+    FastCdcSplit, GrantAudience, GrantableRole, GroupId, HandshakeAuth, HandshakeHello,
+    HistorySealV1, HpkeBox, HpkeKeyPair, HpkePublicKey, INVITATION_ALPN, IdentityProfileId,
+    InlinePayload, InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq,
+    InvitationWireResp, JoinGrantLifecycle, JoinGrantSpec, JoinGrantState,
+    KEY_DIST_INLINE_MAX_RECIPIENTS, KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS,
+    KernelError, KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1,
+    KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry, LocalWorkReason, LogParentCap,
+    MANIFEST_BRANCH_FANOUT, MAX_BLOB_CHUNKS, MAX_CHUNK_BYTES, MAX_DOMAIN_CONTROL_PARENTS,
+    MAX_ENCODED_CHUNK_BYTES, MAX_HISTORY_SEAL_CHUNKS, MAX_INITIAL_MEMBERS, MAX_INLINE_BLOB_CHUNKS,
+    MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS, MAX_KEY_SHARD_MERKLE_DEPTH, MAX_KEY_SHARDS,
+    MAX_LOG_PARENTS, MAX_MANIFEST_DEPTH, MAX_MERGEABLE_PARENTS, MAX_RECIPIENTS_PER_KEY_SHARD,
+    MAX_RECOVERY_HINT_BYTES, MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS,
+    ManifestBranchNodeV1, ManifestBranchRef, MemoryReplica, MergeableParentCap,
+    ObjectEvictionDelta, ObjectFlags, ObjectGenesisV1, ObjectHeadStateV1, ObjectId, ObjectNonce,
+    OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE, PairingBundleV1, PairingCeremonyId,
+    PairingOfferV1, PairingWireReq, PairingWireResp, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, ProtocolProfileId, RECOVERY_ALPN, RangeFingerprint,
+    RangeNodeDigest, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
+    ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordAcceptDelta,
+    RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordId, RecordMetaV1, RecordPayloadV1,
+    RecordPlaintextV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId,
+    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
+    RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionRef,
+    Role, RotationContext, SchemaVersion, SealChunkCoord, SealChunkCount, SealedKeyDistribution,
+    SignedRecordV1, SigningKeyPair, SpaceId, StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey,
     TopicId, TypeId, UserControlOp, UserControlRecordV1, UserControlSigner, UserControlState,
-    UserId, UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId, WriteGrantSpec, WritePolicy,
-    aead_decrypt, aead_decrypt_detached, aead_encrypt, build_key_shard_merkle_tree,
-    combine_range_merkle_children, compute_key_distribution_plan_root, derive_content_hash,
-    derive_grant_phase_access_aad, derive_history_seal_root, derive_key_distribution_aad,
+    UserId, UserIdentity, VerifiedPeerLink, WireValue, WritePolicy, aead_decrypt,
+    aead_decrypt_detached, aead_encrypt, build_key_shard_merkle_tree, can_manage_role_transition,
+    can_user_edit_object, certified_replay_prefix_ids, combine_range_merkle_children,
+    compute_key_distribution_plan_root, derive_content_hash, derive_grant_phase_access_aad,
+    derive_history_seal_root, derive_key_distribution_aad, derive_parents_digest,
     derive_phase_secret_commit, derive_topic_keys, domain_separated_hash, hpke_seal, open_chunk,
     open_grant_phase_access_envelope, open_key_distribution_shard, open_manifest_branch,
-    open_pairing_bootstrap, partition_recipients_into_shards, reconcile_step, seal_chunk,
-    seal_grant_phase_access_envelope, seal_manifest_branch, seal_pairing_bootstrap,
-    seal_sharded_key_distribution, split_fastcdc, verify_ed25519,
+    open_pairing_bootstrap, partition_recipients_into_shards, plan_object_eviction, reconcile_step,
+    seal_chunk, seal_grant_phase_access_envelope, seal_manifest_branch, seal_pairing_bootstrap,
+    seal_sharded_key_distribution, split_fastcdc, validate_key_distribution_payload,
+    validate_phase_secret, verify_and_plan_accept, verify_ed25519,
 };
 use zeroize::Zeroizing;
 

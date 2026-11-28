@@ -8,8 +8,8 @@ use std::pin::Pin;
 use bytes::Bytes;
 use node_substrate::{
     AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
-    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, DomainVisibility,
-    EndpointId, GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
+    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, EndpointId,
+    GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId,
     ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
     PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
@@ -133,7 +133,6 @@ pub struct DomainInfoSnapshot {
     pub owner: UserId,
     pub local_role: Option<Role>,
     pub members: Vec<(UserId, Role)>,
-    pub frozen: bool,
     pub parent_access_blocked: bool,
     pub removed_members: Vec<UserId>,
     pub domain_roots: Vec<ObjectId>,
@@ -194,9 +193,9 @@ pub struct DomainSyncProgressSnapshot {
 #[derive(Clone, Debug)]
 pub struct DomainGenesisSpec {
     pub domain: AccessDomainId,
-    pub visibility: DomainVisibility,
     pub parent_domain: Option<AccessDomainId>,
-    /// Initial non-founder members and their grantable roles (the founder is always the local user as `Role::Owner`).
+    /// Initial non-founder members and their grantable roles (on `Root`, founder is `Role::Owner`;
+    /// on `ManagedChild`, parent's sovereign `Owner` is always `Role::Owner`).
     pub initial_members: BTreeMap<UserId, GrantableRole>,
 }
 
@@ -388,6 +387,12 @@ pub trait FabricFacade: Send + Sync {
         parent: AccessDomainId,
         app_tag: Option<String>,
     ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>>;
+    fn effective_role_at_phase(
+        &self,
+        domain: AccessDomainId,
+        user: UserId,
+        phase: DomainControlId,
+    ) -> FabricFuture<'_, Result<Option<Role>, FabricError>>;
     fn query_domain_members(
         &self,
         query: RosterPageQuery,

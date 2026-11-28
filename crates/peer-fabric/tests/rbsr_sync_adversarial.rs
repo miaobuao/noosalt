@@ -20,14 +20,14 @@ use node_substrate::hal::{
 };
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AccessDomainId, AdmissionOrigin, BaseWritePolicy, BoundedCanonicalSet, CanonicalSet,
-    CompactionPolicy, DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1,
-    DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId, GrantableRole, InlinePayload,
-    LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1,
-    ObjectNonce, PhaseSecret, RangeFingerprint, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
-    ReconcileRangePayload, ReconcileRangeV1, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, SignedRecordV1, StorageEpoch, TopicId, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, reconcile_step,
+    AccessDomainId, AdmissionOrigin, BaseWritePolicy, BoundedCanonicalSet, CanonicalSet, DagPolicy,
+    DeviceIdentity, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainTopology,
+    EndpointId, GrantableRole, InlinePayload, LocalNode, MAX_MERGEABLE_PARENTS,
+    MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret,
+    RangeFingerprint, ReconcileBound, ReconcileIndex, ReconcileMessageV1, ReconcileRangePayload,
+    ReconcileRangeV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    SignedRecordV1, StorageEpoch, TopicId, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WireValue, WritePolicy, reconcile_step,
 };
 use peer_fabric::{
     AreaOfInterest, FabricFacade, FabricNode, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
@@ -243,7 +243,6 @@ fn make_genesis_and_chain(
                 Vec::new(),
             )
             .expect("parents"),
-            write_grant: None,
         },
         &gen_pt,
         secret,
@@ -278,7 +277,6 @@ fn make_genesis_and_chain(
                     vec![prev],
                 )
                 .expect("parents"),
-                write_grant: None,
             },
             &pt,
             secret,
@@ -302,16 +300,6 @@ async fn rbsr_4500_cold_records_small_delta_proves_sublinear_wire_bandwidth() {
     let (bob_u, bob_d, bob_ep, _bob_net, bob_node, bob_fab, bob_tasks) =
         boot_metered_peer(&hub, &env, [2; 32], [22; 32], [102; 32], [202; 32]).await;
 
-    // Aggressive cold-tiering so >95% of the 4,500+ records live in NS_COLD_RECORDS!
-    let cold_policy = CompactionPolicy {
-        wal_compaction_interval: 512,
-        hot_record_cap: 128,
-    };
-    alice_node
-        .set_compaction_policy(cold_policy)
-        .expect("a pol");
-    bob_node.set_compaction_policy(cold_policy).expect("b pol");
-
     for uc in alice_node
         .user_control_records(alice_u.user_id())
         .expect("a uc")
@@ -331,14 +319,13 @@ async fn rbsr_4500_cold_records_small_delta_proves_sublinear_wire_bandwidth() {
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -361,7 +348,7 @@ async fn rbsr_4500_cold_records_small_delta_proves_sublinear_wire_bandwidth() {
         .await
         .expect("b sec");
 
-    // Seed 4,500 shared records (exceeding old 4,096 CanonicalSet cap!) across 9 objects x 500 records.
+    // Seed 4,500 shared records across 9 objects x 500 records.
     for o in 0u8..9 {
         let (_, chain) = make_genesis_and_chain(dom, phase_id, &secret, &alice_d, o + 1, 500);
         for chunk in chain.chunks(250) {
@@ -375,8 +362,6 @@ async fn rbsr_4500_cold_records_small_delta_proves_sublinear_wire_bandwidth() {
                 .expect("bob seed");
         }
     }
-    alice_node.compact_checkpoint().await.expect("a compact");
-    bob_node.compact_checkpoint().await.expect("b compact");
 
     // Diverge by a small delta: 5 new records on Alice, 7 new records on Bob.
     let (_, a_delta) = make_genesis_and_chain(dom, phase_id, &secret, &alice_d, 0xA0, 5);
@@ -547,14 +532,13 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
     members.insert(bob_u.user_id(), GrantableRole::Editor);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -705,14 +689,13 @@ async fn paginated_control_sync_converges_over_300_controls_across_multiple_page
     members.insert(bob_u.user_id(), GrantableRole::Editor);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -965,14 +948,13 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
     members.insert(bob_u.user_id(), GrantableRole::Editor);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -1589,14 +1571,13 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     let secret = PhaseSecret::from_bytes([0xD6; 32]);
     let d_gen = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: alice_u.user_id(),
             },
@@ -1616,7 +1597,7 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     // Zebra (whose UCR is on page 1!) authors DC seq=1 (which arrives on page 0!).
     let zebra_dc = DomainControlRecordV1::sign(
         dom,
-        Some(phase_id),
+        BoundedCanonicalSet::singleton(phase_id).expect("s"),
         1,
         0,
         None,
@@ -1830,10 +1811,11 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     }
     // Make Carol a member of `dom` locally so `domain_member_user_controls` includes Carol's 271 UCRs!
     let st_c = alice_node.domain_state(dom).expect("s").expect("some");
+    let (parents_c, depth_c) = st_c.next_parents_and_depth();
     let add_carol_dc = DomainControlRecordV1::sign(
         dom,
-        Some(st_c.head()),
-        st_c.control_count() as u64,
+        parents_c,
+        depth_c,
         st_c.owner_epoch(),
         None,
         DomainControlOp::SetMemberRole {

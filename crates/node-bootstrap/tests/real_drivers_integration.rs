@@ -107,7 +107,7 @@ async fn share_domain(
         .expect("dom")
         .expect("exists");
     for peer in peers {
-        for dc in dom.control_records() {
+        for dc in dom.control_records_topo() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -532,7 +532,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .expect("st")
         .expect("ex");
     let mut phase_secrets = BTreeMap::new();
-    for dc in child_state.control_records() {
+    for dc in child_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
@@ -551,7 +551,11 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
             &UserDropPayloadV1::ChildDomainInvite {
                 child_domain,
                 parent_domain,
-                domain_controls: child_state.control_records().cloned().collect(),
+                domain_controls: child_state
+                    .control_records_topo()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 phase_secrets,
                 root_object: Some(child_handle.root_dir),
             },
@@ -562,7 +566,11 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
     assert!(matches!(inv_dec, DropPutDecision::Accepted { .. }));
 
     let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
-    let child_recs = alice.local.domain_records(child_domain).expect("recs");
+    let child_recs = alice
+        .local
+        .domain_records_async(child_domain)
+        .await
+        .expect("recs");
     for rec in &child_recs {
         let dec = alice
             .fabric
@@ -598,13 +606,24 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         .await
         .expect("real QUIC subscribe_drop");
 
-    let synced_from_drop = wait_until(4_000, || {
-        bob.local
-            .domain_records(child_domain)
-            .map(|r| r.len() >= child_recs.len())
-            .unwrap_or(false)
-    })
-    .await;
+    let synced_from_drop = {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(4_000);
+        let mut ok = false;
+        while tokio::time::Instant::now() < deadline {
+            if bob
+                .local
+                .domain_records_async(child_domain)
+                .await
+                .map(|r| r.len() >= child_recs.len())
+                .unwrap_or(false)
+            {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ok
+    };
     assert!(
         synced_from_drop,
         "Bob must receive private child domain invite & records over real QUIC Drop after Alice shut down"

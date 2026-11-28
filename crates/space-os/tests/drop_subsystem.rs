@@ -9,8 +9,8 @@ use std::sync::Arc;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     BoundedCanonicalSet, DeviceIdentity, EndpointId, GcStepOutcome, GrantableRole, InlinePayload,
-    LocalNode, PhaseSecret, RecordPayloadV1, UserControlOp, UserControlRecordV1, UserIdentity,
-    WriteGrantId, WriteGrantSpec,
+    LocalNode, PhaseSecret, RecordId, RecordPayloadV1, UserControlOp, UserControlRecordV1,
+    UserIdentity,
 };
 use peer_fabric::{
     DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricEvent,
@@ -20,8 +20,7 @@ use peer_fabric::{
 };
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, CanonicalSet, DagPolicy,
-    DomainControlOp, DomainGenesisSpec, DomainVisibility, NodeFlags, ObjectFlags, ObjectGenesisV1,
-    SpaceOs, TypeId,
+    DomainControlOp, DomainGenesisSpec, NodeFlags, ObjectFlags, ObjectGenesisV1, SpaceOs, TypeId,
 };
 use space_vfs::{VfsCapability, VfsPath};
 
@@ -180,7 +179,7 @@ async fn share_root_domain(owner: &DropTestNode, peers: &[&DropTestNode], domain
         .expect("dom")
         .expect("exists");
     for peer in peers {
-        for dc in dom.control_records() {
+        for dc in dom.control_records_topo() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -206,9 +205,22 @@ async fn yield_until(mut cond: impl FnMut() -> bool) {
     }
 }
 
+async fn yield_until_async<F, Fut>(mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..80 {
+        if cond().await {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Test 1: Private Subdomain Offline HPKE Onboarding (`drop-user`), Blind Delivery (`drop-domain`),
 /// `VerifiedBlindScope` (`OuterAuthenticated` / zero custodian decryption), live zero-polling push,
-/// and async `WriteGrantDelivery`.
+/// and live HPKE `PhaseSecretUpdate` + `GovernanceProposal` delivery.
 #[tokio::test]
 async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     let hub = InMemoryNetHub::new();
@@ -262,7 +274,6 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (carol.user.user_id(), GrantableRole::Editor),
@@ -302,14 +313,14 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .await
         .expect("write secret file");
 
-    // 4. Alice sends Carol an RFC 9180 HPKE `ChildDomainInvite` via Custodian's `drop-user` bucket!
+    // 4. Alice sends Carol an HPKE `ChildDomainInvite` via Custodian's `drop-user` bucket!
     let child_state = alice
         .local
         .domain_state(child_domain)
         .expect("state")
         .expect("exists");
     let mut phase_secrets = BTreeMap::new();
-    for dc in child_state.control_records() {
+    for dc in child_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
@@ -322,7 +333,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     let invite_payload = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records().cloned().collect(),
+        domain_controls: child_state
+            .control_records_topo()
+            .into_iter()
+            .cloned()
+            .collect(),
         phase_secrets,
         root_object: Some(child_handle.root_dir),
     };
@@ -351,7 +366,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
 
     // 5. Alice uploads private child records blindly to Custodian's `drop-domain` bucket!
     let child_bucket = derive_domain_drop_bucket(child_domain, child_state.head());
-    let child_records = alice.local.domain_records(child_domain).expect("recs");
+    let child_records = alice
+        .local
+        .domain_records_async(child_domain)
+        .await
+        .expect("recs");
     assert!(child_records.len() >= 2);
     for rec in &child_records {
         let dec = alice
@@ -422,10 +441,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .await
         .expect("carol subscribe drop");
 
-    yield_until(|| {
+    yield_until_async(|| async {
         carol
             .local
-            .domain_records(child_domain)
+            .domain_records_async(child_domain)
+            .await
             .map(|r| r.len() >= child_records.len())
             .unwrap_or(false)
     })
@@ -457,8 +477,9 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
     }
     assert!(saw_invite_ev, "Carol must observe HPKE ChildDomainInvite");
 
-    // 8. Live zero-polling push + WriteGrantDelivery via HPKE `drop-user`!
-    //    Alice reconnects to Custodian (still partitioned from Carol!) and uploads a new record + WriteGrant.
+    // 8. Live zero-polling push + live HPKE `PhaseSecretUpdate` & `GovernanceProposal` via `drop-user`!
+    //    Alice reconnects to Custodian (still partitioned from Carol!), uploads a new record,
+    //    rotates the child phase, and pushes both `PhaseSecretUpdate` and `GovernanceProposal`.
     hub.set_partition(alice.endpoint, custodian.endpoint, false);
     let before_ids: BTreeSet<_> = child_records.iter().map(|r| r.record_id()).collect();
     ns_alice
@@ -470,7 +491,11 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         )
         .await
         .expect("write v2");
-    let latest_recs = alice.local.domain_records(child_domain).expect("latest");
+    let latest_recs = alice
+        .local
+        .domain_records_async(child_domain)
+        .await
+        .expect("latest");
     let new_rec = latest_recs
         .into_iter()
         .find(|r| !before_ids.contains(&r.record_id()))
@@ -488,53 +513,81 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .expect("live push put");
     assert!(matches!(push_dec, DropPutDecision::Accepted { .. }));
 
-    // Also deliver an async WriteGrant via HPKE `drop-user` while stream is open!
-    let grant_id = WriteGrantId::from_bytes([0x55; 32]);
-    alice
+    // Rotate the child domain phase and deliver the rotated secret live via HPKE `drop-user`.
+    let rotated_head = alice
         .fabric
-        .apply_domain_control(
-            child_domain,
-            DomainControlOp::IssueWriteGrant {
-                grant: WriteGrantSpec {
-                    grant_id,
-                    object: child_handle.root_dir,
-                    grantee: carol.user.user_id(),
-                },
-            },
-        )
+        .apply_domain_control(child_domain, DomainControlOp::RotatePhase)
         .await
-        .expect("issue grant");
-    let grant_dc = alice
+        .expect("rotate child phase");
+    let rotated_dc = alice
         .local
         .domain_control_records(child_domain)
         .expect("dcs")
-        .last()
-        .expect("grant dc")
-        .clone();
-    let grant_dec = alice
+        .into_iter()
+        .find(|dc| dc.control_id() == rotated_head)
+        .expect("rotated dc");
+    let rotated_secret = alice
+        .local
+        .domain_phase_secret(child_domain, rotated_head)
+        .expect("rotated sec")
+        .expect("rotated secret exists");
+    let phase_update_dec = alice
         .fabric
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
             carol.user.user_id(),
-            &UserDropPayloadV1::WriteGrantDelivery {
+            &UserDropPayloadV1::PhaseSecretUpdate {
                 domain: child_domain,
-                control_record: Box::new(grant_dc),
+                domain_controls: vec![rotated_dc],
+                phase_secrets: BTreeMap::from([(rotated_head, rotated_secret.clone())]),
             },
             DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
-        .expect("send grant hpke");
-    assert!(matches!(grant_dec, DropPutDecision::Accepted { .. }));
+        .expect("send phase secret update hpke");
+    assert!(matches!(phase_update_dec, DropPutDecision::Accepted { .. }));
 
-    // Carol receives BOTH live pushes immediately over the existing Drop(Subscribe) stream!
+    // Also deliver a live `GovernanceProposal` over HPKE `drop-user`.
+    let proposal_id = RecordId::from_bytes([0x66; 32]);
+    let proposal_dec = alice
+        .fabric
+        .send_user_drop_hpke(
+            custodian.endpoint,
+            parent_domain,
+            carol.user.user_id(),
+            &UserDropPayloadV1::GovernanceProposal {
+                domain: child_domain,
+                proposal_id,
+                payload: b"promote-carol-to-editor".to_vec(),
+            },
+            DropTtlMs::new(60_000).expect("ttl"),
+        )
+        .await
+        .expect("send governance proposal hpke");
+    assert!(matches!(proposal_dec, DropPutDecision::Accepted { .. }));
+
+    // Carol receives ALL live pushes immediately over the existing Drop(Subscribe) stream!
     yield_until(|| {
         carol
+            .fabric
+            .drop_cursor(custodian.endpoint, carol_user_bucket)
+            .is_some_and(|c| c.last_seq() >= 3)
+            && carol
+                .local
+                .domain_phase_secret(child_domain, rotated_head)
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
+    yield_until_async(|| async {
+        carol
             .local
-            .domain_state(child_domain)
-            .ok()
-            .flatten()
-            .is_some_and(|d| d.write_grants().contains_key(&grant_id))
+            .domain_records_async(child_domain)
+            .await
+            .map(|r| r.len() > child_records.len())
+            .unwrap_or(false)
     })
     .await;
     let updated = ns_carol
@@ -542,15 +595,55 @@ async fn private_subdomain_offline_hpke_onboarding_and_blind_drop_delivery() {
         .await
         .expect("read v2");
     assert_eq!(updated, b"live zero-polling push update");
-    assert!(
+    assert_eq!(
         carol
             .local
             .domain_state(child_domain)
             .expect("dom")
             .expect("exists")
-            .write_grants()
-            .contains_key(&grant_id),
-        "HPKE WriteGrantDelivery must be applied live on Carol"
+            .head(),
+        rotated_head,
+        "HPKE PhaseSecretUpdate must advance child domain head live on Carol"
+    );
+    assert_eq!(
+        carol
+            .local
+            .domain_phase_secret(child_domain, rotated_head)
+            .expect("sec")
+            .expect("rotated secret registered")
+            .expose_secret(),
+        rotated_secret.expose_secret(),
+        "HPKE PhaseSecretUpdate must register rotated PhaseSecret live on Carol"
+    );
+    let mut saw_phase_update_ev = false;
+    let mut saw_proposal_ev = false;
+    while let Ok(ev) = carol_events.try_recv() {
+        if let FabricEvent::DropUserPayloadReceived { payload, .. } = ev {
+            match *payload {
+                UserDropPayloadV1::PhaseSecretUpdate { domain, .. } if domain == child_domain => {
+                    saw_phase_update_ev = true;
+                }
+                UserDropPayloadV1::GovernanceProposal {
+                    domain,
+                    proposal_id: pid,
+                    payload: body,
+                } if domain == child_domain
+                    && pid == proposal_id
+                    && body == b"promote-carol-to-editor" =>
+                {
+                    saw_proposal_ev = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_phase_update_ev,
+        "Carol must observe live HPKE PhaseSecretUpdate event"
+    );
+    assert!(
+        saw_proposal_ev,
+        "Carol must observe live HPKE GovernanceProposal event"
     );
 
     sub_handle.abort();
@@ -653,7 +746,6 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
@@ -704,7 +796,8 @@ async fn offline_delivery_obligation_honesty_hrw_selection_and_ttl_expiry_renewa
         .expect("exists");
     let rec = alice
         .local
-        .domain_records(group_domain)
+        .domain_records_async(group_domain)
+        .await
         .expect("recs")
         .last()
         .expect("last")
@@ -886,7 +979,6 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(custodian.user.user_id(), GrantableRole::Viewer)]),
         })
@@ -933,7 +1025,11 @@ async fn commitment_first_quota_never_evicts_active_pins_and_reclaims_after_ttl(
         .await
         .expect("create obj2");
 
-    let recs = alice.local.domain_records(parent_domain).expect("recs");
+    let recs = alice
+        .local
+        .domain_records_async(parent_domain)
+        .await
+        .expect("recs");
     let env1 = DropEnvelopeV1::DomainRecord(recs[0].clone());
     let env2 = DropEnvelopeV1::DomainRecord(recs[1].clone());
     let env1_bytes = env1.to_canonical_bytes();
@@ -1098,7 +1194,6 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
@@ -1115,7 +1210,6 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .fabric
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_domain),
             initial_members: BTreeMap::from([(bob.user.user_id(), GrantableRole::Editor)]),
         })
@@ -1164,13 +1258,15 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
 
     let rec1 = alice
         .local
-        .get_record(domain, rec1_id)
+        .get_record_async(domain, rec1_id)
+        .await
         .expect("r1")
         .expect("ex")
         .0;
     let rec2 = alice
         .local
-        .get_record(domain, rec2_id)
+        .get_record_async(domain, rec2_id)
+        .await
         .expect("r2")
         .expect("ex")
         .0;
@@ -1215,7 +1311,11 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     sub1.abort();
 
     assert!(
-        bob.local.get_record(domain, rec2_id).expect("r2").is_none(),
+        bob.local
+            .get_record_async(domain, rec2_id)
+            .await
+            .expect("r2")
+            .is_none(),
         "rec2 MUST NOT be admitted before its dependency rec1 (DropCausalOrderPreserved)"
     );
     assert_eq!(
@@ -1265,10 +1365,11 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
         .subscribe_drop(custodian.endpoint, parent_domain, vec![bucket])
         .await
         .expect("bob sub 2");
-    yield_until(|| {
+    yield_until_async(|| async {
         bob_restarted
             .local
-            .get_record(domain, rec2_id)
+            .get_record_async(domain, rec2_id)
+            .await
             .ok()
             .flatten()
             .is_some()
@@ -1279,14 +1380,16 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     assert!(
         bob_restarted
             .local
-            .get_record(domain, rec1_id)
+            .get_record_async(domain, rec1_id)
+            .await
             .expect("r1")
             .is_some()
     );
     assert!(
         bob_restarted
             .local
-            .get_record(domain, rec2_id)
+            .get_record_async(domain, rec2_id)
+            .await
             .expect("r2")
             .is_some()
     );
@@ -1372,7 +1475,8 @@ async fn out_of_order_pending_dependency_zero_hol_crash_recovery_and_boot_epoch_
     assert!(
         bob_restarted
             .local
-            .get_record(domain, rec3_id)
+            .get_record_async(domain, rec3_id)
+            .await
             .expect("r3")
             .is_some(),
         "Fallback Sync triggered by custodian boot_epoch mismatch MUST recover rec3!"
@@ -1433,7 +1537,6 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
@@ -1476,7 +1579,11 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     let forged_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records().cloned().collect(),
+        domain_controls: child_state
+            .control_records_topo()
+            .into_iter()
+            .cloned()
+            .collect(),
         phase_secrets: BTreeMap::from([(genuine_head, PhaseSecret::from_bytes([0xEE; 32]))]),
         root_object: Some(child_handle.root_dir),
     };
@@ -1526,7 +1633,7 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
 
     // Legitimate onboarding from Alice (Owner of child_domain) succeeds!
     let mut genuine_secrets = BTreeMap::new();
-    for dc in child_state.control_records() {
+    for dc in child_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
@@ -1539,7 +1646,11 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     let genuine_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records().cloned().collect(),
+        domain_controls: child_state
+            .control_records_topo()
+            .into_iter()
+            .cloned()
+            .collect(),
         phase_secrets: genuine_secrets,
         root_object: Some(child_handle.root_dir),
     };
@@ -1573,7 +1684,11 @@ async fn adversarial_phase_secret_overwrite_and_unprivileged_invite_blocked() {
     let overwrite_invite = UserDropPayloadV1::ChildDomainInvite {
         child_domain,
         parent_domain,
-        domain_controls: child_state.control_records().cloned().collect(),
+        domain_controls: child_state
+            .control_records_topo()
+            .into_iter()
+            .cloned()
+            .collect(),
         phase_secrets: BTreeMap::from([(genuine_head, PhaseSecret::from_bytes([0x99; 32]))]),
         root_object: Some(child_handle.root_dir),
     };
@@ -1658,7 +1773,6 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (custodian.user.user_id(), GrantableRole::Viewer),
@@ -1691,7 +1805,11 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
             .await
             .expect("create obj");
     }
-    let recs = alice.local.domain_records(parent_domain).expect("recs");
+    let recs = alice
+        .local
+        .domain_records_async(parent_domain)
+        .await
+        .expect("recs");
     let env1 = DropEnvelopeV1::DomainRecord(recs[0].clone());
     let env2 = DropEnvelopeV1::DomainRecord(recs[1].clone());
     let env1_size = env1.to_canonical_bytes().len() as u64;
@@ -1825,11 +1943,11 @@ async fn adversarial_ttl_truncation_renewal_dedup_and_ephemeral_self_reject() {
     );
 }
 
-/// Test 7: Out-of-order `WriteGrantDelivery` (arriving BEFORE `ChildDomainInvite`)
+/// Test 7: Out-of-order `PhaseSecretUpdate` (arriving BEFORE `ChildDomainInvite`)
 /// is durably staged in `PendingDependency`, survives receiver crash/restart, and drains cleanly
 /// once `ChildDomainInvite` arrives.
 #[tokio::test]
-async fn adversarial_out_of_order_write_grant_pending_recovery() {
+async fn adversarial_out_of_order_phase_secret_update_pending_recovery() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(207, 1_700_000_000_000));
 
@@ -1870,7 +1988,6 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (carol.user.user_id(), GrantableRole::Editor),
@@ -1881,7 +1998,7 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .expect("parent");
     share_root_domain(&alice, &[&carol, &custodian], parent_domain).await;
 
-    // Partition Alice <-> Carol; Alice creates private child domain + issues a WriteGrant.
+    // Partition Alice <-> Carol; Alice creates private child domain + rotates its phase secret.
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     let child_domain = AccessDomainId::from_bytes([0xF4; 32]);
     let child_handle = alice
@@ -1889,69 +2006,65 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
         .create_child_domain(
             parent_domain,
             child_domain,
-            "Deferred Grant",
+            "Deferred Rotation",
             "/deferred",
             BTreeMap::from([(carol.user.user_id(), GrantableRole::Viewer)]),
             [0x61; 32],
         )
         .await
         .expect("child");
-    let pre_grant_state = alice
+    let pre_rotate_state = alice
         .local
         .domain_state(child_domain)
         .expect("st")
         .expect("ex");
-    let mut pre_grant_secrets = BTreeMap::new();
-    for dc in pre_grant_state.control_records() {
+    let mut pre_rotate_secrets = BTreeMap::new();
+    for dc in pre_rotate_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = alice
             .local
             .domain_phase_secret(child_domain, cid)
             .expect("s")
         {
-            pre_grant_secrets.insert(cid, sec);
+            pre_rotate_secrets.insert(cid, sec);
         }
     }
 
-    let grant_id = WriteGrantId::from_bytes([0x77; 32]);
-    alice
+    let rotated_head = alice
         .fabric
-        .apply_domain_control(
-            child_domain,
-            DomainControlOp::IssueWriteGrant {
-                grant: WriteGrantSpec {
-                    grant_id,
-                    object: child_handle.root_dir,
-                    grantee: carol.user.user_id(),
-                },
-            },
-        )
+        .apply_domain_control(child_domain, DomainControlOp::RotatePhase)
         .await
-        .expect("issue grant");
-    let grant_dc = alice
+        .expect("rotate child phase");
+    let rotated_dc = alice
         .local
         .domain_control_records(child_domain)
         .expect("dcs")
-        .last()
-        .expect("last")
-        .clone();
+        .into_iter()
+        .find(|dc| dc.control_id() == rotated_head)
+        .expect("rotated dc");
+    let rotated_secret = alice
+        .local
+        .domain_phase_secret(child_domain, rotated_head)
+        .expect("rotated sec")
+        .expect("rotated secret exists");
 
-    // 1. Deliberately deliver WriteGrantDelivery FIRST (seq=1) BEFORE ChildDomainInvite!
-    let g_put = alice
+    // 1. Deliberately deliver PhaseSecretUpdate FIRST (seq=1) BEFORE ChildDomainInvite!
+    let update_put = alice
         .fabric
         .send_user_drop_hpke(
             custodian.endpoint,
             parent_domain,
             carol.user.user_id(),
-            &UserDropPayloadV1::WriteGrantDelivery {
+            &UserDropPayloadV1::PhaseSecretUpdate {
                 domain: child_domain,
-                control_record: Box::new(grant_dc),
+                domain_controls: vec![rotated_dc],
+                phase_secrets: BTreeMap::from([(rotated_head, rotated_secret.clone())]),
             },
             DropTtlMs::new(60_000).expect("ttl"),
         )
         .await
-        .expect("grant put");
-    assert!(matches!(g_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
+        .expect("phase secret update put");
+    assert!(matches!(update_put, DropPutDecision::Accepted { seq, .. } if seq.get() == 1));
 
     let carol_user_bucket = derive_user_drop_bucket(parent_domain, carol.user.user_id());
     let sub1 = carol
@@ -1968,18 +2081,26 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
     .await;
     sub1.abort();
 
+    assert!(
+        carol
+            .local
+            .domain_state(child_domain)
+            .expect("dom")
+            .is_none(),
+        "child_domain MUST NOT be created from out-of-order PhaseSecretUpdate alone"
+    );
     assert_eq!(
         carol.fabric.pending_drop_dependencies().len(),
         1,
-        "Out-of-order WriteGrantDelivery MUST be durably staged (not dropped!)"
+        "Out-of-order PhaseSecretUpdate MUST be durably staged (not dropped!)"
     );
 
-    // 2. Crash & reboot Carol -> staged WriteGrantDelivery survives!
+    // 2. Crash & reboot Carol -> staged PhaseSecretUpdate survives!
     let carol_rebooted =
         reboot_drop_node(&hub, &carol, StorageClass::Durable, Arc::clone(&env)).await;
     assert_eq!(carol_rebooted.fabric.pending_drop_dependencies().len(), 1);
 
-    // 3. Deliver ChildDomainInvite SECOND (seq=2) -> unblocks child_domain AND drains WriteGrant!
+    // 3. Deliver ChildDomainInvite SECOND (seq=2) -> onboards child_domain AND drains PhaseSecretUpdate!
     let inv_put = alice
         .fabric
         .send_user_drop_hpke(
@@ -1989,8 +2110,12 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
             &UserDropPayloadV1::ChildDomainInvite {
                 child_domain,
                 parent_domain,
-                domain_controls: pre_grant_state.control_records().cloned().collect(),
-                phase_secrets: pre_grant_secrets,
+                domain_controls: pre_rotate_state
+                    .control_records_topo()
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                phase_secrets: pre_rotate_secrets,
                 root_object: Some(child_handle.root_dir),
             },
             DropTtlMs::new(60_000).expect("ttl"),
@@ -2007,23 +2132,37 @@ async fn adversarial_out_of_order_write_grant_pending_recovery() {
     yield_until(|| {
         carol_rebooted
             .local
-            .domain_state(child_domain)
+            .domain_phase_secret(child_domain, rotated_head)
             .ok()
             .flatten()
-            .is_some_and(|d| d.write_grants().contains_key(&grant_id))
+            .is_some()
     })
     .await;
     sub2.abort();
 
-    assert!(carol_rebooted.fabric.pending_drop_dependencies().is_empty());
     assert!(
+        carol_rebooted.fabric.pending_drop_dependencies().is_empty(),
+        "Staged PhaseSecretUpdate MUST drain cleanly once ChildDomainInvite arrives"
+    );
+    assert_eq!(
         carol_rebooted
             .local
             .domain_state(child_domain)
             .expect("dom")
             .expect("ex")
-            .write_grants()
-            .contains_key(&grant_id)
+            .head(),
+        rotated_head,
+        "Drained PhaseSecretUpdate must advance child_domain head to rotated phase"
+    );
+    assert_eq!(
+        carol_rebooted
+            .local
+            .domain_phase_secret(child_domain, rotated_head)
+            .expect("sec")
+            .expect("rotated secret registered")
+            .expose_secret(),
+        rotated_secret.expose_secret(),
+        "Drained PhaseSecretUpdate must register the rotated PhaseSecret"
     );
 }
 
@@ -2072,7 +2211,6 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (carol.user.user_id(), GrantableRole::Editor),
@@ -2088,7 +2226,6 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_domain),
             initial_members: BTreeMap::from([(carol.user.user_id(), GrantableRole::Editor)]),
         })
@@ -2137,7 +2274,8 @@ async fn adversarial_disjoint_aoi_sync_and_sender_reboot_fail_closed() {
 
     let rec_a = alice
         .local
-        .get_record(domain, rec_a_id)
+        .get_record_async(domain, rec_a_id)
+        .await
         .expect("ra")
         .expect("ex")
         .0;
@@ -2302,7 +2440,6 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .fabric
         .create_domain(DomainGenesisSpec {
             domain: parent_domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob.user.user_id(), GrantableRole::Editor),
@@ -2358,7 +2495,8 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
         .expect("obj");
     let rec1 = alice
         .local
-        .get_record(parent_domain, rec1_id)
+        .get_record_async(parent_domain, rec1_id)
+        .await
         .expect("r1")
         .expect("ex")
         .0;

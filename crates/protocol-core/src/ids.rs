@@ -141,7 +141,6 @@ define_id32!(RecordId);
 define_id32!(SubkeyId);
 define_id32!(GroupId);
 define_id32!(HpkePublicKey);
-define_id32!(WriteGrantId);
 define_id32!(EndpointId);
 define_id32!(TopicId);
 define_id32!(BlobChunkId);

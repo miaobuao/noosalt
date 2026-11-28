@@ -1,0 +1,1452 @@
+//! Implementation of `FabricFacade` for `FabricNode`:
+//! Identity & Device Ceremonies, Domain & DAG Control Plane, Object & Blob IO, PubSub, and Replica.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
+use bytes::Bytes;
+use node_substrate::{
+    AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, BoundedCanonicalSet,
+    DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainRosterPage, DomainTopology, EndpointId, FabricKvOp, GrantAudience, GrantableRole,
+    HistorySealV1, InvitationBundleV1, InvitationId, JoinGrantState,
+    KEY_DIST_INLINE_MAX_RECIPIENTS, KernelError, LeaseId, MAX_INLINE_SEAL_RECORDS,
+    MAX_RETAINED_REFS_PER_RECORD, NodeLifecycleStatus, ObjectGenesisV1, ObjectId, ObjectLease,
+    ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, PhaseSecret, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1, RetentionRef, Role,
+    RosterPageQuery, SealChunkCoord, SealChunkCount, SpaceId, StorageEpoch, TipsQuery,
+    UserControlOp, UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
+    derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
+};
+use tokio::sync::broadcast;
+use zeroize::Zeroizing;
+
+use crate::ceremonies::{ApproverPairingEntry, ApproverPairingState, PendingInvitationEntry};
+use crate::drop::UserDropPayloadV1;
+use crate::engine::{FabricBucket, FabricError, FabricNode};
+use crate::facade::{
+    AppendRecordRequest, ApproverPairingSnapshot, AreaOfInterest, DomainGenesisSpec,
+    DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot, EnrolleePairingSnapshot,
+    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus,
+    NodeIdentityStatus, ObjectRecordPage, OpenedRecord, PendingInvitationSnapshot, ProgressCounter,
+};
+use crate::wire::{DropTtlMs, EphemeralTarget, GossipFrameV1};
+
+impl FabricFacade for FabricNode {
+    fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>> {
+        Box::pin(async move { Ok(self.node.local_device()?.user_id()) })
+    }
+
+    fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>> {
+        Box::pin(async move {
+            let net = self.node.raw_net();
+            let identity = match self.node.lifecycle_status() {
+                NodeLifecycleStatus::Uninitialized => NodeIdentityStatus::Uninitialized,
+                NodeLifecycleStatus::Locked => NodeIdentityStatus::Locked,
+                NodeLifecycleStatus::Unlocked { user, device } => {
+                    NodeIdentityStatus::Unlocked { user, device }
+                }
+            };
+            Ok(FabricNodeStatus {
+                identity,
+                endpoint: net.local_endpoint_id(),
+                addrs: net.local_addrs(),
+            })
+        })
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        self.node.env().wall_clock_ms()
+    }
+
+    fn fill_random(&self, dst: &mut [u8]) {
+        self.node.env().fill_random(dst);
+    }
+
+    fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let (stale_leases, stale_topics) = if let Ok(mut st) = self.state.lock() {
+                let mut leases: Vec<LeaseId> = st
+                    .pending_blob_leases
+                    .values()
+                    .flat_map(|v| v.iter().copied())
+                    .collect();
+                leases.extend(st.pending_object_leases.values().copied());
+                st.pending_blob_leases.clear();
+                st.pending_object_leases.clear();
+                let topics = st.topics.clear_returning_topics();
+                (leases, topics)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for lid in stale_leases {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of pending leases during node lock"
+                )]
+                let _ = self.node.release_object_lease(lid);
+            }
+            if let Ok(mut guard) = self.ceremonies.lock() {
+                guard.issued_invitation_secrets.clear();
+                guard.recovery_assist_secrets.clear();
+                guard.approver_pairings.clear();
+                guard.enrollee_pairing = None;
+            }
+            for topic in stale_topics {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort leave of active gossip topics during node lock"
+                )]
+                let _ = self.node.raw_net().leave_topic(topic).await;
+            }
+            self.node.lock().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(())
+        })
+    }
+
+    fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.node.unlock().await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort hydration of persisted invitation secrets on unlock"
+            )]
+            let _ = self.hydrate_issued_invitation_secrets().await;
+            for domain in self.node.list_domains()? {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort rejoin of domain gossip topics on unlock"
+                )]
+                let _ = self.refresh_or_leave_domain_topic(domain).await;
+            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(())
+        })
+    }
+
+    fn initialize_identity(
+        &self,
+        user: UserIdentity,
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.initialize_identity(&user, device_seed).await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(dev.device_ref())
+        })
+    }
+
+    fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>> {
+        Box::pin(async move {
+            let user = self.node.local_device()?.user_id();
+            Ok(self.node.user_devices(user)?)
+        })
+    }
+
+    fn request_management_handover(
+        &self,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let rec = self
+                .node
+                .apply_local_user_control(UserControlOp::SetManagementHost {
+                    device: dev.device_id(),
+                })
+                .await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(rec)
+        })
+    }
+
+    fn retire_device(
+        &self,
+        device: DeviceId,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>> {
+        Box::pin(async move {
+            let local_dev = self.node.local_device()?;
+            let retired_ep = self
+                .node
+                .user_devices(local_dev.user_id())?
+                .into_iter()
+                .find(|d| d.device == device)
+                .and_then(|d| d.endpoint);
+            let rec = self
+                .node
+                .apply_local_user_control(UserControlOp::RetireDevice { device })
+                .await?;
+            if let Some(ep) = retired_ep
+                && device != local_dev.device_id()
+            {
+                self.node.raw_net().disconnect_endpoint(ep).await;
+            }
+            if device == local_dev.device_id() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::LocalRetired);
+            } else {
+                let owned_domains = self.node.list_domains()?;
+                for domain in owned_domains {
+                    if self.node.effective_role(domain, local_dev.user_id())? == Some(Role::Owner) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort rotation across owned domains; parent-blocked domains stay untouched"
+                        )]
+                        let _ = self
+                            .apply_domain_control(domain, DomainControlOp::RotatePhase)
+                            .await;
+                    }
+                }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::HostChanged);
+            }
+            Ok(rec)
+        })
+    }
+
+    fn create_pairing_offer(&self) -> FabricFuture<'_, Result<PairingBundleV1, FabricError>> {
+        Box::pin(async move { self.create_pairing_offer_impl().await })
+    }
+
+    fn join_pairing(
+        &self,
+        bundle: PairingBundleV1,
+    ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>> {
+        Box::pin(async move { self.join_pairing_impl(bundle).await })
+    }
+
+    fn enrollee_pairing_status(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>> {
+        Box::pin(async move { self.poll_enrollee_pairing_impl().await })
+    }
+
+    fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.enrollee_pairing = None;
+            drop(guard);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::PairingUpdated);
+            Ok(())
+        })
+    }
+
+    fn list_pairings(&self) -> FabricFuture<'_, Result<Vec<ApproverPairingSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .approver_pairings
+                .values()
+                .map(ApproverPairingEntry::snapshot)
+                .collect())
+        })
+    }
+
+    fn approve_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>> {
+        Box::pin(async move { self.approve_pairing_impl(ceremony).await })
+    }
+
+    fn reject_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>> {
+        Box::pin(async move {
+            let snap = {
+                let mut guard = self
+                    .ceremonies
+                    .lock()
+                    .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+                let entry = guard
+                    .approver_pairings
+                    .get_mut(&ceremony)
+                    .ok_or(FabricError::Unauthorized)?;
+                let candidate = match entry.state {
+                    ApproverPairingState::Offered => None,
+                    ApproverPairingState::Verified { candidate } => Some(candidate),
+                    ApproverPairingState::Rejected { candidate } => candidate,
+                    ApproverPairingState::Approving { .. }
+                    | ApproverPairingState::Approved { .. } => {
+                        return Err(FabricError::Unauthorized);
+                    }
+                };
+                entry.state = ApproverPairingState::Rejected { candidate };
+                entry.snapshot()
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::PairingUpdated);
+            Ok(snap)
+        })
+    }
+
+    fn dismiss_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.approver_pairings.remove(&ceremony);
+            drop(guard);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::PairingUpdated);
+            Ok(())
+        })
+    }
+
+    fn create_recovery_assist_bundle(
+        &self,
+    ) -> FabricFuture<'_, Result<RecoveryAssistBundleV1, FabricError>> {
+        Box::pin(async move {
+            let _ = self.node.local_device()?;
+            let assist_secret = self.arm_recovery_assist_secret()?;
+            let net = self.node.raw_net();
+            Ok(RecoveryAssistBundleV1 {
+                endpoint: net.local_endpoint_id(),
+                addrs: net.local_addrs(),
+                assist_secret,
+            })
+        })
+    }
+
+    fn recover_identity_from_peer(
+        &self,
+        user: UserIdentity,
+        assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
+        Box::pin(async move { self.recover_identity_from_peer_impl(&user, assist).await })
+    }
+
+    fn create_domain(
+        &self,
+        spec: DomainGenesisSpec,
+    ) -> FabricFuture<'_, Result<AccessDomainId, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let (topology, parent_anchor) = match spec.parent_domain {
+                None => (DomainTopology::Root, None),
+                Some(pid) => {
+                    let anchor = self
+                        .node
+                        .domain_state(pid)?
+                        .ok_or(KernelError::MissingParentControlAnchor)?
+                        .head();
+                    (
+                        DomainTopology::ManagedChild {
+                            parent_domain: pid,
+                            parent_control_anchor: anchor,
+                        },
+                        Some(anchor),
+                    )
+                }
+            };
+            let genesis = DomainGenesisV1 {
+                domain: spec.domain,
+                topology,
+                founder: dev.user_id(),
+            };
+            let mut secret_bytes = Zeroizing::new([0u8; 32]);
+            self.node.env().fill_random(&mut *secret_bytes);
+            let phase_secret = PhaseSecret::from_bytes(*secret_bytes);
+            let commit = derive_phase_secret_commit(spec.domain, &phase_secret);
+            let record = DomainControlRecordV1::sign_with_seal_and_commit(
+                spec.domain,
+                BoundedCanonicalSet::empty(),
+                0,
+                0,
+                parent_anchor,
+                DomainControlOp::Genesis {
+                    spec: genesis,
+                    initial_members: spec.initial_members,
+                },
+                None,
+                Some(commit),
+                &dev,
+            );
+            let head = self.node.apply_domain_control(record).await?;
+            self.node
+                .register_phase_secret(spec.domain, head, phase_secret)
+                .await?;
+            self.join_domain_topic(spec.domain).await?;
+            Ok(spec.domain)
+        })
+    }
+
+    fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>> {
+        Box::pin(async move { Ok(self.node.list_domains()?) })
+    }
+
+    fn forget_domain_tree(
+        &self,
+        root_domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let all_domains = self.node.list_domains()?;
+            let mut parent_map = BTreeMap::new();
+            for &dom in &all_domains {
+                if let Some(st) = self.node.domain_state(dom)? {
+                    parent_map.insert(dom, st.genesis().parent_domain());
+                }
+            }
+            let mut targets = Vec::new();
+            for &dom in &all_domains {
+                let mut cur = Some(dom);
+                let mut depth = 0usize;
+                let mut belongs = false;
+                while let Some(d) = cur {
+                    if d == root_domain {
+                        belongs = true;
+                        break;
+                    }
+                    depth += 1;
+                    if depth > 64 {
+                        break;
+                    }
+                    cur = parent_map.get(&d).copied().flatten();
+                }
+                if belongs {
+                    targets.push((depth, dom));
+                }
+            }
+            if targets.is_empty() {
+                targets.push((0, root_domain));
+            }
+            targets.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            let target_set: BTreeSet<AccessDomainId> = targets.iter().map(|(_, d)| *d).collect();
+            let mut obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
+            let mut drop_obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
+
+            for &(_, dom) in &targets {
+                self.leave_domain_topic(dom).await;
+            }
+
+            if let Ok(mut st) = self.state.lock() {
+                for &dom in &target_set {
+                    st.aoi.remove(&dom);
+                }
+                st.converged_shared
+                    .retain(|(_, d), _| !target_set.contains(d));
+                st.pending_object_leases
+                    .retain(|(d, _), _| !target_set.contains(d));
+                st.obligations.retain(|rid, entry| {
+                    if target_set.contains(&entry.domain) {
+                        obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(not(target_arch = "wasm32"))]
+                st.in_flight_syncs.retain(|(_, d)| !target_set.contains(d));
+            }
+
+            if let Ok(mut drop_st) = self.drop.lock() {
+                drop_st
+                    .bucket_domain_map
+                    .retain(|_, d| !target_set.contains(d));
+                drop_st
+                    .pending_gap_sync_domains
+                    .retain(|d| !target_set.contains(d));
+                drop_st.offline_obligations.retain(|rid, obl| {
+                    if target_set.contains(&obl.domain) || target_set.contains(&obl.parent_domain) {
+                        drop_obl_keys_to_delete.push(rid.as_bytes().to_vec());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            if let Ok(mut cer) = self.ceremonies.lock() {
+                cer.pending_invitations
+                    .retain(|_, entry| !target_set.contains(&entry.domain));
+            }
+
+            let mut kv_ops = Vec::with_capacity(
+                obl_keys_to_delete.len() + drop_obl_keys_to_delete.len() + target_set.len(),
+            );
+            for key in obl_keys_to_delete {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::Obligations as u8,
+                    key,
+                });
+            }
+            for key in drop_obl_keys_to_delete {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::OfflineObl as u8,
+                    key,
+                });
+            }
+            for &dom in &target_set {
+                kv_ops.push(FabricKvOp::Delete {
+                    bucket: FabricBucket::DropGapSync as u8,
+                    key: dom.as_bytes().to_vec(),
+                });
+            }
+            if !kv_ops.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort fabric KV purge during domain removal"
+                )]
+                let _ = self.node.fabric_kv().commit(kv_ops).await;
+            }
+
+            for (_, dom) in targets {
+                self.node.forget_domain(dom).await?;
+            }
+
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::HostChanged);
+            Ok(())
+        })
+    }
+
+    fn domain_info(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Option<DomainInfoSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let Some(dom) = self.node.domain_state(domain)? else {
+                return Ok(None);
+            };
+            let parent_domain = dom.genesis().parent_domain();
+            let parent_state = match parent_domain {
+                Some(pid) => self.node.domain_state(pid)?,
+                None => None,
+            };
+            let local_user = self.node.local_user_opt();
+            let local_role = local_user.and_then(|u| dom.effective_role(u, parent_state.as_ref()));
+            let mut members = Vec::with_capacity(dom.members().len());
+            let mut removed_members = Vec::new();
+            for &u in dom.members().keys() {
+                match dom.effective_role(u, parent_state.as_ref()) {
+                    Some(eff) => members.push((u, eff)),
+                    None => removed_members.push(u),
+                }
+            }
+            let parent_access_blocked = local_user.is_some_and(|u| {
+                parent_domain.is_some()
+                    && (dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                        || parent_state
+                            .as_ref()
+                            .is_some_and(|p| !p.members().contains_key(&u)))
+            });
+            let crypto_ready = self.node.domain_phase_secret(domain, dom.head())?.is_some();
+            Ok(Some(DomainInfoSnapshot {
+                domain,
+                parent_domain,
+                owner: dom.current_owner(),
+                local_role,
+                members,
+                parent_access_blocked,
+                removed_members,
+                domain_roots: dom.domain_roots().iter().copied().collect(),
+                label: dom.label().map(str::to_owned),
+                app_tag: dom.app_tag().map(str::to_owned),
+                crypto_ready,
+            }))
+        })
+    }
+
+    fn list_children(
+        &self,
+        parent: AccessDomainId,
+        app_tag: Option<String>,
+    ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let parent_state = self.node.domain_state(parent)?;
+            let local_user = self.node.local_user_opt();
+            let mut out = Vec::new();
+            for d in self.node.list_domains()? {
+                let Some(dom) = self.node.domain_state(d)? else {
+                    continue;
+                };
+                if dom.genesis().parent_domain() != Some(parent) {
+                    continue;
+                }
+                if let Some(ref wanted_tag) = app_tag
+                    && dom.app_tag() != Some(wanted_tag.as_str())
+                {
+                    continue;
+                }
+                let local_role =
+                    local_user.and_then(|u| dom.effective_role(u, parent_state.as_ref()));
+                let mut members = Vec::with_capacity(dom.members().len());
+                let mut removed_members = Vec::new();
+                for &u in dom.members().keys() {
+                    match dom.effective_role(u, parent_state.as_ref()) {
+                        Some(eff) => members.push((u, eff)),
+                        None => removed_members.push(u),
+                    }
+                }
+                let parent_access_blocked = local_user.is_some_and(|u| {
+                    dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                        || parent_state
+                            .as_ref()
+                            .is_some_and(|p| !p.members().contains_key(&u))
+                });
+                let crypto_ready = self.node.domain_phase_secret(d, dom.head())?.is_some();
+                out.push(DomainInfoSnapshot {
+                    domain: d,
+                    parent_domain: Some(parent),
+                    owner: dom.current_owner(),
+                    local_role,
+                    members,
+                    parent_access_blocked,
+                    removed_members,
+                    domain_roots: dom.domain_roots().iter().copied().collect(),
+                    label: dom.label().map(str::to_owned),
+                    app_tag: dom.app_tag().map(str::to_owned),
+                    crypto_ready,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn effective_role_at_phase(
+        &self,
+        domain: AccessDomainId,
+        user: UserId,
+        phase: DomainControlId,
+    ) -> FabricFuture<'_, Result<Option<Role>, FabricError>> {
+        Box::pin(async move { Ok(self.node.effective_role_at_phase(domain, user, phase)?) })
+    }
+
+    fn query_domain_members(
+        &self,
+        query: RosterPageQuery,
+    ) -> FabricFuture<'_, Result<DomainRosterPage, FabricError>> {
+        Box::pin(async move { Ok(self.node.query_domain_members(query)?) })
+    }
+
+    fn apply_domain_control(
+        &self,
+        domain: AccessDomainId,
+        op: DomainControlOp,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let dom = self
+                .node
+                .domain_state(domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            let parent_domain = dom.genesis().parent_domain();
+            let parent_state = match parent_domain {
+                None => None,
+                Some(pid) => Some(
+                    self.node
+                        .domain_state(pid)?
+                        .ok_or(KernelError::MissingParentControlAnchor)?,
+                ),
+            };
+            let parent_anchor = parent_state.as_ref().map(node_substrate::DomainState::head);
+            let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head())?;
+
+            let parent_strips_member = parent_domain.is_some()
+                && (dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                    || parent_state.as_ref().is_some_and(|p| {
+                        dom.members().keys().any(|u| !p.members().contains_key(u))
+                    }));
+            let admit_without_history = matches!(
+                &op,
+                DomainControlOp::AdmitByGrant { grant_id, .. }
+                    if dom
+                        .join_grants()
+                        .get(grant_id)
+                        .is_some_and(|g| !g.spec().include_history)
+            );
+
+            let (mut parents, mut depth) = dom.next_parents_and_depth();
+            let merging_multiple_tips = parents.len() > 1;
+            let base_owner_epoch = match (parent_state.as_ref(), parent_anchor) {
+                (Some(p), Some(anchor)) => p.owner_epoch_at(anchor).unwrap_or(dom.owner_epoch()),
+                _ => dom.owner_epoch(),
+            };
+            let (owner_epoch, must_rotate_secret, needs_seal) = match &op {
+                DomainControlOp::TransferOwnership { .. } => {
+                    (base_owner_epoch.saturating_add(1), true, true)
+                }
+                DomainControlOp::RemoveMember { .. } | DomainControlOp::RotatePhase => {
+                    (base_owner_epoch, true, true)
+                }
+                DomainControlOp::AdvanceParentAnchor => (
+                    base_owner_epoch,
+                    true,
+                    parent_strips_member || merging_multiple_tips,
+                ),
+                DomainControlOp::SetMemberRole { user, role } => {
+                    let is_downgrade = dom
+                        .members()
+                        .get(user)
+                        .is_some_and(|old| *old > role.as_role());
+                    (
+                        base_owner_epoch,
+                        parent_strips_member || merging_multiple_tips,
+                        is_downgrade || parent_strips_member || merging_multiple_tips,
+                    )
+                }
+                DomainControlOp::SetGroupMember { present: false, .. } => (
+                    base_owner_epoch,
+                    parent_strips_member || merging_multiple_tips,
+                    true,
+                ),
+                _ => (
+                    base_owner_epoch,
+                    parent_strips_member || admit_without_history || merging_multiple_tips,
+                    parent_strips_member || admit_without_history || merging_multiple_tips,
+                ),
+            };
+
+            let history_seal = if needs_seal {
+                let unsealed = self
+                    .node
+                    .admitted_records_in_unsealed_phases_async(domain, Some(parents.as_slice()))
+                    .await?;
+                if unsealed.len() <= MAX_INLINE_SEAL_RECORDS {
+                    let set =
+                        BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
+                            .map_err(|_| KernelError::InvalidControlChain)?;
+                    Some(HistorySealV1::Inline(set))
+                } else {
+                    let chunk_sets: Vec<BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>> =
+                        unsealed
+                            .chunks(MAX_INLINE_SEAL_RECORDS)
+                            .map(|slice| {
+                                BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
+                                    slice.to_vec(),
+                                )
+                                .map_err(|_| KernelError::InvalidControlChain)
+                            })
+                            .collect::<Result<_, _>>()?;
+                    let chunk_vecs: Vec<Vec<RecordId>> = chunk_sets
+                        .iter()
+                        .map(|set| set.as_slice().to_vec())
+                        .collect();
+                    let seal_root = derive_history_seal_root(&chunk_vecs);
+                    let total_chunks_raw = u32::try_from(chunk_sets.len())
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    let total_chunks = SealChunkCount::new(total_chunks_raw)
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    let chunk_epoch = base_owner_epoch;
+                    for (idx, records) in chunk_sets.into_iter().enumerate() {
+                        let chunk_index =
+                            u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
+                        let coord = SealChunkCoord::new(chunk_index, total_chunks)
+                            .map_err(|_| KernelError::InvalidControlChain)?;
+                        let chunk_rec = DomainControlRecordV1::sign(
+                            domain,
+                            parents.clone(),
+                            depth,
+                            chunk_epoch,
+                            parent_anchor,
+                            DomainControlOp::SealHistoryChunk {
+                                seal_root,
+                                coord,
+                                records,
+                            },
+                            &dev,
+                        );
+                        let chunk_head = self.node.apply_domain_control(chunk_rec).await?;
+                        parents = BoundedCanonicalSet::singleton(chunk_head)
+                            .map_err(|_| KernelError::InvalidControlChain)?;
+                        depth = depth.saturating_add(1);
+                    }
+                    Some(HistorySealV1::Chunked {
+                        seal_root,
+                        total_chunks,
+                    })
+                }
+            } else {
+                None
+            };
+
+            let anchored_root_obj = match &op {
+                DomainControlOp::SetDomainRoot { root_object } => Some(*root_object),
+                _ => None,
+            };
+
+            let pre_rotate = must_rotate_secret || admit_without_history;
+            let (next_secret, rotated) = if pre_rotate {
+                let mut secret_bytes = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *secret_bytes);
+                (PhaseSecret::from_bytes(*secret_bytes), true)
+            } else if let Some(existing) = existing_prev_secret {
+                (existing, false)
+            } else {
+                let mut secret_bytes = Zeroizing::new([0u8; 32]);
+                self.node.env().fill_random(&mut *secret_bytes);
+                (PhaseSecret::from_bytes(*secret_bytes), true)
+            };
+            let phase_commit = derive_phase_secret_commit(domain, &next_secret);
+            let parents_digest = derive_parents_digest(parents.as_slice());
+
+            let mut sealed_key_dist = None;
+            if rotated {
+                let mut recipients = self.node.active_domain_recipient_devices(domain)?;
+                if let Some(p_state) = parent_state.as_ref() {
+                    let interval_stripped = dom
+                        .users_stripped_by_parent_anchor(p_state, p_state.head())
+                        .unwrap_or_default();
+                    recipients.retain(|(d, _)| {
+                        p_state.members().contains_key(&d.user)
+                            && !interval_stripped.contains(&d.user)
+                    });
+                }
+                match &op {
+                    DomainControlOp::RemoveMember { user } => {
+                        recipients.retain(|(d, _)| d.user != *user);
+                    }
+                    DomainControlOp::SetMemberRole { user, .. }
+                    | DomainControlOp::AdmitByGrant { user, .. }
+                    | DomainControlOp::TransferOwnership { new_owner: user } => {
+                        let already_present = recipients.iter().any(|(d, _)| d.user == *user);
+                        if !already_present {
+                            for uc_rec in self.node.user_control_records(*user)? {
+                                if let UserControlOp::AuthorizeDevice {
+                                    device,
+                                    hpke_pubkey,
+                                } = uc_rec.op
+                                {
+                                    let dref = DeviceRef {
+                                        user: *user,
+                                        device,
+                                    };
+                                    if self.node.is_device_active(dref)?
+                                        && !recipients.iter().any(|(d, _)| *d == dref)
+                                    {
+                                        recipients.push((dref, hpke_pubkey));
+                                    }
+                                }
+                            }
+                            recipients.sort_by_key(|(d, _)| *d);
+                        }
+                    }
+                    _ => {}
+                }
+                if !recipients.is_empty() {
+                    let sealed = seal_sharded_key_distribution(
+                        domain,
+                        parents_digest,
+                        owner_epoch,
+                        &next_secret,
+                        phase_commit,
+                        &recipients,
+                        || {
+                            let mut seed = [0u8; 32];
+                            self.node.env().fill_random(&mut seed);
+                            seed
+                        },
+                    )?;
+                    sealed_key_dist = Some((sealed, recipients.len()));
+                }
+            }
+            let key_dist_payload = sealed_key_dist
+                .as_ref()
+                .map(|(sealed, _)| sealed.payload.clone());
+            let record = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+                domain,
+                parents,
+                depth,
+                owner_epoch,
+                parent_anchor,
+                op,
+                history_seal,
+                Some(phase_commit),
+                key_dist_payload,
+                &dev,
+            );
+            let new_head = self.node.apply_domain_control(record).await?;
+            if let Some((ref sealed, _)) = sealed_key_dist {
+                self.node
+                    .store_key_distribution_shards(domain, new_head, &sealed.shards)
+                    .await?;
+            }
+            self.prune_evicted_obligations(domain).await?;
+
+            if let Some(root_obj) = anchored_root_obj {
+                let lid = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.pending_object_leases.remove(&(domain, root_obj)));
+                if let Some(lid) = lid {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort release of temporary root object lease after SetDomainRoot"
+                    )]
+                    let _ = self.node.release_object_lease(lid);
+                }
+            }
+
+            let mut after_members = BTreeSet::new();
+            if let Some(after_dom) = self.node.domain_state(domain)? {
+                for &u in after_dom.members().keys() {
+                    if self.node.effective_role(domain, u)?.is_some() {
+                        after_members.insert(u);
+                    }
+                }
+            }
+            let rotated_secret = next_secret.clone();
+            self.node
+                .register_phase_secret(domain, new_head, next_secret)
+                .await?;
+            self.refresh_or_leave_domain_topic(domain).await?;
+
+            let total_recipients = sealed_key_dist
+                .as_ref()
+                .map_or(after_members.len(), |(_, count)| *count);
+            if rotated
+                && !after_members.is_empty()
+                && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
+            {
+                let custodians = self.known_peers_snapshot();
+                if !custodians.is_empty() {
+                    let drop_parent = parent_domain.unwrap_or(domain);
+                    let controls = self.node.domain_control_records(domain)?;
+                    let payload = UserDropPayloadV1::PhaseSecretUpdate {
+                        domain,
+                        domain_controls: controls,
+                        phase_secrets: BTreeMap::from([(new_head, rotated_secret)]),
+                    };
+                    for &member in &after_members {
+                        for &custodian in &custodians {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
+                            )]
+                            let _ = self
+                                .send_user_drop_hpke(
+                                    custodian,
+                                    drop_parent,
+                                    member,
+                                    &payload,
+                                    DropTtlMs::default_ttl(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort drain of staged Drop pending dependencies after domain control update"
+            )]
+            let _ = self.drain_pending_dependencies().await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                domain,
+                head: new_head,
+            });
+            Ok(new_head)
+        })
+    }
+
+    fn create_invitation(
+        &self,
+        domain: AccessDomainId,
+        space: Option<SpaceId>,
+        role: GrantableRole,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<NonZeroU64>,
+        hint_space_name: Option<String>,
+    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>> {
+        Box::pin(async move {
+            self.create_invitation_impl(
+                domain,
+                space,
+                role,
+                audience,
+                expires_at_unix_secs,
+                hint_space_name,
+            )
+            .await
+        })
+    }
+
+    fn claim_invitation(
+        &self,
+        bundle: InvitationBundleV1,
+    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>> {
+        Box::pin(async move { self.claim_invitation_impl(bundle).await })
+    }
+
+    fn list_pending_invitations(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .pending_invitations
+                .values()
+                .map(PendingInvitationEntry::snapshot)
+                .collect())
+        })
+    }
+
+    fn cancel_pending_invitation(
+        &self,
+        invitation_id: InvitationId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.pending_invitations.remove(&invitation_id);
+            Ok(())
+        })
+    }
+
+    fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>> {
+        Box::pin(async move {
+            let dom = self
+                .node
+                .domain_state(domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            Ok(dom.join_grants().values().cloned().collect())
+        })
+    }
+
+    fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.ceremonies.lock() {
+                guard.issued_invitation_secrets.remove(&grant_id);
+            }
+            self.persist_issued_invitation_secrets().await?;
+            self.apply_domain_control(domain, DomainControlOp::RevokeJoinGrant { grant_id })
+                .await
+        })
+    }
+
+    fn invite_child_members(
+        &self,
+        parent_domain: AccessDomainId,
+        child_domain: AccessDomainId,
+        members: Vec<UserId>,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let dom = self
+                .node
+                .domain_state(child_domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            let parent_state = self.node.domain_state(parent_domain)?;
+            let all_phase_secrets = self.node.domain_all_phase_secrets(child_domain)?;
+            if all_phase_secrets.is_empty() {
+                return Err(KernelError::MissingPhaseSecret.into());
+            }
+            let controls = self.node.domain_control_records(child_domain)?;
+            let root_object = dom.domain_roots().iter().next().copied();
+            let custodians: Vec<EndpointId> = self
+                .state
+                .lock()
+                .map(|st| st.known_peers.iter().copied().collect())
+                .unwrap_or_default();
+            for member in members {
+                let member_secrets: BTreeMap<DomainControlId, PhaseSecret> = all_phase_secrets
+                    .iter()
+                    .filter(|&(cid, _)| {
+                        dom.effective_role_at_phase(member, *cid, parent_state.as_ref())
+                            .is_some()
+                    })
+                    .map(|(&cid, sec)| (cid, sec.clone()))
+                    .collect();
+                if member_secrets.is_empty() {
+                    continue;
+                }
+                let payload = UserDropPayloadV1::ChildDomainInvite {
+                    child_domain,
+                    parent_domain,
+                    domain_controls: controls.clone(),
+                    phase_secrets: member_secrets,
+                    root_object,
+                };
+                for &custodian in &custodians {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort drop replication across known custodians"
+                    )]
+                    let _ = self
+                        .send_user_drop_hpke(
+                            custodian,
+                            parent_domain,
+                            member,
+                            &payload,
+                            DropTtlMs::default_ttl(),
+                        )
+                        .await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn create_object(
+        &self,
+        domain: AccessDomainId,
+        spec: ObjectGenesisV1,
+        initial: Option<RecordPayloadV1>,
+        retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
+    ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>> {
+        Box::pin(async move {
+            let object_id = spec.derive_object_id(domain);
+            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
+            let plaintext =
+                RecordPlaintextV1::genesis(storage_epoch, spec, initial, retained_refs)?;
+            let obj_lease_id = self.node.acquire_object_lease(ObjectLease {
+                objects: [(domain, object_id)].into_iter().collect(),
+                chunks: BTreeSet::new(),
+            })?;
+            let res = self
+                .commit_local_record(domain, object_id, BoundedCanonicalSet::default(), plaintext)
+                .await;
+            match res {
+                Ok(record_id) => {
+                    let prev_lease = self.state.lock().ok().and_then(|mut st| {
+                        st.pending_object_leases
+                            .insert((domain, object_id), obj_lease_id)
+                    });
+                    if let Some(old_lid) = prev_lease {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort release of superseded temporary object lease"
+                        )]
+                        let _ = self.node.release_object_lease(old_lid);
+                    }
+                    Ok((object_id, record_id))
+                }
+                Err(err) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "cleanup temporary lease on failed create_object"
+                    )]
+                    let _ = self.node.release_object_lease(obj_lease_id);
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn append_record(
+        &self,
+        req: AppendRecordRequest,
+    ) -> FabricFuture<'_, Result<RecordId, FabricError>> {
+        Box::pin(async move {
+            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
+            let plaintext = RecordPlaintextV1::append(
+                storage_epoch,
+                req.subkey,
+                req.payload,
+                req.retained_refs,
+            )?;
+            self.commit_local_record(req.domain, req.object, req.parents, plaintext)
+                .await
+        })
+    }
+
+    fn read_tips(
+        &self,
+        query: TipsQuery,
+    ) -> FabricFuture<'_, Result<RecordSummaryPage, FabricError>> {
+        Box::pin(async move { Ok(self.node.read_tips(query).await?) })
+    }
+
+    fn get_record(
+        &self,
+        domain: AccessDomainId,
+        record: RecordId,
+    ) -> FabricFuture<'_, Result<Option<OpenedRecord>, FabricError>> {
+        Box::pin(async move {
+            Ok(self.node.get_record_async(domain, record).await?.map(
+                |(signed, plaintext, scope, causal_height)| OpenedRecord {
+                    record_id: record,
+                    signed,
+                    plaintext,
+                    scope,
+                    causal_height,
+                },
+            ))
+        })
+    }
+
+    fn query_object_records(
+        &self,
+        query: ObjectRecordQuery,
+    ) -> FabricFuture<'_, Result<ObjectRecordPage, FabricError>> {
+        Box::pin(async move {
+            let page = self.node.query_object_records_async(query).await?;
+            let (items, next_cursor, snapshot_rev) = page.into_parts();
+            let opened = items
+                .into_iter()
+                .map(|r| OpenedRecord {
+                    record_id: r.record_id,
+                    signed: r.signed,
+                    plaintext: r.plaintext,
+                    scope: r.scope,
+                    causal_height: r.causal_height,
+                })
+                .collect();
+            Ok(ObjectRecordPage::new(opened, next_cursor, snapshot_rev))
+        })
+    }
+
+    fn begin_blob_write(
+        &self,
+        domain: AccessDomainId,
+        policy: BlobCompressionPolicy,
+    ) -> FabricFuture<'_, Result<BlobWriteSessionId, FabricError>> {
+        Box::pin(async move { Ok(self.node.begin_blob_write(domain, policy)?) })
+    }
+
+    fn write_blob_chunk(
+        &self,
+        session: BlobWriteSessionId,
+        chunk: Bytes,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.write_blob_chunk(session, &chunk).await?) })
+    }
+
+    fn commit_blob_write(
+        &self,
+        session: BlobWriteSessionId,
+    ) -> FabricFuture<'_, Result<BlobRef, FabricError>> {
+        Box::pin(async move {
+            let (blob, lease_id) = self.node.commit_blob_write(session).await?;
+            let chunk_ids = blob.chunk_ids();
+            if chunk_ids.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort release of empty blob temporary lease"
+                )]
+                let _ = self.node.release_object_lease(lease_id);
+            } else if let Ok(mut st) = self.state.lock() {
+                st.pending_blob_leases
+                    .entry(chunk_ids)
+                    .or_default()
+                    .push(lease_id);
+            }
+            Ok(blob)
+        })
+    }
+
+    fn abort_blob_write(
+        &self,
+        session: BlobWriteSessionId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.abort_blob_write(session)?) })
+    }
+
+    fn read_blob_range(
+        &self,
+        blob: &BlobRef,
+        offset: u64,
+        len: u64,
+    ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>> {
+        let blob = blob.clone();
+        Box::pin(async move { Ok(self.node.read_blob_range(&blob, offset, len).await?) })
+    }
+
+    fn watch(&self) -> broadcast::Receiver<FabricEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn publish_ephemeral(
+        &self,
+        req: EphemeralPublishRequest,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let role = self
+                .node
+                .effective_role(req.domain, dev.user_id())?
+                .ok_or(FabricError::Unauthorized)?;
+            if let EphemeralTarget::EditDelta { object: obj_id } = req.target {
+                if !role.can_edit() {
+                    return Err(FabricError::Unauthorized);
+                }
+                if !self
+                    .node
+                    .can_user_edit_object(req.domain, obj_id, dev.user_id())
+                    .await?
+                {
+                    return Err(FabricError::Unauthorized);
+                }
+            }
+            if self.is_domain_barrier_active(req.domain)? {
+                return Err(FabricError::Unauthorized);
+            }
+            let frame = GossipFrameV1::sign_ephemeral(
+                req.domain,
+                req.target,
+                req.channel,
+                req.payload,
+                &dev,
+            );
+            self.broadcast_gossip_frame(req.domain, &frame).await
+        })
+    }
+
+    fn store_id(&self) -> [u8; 32] {
+        self.node.store_id_bytes()
+    }
+
+    fn local_kv_get<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> FabricFuture<'a, Result<Option<Vec<u8>>, FabricError>> {
+        Box::pin(async move { Ok(self.node.get_sealed_local_kv(key).await?) })
+    }
+
+    fn local_kv_put<'a>(
+        &'a self,
+        key: &'a [u8],
+        value: &'a [u8],
+    ) -> FabricFuture<'a, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.put_sealed_local_kv(key, value).await?) })
+    }
+
+    fn local_kv_delete<'a>(&'a self, key: &'a [u8]) -> FabricFuture<'a, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.delete_sealed_local_kv(key).await?) })
+    }
+
+    fn set_area_of_interest(
+        &self,
+        aoi: AreaOfInterest,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            if let Ok(mut st) = self.state.lock() {
+                let next_ver = st
+                    .aoi
+                    .get(&aoi.domain)
+                    .map_or(1, |(v, _)| v.saturating_add(1));
+                st.aoi.insert(aoi.domain, (next_ver, aoi.scope));
+                st.converged_shared.retain(|(_, d), _| *d != aoi.domain);
+            }
+            Ok(())
+        })
+    }
+
+    fn sync_progress(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>> {
+        Box::pin(async move {
+            let (pending, total, has_peers) = self
+                .state
+                .lock()
+                .map(|st| {
+                    let all: Vec<_> = st
+                        .obligations
+                        .values()
+                        .filter(|o| o.domain == domain)
+                        .collect();
+                    let done = all.iter().filter(|o| o.satisfied).count() as u64;
+                    (
+                        (all.len() as u64).saturating_sub(done),
+                        all.len() as u64,
+                        !st.known_peers.is_empty(),
+                    )
+                })
+                .unwrap_or((0, 0, false));
+            let phase = if pending > 0 && has_peers {
+                DomainSyncPhase::SyncingMetadata
+            } else {
+                DomainSyncPhase::Idle
+            };
+            let meta = if has_peers {
+                ProgressCounter::new(total.saturating_sub(pending), pending)
+            } else {
+                ProgressCounter::new(total, 0)
+            };
+            Ok(DomainSyncProgressSnapshot {
+                domain,
+                phase,
+                meta,
+                files: ProgressCounter::default(),
+                bytes: ProgressCounter::default(),
+            })
+        })
+    }
+
+    fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.reconcile_obligations().await?;
+            let domains = self.node.list_domains()?;
+            let peers: Vec<EndpointId> = self
+                .state
+                .lock()
+                .map(|st| st.known_peers.iter().copied().collect())
+                .unwrap_or_default();
+            for domain in domains {
+                for &peer in &peers {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort explicit sync trigger across known peers"
+                    )]
+                    let _ = self.sync_with_peer(peer, domain).await;
+                }
+            }
+            Ok(())
+        })
+    }
+}

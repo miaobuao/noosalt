@@ -1,13 +1,13 @@
 //! Structure-aware stateful fuzzing & recovery-card byte-mutation regression suite
-//! running directly against production L1 `replica_kernel`.
+//! running directly against `replica_kernel`.
 //!
 //! Covers:
 //! 1. `EncryptedRecoveryCard::from_bytes_or_armor` & `from_bytes` under 3,000+ random/malformed
 //!    inputs + exhaustive single-bit flip & truncation sweep across EVERY byte of a real card.
-//! 2. Structure-aware stateful `Kernel` fuzzing (40 seeds x 60 random protocol steps = 2,400 steps):
-//!    random Direct & SubkeyAuthorOnly objects, valid/forged/missing-parent records, duplicate
-//!    Genesis replays, `ObjectLease` & `RetentionPin` lifecycles, partial `HistorySeal` evictions,
-//!    step-bounded conservative GC, and multi-replica reverse-order convergence checks!
+//! 2. Structure-aware stateful `MemoryReplica` fuzzing (40 seeds x 60 random protocol steps = 2,400
+//!    steps): random Direct & SubkeyAuthorOnly objects, valid/forged/Genesis-RBAC/NO_COMPRESSION
+//!    records, duplicate Genesis replays, partial `HistorySeal` evictions, and reverse-order
+//!    multi-replica convergence checks!
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,13 +15,13 @@ use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, Argon2idParams, BaseWritePolicy, BlobChunkId,
     BlobRef, BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
     ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility,
-    ENCRYPTED_CARD_ARMOR_PREFIX, EncryptedRecoveryCard, GcStepOutcome, GrantableRole,
-    HistorySealV1, IdentityProfileId, Kernel, MAX_INLINE_SEAL_RECORDS,
-    MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce,
-    OperationId, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RecoveryCard, RetentionPin, RetentionRef, SignedRecordV1, StorageEpoch,
-    SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX,
+    EncryptedRecoveryCard, GrantableRole, HistorySealV1, IdentityProfileId,
+    MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags,
+    ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret, RecordAdmissionState,
+    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecoveryCard, RetentionRef,
+    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WritePolicy,
 };
 
 struct SplitMix64(u64);
@@ -58,7 +58,6 @@ impl SplitMix64 {
 fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
     let mut rng = SplitMix64(0xEC00_CA2D_2026_1126);
 
-    // 1. Seal a real EncryptedRecoveryCard with minimal valid Argon2id params (fast for tests).
     let card = RecoveryCard::generate(
         OperationId::from_bytes([0x30; 32]),
         IdentityProfileId::from_bytes([0x33; 32]),
@@ -89,7 +88,6 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
             == sealed
     );
 
-    // 2. Exhaustive truncation sweep at EVERY offset: every truncated prefix MUST fail cleanly.
     for cut in 0..raw_bytes.len() {
         assert!(
             EncryptedRecoveryCard::from_bytes(&raw_bytes[..cut]).is_err(),
@@ -97,15 +95,11 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
         );
     }
 
-    // 3. Exhaustive single-bit flip sweep across EVERY byte of the serialized card:
-    //    either header parsing rejects it OR unsealing with the real password rejects it!
     for idx in 0..raw_bytes.len() {
         let mut mutated = raw_bytes.clone();
         mutated[idx] ^= 0x01;
         if let Ok(parsed) = EncryptedRecoveryCard::from_bytes(&mutated) {
-            // Canonical roundtrip must still hold for any parsed card.
             assert_eq!(parsed.to_bytes(), mutated);
-            // AEAD binds the entire header + ciphertext + tag -> unsealing MUST fail!
             assert!(
                 parsed.open("correct-horse-battery-staple").is_err(),
                 "bit-flipped recovery card at byte {idx} MUST fail authentication"
@@ -113,7 +107,6 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
         }
     }
 
-    // 4. 3,000 random binary & armor-prefixed malformed inputs: zero panic!
     let mut buf = [0u8; 160];
     for iter in 0..3_000usize {
         let len = rng.next_usize(buf.len() + 1);
@@ -159,26 +152,38 @@ fn make_chunk_blob(
 #[test]
 fn stateful_kernel_random_operation_sequence_fuzz() {
     let owner = UserIdentity::from_seed([0x01; 32]);
-    let viewer = UserIdentity::from_seed([0x02; 32]);
+    let editor = UserIdentity::from_seed([0x02; 32]);
+    let viewer = UserIdentity::from_seed([0x03; 32]);
     let owner_dev = DeviceIdentity::from_seed(owner.user_id(), [0x11; 32]);
-    let viewer_dev = DeviceIdentity::from_seed(viewer.user_id(), [0x12; 32]);
+    let editor_dev = DeviceIdentity::from_seed(editor.user_id(), [0x12; 32]);
+    let viewer_dev = DeviceIdentity::from_seed(viewer.user_id(), [0x13; 32]);
 
-    let uc_owner = UserControlRecordV1::sign(
-        &owner,
-        0,
-        UserControlOp::AuthorizeDevice {
-            device: owner_dev.device_id(),
-            hpke_pubkey: owner_dev.hpke_public_key(),
-        },
-    );
-    let uc_viewer = UserControlRecordV1::sign(
-        &viewer,
-        0,
-        UserControlOp::AuthorizeDevice {
-            device: viewer_dev.device_id(),
-            hpke_pubkey: viewer_dev.hpke_public_key(),
-        },
-    );
+    let ucs = vec![
+        UserControlRecordV1::sign(
+            &owner,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: owner_dev.device_id(),
+                hpke_pubkey: owner_dev.hpke_public_key(),
+            },
+        ),
+        UserControlRecordV1::sign(
+            &editor,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: editor_dev.device_id(),
+                hpke_pubkey: editor_dev.hpke_public_key(),
+            },
+        ),
+        UserControlRecordV1::sign(
+            &viewer,
+            0,
+            UserControlOp::AuthorizeDevice {
+                device: viewer_dev.device_id(),
+                hpke_pubkey: viewer_dev.hpke_public_key(),
+            },
+        ),
+    ];
 
     for seed in 0u64..40 {
         let mut rng = SplitMix64(0x57A7_EF01_0000_0000 ^ seed.wrapping_mul(0x9E37_79B9));
@@ -187,43 +192,45 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
 
         let dc_gen = DomainControlRecordV1::sign(
             dom_id,
-            None,
+            BoundedCanonicalSet::empty(),
             0,
             0,
             None,
             DomainControlOp::Genesis {
                 spec: DomainGenesisV1 {
                     domain: dom_id,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     topology: DomainTopology::Root,
                     founder: owner.user_id(),
                 },
-                initial_members: BTreeMap::from([(viewer.user_id(), GrantableRole::Viewer)]),
+                initial_members: BTreeMap::from([
+                    (editor.user_id(), GrantableRole::Editor),
+                    (viewer.user_id(), GrantableRole::Viewer),
+                ]),
             },
             &owner_dev,
         );
         let phase0 = dc_gen.control_id();
         let secret0 = PhaseSecret::from_bytes([0x44; 32]);
 
-        let mut kernel = Kernel::default();
-        kernel.apply_user_control(uc_owner.clone()).expect("uc_o");
-        kernel.apply_user_control(uc_viewer.clone()).expect("uc_v");
-        kernel.apply_domain_control(dc_gen.clone()).expect("dc_gen");
-        kernel
+        let mut replica = MemoryReplica::default();
+        for uc in &ucs {
+            replica.apply_user_control(uc.clone()).expect("uc");
+        }
+        replica
+            .apply_domain_control(dc_gen.clone())
+            .expect("dc_gen");
+        replica
             .register_phase_secret(dom_id, phase0, secret0.clone())
             .expect("sec0");
 
         let mut current_phase = phase0;
         let mut current_secret = secret0.clone();
-        let mut ctrl_seq = 1u64;
+        let mut ctrl_depth = 1u64;
         let mut all_controls = vec![dc_gen];
         let mut all_phase_secrets = vec![(phase0, secret0)];
         let mut all_records: Vec<SignedRecordV1> = Vec::new();
         let mut stored_chunks: BTreeSet<BlobChunkId> = BTreeSet::new();
-        let mut active_leases: Vec<(replica_kernel::LeaseId, BTreeSet<BlobChunkId>)> = Vec::new();
-        let mut active_pins: Vec<(RecordId, BTreeSet<BlobChunkId>, u64)> = Vec::new();
 
-        // Track created objects: (oid, is_subkey, no_comp, genesis_spec, genesis_payload, admitted_rids)
         struct TrackedObj {
             oid: ObjectId,
             is_subkey: bool,
@@ -234,12 +241,10 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
             subkeys: Vec<SubkeyClaimV1>,
         }
         let mut objs: Vec<TrackedObj> = Vec::new();
-        let mut boot_epoch = 1u64;
-        let mut mono_ms = 1_000u64;
         let mut next_tag = 1u64;
 
         for step in 0u64..60 {
-            let op = rng.next_usize(8);
+            let op = rng.next_usize(6);
             next_tag += 1;
             let mut nonce_bytes = [0u8; 24];
             nonce_bytes[..8].copy_from_slice(&next_tag.to_le_bytes());
@@ -247,7 +252,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
             let nonce = ObjectNonce::from_bytes(nonce_bytes);
 
             match op {
-                // 0: Create a new object (Direct or SubkeyAuthorOnly, optional NO_COMPRESSION & External blob)
                 0 if objs.len() < 4 => {
                     let is_subkey = rng.next_usize(2) == 1;
                     let no_comp = rng.next_usize(2) == 1;
@@ -307,7 +311,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                             author: owner_dev.device_ref(),
                             policy_phase: current_phase,
                             parents: BoundedCanonicalSet::empty(),
-                            write_grant: None,
                         },
                         &pt,
                         &current_secret,
@@ -316,7 +319,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     )
                     .expect("seal");
                     let rid = rec.record_id();
-                    let out = kernel.accept_record(rec.clone(), AdmissionOrigin::Local);
+                    let out = replica.accept_record(rec.clone(), AdmissionOrigin::Local);
                     assert!(matches!(out, AcceptOutcome::Admitted { .. }));
                     all_records.push(rec);
                     objs.push(TrackedObj {
@@ -330,8 +333,47 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     });
                 }
 
-                // 1..=2: Append valid record (or adversarial Viewer / NO_COMPRESSION Zstd violation)
-                1 | 2 if !objs.is_empty() => {
+                // Adversarial Editor attempting to create a ManagersOnly object -> MUST be rejected!
+                1 => {
+                    let mut creation_nonce = [0u8; 32];
+                    rng.fill_bytes(&mut creation_nonce);
+                    let spec = ObjectGenesisV1 {
+                        type_id: TypeId::new("core.file@1").expect("tid"),
+                        write_policy: WritePolicy::Direct(BaseWritePolicy::ManagersOnly),
+                        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+                        flags: ObjectFlags::NONE,
+                        creator_user: editor.user_id(),
+                        creation_nonce,
+                        initial_content_root: None,
+                    };
+                    let oid = spec.derive_object_id(dom_id);
+                    let pt = RecordPlaintextV1::genesis(
+                        StorageEpoch(1),
+                        spec,
+                        None,
+                        BoundedCanonicalSet::empty(),
+                    )
+                    .expect("pt");
+                    let rec = SignedRecordV1::seal_and_sign(
+                        RecordContextV1 {
+                            domain: dom_id,
+                            object: oid,
+                            author: editor_dev.device_ref(),
+                            policy_phase: current_phase,
+                            parents: BoundedCanonicalSet::empty(),
+                        },
+                        &pt,
+                        &current_secret,
+                        nonce,
+                        &editor_dev,
+                    )
+                    .expect("seal");
+                    let out = replica.accept_record(rec.clone(), AdmissionOrigin::Remote);
+                    assert!(matches!(out, AcceptOutcome::DeterministicallyRejected(_)));
+                    all_records.push(rec);
+                }
+
+                2 | 3 if !objs.is_empty() => {
                     let obj_idx = rng.next_usize(objs.len());
                     let oid = objs[obj_idx].oid;
                     let is_subkey = objs[obj_idx].is_subkey;
@@ -350,9 +392,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     let subkey = if is_subkey {
                         let reuse = !objs[obj_idx].subkeys.is_empty() && rng.next_usize(2) == 1;
                         if reuse {
-                            let sk =
-                                objs[obj_idx].subkeys[rng.next_usize(objs[obj_idx].subkeys.len())];
-                            Some(sk)
+                            Some(objs[obj_idx].subkeys[rng.next_usize(objs[obj_idx].subkeys.len())])
                         } else {
                             let mut sk_nonce = [0u8; 32];
                             rng.fill_bytes(&mut sk_nonce);
@@ -389,7 +429,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                             author: signer.device_ref(),
                             policy_phase: current_phase,
                             parents: BoundedCanonicalSet::singleton(parent_rid).expect("parent"),
-                            write_grant: None,
                         },
                         &pt,
                         &current_secret,
@@ -398,21 +437,17 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     )
                     .expect("seal");
                     let rid = rec.record_id();
-                    let out = kernel.accept_record(rec.clone(), AdmissionOrigin::Remote);
+                    let out = replica.accept_record(rec.clone(), AdmissionOrigin::Remote);
                     all_records.push(rec);
 
                     if adversarial_viewer || (no_comp && zstd) {
-                        assert!(
-                            matches!(out, AcceptOutcome::DeterministicallyRejected(_)),
-                            "viewer or NO_COMPRESSION Zstd violation MUST be rejected"
-                        );
+                        assert!(matches!(out, AcceptOutcome::DeterministicallyRejected(_)));
                     } else if matches!(out, AcceptOutcome::Admitted { .. }) {
                         objs[obj_idx].rids.push(rid);
                     }
                 }
 
-                // 3: Alternate Genesis encapsulation replay (MUST be idempotent!)
-                3 if !objs.is_empty() => {
+                4 if !objs.is_empty() => {
                     let obj = &objs[rng.next_usize(objs.len())];
                     let refs = match &obj.initial_payload {
                         Some(RecordPayloadV1::External(b)) => {
@@ -435,7 +470,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                             author: owner_dev.device_ref(),
                             policy_phase: current_phase,
                             parents: BoundedCanonicalSet::empty(),
-                            write_grant: None,
                         },
                         &pt,
                         &current_secret,
@@ -443,65 +477,15 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                         &owner_dev,
                     )
                     .expect("seal dup gen");
-                    let _ = kernel.accept_record(rec.clone(), AdmissionOrigin::Remote);
+                    let _ = replica.accept_record(rec.clone(), AdmissionOrigin::Remote);
                     all_records.push(rec);
                 }
 
-                // 4: Acquire or release runtime ObjectLease
-                4 => {
-                    if !active_leases.is_empty() && rng.next_usize(2) == 0 {
-                        let idx = rng.next_usize(active_leases.len());
-                        let (lid, _) = active_leases.swap_remove(idx);
-                        assert!(kernel.release_object_lease(lid));
-                    } else {
-                        let (_, cid) = make_chunk_blob(dom_id, current_phase, next_tag, false);
-                        stored_chunks.insert(cid);
-                        let chunks = BTreeSet::from([cid]);
-                        let (lid, _) = kernel.acquire_object_lease(ObjectLease {
-                            objects: BTreeSet::new(),
-                            chunks: chunks.clone(),
-                        });
-                        active_leases.push((lid, chunks));
-                    }
-                }
-
-                // 5: Upsert RetentionPin or advance monotonic clock / reboot boot_epoch
-                5 => {
-                    if rng.next_usize(3) == 0 {
-                        boot_epoch += 1;
-                        mono_ms = 100;
-                        let _ = kernel.reanchor_all_retention_pins(boot_epoch, mono_ms);
-                    } else if rng.next_usize(2) == 0 {
-                        mono_ms += 500;
-                    } else {
-                        let (_, cid) = make_chunk_blob(dom_id, current_phase, next_tag, false);
-                        stored_chunks.insert(cid);
-                        let mut pid_bytes = [0u8; 32];
-                        pid_bytes[..8].copy_from_slice(&next_tag.to_le_bytes());
-                        let pid = RecordId::from_bytes(pid_bytes);
-                        let ttl = 2_000u64;
-                        let chunks = BTreeSet::from([cid]);
-                        let _ = kernel.upsert_retention_pin(
-                            RetentionPin {
-                                pin_id: pid,
-                                protected_chunks: chunks.clone(),
-                                remaining_ttl_ms: ttl,
-                                checkpoint_boot_epoch: boot_epoch,
-                                checkpoint_mono_ms: mono_ms,
-                            },
-                            boot_epoch,
-                            mono_ms,
-                        );
-                        active_pins.push((pid, chunks, mono_ms + ttl));
-                    }
-                }
-
-                // 6: RotatePhase with partial HistorySeal (triggers real `reconcile_sealed_objects`!)
-                6 if step % 15 == 10 => {
-                    let admitted_in_phase = kernel.admitted_records_in_phase(dom_id, current_phase);
+                _ if step % 15 == 10 => {
+                    let admitted_in_phase =
+                        replica.admitted_records_in_phase(dom_id, current_phase);
                     let mut seal_vec = Vec::new();
-                    for &rid in admitted_in_phase.iter() {
-                        // Keep ~75% of records in the seal, evicting ~25% + their causal descendants!
+                    for &rid in &admitted_in_phase {
                         if rng.next_usize(4) != 0 {
                             seal_vec.push(rid);
                         }
@@ -511,20 +495,22 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                             .expect("seal set");
                     let dc_rot = DomainControlRecordV1::sign_with_seal(
                         dom_id,
-                        Some(current_phase),
-                        ctrl_seq,
+                        BoundedCanonicalSet::singleton(current_phase).expect("p"),
+                        ctrl_depth,
                         0,
                         None,
                         DomainControlOp::RotatePhase,
                         Some(HistorySealV1::Inline(seal_set)),
                         &owner_dev,
                     );
-                    ctrl_seq += 1;
+                    ctrl_depth += 1;
                     let new_phase = dc_rot.control_id();
-                    let seq_byte = u8::try_from(ctrl_seq % 256).expect("seq byte");
+                    let seq_byte = u8::try_from(ctrl_depth % 256).expect("seq byte");
                     let new_secret = PhaseSecret::from_bytes([seq_byte.wrapping_add(0x50); 32]);
-                    kernel.apply_domain_control(dc_rot.clone()).expect("rotate");
-                    kernel
+                    replica
+                        .apply_domain_control(dc_rot.clone())
+                        .expect("rotate");
+                    replica
                         .register_phase_secret(dom_id, new_phase, new_secret.clone())
                         .expect("reg new sec");
                     all_controls.push(dc_rot);
@@ -532,49 +518,21 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     current_phase = new_phase;
                     current_secret = new_secret;
 
-                    // Refresh tracked admitted rids after eviction.
                     for obj in &mut objs {
                         obj.rids.retain(|rid| {
-                            kernel.record_state(*rid) == Some(RecordAdmissionState::Admitted)
+                            replica.record_state(*rid) == Some(RecordAdmissionState::Admitted)
                         });
                     }
                 }
-
-                // 7: Step resumable conservative GC and verify ZERO live/leased/pinned chunks reclaimed!
-                _ => {
-                    let budget = rng.next_usize(4) + 1;
-                    if let GcStepOutcome::Complete { reclaimable, .. } =
-                        kernel.step_conservative_gc(&stored_chunks, boot_epoch, mono_ms, budget)
-                    {
-                        let protected = kernel.protected_blob_chunks(boot_epoch, mono_ms);
-                        for cid in &reclaimable {
-                            assert!(
-                                !protected.contains(cid),
-                                "GC reclaimable MUST NEVER overlap protected chunks (seed={seed}, step={step})"
-                            );
-                        }
-                        for (_, lease_chunks) in &active_leases {
-                            for cid in lease_chunks {
-                                assert!(
-                                    !reclaimable.contains(cid),
-                                    "GC MUST NEVER reclaim actively leased chunk"
-                                );
-                            }
-                        }
-                    }
-                }
+                _ => {}
             }
         }
 
-        // Final multi-replica convergence oracle: replay all controls FIRST, then all records
-        // in reverse order to fixpoint on a fresh replica, and verify bit-identical convergence!
-        let mut replica_b = Kernel::default();
-        replica_b
-            .apply_user_control(uc_owner.clone())
-            .expect("uc_o");
-        replica_b
-            .apply_user_control(uc_viewer.clone())
-            .expect("uc_v");
+        // Reverse-order multi-replica convergence oracle:
+        let mut replica_b = MemoryReplica::default();
+        for uc in &ucs {
+            replica_b.apply_user_control(uc.clone()).expect("uc b");
+        }
         for ctrl in &all_controls {
             replica_b
                 .apply_domain_control(ctrl.clone())
@@ -604,20 +562,21 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
             }
         }
 
+        assert_eq!(
+            replica.domain_live_blob_chunks(dom_id),
+            replica_b.domain_live_blob_chunks(dom_id),
+            "domain live blob chunks diverged on seed={seed}"
+        );
         for obj in &objs {
-            let oa = kernel.object(dom_id, obj.oid);
-            let ob = replica_b.object(dom_id, obj.oid);
+            let oa = replica.object_head(dom_id, obj.oid);
+            let ob = replica_b.object_head(dom_id, obj.oid);
             match (oa, ob) {
                 (Some(a), Some(b)) => {
-                    assert_eq!(
-                        a.tips(),
-                        b.tips(),
-                        "tips diverged between incremental and seal-first reverse replay (seed={seed})"
-                    );
+                    assert_eq!(a.tips(), b.tips(), "tips diverged on seed={seed}");
                     assert_eq!(
                         a.live_blob_chunks(),
                         b.live_blob_chunks(),
-                        "live_blob_chunks diverged (seed={seed})"
+                        "live_blob_chunks diverged on seed={seed}"
                     );
                 }
                 (None, None) => {}

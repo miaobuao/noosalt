@@ -9,6 +9,7 @@ import {
   type DomainsServiceConnection,
   type MemberInfo,
   type SpaceKernelApi,
+  type SpaceStatusSummary,
   type VfsLogEvent,
 } from "@spacekernel/sdk";
 import { sanitizeAudioMeta } from "./audioCodec.ts";
@@ -302,6 +303,51 @@ async function ensureGeneralChannel(
   await ensureLog(vfs, `${genDir}/messages`);
 }
 
+export async function listDirectMessageSpaces(params: {
+  vfs: ChatVfs;
+  spaces: SpaceStatusSummary[];
+  listSpaceMembers: (spaceHex: string) => Promise<MemberInfo[]>;
+  defaultChannelTitle?: string;
+}): Promise<PrivateConversationSummary[]> {
+  const { vfs, spaces, listSpaceMembers, defaultChannelTitle } = params;
+  const out: PrivateConversationSummary[] = [];
+  for (const sp of spaces) {
+    if (sp.isPersonal || sp.memberCount !== 2) continue;
+    const hex = String(sp.spaceHex || "").trim().toLowerCase();
+    if (!HEX_64_RE.test(hex)) continue;
+    const channelsRoot = `/spaces/${hex}/channels`;
+    await ensureGeneralChannel(vfs, sp.canWrite, channelsRoot, defaultChannelTitle);
+    const rootPath = `${channelsRoot}/general`;
+    let createdAtMs = 0;
+    try {
+      const raw = await vfs.readText(`${rootPath}/meta.json`);
+      const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
+      if (typeof meta.createdAtMs === "number") {
+        createdAtMs = meta.createdAtMs;
+      }
+    } catch {
+      // Metadata may still be syncing.
+    }
+    const members = await listSpaceMembers(hex).catch(() => [] as MemberInfo[]);
+    const participants = members
+      .map((m) => String(m.userHex || "").trim().toLowerCase())
+      .filter(Boolean);
+    out.push({
+      conversationId: `dm-space:${hex}`,
+      kind: "Dm",
+      domainHex: hex,
+      parentSpaceHex: hex,
+      rootPath,
+      title: sp.name?.trim() || "Direct Message",
+      participantUserHexes: participants,
+      createdAtMs,
+      parentAccessBlocked: false,
+      removedParticipantHexes: [],
+    });
+  }
+  return out;
+}
+
 export async function listAllConversations(params: {
   vfs: ChatVfs;
   domainsConn: DomainsServiceConnection;
@@ -310,8 +356,17 @@ export async function listAllConversations(params: {
   members: MemberInfo[];
   channelsRoot?: string;
   defaultChannelTitle?: string;
+  dmSpaces?: PrivateConversationSummary[];
 }): Promise<ConversationSummary[]> {
-  const { vfs, domainsConn, spaceHex, canWriteSpace, members, defaultChannelTitle } = params;
+  const {
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace,
+    members,
+    defaultChannelTitle,
+    dmSpaces = [],
+  } = params;
   const channelsRoot = params.channelsRoot ?? SPACE_CHANNELS_ROOT;
   await ensureGeneralChannel(vfs, canWriteSpace, channelsRoot, defaultChannelTitle);
 
@@ -365,7 +420,7 @@ export async function listAllConversations(params: {
     }
   }
 
-  // 2. Private DM & Group child domains via sys.domains@1
+  // 2. Space private channels via sys.domains@1 (ManagedChild)
   const mountCache = getMountedChildCache(domainsConn);
   const res = await domainsConn.call("listChildren", {
     appTag: CHAT_APP_TAG,
@@ -375,7 +430,7 @@ export async function listAllConversations(params: {
   for (const child of children) {
     const domainHex = String(child.domainHex || "").trim().toLowerCase();
     if (!domainHex) continue;
-    const desiredWritable = !child.parentAccessBlocked && !child.frozen;
+    const desiredWritable = !child.parentAccessBlocked;
     const cached = mountCache.get(domainHex);
     let mountPoint = cached?.mountPoint || child.mountPoint || `/domains/${domainHex}`;
     if (!cached || cached.writable !== desiredWritable) {
@@ -445,11 +500,20 @@ export async function listAllConversations(params: {
       title,
       participantUserHexes: participants,
       createdAtMs,
-      parentAccessBlocked: Boolean(child.parentAccessBlocked || child.frozen),
+      parentAccessBlocked: Boolean(child.parentAccessBlocked),
       removedParticipantHexes: Array.isArray(child.removedMembers)
         ? child.removedMembers
         : [],
     });
+  }
+
+  // 3. Sovereign 1:1 Direct Message Root Spaces (aggregated under Direct Messages)
+  const seenIds = new Set(out.map((c) => c.conversationId));
+  for (const dm of dmSpaces) {
+    if (!seenIds.has(dm.conversationId)) {
+      seenIds.add(dm.conversationId);
+      out.push(dm);
+    }
   }
 
   return out;
@@ -536,7 +600,7 @@ export async function createPrivateConversation(params: {
   if (domainHex) {
     getMountedChildCache(domainsConn).set(domainHex, {
       mountPoint: rootPath,
-      writable: !snap.parentAccessBlocked && !snap.frozen,
+      writable: !snap.parentAccessBlocked,
     });
   }
   const createdAtMs = Date.now();
@@ -562,7 +626,7 @@ export async function createPrivateConversation(params: {
     title: label,
     participantUserHexes: participants,
     createdAtMs,
-    parentAccessBlocked: Boolean(snap.parentAccessBlocked || snap.frozen),
+    parentAccessBlocked: Boolean(snap.parentAccessBlocked),
     removedParticipantHexes: Array.isArray(snap.removedMembers)
       ? snap.removedMembers
       : [],

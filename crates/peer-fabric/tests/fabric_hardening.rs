@@ -20,10 +20,10 @@ use node_substrate::hal::{AlpnId, KeyPort, KvNamespace, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet, DagPolicy,
-    DeviceIdentity, DomainControlOp, DomainVisibility, EndpointId, GrantAudience, GrantableRole,
-    InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN, PairingWireReq,
-    PairingWireResp, PhaseSecret, RecordPayloadV1, RetentionRef, UserControlOp,
-    UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    DeviceIdentity, DomainControlOp, EndpointId, GrantAudience, GrantableRole, InlinePayload,
+    LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN, PairingWireReq, PairingWireResp,
+    PhaseSecret, RecordPayloadV1, RetentionRef, UserControlOp, UserControlRecordV1, UserIdentity,
+    WireValue, WritePolicy,
 };
 use peer_fabric::{
     DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel,
@@ -153,7 +153,6 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: space_x,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(cust_u.user_id(), GrantableRole::Editor)]),
         })
@@ -169,7 +168,6 @@ async fn cross_space_blind_drop_buckets_are_strictly_isolated_by_parent_domain()
     mal_fab
         .create_domain(DomainGenesisSpec {
             domain: space_y,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(cust_u.user_id(), GrantableRole::Editor)]),
         })
@@ -299,7 +297,6 @@ async fn forged_phase_secret_update_drop_is_rejected_by_owner_and_commit_checks(
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob_u.user_id(), GrantableRole::Manager),
@@ -415,7 +412,6 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: root_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -438,7 +434,6 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: child_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(root_dom),
             initial_members: BTreeMap::from([(bob_u.user_id(), GrantableRole::Editor)]),
         })
@@ -581,7 +576,6 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: root,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -631,7 +625,11 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         )
         .await
         .expect("create obj");
-    let (signed_rec, _, _, _) = alice_local.get_record(root, rid).expect("g").expect("rec");
+    let (signed_rec, _, _, _) = alice_local
+        .get_record_async(root, rid)
+        .await
+        .expect("g")
+        .expect("rec");
     bob_local
         .admit_record_with_fabric_ops(
             signed_rec,
@@ -657,17 +655,32 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .expect("bob now has blob chunk");
     assert_eq!(got.as_slice(), payload);
 
-    // Child domain becomes frozen when parent removes child owner -> publish_ephemeral MUST fail closed!
+    // Child domain immediately revokes Bob's live effective role when parent removes Bob -> publish_ephemeral MUST fail closed!
     let child = AccessDomainId::from_bytes([0xE3; 32]);
-    bob_fab
+    alice_fab
         .create_domain(DomainGenesisSpec {
             domain: child,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(root),
-            initial_members: BTreeMap::from([(alice_u.user_id(), GrantableRole::Editor)]),
+            initial_members: BTreeMap::from([(bob_u.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("child");
+    for dc in alice_local
+        .domain_control_records(child)
+        .expect("child dcs")
+    {
+        let cid = dc.control_id();
+        bob_local
+            .apply_domain_control(dc)
+            .await
+            .expect("bob child dc");
+        if let Some(sec) = alice_local.domain_phase_secret(child, cid).expect("sec") {
+            bob_local
+                .register_phase_secret(child, cid, sec)
+                .await
+                .expect("bob child sec");
+        }
+    }
     alice_fab
         .apply_domain_control(
             root,
@@ -677,7 +690,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         )
         .await
         .expect("alice removes bob from root");
-    // Deliver root removal to Bob -> Bob's child domain now has unrotated parent revocation / frozen!
+    // Deliver root removal to Bob -> Bob is revoked in parent and therefore in child immediately!
     for dc in alice_local.domain_control_records(root).expect("dcs") {
         let _ = bob_local.apply_domain_control(dc).await;
     }
@@ -691,7 +704,7 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .await;
     assert!(
         eph_err.is_err(),
-        "ephemeral publish on frozen/revoked child domain must fail closed"
+        "ephemeral publish on parent-revoked child domain must fail closed"
     );
 
     for t in t_a.into_iter().chain(t_b) {
@@ -710,8 +723,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     use node_substrate::hal::{EnvPort, RawStorePort};
     use node_substrate::{
         BaseWritePolicy, DagPolicy, GrantAudience, MAX_MERGEABLE_PARENTS, MeshEvent, ObjectFlags,
-        ObjectGenesisV1, RecordPayloadV1, TypeId, WireValue, WriteGrantId, WriteGrantSpec,
-        WritePolicy, aead_encrypt, derive_topic_keys,
+        ObjectGenesisV1, RecordPayloadV1, TypeId, WireValue, WritePolicy, aead_encrypt,
+        derive_topic_keys,
     };
     use peer_fabric::FabricEvent;
     use peer_fabric::{
@@ -802,7 +815,6 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(bob_u.user_id(), GrantableRole::Editor)]),
         })
@@ -872,20 +884,17 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         "L3 inbound EditDelta from non-manager targeting ManagersOnly object MUST be dropped"
     );
 
-    // Grant Bob an explicit WriteGrant on admin_obj -> now Bob's inbound EditDelta MUST be accepted!
+    // Promote Bob to Manager -> now Bob's inbound EditDelta on ManagersOnly object MUST be accepted!
     alice_fab
         .apply_domain_control(
             domain,
-            DomainControlOp::IssueWriteGrant {
-                grant: WriteGrantSpec {
-                    grant_id: WriteGrantId::from_bytes([0x33; 32]),
-                    object: admin_obj,
-                    grantee: bob_u.user_id(),
-                },
+            DomainControlOp::SetMemberRole {
+                user: bob_u.user_id(),
+                role: GrantableRole::Manager,
             },
         )
         .await
-        .expect("add write grant");
+        .expect("promote bob to manager");
     let dom_state2 = alice_local
         .domain_state(domain)
         .expect("ds2")

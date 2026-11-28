@@ -24,8 +24,8 @@ use peer_fabric::{
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, CanonicalSet, DagPolicy, EphemeralPublishRequest, FabricEvent,
-    FileContentView, LogMutationOp, NodeFlags, ObjectFlags, ObjectGenesisV1, RetentionRef, SpaceOs,
-    SubkeyClaimV1, TakeoverProof, TypeId, project_dir, project_file, project_log,
+    FileContentView, LogMutationOp, NodeFlags, ObjectFlags, ObjectGenesisV1, RetentionRef, Role,
+    SpaceOs, SubkeyClaimV1, TypeId, UserId, project_dir, project_file, project_log,
 };
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 
@@ -132,7 +132,7 @@ async fn share_domain_bootstrap(
             .domain_state(pid)
             .expect("parent state")
             .expect("parent exists");
-        for dc in pstate.control_records() {
+        for dc in pstate.control_records_topo() {
             parent_controls.push(dc.clone());
             let cid = dc.control_id();
             if let Some(sec) = owner.local.domain_phase_secret(pid, cid).expect("psec") {
@@ -141,7 +141,7 @@ async fn share_domain_bootstrap(
         }
     }
     let mut child_secrets = Vec::new();
-    for dc in dom_state.control_records() {
+    for dc in dom_state.control_records_topo() {
         let cid = dc.control_id();
         if let Some(sec) = owner.local.domain_phase_secret(domain, cid).expect("csec") {
             child_secrets.push((domain, cid, sec));
@@ -162,7 +162,7 @@ async fn share_domain_bootstrap(
                 .await
                 .expect("reg psec");
         }
-        for dc in dom_state.control_records() {
+        for dc in dom_state.control_records_topo() {
             peer.local
                 .apply_domain_control(dc.clone())
                 .await
@@ -753,7 +753,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
 }
 
 #[tokio::test]
-async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_isolation() {
+async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isolation() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(3, 1_750_000_000_000));
     let alice = boot_test_node(&hub, 5, 51, 5, InMemoryRawStore::new(), Arc::clone(&env)).await;
@@ -862,26 +862,74 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
         "Bob must NOT auto-restore in child domain after P0->P1(revoke)->P2(reinvite)"
     );
 
-    // 3. Deterministic Frozen: Carol owns child_carol, Alice revokes Carol from Space A
+    // 3. Strict-hierarchy ManagedChild creation + immediate parent revocation cascade:
+    //    - Regular parent Editor (Carol) MUST NOT create a ManagedChild.
+    //    - Once promoted to parent Manager, Carol CAN create `child_carol`; parent Owner (Alice)
+    //      is automatically sovereign Owner of `child_carol`.
+    //    - Revoking Carol from parent Space A immediately strips Carol's live effective role in
+    //      `child_carol`, activates the pre-rotation barrier, and lets Alice advance the anchor.
     let child_carol = AccessDomainId::from_bytes([0xD2; 32]);
-    // Sync Space A to Carol first so Carol anchors at current head
     carol
         .fabric
         .sync_with_peer(alice.endpoint, domain_a)
         .await
         .expect("carol sync A");
+    assert!(
+        carol
+            .os
+            .create_child_domain(
+                domain_a,
+                child_carol,
+                "Editor Denied Child",
+                "/carol_denied",
+                BTreeMap::new(),
+                [6; 32],
+            )
+            .await
+            .is_err(),
+        "parent Editor MUST NOT be allowed to create a ManagedChild domain"
+    );
+
+    alice
+        .os
+        .set_member_role(domain_a, carol.user.user_id(), GrantableRole::Manager)
+        .await
+        .expect("promote carol to manager");
+    carol
+        .fabric
+        .sync_with_peer(alice.endpoint, domain_a)
+        .await
+        .expect("carol sync manager promotion");
     let carol_sub = carol
         .os
         .create_child_domain(
             domain_a,
             child_carol,
-            "Carol Child",
+            "Carol Managed Child",
             "/carol_sub",
-            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
+            BTreeMap::new(),
             [6; 32],
         )
         .await
-        .expect("carol child");
+        .expect("parent Manager creates ManagedChild");
+    let created_child_state = carol
+        .local
+        .domain_state(child_carol)
+        .expect("child state")
+        .expect("child exists");
+    assert_eq!(
+        created_child_state.current_owner(),
+        alice.user.user_id(),
+        "parent Owner must automatically be sovereign Owner of ManagedChild"
+    );
+    assert_eq!(
+        created_child_state.members().get(&alice.user.user_id()),
+        Some(&Role::Owner)
+    );
+    assert_eq!(
+        created_child_state.members().get(&carol.user.user_id()),
+        Some(&Role::Manager)
+    );
     share_domain_bootstrap(
         &carol,
         &[&alice],
@@ -891,28 +939,50 @@ async fn managed_subdomain_interval_revocation_deterministic_frozen_and_scoped_i
     )
     .await;
 
-    // Alice revokes Carol (sole owner of child_carol) from parent Space A
+    // Alice revokes Carol from parent Space A: live effective role strips immediately!
     alice
         .os
         .remove_member(domain_a, carol.user.user_id())
         .await
         .expect("revoke carol");
-    let frozen_state = alice
-        .local
-        .domain_state(child_carol)
-        .expect("child_carol")
-        .expect("exists");
-    assert!(
-        frozen_state.is_frozen(),
-        "sole owner revoked in parent must deterministically Freeze child domain"
+    assert_eq!(
+        alice
+            .local
+            .effective_role(child_carol, carol.user.user_id())
+            .expect("effective role"),
+        None,
+        "parent RemoveMember MUST immediately strip live effective role in ManagedChild"
     );
-    // Uncertified takeover attempt by Alice (Editor in child_carol) MUST fail!
     assert!(
         alice
-            .os
-            .advance_child_parent_anchor(child_carol)
-            .await
-            .is_err()
+            .local
+            .is_publish_blocked_by_barrier(child_carol)
+            .expect("barrier active on child_carol"),
+        "parent revocation must activate pre-rotation publish barrier on ManagedChild"
+    );
+    // Parent Owner Alice remains sovereign and advances the child parent anchor cleanly.
+    alice
+        .os
+        .advance_child_parent_anchor(child_carol)
+        .await
+        .expect("parent Owner advances child parent anchor after revoking child founder");
+    assert!(
+        !alice
+            .local
+            .is_publish_blocked_by_barrier(child_carol)
+            .expect("barrier cleared"),
+        "advance_child_parent_anchor must clear barrier after stripping revoked member"
+    );
+    let child_carol_members = alice
+        .os
+        .domain_members(child_carol)
+        .await
+        .expect("child_carol members");
+    assert!(
+        !child_carol_members
+            .iter()
+            .any(|(u, _)| *u == carol.user.user_id()),
+        "Carol must be stripped from child_carol after advance_child_parent_anchor"
     );
 
     // 4. Scoped Revocation Isolation: revoking Bob from Space A again MUST NOT disrupt Space B!
@@ -1381,7 +1451,6 @@ async fn kernel_hardening_and_persist_before_commit() {
             author: alice.device.device_ref(),
             policy_phase: phase,
             parents: BoundedCanonicalSet::singleton(plain_gen_rid).expect("parents"),
-            write_grant: None,
         },
         &forged_subkey_pt,
         &secret,
@@ -1543,7 +1612,6 @@ async fn kernel_hardening_and_persist_before_commit() {
             author: alice.device.device_ref(),
             policy_phase: phase,
             parents: BoundedCanonicalSet::singleton(vault_gen_rid).expect("parents"),
-            write_grant: None,
         },
         &downgrade_pt,
         &secret,
@@ -1558,14 +1626,29 @@ async fn kernel_hardening_and_persist_before_commit() {
             .await
             .expect("admit"),
         AcceptOutcome::DeterministicallyRejected(KernelError::CompressionForbiddenForObject),
-        "L1 MUST reject any compressed chunk on NO_COMPRESSION object"
+        "kernel MUST reject any compressed chunk on NO_COMPRESSION object"
     );
     alice.local.release_object_lease(comp_lease).expect("rel");
 
     // 5. Persist-Before-Commit + IndeterminateCommit Recovery Barrier:
-    // (a) commit_batch failure: latches IndeterminateCommit, leaves memory untouched, blocks subsequent
-    //     writes & GC Sweep until recover_from_store() reconciles with RawStorePort.
-    let count_before = alice.local.domain_record_ids(domain).expect("ids").len();
+    // (a) commit_batch failure: latches IndeterminateCommit, leaves memory & live KV untouched,
+    //     blocks subsequent writes & GC Sweep until recover_from_store() reconciles with RawStorePort.
+    let count_before = alice
+        .local
+        .domain_record_ids_in_scope_async(domain, None)
+        .await
+        .expect("ids")
+        .len();
+    let tips_before = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips before");
     alice.store.set_fail_next_commit(true);
     let err1 = alice
         .os
@@ -1583,9 +1666,34 @@ async fn kernel_hardening_and_persist_before_commit() {
         "commit_batch I/O error MUST latch IndeterminateCommit"
     );
     assert_eq!(
-        alice.local.domain_record_ids(domain).expect("ids").len(),
+        alice
+            .local
+            .domain_record_ids_in_scope_async(domain, None)
+            .await
+            .expect("ids")
+            .len(),
         count_before,
-        "commit_batch failure must NOT mutate in-memory Kernel"
+        "commit_batch failure must NOT mutate live store"
+    );
+    let tips_after_a = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips after a");
+    assert_eq!(
+        tips_after_a.items(),
+        tips_before.items(),
+        "commit_batch failure must NOT mutate in-memory object tips"
+    );
+    assert_eq!(
+        tips_after_a.snapshot_rev(),
+        tips_before.snapshot_rev(),
+        "commit_batch failure must NOT advance in-memory snapshot_rev"
     );
     // Subsequent write and GC sweep MUST be blocked while indeterminate.
     assert!(
@@ -1619,9 +1727,19 @@ async fn kernel_hardening_and_persist_before_commit() {
     );
 
     // (b) flush_durable failure BEFORE durable barrier: `live` already absorbed `commit_batch`,
-    //     while `durable` has NOT updated yet. A power-loss crash (`crash_and_recover`) sees old
-    //     `v1`, whereas in-process `recover_from_store()` establishes a fresh durable barrier and
-    //     reconciles memory with `live` so memory & store never diverge and `commit_seq` never collides.
+    //     while `durable` has NOT updated yet and in-memory caches/snapshot_rev are untouched.
+    //     A power-loss crash (`crash_and_recover`) sees old `v1`, whereas in-process
+    //     `recover_from_store()` establishes a fresh durable barrier and reconciles memory with `live`.
+    let tips_before_b = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips before b");
     alice.store.set_fail_next_flush(true);
     let err2 = alice
         .os
@@ -1635,10 +1753,25 @@ async fn kernel_hardening_and_persist_before_commit() {
         .await;
     assert!(err2.is_err());
     assert!(alice.local.is_commit_indeterminate());
+    let tips_unreconciled_b = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips unreconciled b");
     assert_eq!(
-        alice.local.domain_record_ids(domain).expect("ids").len(),
-        count_before,
-        "flush_durable failure must NOT mutate in-memory Kernel before recovery"
+        tips_unreconciled_b.items(),
+        tips_before_b.items(),
+        "flush_durable failure must NOT mutate in-memory cached object tips before recovery"
+    );
+    assert_eq!(
+        tips_unreconciled_b.snapshot_rev(),
+        tips_before_b.snapshot_rev(),
+        "flush_durable failure must NOT advance in-memory snapshot_rev before recovery"
     );
     // Verify a cold crash snapshot before recovery still only has `v1` (unflushed write dropped on power loss).
     let crashed_store = alice.store.crash_and_recover();
@@ -1652,7 +1785,11 @@ async fn kernel_hardening_and_persist_before_commit() {
     .await
     .expect("cold boot crashed store");
     assert_eq!(
-        crashed_node.domain_record_ids(domain).expect("ids").len(),
+        crashed_node
+            .domain_record_ids_in_scope_async(domain, None)
+            .await
+            .expect("ids")
+            .len(),
         count_before,
         "unflushed write must not appear after sudden power loss"
     );
@@ -1666,14 +1803,19 @@ async fn kernel_hardening_and_persist_before_commit() {
         alice.os.vfs().read_file(&plain_path).await.expect("read"),
         b"reconciled-from-live-wal"
     );
-    let count_after_b = alice.local.domain_record_ids(domain).expect("ids").len();
+    let count_after_b = alice
+        .local
+        .domain_record_ids_in_scope_async(domain, None)
+        .await
+        .expect("ids")
+        .len();
     assert_eq!(count_after_b, count_before + 1);
 
     // (c) Post-durable flush error: blob chunk is written on disk (no pending runtime lease),
     //     then `append_record` persists the External record to `durable` FIRST and THEN
     //     `flush_durable` returns an I/O error.
-    //     Memory has NOT seen the record, so allowing subsequent writes would overwrite the same
-    //     `commit_seq`, and allowing GC Sweep would delete the disk-committed blob chunk.
+    //     In-memory caches/snapshot_rev have NOT seen the record, so IndeterminateCommit MUST
+    //     block both subsequent writes and GC Sweep until recover_from_store() reconciles it.
     let big_persisted = vec![b'P'; 80 * 1024];
     let sess = alice
         .local
@@ -1726,10 +1868,26 @@ async fn kernel_hardening_and_persist_before_commit() {
         alice.local.is_commit_indeterminate(),
         "post-durable flush error MUST latch IndeterminateCommit"
     );
-    // Memory did NOT apply it yet, AND both writes & GC MUST be blocked.
+    // In-memory object tips & snapshot_rev did NOT advance yet, AND both writes & GC MUST be blocked.
+    let tips_unreconciled_c = alice
+        .fabric
+        .read_tips(peer_fabric::TipsQuery {
+            domain,
+            object: plain_obj,
+            cursor: None,
+            limit: peer_fabric::TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tips unreconciled c");
     assert_eq!(
-        alice.local.domain_record_ids(domain).expect("ids").len(),
-        count_after_b
+        tips_unreconciled_c.items(),
+        plain_tips.items(),
+        "post-durable flush error must NOT mutate in-memory cached object tips before recovery"
+    );
+    assert_eq!(
+        tips_unreconciled_c.snapshot_rev(),
+        plain_tips.snapshot_rev(),
+        "post-durable flush error must NOT advance in-memory snapshot_rev before recovery"
     );
     assert!(
         alice.local.step_conservative_gc(64).await.is_err(),
@@ -2081,60 +2239,19 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
 }
 
 #[tokio::test]
-async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
+async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(205, 1_750_000_000_000));
     let alice = boot_test_node(&hub, 30, 130, 30, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let carol = boot_test_node(&hub, 31, 131, 31, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let dave = boot_test_node(&hub, 32, 132, 32, InMemoryRawStore::new(), Arc::clone(&env)).await;
+    let bob = boot_test_node(&hub, 33, 133, 33, InMemoryRawStore::new(), Arc::clone(&env)).await;
     let outsider =
-        boot_test_node(&hub, 33, 133, 33, InMemoryRawStore::new(), Arc::clone(&env)).await;
+        boot_test_node(&hub, 34, 134, 34, InMemoryRawStore::new(), Arc::clone(&env)).await;
 
-    // Authorize Alice's second device (Dev2) to prove wrong-device rejection!
-    let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id(), [134; 32]);
-    let auth_a2 = UserControlRecordV1::sign(
-        &alice.user,
-        1,
-        UserControlOp::AuthorizeDevice {
-            device: alice_dev2.device_id(),
-            hpke_pubkey: alice_dev2.hpke_public_key(),
-        },
-    );
-    alice
-        .local
-        .apply_user_control(auth_a2)
-        .await
-        .expect("auth a2");
-    let ep_a2 = EndpointId::from_bytes([130; 32]);
-    let store_a2 = InMemoryRawStore::new();
-    let local_a2 = LocalNode::boot_from_store(
-        alice_dev2.clone(),
-        hub.register_endpoint(ep_a2),
-        Arc::new(store_a2.clone()),
-        Arc::new(InMemoryKey::from_seed([230; 32])),
-        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
-    )
-    .await
-    .expect("boot a2");
-    let fabric_a2 = FabricNode::boot(Arc::clone(&local_a2), PeerCaps::default())
-        .await
-        .expect("fab a2");
-    let _t_a2 = fabric_a2.spawn_handlers();
-    let os_a2 = SpaceOs::new(Arc::clone(&fabric_a2) as Arc<dyn FabricFacade>);
-    let alice2 = TestNode {
-        user: alice.user.clone(),
-        device: alice_dev2,
-        endpoint: ep_a2,
-        store: store_a2,
-        local: local_a2,
-        fabric: fabric_a2,
-        os: os_a2,
-        _tasks: _t_a2,
-    };
+    exchange_user_controls(&[&alice, &carol, &dave, &bob, &outsider]).await;
 
-    exchange_user_controls(&[&alice, &alice2, &carol, &dave, &outsider]).await;
-
-    // Root Space owned by Alice; Carol, Dave, Outsider are Space members
+    // Root Space owned by Alice; Dave is Manager; Carol, Bob, and Outsider start as Editors.
     let space_id = AccessDomainId::from_bytes([0xE9; 32]);
     let space = alice
         .os
@@ -2143,8 +2260,9 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             "Company",
             "/space",
             BTreeMap::from([
+                (dave.user.user_id(), GrantableRole::Manager),
                 (carol.user.user_id(), GrantableRole::Editor),
-                (dave.user.user_id(), GrantableRole::Editor),
+                (bob.user.user_id(), GrantableRole::Editor),
                 (outsider.user.user_id(), GrantableRole::Editor),
             ]),
             [30; 32],
@@ -2153,15 +2271,43 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .expect("root space");
     share_domain_bootstrap(
         &alice,
-        &[&alice2, &carol, &dave, &outsider],
+        &[&carol, &dave, &bob, &outsider],
         space_id,
-        space.root_dir,
+        space.files_dir,
         "/space",
     )
     .await;
 
-    // ── Child 1: Certified FreezeEpoch + Parent Single-Seat Arbitration ──
+    // ── 1. Strict-hierarchy ManagedChild creation: Editor rejected; Manager & Owner succeed ──
     let team_id = AccessDomainId::from_bytes([0xEA; 32]);
+    assert!(
+        carol
+            .os
+            .create_child_domain(
+                space_id,
+                team_id,
+                "Editor Rejected Team",
+                "/team_denied",
+                BTreeMap::from([(dave.user.user_id(), GrantableRole::Editor)]),
+                [31; 32],
+            )
+            .await
+            .is_err(),
+        "Editor in parent Space MUST be rejected when creating a ManagedChild"
+    );
+
+    // Promote Carol to parent Manager so Carol can create `team_id`.
+    alice
+        .os
+        .set_member_role(space_id, carol.user.user_id(), GrantableRole::Manager)
+        .await
+        .expect("promote carol to parent Manager");
+    carol
+        .fabric
+        .sync_with_peer(alice.endpoint, space_id)
+        .await
+        .expect("carol sync parent promotion");
+
     let team = carol
         .os
         .create_child_domain(
@@ -2170,21 +2316,70 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             "Frontend Team",
             "/team",
             BTreeMap::from([
-                (alice.user.user_id(), GrantableRole::Editor),
                 (dave.user.user_id(), GrantableRole::Editor),
+                (bob.user.user_id(), GrantableRole::Editor),
             ]),
             [31; 32],
         )
         .await
-        .expect("team child");
-    // Carol writes a historical file BEFORE sealing epoch 0!
+        .expect("parent Manager creates ManagedChild");
+
+    // Parent Owner (Alice) is automatically sovereign Owner of `team_id`; Carol is Manager.
+    let team_created = carol
+        .local
+        .domain_state(team_id)
+        .expect("team state")
+        .expect("team exists");
+    assert_eq!(team_created.current_owner(), alice.user.user_id());
+    assert_eq!(team_created.owner_epoch(), 0);
+    assert_eq!(
+        team_created.members().get(&alice.user.user_id()),
+        Some(&Role::Owner)
+    );
+    assert_eq!(
+        team_created.members().get(&carol.user.user_id()),
+        Some(&Role::Manager)
+    );
+    assert_eq!(
+        team_created.members().get(&dave.user.user_id()),
+        Some(&Role::Editor)
+    );
+    assert_eq!(
+        team_created.members().get(&bob.user.user_id()),
+        Some(&Role::Editor)
+    );
+
+    // Parent Owner (Alice) can also directly create a ManagedChild.
+    let owner_child_id = AccessDomainId::from_bytes([0xEB; 32]);
+    let owner_child = alice
+        .os
+        .create_child_domain(
+            space_id,
+            owner_child_id,
+            "Executive Board",
+            "/exec",
+            BTreeMap::from([(dave.user.user_id(), GrantableRole::Manager)]),
+            [32; 32],
+        )
+        .await
+        .expect("parent Owner creates ManagedChild");
+    share_domain_bootstrap(
+        &alice,
+        &[&dave],
+        owner_child_id,
+        owner_child.root_dir,
+        "/exec",
+    )
+    .await;
+
+    // Carol writes a historical file BEFORE parent revocation & ownership transfer.
     let hist_path = VfsPath::parse("/team/history.txt").expect("p");
     let (hist_obj, hist_rid) = carol
         .os
         .vfs()
         .write_file(
             &hist_path,
-            b"pre-revocation history",
+            b"pre-cascade history",
             BlobCompressionPolicy::default(),
             NodeFlags::NONE,
         )
@@ -2201,278 +2396,120 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         .domain_phase_secret(team_id, phase0_control)
         .expect("sec")
         .expect("exists");
-    // Carol executes terminal FreezeEpoch to produce a protocol-certified takeover base!
-    let team_base_control = carol
-        .os
-        .freeze_child_epoch(team_id, Some(alice.device.device_ref()))
-        .await
-        .expect("carol freezes epoch 0");
-    // After FreezeEpoch, Carol MUST NOT be able to append any further same-epoch control op!
-    assert!(
-        carol
-            .os
-            .set_designated_successor(team_id, Some(dave.device.device_ref()))
-            .await
-            .is_err(),
-        "FreezeEpoch MUST terminally forbid any further same-epoch control op"
-    );
 
-    // Share team child with Alice, Alice2, Dave, and Outsider (even if Outsider learns control metadata!)
+    // Bootstrap `team_id` to Alice, Dave, and Bob; sync Alice & Dave now, keep Bob offline until after cascade!
     share_domain_bootstrap(
         &carol,
-        &[&alice, &alice2, &dave, &outsider],
+        &[&alice, &dave, &bob],
         team_id,
         team.root_dir,
         "/team",
     )
     .await;
-    // Alice & Alice2 sync history BEFORE takeover; Dave stays offline until AFTER takeover to test HistorySeal catchup!
     alice
         .fabric
         .sync_with_peer(carol.endpoint, team_id)
         .await
         .expect("alice sync hist");
-    alice2
-        .fabric
+    dave.fabric
         .sync_with_peer(carol.endpoint, team_id)
         .await
-        .expect("alice2 sync hist");
+        .expect("dave sync hist");
 
-    // ── Child 2: Anti-Hijack test (Parent admin tries granting to Outsider who is NOT in child_hijack) ──
-    let hijack_id = AccessDomainId::from_bytes([0xEB; 32]);
-    let hijack = carol
-        .os
-        .create_child_domain(
-            space_id,
-            hijack_id,
-            "Secret Team",
-            "/secret_team",
-            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
-            [32; 32],
-        )
-        .await
-        .expect("hijack child");
-    let hijack_base = carol
-        .os
-        .freeze_child_epoch(hijack_id, None)
-        .await
-        .expect("freeze hijack child");
-    share_domain_bootstrap(
-        &carol,
-        &[&alice, &outsider],
-        hijack_id,
-        hijack.root_dir,
-        "/secret_team",
-    )
-    .await;
-
-    // ── Child 3: Uncertified Child (only advisory SetDesignatedSuccessor, NO FreezeEpoch!) ──
-    // Without a terminal FreezeEpoch, neither advisory DesignatedSuccessor nor
-    // a parent blind grant may take over (prevents historical base_control revocation rollback).
-    let uncertified_id = AccessDomainId::from_bytes([0xEC; 32]);
-    let uncertified_child = carol
-        .os
-        .create_child_domain(
-            space_id,
-            uncertified_id,
-            "Uncertified Child",
-            "/auto",
-            BTreeMap::from([(alice.user.user_id(), GrantableRole::Editor)]),
-            [33; 32],
-        )
-        .await
-        .expect("uncertified child");
-    let uncertified_base = carol
-        .os
-        .set_designated_successor(uncertified_id, Some(alice.device.device_ref()))
-        .await
-        .expect("set advisory designated successor");
-    share_domain_bootstrap(
-        &carol,
-        &[&alice, &alice2],
-        uncertified_id,
-        uncertified_child.root_dir,
-        "/auto",
-    )
-    .await;
-    alice
-        .fabric
-        .sync_with_peer(carol.endpoint, uncertified_id)
-        .await
-        .expect("alice sync uncertified child");
-
-    // Anti-hijack check 1: Parent admin CANNOT hijack a child while Carol (Owner) is STILL active
-    // in parent Space — even when Carol has already issued FreezeEpoch!
-    let epoch_1 = NonZeroU64::new(1).expect("nz");
-    let premature_grant = alice
-        .os
-        .authorize_child_takeover(
-            space_id,
-            team_id,
-            epoch_1,
-            team_base_control,
-            alice.device.device_ref(),
-        )
-        .await
-        .expect("parent records grant");
+    // ── 2. SpaceOs::transfer_ownership authorization & topology guardrails ──
+    assert!(
+        dave.os
+            .transfer_ownership(space_id, carol.user.user_id())
+            .await
+            .is_err(),
+        "Manager MUST NOT invoke transfer_ownership"
+    );
     assert!(
         alice
             .os
-            .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
+            .transfer_ownership(space_id, alice.user.user_id())
             .await
             .is_err(),
-        "MUST reject takeover while current child Owner is still active in parent Space"
+        "Owner MUST NOT transfer ownership to self"
     );
-
-    // Single-seat check: A SECOND AuthorizeChildTakeover for the same (team_id, epoch=1) MUST be rejected!
     assert!(
         alice
             .os
-            .authorize_child_takeover(
-                space_id,
-                team_id,
-                epoch_1,
-                team_base_control,
-                dave.device.device_ref(),
-            )
+            .transfer_ownership(space_id, UserId::from_bytes([0x99; 32]))
             .await
             .is_err(),
-        "Parent single-writer chain MUST enforce single-seat uniqueness per (child_domain, target_owner_epoch)"
+        "Owner MUST NOT transfer ownership to a non-member"
+    );
+    assert!(
+        alice
+            .os
+            .transfer_ownership(team_id, dave.user.user_id())
+            .await
+            .is_err(),
+        "Direct transfer_ownership on a ManagedChild MUST be rejected (sovereignty cascades from parent)"
     );
 
-    // Now Alice revokes Carol from parent Space!
+    // ── 3. Parent revocation cascade + immediate effective-role strip + advance_child_parent_anchor ──
     alice
         .os
         .remove_member(space_id, carol.user.user_id())
         .await
-        .expect("revoke carol from company");
-    assert!(
+        .expect("revoke carol from parent Space");
+
+    // Live effective role in child is stripped IMMEDIATELY, before advancing child anchor!
+    assert_eq!(
         alice
             .local
-            .domain_state(team_id)
-            .expect("s")
-            .expect("e")
-            .is_frozen(),
-        "team_id must freeze once Carol is revoked from parent"
-    );
-
-    // Anti-hijack check 2: Parent admin authorizes Outsider (NOT in hijack_id) -> L1 child MUST reject!
-    let hijack_grant = alice
-        .os
-        .authorize_child_takeover(
-            space_id,
-            hijack_id,
-            epoch_1,
-            hijack_base,
-            outsider.device.device_ref(),
-        )
-        .await
-        .expect("parent blind grant to outsider");
-    outsider
-        .fabric
-        .sync_with_peer(alice.endpoint, space_id)
-        .await
-        .expect("outsider sync parent");
-    assert!(
-        outsider
-            .os
-            .claim_child_takeover(hijack_id, TakeoverProof::new(hijack_grant))
-            .await
-            .is_err(),
-        "L1 MUST reject parent blind arbitration targeting an outsider who was not a child member!"
-    );
-
-    // Certified-base check: Parent grants takeover on UNCERTIFIED child (no FreezeEpoch) -> MUST fail with TakeoverBaseNotCertified!
-    let uncertified_grant = alice
-        .os
-        .authorize_child_takeover(
-            space_id,
-            uncertified_id,
-            epoch_1,
-            uncertified_base,
-            alice.device.device_ref(),
-        )
-        .await
-        .expect("parent blind grant on uncertified base");
-    assert!(
-        alice
-            .os
-            .claim_child_takeover(uncertified_id, TakeoverProof::new(uncertified_grant))
-            .await
-            .is_err(),
-        "L1 MUST reject takeover when base_control is NOT a terminal FreezeEpoch"
+            .effective_role(team_id, carol.user.user_id())
+            .expect("effective role"),
+        None,
+        "parent RemoveMember must immediately strip Carol's live effective role in team_id"
     );
     assert!(
         alice
             .local
-            .domain_state(uncertified_id)
-            .expect("s")
-            .expect("e")
-            .is_frozen(),
-        "uncertified child stays Frozen read-only archive when owner is unexpectedly revoked"
+            .is_publish_blocked_by_barrier(team_id)
+            .expect("barrier active"),
+        "pre-rotation barrier must activate on team_id after parent removes a child member"
     );
-
-    // Wrong-device check: Alice's Dev2 (!= authorized Alice Dev1) MUST fail takeover!
-    alice2
-        .fabric
-        .sync_with_peer(alice.endpoint, space_id)
-        .await
-        .expect("alice2 sync parent");
     assert!(
-        alice2
+        alice
             .os
-            .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
+            .vfs()
+            .write_file(
+                &VfsPath::parse("/team/blocked.txt").expect("p"),
+                b"must not publish under stale key",
+                BlobCompressionPolicy::default(),
+                NodeFlags::NONE,
+            )
             .await
             .is_err(),
-        "Wrong device (Alice Dev2 != Alice Dev1) MUST be rejected on takeover"
+        "shared writes must block while pre-rotation barrier is active"
     );
 
-    // ── Unified certified takeover succeeds on exact authorized device Alice Dev1! ──
-    let new_phase_head = alice
-        .os
-        .claim_child_takeover(team_id, TakeoverProof::new(premature_grant))
-        .await
-        .expect("Alice Dev1 seamlessly claims certified takeover");
-    let team_after = alice.local.domain_state(team_id).expect("s").expect("e");
-    assert!(!team_after.is_frozen());
-    assert_eq!(team_after.owner_epoch(), 1);
-    assert_eq!(team_after.current_owner(), alice.user.user_id());
-    assert!(!team_after.members().contains_key(&carol.user.user_id()));
-    assert!(team_after.sealed_phases().contains_key(&phase0_control));
-
-    // Original team domain seamlessly continues accepting writes on original VFS path!
-    let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
+    // Alice advances `team_id` parent anchor -> strips Carol, seals Phase 0, rotates key, clears barrier.
     alice
         .os
-        .vfs()
-        .write_file(
-            &cont_path,
-            b"seamless post-takeover write",
-            BlobCompressionPolicy::default(),
-            NodeFlags::NONE,
-        )
+        .advance_child_parent_anchor(team_id)
         .await
-        .expect("post-takeover write");
-    assert_eq!(
-        alice
-            .os
-            .vfs()
-            .read_file(&hist_path)
-            .await
-            .expect("old hist"),
-        b"pre-revocation history"
+        .expect("alice advances child parent anchor to strip Carol");
+    let team_after_rev = alice.local.domain_state(team_id).expect("s").expect("e");
+    assert!(
+        !team_after_rev.members().contains_key(&carol.user.user_id()),
+        "Carol must be stripped from team_id members after advance_child_parent_anchor"
     );
-    assert_eq!(
-        alice
-            .os
-            .vfs()
-            .read_file(&cont_path)
-            .await
-            .expect("new file"),
-        b"seamless post-takeover write"
+    assert!(
+        team_after_rev.sealed_phases().contains_key(&phase0_control),
+        "advance_child_parent_anchor stripping a member must seal the prior phase"
+    );
+    assert!(
+        !alice
+            .local
+            .is_publish_blocked_by_barrier(team_id)
+            .expect("barrier cleared")
     );
 
-    // Remote post-seal adversarial injection by revoked Carol under closed Phase 0 MUST be DeterministicallyRejected
+    // Remote post-seal injection by revoked Carol under closed Phase 0 MUST be DeterministicallyRejected
     // and NEVER pollute Alice's local_works!
     let local_works_before = alice.fabric.list_local_works().expect("lw").len();
     let bad_payload = RecordPayloadV1::Inline(
@@ -2492,7 +2529,6 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
             author: carol.device.device_ref(),
             policy_phase: phase0_control,
             parents: BoundedCanonicalSet::singleton(hist_rid).expect("parents"),
-            write_grant: None,
         },
         &forged_post_seal_pt,
         &phase0_secret,
@@ -2515,29 +2551,177 @@ async fn two_tier_seamless_child_takeover_history_seal_and_remote_rejection() {
         "Remote ClosedPhase rejection must NEVER pollute local_works!"
     );
 
-    // Offline member Dave catches up AFTER takeover: syncs control chain + HPKE-sealed Phase 1
-    // secret directly from Alice, and admits BOTH sealed Phase 0 historical record AND new Phase 1 record!
-    let _ = new_phase_head;
+    // ── 4. Parent ownership transfer cascading to ManagedChild via advance_child_parent_anchor ──
+    alice
+        .os
+        .transfer_ownership(space_id, dave.user.user_id())
+        .await
+        .expect("alice transfers root Space ownership to Dave");
+
+    let space_after_xfer = alice.local.domain_state(space_id).expect("s").expect("e");
+    assert_eq!(space_after_xfer.current_owner(), dave.user.user_id());
+    assert_eq!(space_after_xfer.owner_epoch(), 1);
+    assert_eq!(
+        space_after_xfer.members().get(&dave.user.user_id()),
+        Some(&Role::Owner)
+    );
+    assert_eq!(
+        space_after_xfer.members().get(&alice.user.user_id()),
+        Some(&Role::Manager)
+    );
+    // Former owner Alice (now Manager) MUST NOT transfer ownership again.
+    assert!(
+        alice
+            .os
+            .transfer_ownership(space_id, bob.user.user_id())
+            .await
+            .is_err(),
+        "Former owner demoted to Manager MUST NOT transfer ownership again"
+    );
+
+    // Dave syncs parent Space + child `team_id` from Alice, then cascades parent ownership via AdvanceParentAnchor!
     dave.fabric.add_peer(alice.endpoint);
+    dave.fabric
+        .sync_with_peer(alice.endpoint, space_id)
+        .await
+        .expect("dave sync parent ownership transfer");
     dave.fabric
         .sync_with_peer(alice.endpoint, team_id)
         .await
-        .expect("dave sync post-takeover");
+        .expect("dave sync team revocation");
+
+    dave.os
+        .advance_child_parent_anchor(team_id)
+        .await
+        .expect("new parent Owner Dave cascades ownership into ManagedChild");
+
+    let team_after_xfer = dave.local.domain_state(team_id).expect("s").expect("e");
     assert_eq!(
-        dave.os
+        team_after_xfer.current_owner(),
+        dave.user.user_id(),
+        "parent TransferOwnership must cascade to ManagedChild current_owner on AdvanceParentAnchor"
+    );
+    assert_eq!(
+        team_after_xfer.owner_epoch(),
+        1,
+        "ManagedChild owner_epoch must mirror anchored parent owner_epoch"
+    );
+    assert_eq!(
+        team_after_xfer.members().get(&dave.user.user_id()),
+        Some(&Role::Owner)
+    );
+    assert_eq!(
+        team_after_xfer.members().get(&alice.user.user_id()),
+        None,
+        "Carol-founded child had Alice only via dynamic parent-Owner sovereignty; transfer hands sovereignty cleanly to Dave"
+    );
+    assert!(
+        !team_after_xfer
+            .members()
+            .contains_key(&carol.user.user_id())
+    );
+
+    // On Alice-founded `owner_child_id`, parent TransferOwnership cascades to Dave as Owner
+    // while preserving founder Alice as Manager!
+    dave.os
+        .advance_child_parent_anchor(owner_child_id)
+        .await
+        .expect("new parent Owner Dave cascades ownership into Alice-founded child");
+    let exec_after_xfer = dave
+        .local
+        .domain_state(owner_child_id)
+        .expect("s")
+        .expect("e");
+    assert_eq!(exec_after_xfer.current_owner(), dave.user.user_id());
+    assert_eq!(exec_after_xfer.owner_epoch(), 1);
+    assert_eq!(
+        exec_after_xfer.members().get(&dave.user.user_id()),
+        Some(&Role::Owner)
+    );
+    assert_eq!(
+        exec_after_xfer.members().get(&alice.user.user_id()),
+        Some(&Role::Manager),
+        "Child founder Alice transitions to Manager when parent ownership transfers to Dave"
+    );
+
+    // Dave seamlessly exercises sovereign Owner governance & writes on the original VFS path!
+    dave.os
+        .set_member_role(team_id, bob.user.user_id(), GrantableRole::Manager)
+        .await
+        .expect("new sovereign child Owner Dave promotes Bob to Manager");
+    let cont_path = VfsPath::parse("/team/continued.txt").expect("p");
+    dave.os
+        .vfs()
+        .write_file(
+            &cont_path,
+            b"seamless post-transfer write by Dave",
+            BlobCompressionPolicy::default(),
+            NodeFlags::NONE,
+        )
+        .await
+        .expect("post-transfer write");
+    assert_eq!(
+        dave.os.vfs().read_file(&hist_path).await.expect("old hist"),
+        b"pre-cascade history"
+    );
+    assert_eq!(
+        dave.os.vfs().read_file(&cont_path).await.expect("new file"),
+        b"seamless post-transfer write by Dave"
+    );
+
+    // Sync child cascades back to Alice: Alice MUST NOT remove sovereign Owner Dave on either child!
+    alice
+        .fabric
+        .sync_with_peer(dave.endpoint, owner_child_id)
+        .await
+        .expect("alice sync cascaded exec ownership");
+    assert!(
+        alice
+            .os
+            .remove_member(owner_child_id, dave.user.user_id())
+            .await
+            .is_err(),
+        "Former owner Alice (now Manager on owner_child_id) MUST NOT remove sovereign Owner Dave"
+    );
+    assert!(
+        alice
+            .os
+            .remove_member(team_id, dave.user.user_id())
+            .await
+            .is_err(),
+        "Former owner Alice MUST NOT remove new sovereign Owner Dave on team_id"
+    );
+
+    // Offline member Bob catches up AFTER both revocation & ownership transfer:
+    // syncs parent & child directly from Dave and reads BOTH sealed Phase 0 history AND post-transfer writes!
+    bob.fabric.add_peer(dave.endpoint);
+    bob.fabric
+        .sync_with_peer(dave.endpoint, space_id)
+        .await
+        .expect("bob sync parent");
+    bob.fabric
+        .sync_with_peer(dave.endpoint, team_id)
+        .await
+        .expect("bob sync team post-cascade");
+    let bob_team_state = bob.local.domain_state(team_id).expect("s").expect("e");
+    assert_eq!(bob_team_state.current_owner(), dave.user.user_id());
+    assert_eq!(bob_team_state.owner_epoch(), 1);
+    assert!(!bob_team_state.members().contains_key(&carol.user.user_id()));
+    assert_eq!(
+        bob.os
             .vfs()
             .read_file(&hist_path)
             .await
-            .expect("dave reads sealed Phase 0 hist"),
-        b"pre-revocation history"
+            .expect("bob reads sealed Phase 0 hist"),
+        b"pre-cascade history"
     );
     assert_eq!(
-        dave.os
+        bob.os
             .vfs()
             .read_file(&cont_path)
             .await
-            .expect("dave reads new Phase 1 file"),
-        b"seamless post-takeover write"
+            .expect("bob reads post-transfer file"),
+        b"seamless post-transfer write by Dave"
     );
 }
 
@@ -2614,8 +2798,8 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
         .domain_state(space_id)
         .expect("state")
         .expect("exists")
-        .control_records()
-        .count();
+        .control_records_topo()
+        .len();
 
     // Non-admin Bob locally removes/forgets the space without rotating keys or touching peers.
     bob.fabric
@@ -2645,8 +2829,8 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
         .domain_state(space_id)
         .expect("state after")
         .expect("exists after")
-        .control_records()
-        .count();
+        .control_records_topo()
+        .len();
     assert_eq!(
         alice_controls_before, alice_controls_after,
         "local space removal must not emit control records or rotate keys"

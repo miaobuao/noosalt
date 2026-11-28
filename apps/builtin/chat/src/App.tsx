@@ -75,6 +75,7 @@ import {
   createSpaceChannel,
   listAllConversations,
   listConversationMessagesPage,
+  listDirectMessageSpaces,
   listReactionsForMessages,
   readConversationReceipts,
   upsertConversationReaction,
@@ -253,6 +254,10 @@ export function App() {
   const canWriteActiveSpace = createMemo(() => {
     const sp = activeSpace();
     return sp ? sp.canWrite : env().canWriteSpace;
+  });
+  const canManageActiveSpace = createMemo(() => {
+    const role = activeSpace()?.role;
+    return role === "Owner" || role === "Manager";
   });
   const activeChannelsRoot = createMemo(() => {
     const hex = activeSpaceHex().trim().toLowerCase();
@@ -881,9 +886,17 @@ export function App() {
       return;
     }
     try {
-      const memberList = await spacekernel.members
-        .list({ spaceHex: spHex })
-        .catch(() => [] as MemberInfo[]);
+      const [memberList, dmSpaces] = await Promise.all([
+        spacekernel.members
+          .list({ spaceHex: spHex })
+          .catch(() => [] as MemberInfo[]),
+        listDirectMessageSpaces({
+          vfs: spacekernel.vfs,
+          spaces: spaces(),
+          listSpaceMembers: (hex) => spacekernel.members.list({ spaceHex: hex }),
+          defaultChannelTitle: dict().defaultChannelTitle,
+        }).catch(() => []),
+      ]);
       if (disposed) return;
       const safeMembers = Array.isArray(memberList) ? memberList : [];
       setMembers(safeMembers);
@@ -896,6 +909,7 @@ export function App() {
         members: safeMembers,
         channelsRoot: activeChannelsRoot(),
         defaultChannelTitle: dict().defaultChannelTitle,
+        dmSpaces,
       });
       if (disposed) return;
       setConversations(items);
@@ -1076,6 +1090,11 @@ export function App() {
     if (existing) {
       setCreateModal({ kind: "none" });
       await selectConversation(existing.conversationId);
+      return;
+    }
+    if (!canManageActiveSpace()) {
+      setCreateModal({ kind: "none" });
+      setErrorMsg(dict().dmRootSpaceHint);
       return;
     }
     setCreateModal({ kind: "dm", busy: true });
@@ -2041,11 +2060,11 @@ export function App() {
             </div>
           </Show>
 
-          <Show when={otherMembers().length > 0 || grouped().groups.length > 0}>
+          <Show when={(canManageActiveSpace() && otherMembers().length > 0) || grouped().groups.length > 0}>
             <div class="chat-section">
               <div class="chat-section-head">
                 <span class="chat-section-label">{dict().groupsSection}</span>
-                <Show when={otherMembers().length > 0}>
+                <Show when={canManageActiveSpace() && otherMembers().length > 0}>
                   <button
                     type="button"
                     class="chat-mini-btn"

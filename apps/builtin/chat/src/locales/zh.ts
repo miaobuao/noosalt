@@ -15,7 +15,9 @@ export const chatZh: ChatDict = {
   newGroupTitle: "新建私密群聊",
   addMemberGroup: "拉人建新群…",
   groupTitlePlaceholder: "群名称（可选）",
-  groupHistoryNotice: "将创建全新的端到端加密私密群组，不会共享过往私聊记录。",
+  groupHistoryNotice: "将创建全新的端到端加密空间私有频道，不会共享过往私聊记录。",
+  dmRootSpaceHint:
+    "独立私聊使用两人专属根空间保存，可在工作台创建新空间并邀请对方开启，不受任何团队空间成员变动影响。",
   selectMembers: "选择成员",
   noOtherMembers: "邀请其他成员加入此空间后，即可发起端到端私聊或私密群组。",
   noConversations: "选择一段会话",

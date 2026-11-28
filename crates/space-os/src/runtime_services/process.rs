@@ -27,11 +27,11 @@ use super::instances::{
     VisibleResumeOutcome, WmEvent,
 };
 use super::manifest::{
-    Actor, ApprovedMount, CAP_SERVICE_BACKGROUND, CONTRACT_SURFACE_WM, ContextDomain,
-    DomainKind, LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, SystemCapability,
-    UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries,
-    guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
-    load_safe_icon_data_url, parse_capability_set, topic_pattern_matches, validate_app_mount_point,
+    Actor, ApprovedMount, CAP_SERVICE_BACKGROUND, CONTRACT_SURFACE_WM, ContextDomain, DomainKind,
+    LaunchType, PKG_WORKBENCH, PackageRef, RequestedMount, SystemCapability, UnitActivation,
+    UnitKind, UnitSpec, UnitSubject, UnitTrigger, collect_tree_entries, guess_bundle_mime,
+    http_host_matches_pattern, is_reserved_system_package, load_safe_icon_data_url,
+    parse_capability_set, topic_pattern_matches, validate_app_mount_point,
     validate_capability_mutual_exclusion, validate_event_topic, validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
@@ -1356,11 +1356,8 @@ impl ProcessManager {
                 && info.local_role.is_some()
                 && !info.parent_access_blocked
             {
-                let active = !info.frozen;
-                let files_writable =
-                    active && matches!(info.local_role, Some(role) if role.can_edit());
-                let apps_writable =
-                    active && matches!(info.local_role, Some(Role::Owner | Role::Manager));
+                let files_writable = matches!(info.local_role, Some(role) if role.can_edit());
+                let apps_writable = matches!(info.local_role, Some(Role::Owner | Role::Manager));
                 ready.push((SpaceId::from_domain(domain), files_writable, apps_writable));
             }
         }
@@ -1636,9 +1633,7 @@ impl ProcessManager {
             .await
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
-        Ok(!info.frozen
-            && !info.parent_access_blocked
-            && matches!(info.local_role, Some(role) if role.can_edit()))
+        Ok(!info.parent_access_blocked && matches!(info.local_role, Some(role) if role.can_edit()))
     }
 }
 
@@ -2171,10 +2166,7 @@ impl ProcessManager {
         };
         drop(_guard);
 
-        if resolved
-            .manifest
-            .provides_contract(CONTRACT_SURFACE_WM)
-        {
+        if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
             return Err(VfsError::PermissionDenied);
         }
 
@@ -2523,10 +2515,7 @@ impl ProcessManager {
         )
         .await?;
         drop(_guard);
-        if resolved
-            .manifest
-            .provides_contract(CONTRACT_SURFACE_WM)
-        {
+        if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
             return Err(VfsError::PermissionDenied);
         }
         let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
@@ -3027,7 +3016,7 @@ impl ProcessManager {
         if info.parent_domain.is_some() || info.local_role.is_none() || info.parent_access_blocked {
             return Err(VfsError::PermissionDenied);
         }
-        let can_write = !info.frozen && matches!(info.local_role, Some(role) if role.can_edit());
+        let can_write = matches!(info.local_role, Some(role) if role.can_edit());
         let effective_writable = writable && can_write;
         let mp = if mount_point.starts_with("/ctx/") {
             let parsed = VfsPath::parse(mount_point)?;
@@ -3168,9 +3157,8 @@ impl ProcessManager {
         if rel.is_root() {
             return Err(VfsError::PermissionDenied);
         }
-        let can_write = !info.frozen
-            && !info.parent_access_blocked
-            && matches!(info.local_role, Some(role) if role.can_edit());
+        let can_write =
+            !info.parent_access_blocked && matches!(info.local_role, Some(role) if role.can_edit());
         // A1: Mounting a child domain writable requires explicit PID CAP_DOMAINS_MANAGE,
         // never CAP_DOMAINS_READ alone!
         let pid_can_write_domains = proc_ref.has_capability(SystemCapability::DomainsManage);
@@ -3472,10 +3460,7 @@ impl ProcessManager {
         ))
         .await?;
         drop(_guard);
-        if resolved_pkg
-            .manifest
-            .provides_contract(CONTRACT_SURFACE_WM)
-        {
+        if resolved_pkg.manifest.provides_contract(CONTRACT_SURFACE_WM) {
             return Err(VfsError::PermissionDenied);
         }
         let matched_unit_id = resolved_pkg

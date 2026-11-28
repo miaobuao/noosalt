@@ -14,14 +14,14 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
     BoundedCanonicalSet, CanonicalSet, CeremonySecret, DagPolicy, DeviceIdentity, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, DomainVisibility, EndpointId,
-    GrantAudience, GrantableRole, HistorySealV1, INVITATION_ALPN, InlinePayload, InvitationWireReq,
-    InvitationWireResp, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS, NodeError, ObjectFlags,
-    ObjectGenesisV1, ObjectNonce, PAIRING_ALPN, PairingWireReq, PairingWireResp, PhaseSecret,
-    RECOVERY_ALPN, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RecoveryWireReq,
-    RecoveryWireResp, RetentionRef, SignedRecordV1, SpaceId, StorageEpoch, SubkeyClaimV1,
-    TakeoverProof, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
-    WriteGrantId, WriteGrantSpec, WritePolicy,
+    DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1, DomainTopology, EndpointId,
+    GrantAudience, GrantableRole, HistorySealV1, INVITATION_ALPN, InlinePayload, InvitationId,
+    InvitationWireReq, InvitationWireResp, JoinGrantSpec, KernelError, LocalNode,
+    MAX_INLINE_SEAL_RECORDS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce, PAIRING_ALPN,
+    PairingWireReq, PairingWireResp, PhaseSecret, RECOVERY_ALPN, RecordContextV1, RecordPayloadV1,
+    RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp, RetentionRef, SignedRecordV1, SpaceId,
+    StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WireValue, WritePolicy,
 };
 use peer_fabric::{
     AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
@@ -131,7 +131,6 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -188,7 +187,7 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
     assert!(matches!(resp2, RecoveryWireResp::Rejected { .. }));
     stream2.close().await;
 
-    // 2b-pre. F-05: Already-initialized node MUST refuse adopt_device_identity / recovery!
+    // 2b-pre. Already-initialized node MUST refuse adopt_device_identity / recovery!
     let overwrite_res = bob_fab
         .recover_identity_from_peer(alice_user.clone(), assist.clone())
         .await;
@@ -242,7 +241,6 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -353,14 +351,13 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
     let domain = AccessDomainId::from_bytes([9u8; 32]);
     let genesis = DomainControlRecordV1::sign(
         domain,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: user.user_id(),
             },
@@ -397,7 +394,6 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
             author: device.device_ref(),
             policy_phase: head,
             parents: BoundedCanonicalSet::default(),
-            write_grant: None,
         },
         &RecordPlaintextV1::genesis(
             StorageEpoch::from_unix_ms(1_700_000_000_000),
@@ -424,7 +420,7 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
     node.lock().await.expect("lock node");
     assert!(matches!(node.local_device(), Err(NodeError::Locked)));
     assert!(matches!(
-        node.get_record(domain, rec_id),
+        node.get_record_async(domain, rec_id).await,
         Err(NodeError::Locked)
     ));
     assert!(matches!(
@@ -440,7 +436,7 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
         Err(NodeError::Locked)
     ));
     assert!(matches!(
-        node.object_records(domain, obj_id),
+        node.object_records_async(domain, obj_id).await,
         Err(NodeError::Locked)
     ));
 
@@ -464,7 +460,8 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
             .is_some()
     );
     let rec = node
-        .get_record(domain, rec_id)
+        .get_record_async(domain, rec_id)
+        .await
         .expect("get record after unlock")
         .expect("record present");
     assert_eq!(rec.0.record_id(), rec_id);
@@ -500,7 +497,6 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: domain_a,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
         })
@@ -509,7 +505,6 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: domain_b,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
@@ -606,7 +601,7 @@ async fn fetch_chunks_blocks_cross_domain_chunk_oracle() {
 // ==================== Production-Path Exploit Regression Tests ====================
 
 #[tokio::test]
-async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
+async fn phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2001, 1_700_000_000_000));
     let store = Arc::new(InMemoryRawStore::new());
@@ -630,14 +625,13 @@ async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
     let domain = AccessDomainId::from_bytes([0x71; 32]);
     let genesis = DomainControlRecordV1::sign(
         domain,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: user.user_id(),
             },
@@ -651,23 +645,35 @@ async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
         .await
         .expect("register secret");
 
-    // Raw WAL scan MUST NOT contain the 32-byte plaintext PhaseSecret anywhere!
-    let page = store
-        .scan_range(
-            KvNamespace::Kernel(0),
-            KeyRange::default(),
-            None,
-            NonZeroU32::new(1024).expect("nz"),
-        )
-        .await
-        .expect("scan kernel log");
-    assert!(!page.entries().is_empty());
-    for (_, val) in page.entries() {
-        assert!(
-            !val.windows(secret_bytes.len()).any(|w| w == secret_bytes),
-            "plaintext PhaseSecret MUST NOT appear in raw KV store"
-        );
+    // Raw KV scan across all kernel buckets MUST NOT contain the 32-byte plaintext PhaseSecret!
+    let mut total_entries = 0usize;
+    let mut phase_secret_bucket_entries = 0usize;
+    for bucket in 0u8..=14u8 {
+        let page = store
+            .scan_range(
+                KvNamespace::Kernel(bucket),
+                KeyRange::default(),
+                None,
+                NonZeroU32::new(1024).expect("nz"),
+            )
+            .await
+            .expect("scan kernel bucket");
+        total_entries += page.entries().len();
+        if bucket == 3 {
+            phase_secret_bucket_entries = page.entries().len();
+        }
+        for (_, val) in page.entries() {
+            assert!(
+                !val.windows(secret_bytes.len()).any(|w| w == secret_bytes),
+                "plaintext PhaseSecret MUST NOT appear in raw KV store bucket {bucket}"
+            );
+        }
     }
+    assert!(total_entries > 0);
+    assert!(
+        phase_secret_bucket_entries > 0,
+        "sealed phase secret row must be persisted in raw KV store"
+    );
 
     // Reopening the same store with the WRONG KeyPort master key MUST fail AEAD decryption!
     let bad_boot = LocalNode::open_store(
@@ -699,7 +705,7 @@ async fn s1_phase_secrets_sealed_at_rest_and_reject_wrong_master_key() {
 }
 
 #[tokio::test]
-async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
+async fn all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2002, 1_700_000_000_000));
 
@@ -727,7 +733,6 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob_user.user_id(), GrantableRole::Manager),
@@ -804,7 +809,6 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
             author: bob_dev.device_ref(),
             policy_phase: c0,
             parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
-            write_grant: None,
         },
         &RecordPlaintextV1::append(
             StorageEpoch::from_unix_ms(1_700_000_001_000),
@@ -851,7 +855,6 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
             author: carol_dev.device_ref(),
             policy_phase: c1,
             parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
-            write_grant: None,
         },
         &RecordPlaintextV1::append(
             StorageEpoch::from_unix_ms(1_700_000_002_000),
@@ -881,7 +884,7 @@ async fn s2_all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
 }
 
 #[tokio::test]
-async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_device_retire() {
+async fn production_rotation_and_hpke_sync_distribution_on_child_strip_and_device_retire() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2003, 1_700_000_000_000));
 
@@ -919,7 +922,6 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: parent_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([
                 (bob_user.user_id(), GrantableRole::Editor),
@@ -931,7 +933,6 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain: child_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: Some(parent_dom),
             initial_members: BTreeMap::from([
                 (bob_user.user_id(), GrantableRole::Editor),
@@ -997,7 +998,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
         .expose_secret();
     assert_ne!(
         old_child_secret, new_child_secret,
-        "S3: advancing child parent anchor across revocation MUST rotate PhaseSecret"
+        "advancing child parent anchor across revocation MUST rotate PhaseSecret"
     );
 
     // Alice writes a confidential post-revocation record on child_dom.
@@ -1116,7 +1117,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
     assert_ne!(pre_retire_head, post_retire_head);
     assert_ne!(
         pre_retire_secret, post_retire_secret,
-        "S3: retire_device MUST rotate PhaseSecret on owned domains"
+        "retire_device MUST rotate PhaseSecret on owned domains"
     );
 
     let post_retire_payload =
@@ -1178,7 +1179,7 @@ async fn s3_production_rotation_and_hpke_sync_distribution_on_child_strip_and_de
 }
 
 #[tokio::test]
-async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() {
+async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2004, 1_700_000_000_000));
 
@@ -1343,7 +1344,7 @@ async fn s4_pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption
 }
 
 #[tokio::test]
-async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
+async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(2005, 1_700_000_000_000));
 
@@ -1379,25 +1380,27 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     alice_fab
         .create_domain(DomainGenesisSpec {
             domain,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(bob_user.user_id(), GrantableRole::Editor)]),
         })
         .await
         .expect("create domain");
 
-    // --- D1: Sender-side membership check prevents leaking controls/records to non-member! ---
-    let d1_res = alice_fab.sync_with_peer(outsider_ep, domain).await;
-    assert!(d1_res.is_err(), "D1: sync to non-member must fail closed");
+    // --- Sender-side membership check prevents leaking controls/records to non-member! ---
+    let non_member_sync = alice_fab.sync_with_peer(outsider_ep, domain).await;
+    assert!(
+        non_member_sync.is_err(),
+        "sync to non-member must fail closed"
+    );
     assert!(
         outsider_local
             .domain_state(domain)
             .expect("out check")
             .is_none(),
-        "D1: outsider must receive ZERO domain control records"
+        "outsider must receive ZERO domain control records"
     );
 
-    // --- D2: Partial-AOI peer sync MUST NOT discharge obligations outside shared_objects! ---
+    // --- Partial-AOI peer sync MUST NOT discharge obligations outside shared_objects! ---
     bob_fab
         .sync_with_peer(alice_ep, domain)
         .await
@@ -1445,10 +1448,10 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             .pending_obligations()
             .iter()
             .any(|o| o.record_id == rec_b),
-        "D2: obligation for obj_b outside Bob's AOI MUST NOT be discharged!"
+        "obligation for obj_b outside Bob's AOI MUST NOT be discharged!"
     );
 
-    // --- F-03: Subordinate device unilateral SetManagementHost self-promotion rejected! ---
+    // --- Subordinate device unilateral SetManagementHost self-promotion rejected! ---
     let sub_dev = DeviceIdentity::from_seed(alice_user.user_id(), [0x44; 32]);
     let ucs_len = alice_local
         .user_control_records(alice_user.user_id())
@@ -1486,14 +1489,14 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     );
     assert!(
         alice_local.apply_user_control(hijack_host).await.is_err(),
-        "F-03: subordinate device MUST NOT self-promote to management_host"
+        "subordinate device MUST NOT self-promote to management_host"
     );
 
-    // --- F-14: WriteGrant cannot override SubkeyAuthorOnly ownership or survive member removal! ---
-    let subkey_spec = ObjectGenesisV1 {
+    // --- SubkeyAuthorOnly base role enforcement, subkey ownership isolation, and downgrade sealing ---
+    let editors_subkey_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("t"),
         write_policy: WritePolicy::SubkeyAuthorOnly {
-            base: BaseWritePolicy::ManagersOnly,
+            base: BaseWritePolicy::DomainEditors,
         },
         dag_policy: DagPolicy::mergeable(4).expect("cap"),
         flags: ObjectFlags::NONE,
@@ -1501,52 +1504,101 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         creation_nonce: [3; 32],
         initial_content_root: None,
     };
-    let (dir_obj, dir_gen) = alice_fab
-        .create_object(domain, subkey_spec, None, BoundedCanonicalSet::default())
-        .await
-        .expect("subkey dir");
-    let grant_id = WriteGrantId::from_bytes([0x66; 32]);
-    let grant_phase = alice_fab
-        .apply_domain_control(
+    let (editors_dir_obj, editors_dir_gen) = alice_fab
+        .create_object(
             domain,
-            DomainControlOp::IssueWriteGrant {
-                grant: WriteGrantSpec {
-                    grant_id,
-                    grantee: bob_user.user_id(),
-                    object: dir_obj,
-                },
-            },
+            editors_subkey_spec,
+            None,
+            BoundedCanonicalSet::default(),
         )
         .await
-        .expect("issue write grant");
-    let grant_secret = alice_local
-        .domain_phase_secret(domain, grant_phase)
-        .expect("gs")
-        .expect("gs");
-    // Bob tries to mutate ALICE's subkey using his WriteGrant -> MUST be Unauthorized!
+        .expect("editors subkey dir");
+    let mgrs_subkey_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.dir@1").expect("t"),
+        write_policy: WritePolicy::SubkeyAuthorOnly {
+            base: BaseWritePolicy::ManagersOnly,
+        },
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
+        flags: ObjectFlags::NONE,
+        creator_user: alice_user.user_id(),
+        creation_nonce: [4; 32],
+        initial_content_root: None,
+    };
+    let (dir_obj, dir_gen) = alice_fab
+        .create_object(
+            domain,
+            mgrs_subkey_spec,
+            None,
+            BoundedCanonicalSet::default(),
+        )
+        .await
+        .expect("managers subkey dir");
+    let editor_phase = alice_local
+        .domain_state(domain)
+        .expect("dom")
+        .expect("dom")
+        .head();
+    let editor_secret = alice_local
+        .domain_phase_secret(domain, editor_phase)
+        .expect("es")
+        .expect("es");
+    let bob_subkey = SubkeyClaimV1 {
+        owner_user: bob_user.user_id(),
+        nonce: [0x11; 32],
+    };
     let alice_subkey = SubkeyClaimV1 {
         owner_user: alice_user.user_id(),
         nonce: [0x10; 32],
     };
-    let p_hijack =
-        RecordPayloadV1::Inline(InlinePayload::new(b"hijack-alice-subkey".to_vec()).expect("p"));
+
+    // 1. On DomainEditors SubkeyAuthorOnly: Editor Bob omitting subkey hits SubkeyRequired,
+    //    mutating Alice's subkey hits SubkeyUnauthorized, and mutating his own subkey succeeds!
+    let bob_missing_subkey = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: editors_dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: editor_phase,
+            parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_004_000),
+            None,
+            RecordPayloadV1::Inline(InlinePayload::new(b"no-subkey".to_vec()).expect("p")),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &editor_secret,
+        ObjectNonce::from_bytes([4; 24]),
+        &bob_dev,
+    )
+    .expect("seal missing subkey");
+    assert_eq!(
+        alice_local
+            .admit_record_with_fabric_ops(bob_missing_subkey, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit missing subkey"),
+        AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyRequired),
+        "SubkeyAuthorOnly append without SubkeyClaimV1 MUST hit SubkeyRequired"
+    );
     let bob_subkey_attack = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain,
-            object: dir_obj,
+            object: editors_dir_obj,
             author: bob_dev.device_ref(),
-            policy_phase: grant_phase,
-            parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
-            write_grant: Some(grant_id),
+            policy_phase: editor_phase,
+            parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
             StorageEpoch::from_unix_ms(1_700_000_005_000),
             Some(alice_subkey),
-            p_hijack,
+            RecordPayloadV1::Inline(
+                InlinePayload::new(b"hijack-alice-subkey".to_vec()).expect("p"),
+            ),
             BoundedCanonicalSet::default(),
         )
         .expect("pt"),
-        &grant_secret,
+        &editor_secret,
         ObjectNonce::from_bytes([5; 24]),
         &bob_dev,
     )
@@ -1557,10 +1609,189 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             .await
             .expect("admit subkey attack"),
         AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyUnauthorized),
-        "F-14: WriteGrant MUST NOT let Bob overwrite Alice's subkey in SubkeyAuthorOnly"
+        "Editor Bob MUST NOT overwrite Alice's subkey in SubkeyAuthorOnly"
+    );
+    let bob_own_editor_subkey = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: editors_dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: editor_phase,
+            parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_006_000),
+            Some(bob_subkey),
+            RecordPayloadV1::Inline(InlinePayload::new(b"bob-own-editor".to_vec()).expect("p")),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &editor_secret,
+        ObjectNonce::from_bytes([6; 24]),
+        &bob_dev,
+    )
+    .expect("seal bob own editor");
+    assert!(matches!(
+        alice_local
+            .admit_record_with_fabric_ops(
+                bob_own_editor_subkey,
+                AdmissionOrigin::Remote,
+                Vec::new()
+            )
+            .await
+            .expect("admit bob own editor"),
+        AcceptOutcome::Admitted { .. }
+    ));
+
+    // 2. On ManagersOnly SubkeyAuthorOnly: Editor Bob writing even his own subkey MUST fail!
+    let bob_editor_attempt = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: editor_phase,
+            parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_006_500),
+            Some(bob_subkey),
+            RecordPayloadV1::Inline(InlinePayload::new(b"editor-blocked".to_vec()).expect("p")),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &editor_secret,
+        ObjectNonce::from_bytes([14; 24]),
+        &bob_dev,
+    )
+    .expect("seal bob editor attempt");
+    assert_eq!(
+        alice_local
+            .admit_record_with_fabric_ops(bob_editor_attempt, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit editor attempt"),
+        AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyUnauthorized),
+        "Editor MUST NOT write to ManagersOnly SubkeyAuthorOnly object"
     );
 
-    // --- A5: Retired device GossipFrameV1::Ephemeral MUST be dropped! ---
+    // Promote Bob to Manager via SetMemberRole -> writing to ManagersOnly SubkeyAuthorOnly succeeds!
+    let mgr_phase = alice_fab
+        .apply_domain_control(
+            domain,
+            DomainControlOp::SetMemberRole {
+                user: bob_user.user_id(),
+                role: GrantableRole::Manager,
+            },
+        )
+        .await
+        .expect("promote bob to manager");
+    let mgr_secret = alice_local
+        .domain_phase_secret(domain, mgr_phase)
+        .expect("ms")
+        .expect("ms");
+    let bob_own_subkey = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: mgr_phase,
+            parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_007_000),
+            Some(bob_subkey),
+            RecordPayloadV1::Inline(InlinePayload::new(b"bob-own-subkey".to_vec()).expect("p")),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &mgr_secret,
+        ObjectNonce::from_bytes([7; 24]),
+        &bob_dev,
+    )
+    .expect("seal bob own subkey");
+    let bob_own_rid = bob_own_subkey.record_id();
+    assert!(matches!(
+        alice_local
+            .admit_record_with_fabric_ops(bob_own_subkey, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit bob own"),
+        AcceptOutcome::Admitted { .. }
+    ));
+
+    // Downgrade Bob back to Editor via SetMemberRole -> seals mgr_phase and revokes ManagersOnly write access.
+    let demoted_phase = alice_fab
+        .apply_domain_control(
+            domain,
+            DomainControlOp::SetMemberRole {
+                user: bob_user.user_id(),
+                role: GrantableRole::Editor,
+            },
+        )
+        .await
+        .expect("demote bob to editor");
+    let demoted_secret = alice_local
+        .domain_phase_secret(domain, demoted_phase)
+        .expect("ds")
+        .expect("ds");
+    let bob_backdated = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: mgr_phase,
+            parents: BoundedCanonicalSet::singleton(bob_own_rid).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_008_000),
+            Some(bob_subkey),
+            RecordPayloadV1::Inline(
+                InlinePayload::new(b"backdated-mgr-write".to_vec()).expect("p"),
+            ),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &mgr_secret,
+        ObjectNonce::from_bytes([8; 24]),
+        &bob_dev,
+    )
+    .expect("seal backdated");
+    assert_eq!(
+        alice_local
+            .admit_record_with_fabric_ops(bob_backdated, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit backdated"),
+        AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase),
+        "backdated write to sealed Manager phase MUST hit ClosedPhase"
+    );
+    let bob_demoted_write = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain,
+            object: dir_obj,
+            author: bob_dev.device_ref(),
+            policy_phase: demoted_phase,
+            parents: BoundedCanonicalSet::singleton(bob_own_rid).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_009_000),
+            Some(bob_subkey),
+            RecordPayloadV1::Inline(InlinePayload::new(b"post-demotion".to_vec()).expect("p")),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &demoted_secret,
+        ObjectNonce::from_bytes([9; 24]),
+        &bob_dev,
+    )
+    .expect("seal post demotion");
+    assert_eq!(
+        alice_local
+            .admit_record_with_fabric_ops(bob_demoted_write, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit post demotion"),
+        AcceptOutcome::DeterministicallyRejected(KernelError::SubkeyUnauthorized),
+        "demoted Editor MUST NOT write to ManagersOnly SubkeyAuthorOnly object in new phase"
+    );
+
+    // --- Retired device GossipFrameV1::Ephemeral MUST be dropped! ---
     let mut alice_events = alice_fab.watch();
     let bob_ucs_len = bob_local
         .user_control_records(bob_user.user_id())
@@ -1590,11 +1821,11 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     while let Ok(ev) = alice_events.try_recv() {
         assert!(
             !matches!(ev, FabricEvent::EphemeralReceived(ref m) if m.author == bob_dev.device_ref()),
-            "A5: retired device Ephemeral frame MUST NOT be delivered"
+            "retired device Ephemeral frame MUST NOT be delivered"
         );
     }
 
-    // --- D3: >4096 records sealed via HistorySealV1::Chunked survive cold-boot WAL replay! ---
+    // --- >4096 records sealed via HistorySealV1::Chunked survive cold-boot recovery! ---
     let d3_store = Arc::new(InMemoryRawStore::new());
     let d3_key = Arc::new(InMemoryKey::from_seed([0x55; 32]));
     let d3_ep = EndpointId::from_bytes([0x56; 32]);
@@ -1606,25 +1837,24 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
     )
     .await
-    .expect("d3 open");
+    .expect("chunked open");
     let _d3_dev = d3_local
         .initialize_identity(&d3_user, [0x58; 32])
         .await
-        .expect("d3 init");
+        .expect("chunked init");
     let d3_fab = FabricNode::boot(Arc::clone(&d3_local), PeerCaps::default())
         .await
-        .expect("d3 fab");
+        .expect("chunked fab");
     let d3_dom = AccessDomainId::from_bytes([0x92; 32]);
     let d3_other = UserIdentity::from_seed([0x59; 32]).user_id();
     d3_fab
         .create_domain(DomainGenesisSpec {
             domain: d3_dom,
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::from([(d3_other, GrantableRole::Editor)]),
         })
         .await
-        .expect("d3 dom");
+        .expect("chunked dom");
     let d3_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.log@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
@@ -1637,7 +1867,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     let (d3_obj, mut last_rid) = d3_fab
         .create_object(d3_dom, d3_spec, None, BoundedCanonicalSet::default())
         .await
-        .expect("d3 obj");
+        .expect("chunked obj");
     let total_records = MAX_INLINE_SEAL_RECORDS + 40; // 4136 > 4096!
     for i in 1..total_records {
         last_rid = d3_fab
@@ -1652,19 +1882,21 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 retained_refs: BoundedCanonicalSet::default(),
             })
             .await
-            .expect("d3 append");
+            .expect("chunked append");
     }
     // Remove member -> MUST automatically use HistorySealV1::Chunked (SealHistoryChunk)!
     d3_fab
         .apply_domain_control(d3_dom, DomainControlOp::RemoveMember { user: d3_other })
         .await
-        .expect("d3 remove member with >4096 records");
-    let d3_ctrls = d3_local.domain_control_records(d3_dom).expect("d3 ctrls");
+        .expect("remove member with >4096 records");
+    let d3_ctrls = d3_local
+        .domain_control_records(d3_dom)
+        .expect("chunked ctrls");
     assert!(
         d3_ctrls
             .iter()
             .any(|c| matches!(c.history_seal, Some(HistorySealV1::Chunked { .. }))),
-        "D3: >4096 records must produce HistorySealV1::Chunked"
+        ">4096 records must produce HistorySealV1::Chunked"
     );
     // Cold-boot replay from durable snapshot MUST succeed with zero decode errors!
     let recovered_d3_store = d3_store.crash_and_recover();
@@ -1675,7 +1907,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
     )
     .await
-    .expect("D3: cold boot replay with >4096 sealed records MUST succeed!");
+    .expect("cold boot replay with >4096 sealed records MUST succeed!");
     assert_eq!(
         d3_rebooted
             .object_records_async(d3_dom, d3_obj)
@@ -1685,7 +1917,8 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         total_records
     );
 
-    // --- D6a + D6b + D6c: Order-independent seal eviction, retired-device sealed replay, takeover precedence ---
+    // --- Order-independent retroactive seal eviction, retired-device sealed replay,
+    //     and strict-hierarchy Root TransferOwnership -> ManagedChild sovereignty cascade ---
     let _ = GossipFrameV1::Ephemeral {
         target: EphemeralTarget::Presence { object: None },
         channel: EphemeralChannel::new("noop").expect("ch"),
@@ -1696,12 +1929,12 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
     {
         let u_parent = UserIdentity::from_seed([0xA0; 32]);
         let d_parent = DeviceIdentity::from_seed(u_parent.user_id(), [0xB0; 32]);
-        let u_owner = UserIdentity::from_seed([0xA1; 32]);
-        let d_owner = DeviceIdentity::from_seed(u_owner.user_id(), [0xA2; 32]);
+        let u_mgr = UserIdentity::from_seed([0xA1; 32]);
+        let d_mgr = DeviceIdentity::from_seed(u_mgr.user_id(), [0xA2; 32]);
         let u_ed = UserIdentity::from_seed([0xA3; 32]);
         let d_ed = DeviceIdentity::from_seed(u_ed.user_id(), [0xA4; 32]);
-        let u_arb = UserIdentity::from_seed([0xA5; 32]);
-        let d_arb = DeviceIdentity::from_seed(u_arb.user_id(), [0xA6; 32]);
+        let u_new_owner = UserIdentity::from_seed([0xA5; 32]);
+        let d_new_owner = DeviceIdentity::from_seed(u_new_owner.user_id(), [0xA6; 32]);
 
         let uc_parent = UserControlRecordV1::sign(
             &u_parent,
@@ -1711,12 +1944,12 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 hpke_pubkey: d_parent.hpke_public_key(),
             },
         );
-        let uc_owner = UserControlRecordV1::sign(
-            &u_owner,
+        let uc_mgr = UserControlRecordV1::sign(
+            &u_mgr,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_owner.device_id(),
-                hpke_pubkey: d_owner.hpke_public_key(),
+                device: d_mgr.device_id(),
+                hpke_pubkey: d_mgr.hpke_public_key(),
             },
         );
         let uc_ed_0 = UserControlRecordV1::sign(
@@ -1734,12 +1967,12 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 device: d_ed.device_id(),
             },
         );
-        let uc_arb = UserControlRecordV1::sign(
-            &u_arb,
+        let uc_new_owner = UserControlRecordV1::sign(
+            &u_new_owner,
             0,
             UserControlOp::AuthorizeDevice {
-                device: d_arb.device_id(),
-                hpke_pubkey: d_arb.hpke_public_key(),
+                device: d_new_owner.device_id(),
+                hpke_pubkey: d_new_owner.hpke_public_key(),
             },
         );
 
@@ -1747,62 +1980,85 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         let c_dom = AccessDomainId::from_bytes([0xD2; 32]);
         let p_gen = DomainControlRecordV1::sign(
             p_dom,
-            None,
+            BoundedCanonicalSet::default(),
             0,
             0,
             None,
             DomainControlOp::Genesis {
                 spec: DomainGenesisV1 {
                     domain: p_dom,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     topology: DomainTopology::Root,
                     founder: u_parent.user_id(),
                 },
                 initial_members: BTreeMap::from([
-                    (u_owner.user_id(), GrantableRole::Editor),
+                    (u_mgr.user_id(), GrantableRole::Manager),
                     (u_ed.user_id(), GrantableRole::Editor),
-                    (u_arb.user_id(), GrantableRole::Manager),
+                    (u_new_owner.user_id(), GrantableRole::Manager),
                 ]),
             },
             &d_parent,
         );
         let p0 = p_gen.control_id();
+
+        // Editor MUST NOT be allowed to create a ManagedChild private channel under p_dom!
+        let bad_editor_child = DomainControlRecordV1::sign(
+            AccessDomainId::from_bytes([0xD9; 32]),
+            BoundedCanonicalSet::default(),
+            0,
+            0,
+            Some(p0),
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: AccessDomainId::from_bytes([0xD9; 32]),
+                    topology: DomainTopology::ManagedChild {
+                        parent_domain: p_dom,
+                        parent_control_anchor: p0,
+                    },
+                    founder: u_ed.user_id(),
+                },
+                initial_members: BTreeMap::new(),
+            },
+            &d_ed,
+        );
+
+        // Parent Manager u_mgr creates ManagedChild c_dom; parent Owner u_parent automatically
+        // holds sovereign Role::Owner while u_mgr is Role::Manager!
         let c_gen = DomainControlRecordV1::sign(
             c_dom,
-            None,
+            BoundedCanonicalSet::default(),
             0,
             0,
             Some(p0),
             DomainControlOp::Genesis {
                 spec: DomainGenesisV1 {
                     domain: c_dom,
-                    visibility: DomainVisibility::PrivateEncrypted,
                     topology: DomainTopology::ManagedChild {
                         parent_domain: p_dom,
                         parent_control_anchor: p0,
                     },
-                    founder: u_owner.user_id(),
+                    founder: u_mgr.user_id(),
                 },
                 initial_members: BTreeMap::from([
                     (u_ed.user_id(), GrantableRole::Editor),
-                    (u_arb.user_id(), GrantableRole::Editor),
+                    (u_new_owner.user_id(), GrantableRole::Editor),
                 ]),
             },
-            &d_owner,
+            &d_mgr,
         );
         let c0 = c_gen.control_id();
-        let c_succ = DomainControlRecordV1::sign(
+        let c_meta = DomainControlRecordV1::sign(
             c_dom,
-            Some(c0),
+            BoundedCanonicalSet::singleton(c0).expect("s"),
             1,
             0,
             Some(p0),
-            DomainControlOp::SetDesignatedSuccessor {
-                successor: Some(d_ed.device_ref()),
+            DomainControlOp::SetDomainMeta {
+                label: Some("managed-private-channel".into()),
+                app_tag: None,
             },
-            &d_owner,
+            &d_parent,
         );
-        let c1 = c_succ.control_id();
+        let c1 = c_meta.control_id();
 
         let p_sec = PhaseSecret::from_bytes([0xDD; 32]);
         let o_spec = ObjectGenesisV1 {
@@ -1810,7 +2066,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
             dag_policy: DagPolicy::mergeable(4).expect("cap"),
             flags: ObjectFlags::NONE,
-            creator_user: u_owner.user_id(),
+            creator_user: u_mgr.user_id(),
             creation_nonce: [0xD3; 32],
             initial_content_root: None,
         };
@@ -1819,10 +2075,9 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             RecordContextV1 {
                 domain: c_dom,
                 object: oid,
-                author: d_owner.device_ref(),
+                author: d_mgr.device_ref(),
                 policy_phase: c0,
                 parents: BoundedCanonicalSet::default(),
-                write_grant: None,
             },
             &RecordPlaintextV1::genesis(
                 StorageEpoch::from_unix_ms(1_700_000_000_000),
@@ -1833,7 +2088,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             .expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([1; 24]),
-            &d_owner,
+            &d_mgr,
         )
         .expect("r0");
         let p_in = RecordPayloadV1::Inline(InlinePayload::new(b"sealed-in".to_vec()).expect("p"));
@@ -1844,7 +2099,6 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 author: d_ed.device_ref(),
                 policy_phase: c1,
                 parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("s"),
-                write_grant: None,
             },
             &RecordPlaintextV1::append(
                 StorageEpoch::from_unix_ms(1_700_000_001_000),
@@ -1867,7 +2121,6 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 author: d_ed.device_ref(),
                 policy_phase: c1,
                 parents: BoundedCanonicalSet::singleton(r_in.record_id()).expect("s"),
-                write_grant: None,
             },
             &RecordPlaintextV1::append(
                 StorageEpoch::from_unix_ms(1_700_000_002_000),
@@ -1882,81 +2135,128 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         )
         .expect("r_out");
 
-        // Owner seals epoch 0 with a terminal FreezeEpoch carrying HistorySeal({r0, r_in}),
-        // excluding r_out. Advisory designated_successor is d_ed, while parent grants single-seat
-        // arbitration to d_arb on the certified FreezeEpoch base.
+        // Sovereign Owner rotates & seals c0..=c1 with HistorySeal({r0, r_in}), excluding r_out.
         let seal_set =
             BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
-        let c_freeze = DomainControlRecordV1::sign_with_seal(
+        let c_seal = DomainControlRecordV1::sign_with_seal(
             c_dom,
-            Some(c1),
+            BoundedCanonicalSet::singleton(c1).expect("s"),
             2,
             0,
             Some(p0),
-            DomainControlOp::FreezeEpoch {
-                designated_successor: Some(d_ed.device_ref()),
-            },
+            DomainControlOp::RotatePhase,
             Some(HistorySealV1::Inline(seal_set)),
-            &d_owner,
+            &d_parent,
         );
-        let c2 = c_freeze.control_id();
+        let c2 = c_seal.control_id();
 
-        let p_rm_owner = DomainControlRecordV1::sign(
-            p_dom,
+        // Direct TransferOwnership on ManagedChild MUST be rejected (ParentDomainInvalid).
+        let bad_child_transfer = DomainControlRecordV1::sign_with_seal(
+            c_dom,
+            BoundedCanonicalSet::singleton(c2).expect("s"),
+            3,
+            1,
             Some(p0),
+            DomainControlOp::TransferOwnership {
+                new_owner: u_new_owner.user_id(),
+            },
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &d_parent,
+        );
+
+        // Manager attempting TransferOwnership on Root p_dom MUST be rejected (Unauthorized).
+        let bad_mgr_transfer = DomainControlRecordV1::sign_with_seal(
+            p_dom,
+            BoundedCanonicalSet::singleton(p0).expect("s"),
+            1,
+            1,
+            None,
+            DomainControlOp::TransferOwnership {
+                new_owner: u_new_owner.user_id(),
+            },
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &d_mgr,
+        );
+
+        // Parent Owner removes u_mgr from Root p_dom, then transfers Root ownership to u_new_owner (epoch 0 -> 1).
+        let p_rm_mgr = DomainControlRecordV1::sign_with_seal(
+            p_dom,
+            BoundedCanonicalSet::singleton(p0).expect("s"),
             1,
             0,
             None,
             DomainControlOp::RemoveMember {
-                user: u_owner.user_id(),
+                user: u_mgr.user_id(),
             },
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
             &d_parent,
         );
-        let p1 = p_rm_owner.control_id();
-        let p_grant = DomainControlRecordV1::sign(
+        let p1 = p_rm_mgr.control_id();
+        let p_transfer = DomainControlRecordV1::sign_with_seal(
             p_dom,
-            Some(p1),
+            BoundedCanonicalSet::singleton(p1).expect("s"),
             2,
-            0,
+            1,
             None,
-            DomainControlOp::AuthorizeChildTakeover {
-                child_domain: c_dom,
-                target_owner_epoch: NonZeroU64::MIN,
-                base_control: c2,
-                successor: d_arb.device_ref(),
+            DomainControlOp::TransferOwnership {
+                new_owner: u_new_owner.user_id(),
             },
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
             &d_parent,
         );
-        let p2 = p_grant.control_id();
-        // Wrong-device claim by advisory successor d_ed referencing p2 MUST be rejected.
-        let take_wrong_dev = DomainControlRecordV1::sign_with_seal(
+        let p2 = p_transfer.control_id();
+
+        // Stale-epoch TransferOwnership replay at owner_epoch=1 MUST fail (InvalidControlChain).
+        let stale_epoch_transfer = DomainControlRecordV1::sign_with_seal(
+            p_dom,
+            BoundedCanonicalSet::singleton(p2).expect("s"),
+            3,
+            1,
+            None,
+            DomainControlOp::TransferOwnership {
+                new_owner: u_ed.user_id(),
+            },
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &d_new_owner,
+        );
+        // Revoked child founder u_mgr attempting AdvanceParentAnchor at p2 MUST fail (Unauthorized).
+        let revoked_mgr_advance = DomainControlRecordV1::sign_with_seal(
             c_dom,
-            Some(c2),
+            BoundedCanonicalSet::singleton(c2).expect("s"),
             3,
             1,
             Some(p2),
-            DomainControlOp::ClaimTakeover {
-                proof: TakeoverProof::new(p2),
-            },
+            DomainControlOp::AdvanceParentAnchor,
+            Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &d_mgr,
+        );
+        // Regular Editor u_ed attempting AdvanceParentAnchor at p2 MUST fail (Unauthorized).
+        let editor_advance = DomainControlRecordV1::sign_with_seal(
+            c_dom,
+            BoundedCanonicalSet::singleton(c2).expect("s"),
+            3,
+            1,
+            Some(p2),
+            DomainControlOp::AdvanceParentAnchor,
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
             &d_ed,
         );
-        let take_arb = DomainControlRecordV1::sign_with_seal(
+        // New parent Owner u_new_owner advances child parent anchor to p2 (owner_epoch = 1),
+        // atomically inheriting child sovereignty AND stripping parent-revoked u_mgr!
+        let c_advance = DomainControlRecordV1::sign_with_seal(
             c_dom,
-            Some(c2),
+            BoundedCanonicalSet::singleton(c2).expect("s"),
             3,
             1,
             Some(p2),
-            DomainControlOp::ClaimTakeover {
-                proof: TakeoverProof::new(p2),
-            },
+            DomainControlOp::AdvanceParentAnchor,
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
-            &d_arb,
+            &d_new_owner,
         );
 
-        // Replica 1: admits r_out BEFORE c_freeze/seal arrives -> retroactive seal eviction.
+        // Replica 1: admits r_out BEFORE c_seal arrives -> retroactive seal eviction.
         let k1 = LocalNode::boot_from_store(
-            d_owner.clone(),
+            d_mgr.clone(),
             hub.register_endpoint(EndpointId::from_bytes([0xE1; 32])),
             Arc::new(InMemoryRawStore::new()),
             Arc::new(InMemoryKey::from_seed([0xE1; 32])),
@@ -1964,10 +2264,20 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         )
         .await
         .expect("k1");
-        for uc in [&uc_parent, &uc_owner, &uc_ed_0, &uc_arb] {
+        for uc in [&uc_parent, &uc_mgr, &uc_ed_0, &uc_new_owner] {
             k1.apply_user_control(uc.clone()).await.expect("k1 uc");
         }
-        for dc in [&p_gen, &c_gen, &c_succ] {
+        k1.apply_domain_control(p_gen.clone())
+            .await
+            .expect("k1 p_gen");
+        assert!(
+            matches!(
+                k1.apply_domain_control(bad_editor_child.clone()).await,
+                Err(NodeError::Kernel(KernelError::Unauthorized))
+            ),
+            "parent Editor MUST NOT create ManagedChild"
+        );
+        for dc in [&c_gen, &c_meta] {
             k1.apply_domain_control(dc.clone()).await.expect("k1 dc");
         }
         k1.register_phase_secret(c_dom, c0, p_sec.clone())
@@ -1994,23 +2304,46 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
                 .expect("r_out"),
             AcceptOutcome::Admitted { .. }
         ));
-        for dc in [&c_freeze, &p_rm_owner, &p_grant] {
+        k1.apply_domain_control(c_seal.clone())
+            .await
+            .expect("k1 c_seal");
+        assert!(matches!(
+            k1.apply_domain_control(bad_child_transfer.clone()).await,
+            Err(NodeError::Kernel(KernelError::ParentDomainInvalid))
+        ));
+        assert!(matches!(
+            k1.apply_domain_control(bad_mgr_transfer.clone()).await,
+            Err(NodeError::Kernel(KernelError::Unauthorized))
+        ));
+        for dc in [&p_rm_mgr, &p_transfer] {
             k1.apply_domain_control(dc.clone()).await.expect("k1 p");
         }
+        assert!(matches!(
+            k1.apply_domain_control(stale_epoch_transfer.clone()).await,
+            Err(NodeError::Kernel(KernelError::InvalidControlChain))
+        ));
         assert!(
-            k1.apply_domain_control(take_wrong_dev.clone())
-                .await
-                .is_err(),
-            "advisory successor d_ed without parent grant MUST be rejected"
+            matches!(
+                k1.apply_domain_control(revoked_mgr_advance.clone()).await,
+                Err(NodeError::Kernel(KernelError::Unauthorized))
+            ),
+            "parent-revoked child founder MUST NOT advance child parent anchor"
         );
-        k1.apply_domain_control(take_arb.clone())
+        assert!(
+            matches!(
+                k1.apply_domain_control(editor_advance.clone()).await,
+                Err(NodeError::Kernel(KernelError::Unauthorized))
+            ),
+            "Editor MUST NOT advance child parent anchor"
+        );
+        k1.apply_domain_control(c_advance.clone())
             .await
-            .expect("k1 arb");
+            .expect("k1 c_advance");
 
-        // Replica 2: learns RetireDevice(d_ed) FIRST, applies c_freeze + take_arb BEFORE records,
+        // Replica 2: learns RetireDevice(d_ed) FIRST, applies all controls BEFORE records,
         // and replays r_in AFTER d_ed is retired.
         let k2 = LocalNode::boot_from_store(
-            d_arb.clone(),
+            d_new_owner.clone(),
             hub.register_endpoint(EndpointId::from_bytes([0xE2; 32])),
             Arc::new(InMemoryRawStore::new()),
             Arc::new(InMemoryKey::from_seed([0xE2; 32])),
@@ -2018,21 +2351,23 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
         )
         .await
         .expect("k2");
-        for uc in [&uc_parent, &uc_owner, &uc_ed_0, &uc_ed_retire, &uc_arb] {
+        for uc in [&uc_parent, &uc_mgr, &uc_ed_0, &uc_ed_retire, &uc_new_owner] {
             k2.apply_user_control(uc.clone()).await.expect("k2 uc");
         }
         for dc in [
             &p_gen,
             &c_gen,
-            &c_succ,
-            &c_freeze,
-            &p_rm_owner,
-            &p_grant,
-            &take_arb,
+            &c_meta,
+            &c_seal,
+            &p_rm_mgr,
+            &p_transfer,
+            &c_advance,
         ] {
             k2.apply_domain_control(dc.clone()).await.expect("k2 dc");
         }
-        assert!(k2.apply_domain_control(take_wrong_dev).await.is_err());
+        assert!(k2.apply_domain_control(revoked_mgr_advance).await.is_err());
+        assert!(k2.apply_domain_control(editor_advance).await.is_err());
+        assert!(k2.apply_domain_control(stale_epoch_transfer).await.is_err());
         k2.register_phase_secret(c_dom, c0, p_sec.clone())
             .await
             .expect("s");
@@ -2058,36 +2393,35 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
             AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase)
         );
 
-        // Convergence: BOTH replicas have identical owner (u_arb) and identical admitted record set {r0, r_in} (r_out evicted from k1).
-        assert_eq!(
-            k1.domain_state(c_dom)
-                .expect("d1")
-                .expect("d1")
-                .current_owner(),
-            u_arb.user_id()
-        );
-        assert_eq!(
-            k2.domain_state(c_dom)
-                .expect("d2")
-                .expect("d2")
-                .current_owner(),
-            u_arb.user_id()
-        );
+        // Convergence: BOTH replicas have identical owner (u_new_owner, epoch 1), stripped u_mgr,
+        // and identical admitted record set {r0, r_in} (r_out evicted from k1).
+        let s1 = k1.domain_state(c_dom).expect("d1").expect("d1");
+        let s2 = k2.domain_state(c_dom).expect("d2").expect("d2");
+        assert_eq!(s1.current_owner(), u_new_owner.user_id());
+        assert_eq!(s2.current_owner(), u_new_owner.user_id());
+        assert_eq!(s1.owner_epoch(), 1);
+        assert_eq!(s2.owner_epoch(), 1);
+        assert!(!s1.members().contains_key(&u_mgr.user_id()));
+        assert!(!s2.members().contains_key(&u_mgr.user_id()));
+        assert_eq!(k1.effective_role(c_dom, u_mgr.user_id()).expect("r1"), None);
+        assert_eq!(k2.effective_role(c_dom, u_mgr.user_id()).expect("r2"), None);
         let k1_ids: Vec<_> = k1
-            .object_records(c_dom, oid)
+            .object_records_async(c_dom, oid)
+            .await
             .expect("k1 recs")
             .into_iter()
             .map(|r| r.record_id)
             .collect();
         let k2_ids: Vec<_> = k2
-            .object_records(c_dom, oid)
+            .object_records_async(c_dom, oid)
+            .await
             .expect("k2 recs")
             .into_iter()
             .map(|r| r.record_id)
             .collect();
         assert_eq!(
             k1_ids, k2_ids,
-            "D6a: out-of-order seal reconciliation must converge identically"
+            "out-of-order seal reconciliation must converge identically"
         );
         assert_eq!(k1_ids.len(), 2);
         assert!(k1_ids.contains(&r_in.record_id()));
@@ -2099,7 +2433,7 @@ async fn d1_d2_d3_d6_f03_f14_a5_protocol_and_consistency_invariants() {
 }
 
 #[tokio::test]
-async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempts_fork() {
+async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preemption() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(9001, 1_700_000_000_000));
 
@@ -2107,6 +2441,33 @@ async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempt
     let owner_d = DeviceIdentity::from_seed(owner_u.user_id(), [0xA2; 32]);
     let mgr_u = UserIdentity::from_seed([0xA3; 32]);
     let mgr_d = DeviceIdentity::from_seed(mgr_u.user_id(), [0xA4; 32]);
+    let peer_mgr_u = UserIdentity::from_seed([0xA8; 32]);
+    let peer_mgr_d = DeviceIdentity::from_seed(peer_mgr_u.user_id(), [0xA9; 32]);
+
+    let uc_owner = UserControlRecordV1::sign(
+        &owner_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: owner_d.device_id(),
+            hpke_pubkey: owner_d.hpke_public_key(),
+        },
+    );
+    let uc_mgr = UserControlRecordV1::sign(
+        &mgr_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: mgr_d.device_id(),
+            hpke_pubkey: mgr_d.hpke_public_key(),
+        },
+    );
+    let uc_peer_mgr = UserControlRecordV1::sign(
+        &peer_mgr_u,
+        0,
+        UserControlOp::AuthorizeDevice {
+            device: peer_mgr_d.device_id(),
+            hpke_pubkey: peer_mgr_d.hpke_public_key(),
+        },
+    );
 
     let node = LocalNode::boot_from_store(
         owner_d.clone(),
@@ -2117,40 +2478,24 @@ async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempt
     )
     .await
     .expect("boot");
-    node.apply_user_control(UserControlRecordV1::sign(
-        &owner_u,
-        0,
-        UserControlOp::AuthorizeDevice {
-            device: owner_d.device_id(),
-            hpke_pubkey: owner_d.hpke_public_key(),
-        },
-    ))
-    .await
-    .expect("uc owner");
-    node.apply_user_control(UserControlRecordV1::sign(
-        &mgr_u,
-        0,
-        UserControlOp::AuthorizeDevice {
-            device: mgr_d.device_id(),
-            hpke_pubkey: mgr_d.hpke_public_key(),
-        },
-    ))
-    .await
-    .expect("uc mgr");
+    for uc in [&uc_owner, &uc_mgr, &uc_peer_mgr] {
+        node.apply_user_control(uc.clone()).await.expect("uc");
+    }
 
     let dom = AccessDomainId::from_bytes([0xA6; 32]);
-    let mut initial_members = BTreeMap::new();
-    initial_members.insert(mgr_u.user_id(), GrantableRole::Manager);
+    let initial_members = BTreeMap::from([
+        (mgr_u.user_id(), GrantableRole::Manager),
+        (peer_mgr_u.user_id(), GrantableRole::Manager),
+    ]);
     let dc0 = DomainControlRecordV1::sign(
         dom,
-        None,
+        BoundedCanonicalSet::default(),
         0,
         0,
         None,
         DomainControlOp::Genesis {
             spec: DomainGenesisV1 {
                 domain: dom,
-                visibility: DomainVisibility::PrivateEncrypted,
                 topology: DomainTopology::Root,
                 founder: owner_u.user_id(),
             },
@@ -2158,48 +2503,153 @@ async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempt
         },
         &owner_d,
     );
-    let c0 = node.apply_domain_control(dc0).await.expect("dc0");
+    let c0 = node.apply_domain_control(dc0.clone()).await.expect("dc0");
+    let phase_sec = PhaseSecret::from_bytes([0xCC; 32]);
+    node.register_phase_secret(dom, c0, phase_sec.clone())
+        .await
+        .expect("sec c0");
 
-    // 1. Rogue Root Manager attempting to attach an empty HistorySeal to IssueJoinGrant MUST fail!
-    let gid = node_substrate::InvitationId::from_bytes([0xA7; 32]);
-    let rogue_seal_grant = DomainControlRecordV1::sign_with_seal(
+    // Owner writes a legitimate record in genesis phase c0.
+    let obj_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.file@1").expect("t"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(4).expect("cap"),
+        flags: ObjectFlags::NONE,
+        creator_user: owner_u.user_id(),
+        creation_nonce: [0xAB; 32],
+        initial_content_root: None,
+    };
+    let oid = obj_spec.derive_object_id(dom);
+    let r_owner = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: oid,
+            author: owner_d.device_ref(),
+            policy_phase: c0,
+            parents: BoundedCanonicalSet::default(),
+        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch::from_unix_ms(1_700_000_000_000),
+            obj_spec,
+            None,
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &phase_sec,
+        ObjectNonce::from_bytes([1; 24]),
+        &owner_d,
+    )
+    .expect("r_owner");
+    assert!(matches!(
+        node.admit_record_with_fabric_ops(r_owner.clone(), AdmissionOrigin::Local, Vec::new())
+            .await
+            .expect("admit r_owner"),
+        AcceptOutcome::Admitted { .. }
+    ));
+
+    // 1. Strict-hierarchy privilege boundaries for Manager: cannot EnableFeature, TransferOwnership,
+    //    demote/remove Owner or peer Manager, or mint a Manager-level JoinGrant!
+    let mgr_enable_feature = DomainControlRecordV1::sign(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
-        DomainControlOp::IssueJoinGrant {
-            grant: node_substrate::JoinGrantSpec {
-                grant_id: gid,
-                issuer: mgr_d.device_ref(),
-                role: GrantableRole::Viewer,
-                audience: node_substrate::GrantAudience::Open { max_uses: None },
-                include_history: true,
-                expires_at_unix_secs: None,
-            },
+        DomainControlOp::EnableFeature {
+            flags: DomainFeatureFlags::SHARDED_HPKE_V1,
+        },
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(mgr_enable_feature).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
+    let mgr_transfer = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(c0).expect("s"),
+        1,
+        1,
+        None,
+        DomainControlOp::TransferOwnership {
+            new_owner: peer_mgr_u.user_id(),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
         &mgr_d,
     );
     assert!(matches!(
-        node.apply_domain_control(rogue_seal_grant).await,
+        node.apply_domain_control(mgr_transfer).await,
         Err(NodeError::Kernel(KernelError::Unauthorized))
     ));
-
-    // 2. Legitimate Manager IssueJoinGrant at seq=1 succeeds, and Owner RemoveMember at seq=1
-    // deterministically preempts the Manager tail!
-    let mgr_grant_seq1 = DomainControlRecordV1::sign(
+    let mgr_touch_peer = DomainControlRecordV1::sign(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
+        1,
+        0,
+        None,
+        DomainControlOp::SetMemberRole {
+            user: peer_mgr_u.user_id(),
+            role: GrantableRole::Viewer,
+        },
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(mgr_touch_peer).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
+    let mgr_kick_owner = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(c0).expect("s"),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: owner_u.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(mgr_kick_owner).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
+    let mgr_escalate_grant = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
         DomainControlOp::IssueJoinGrant {
-            grant: node_substrate::JoinGrantSpec {
+            grant: JoinGrantSpec {
+                grant_id: InvitationId::from_bytes([0xAF; 32]),
+                issuer: mgr_d.device_ref(),
+                role: GrantableRole::Manager,
+                audience: GrantAudience::Open { max_uses: None },
+                include_history: true,
+                expires_at_unix_secs: None,
+            },
+        },
+        &mgr_d,
+    );
+    assert!(matches!(
+        node.apply_domain_control(mgr_escalate_grant).await,
+        Err(NodeError::Kernel(KernelError::Unauthorized))
+    ));
+
+    // 2. Legitimate Manager IssueJoinGrant at depth=1 succeeds; duplicate grant_id overwrite fails;
+    //    record written in Manager's phase c1_mgr is admitted locally before Owner preemption arrives.
+    let gid = InvitationId::from_bytes([0xA7; 32]);
+    let mgr_grant_d1 = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::singleton(c0).expect("s"),
+        1,
+        0,
+        None,
+        DomainControlOp::IssueJoinGrant {
+            grant: JoinGrantSpec {
                 grant_id: gid,
                 issuer: mgr_d.device_ref(),
                 role: GrantableRole::Viewer,
-                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                audience: GrantAudience::Open { max_uses: None },
                 include_history: true,
                 expires_at_unix_secs: None,
             },
@@ -2207,23 +2657,55 @@ async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempt
         &mgr_d,
     );
     let c1_mgr = node
-        .apply_domain_control(mgr_grant_seq1.clone())
+        .apply_domain_control(mgr_grant_d1.clone())
         .await
-        .expect("mgr seq1");
+        .expect("mgr depth 1");
+    node.register_phase_secret(dom, c1_mgr, phase_sec.clone())
+        .await
+        .expect("sec c1_mgr");
+
+    let r_mgr = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: dom,
+            object: oid,
+            author: mgr_d.device_ref(),
+            policy_phase: c1_mgr,
+            parents: BoundedCanonicalSet::singleton(r_owner.record_id()).expect("s"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch::from_unix_ms(1_700_000_001_000),
+            None,
+            RecordPayloadV1::Inline(
+                InlinePayload::new(b"preempted-mgr-write".to_vec()).expect("p"),
+            ),
+            BoundedCanonicalSet::default(),
+        )
+        .expect("pt"),
+        &phase_sec,
+        ObjectNonce::from_bytes([2; 24]),
+        &mgr_d,
+    )
+    .expect("r_mgr");
+    assert!(matches!(
+        node.admit_record_with_fabric_ops(r_mgr.clone(), AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("admit r_mgr"),
+        AcceptOutcome::Admitted { .. }
+    ));
 
     // Duplicate grant_id overwrite MUST be rejected.
     let dup_grant = DomainControlRecordV1::sign(
         dom,
-        Some(c1_mgr),
+        BoundedCanonicalSet::singleton(c1_mgr).expect("s"),
         2,
         0,
         None,
         DomainControlOp::IssueJoinGrant {
-            grant: node_substrate::JoinGrantSpec {
+            grant: JoinGrantSpec {
                 grant_id: gid,
                 issuer: mgr_d.device_ref(),
                 role: GrantableRole::Editor,
-                audience: node_substrate::GrantAudience::Open { max_uses: None },
+                audience: GrantAudience::Open { max_uses: None },
                 include_history: true,
                 expires_at_unix_secs: None,
             },
@@ -2235,25 +2717,124 @@ async fn manager_cannot_attach_history_seal_or_overwrite_grant_and_owner_preempt
         Err(NodeError::Kernel(KernelError::InvalidControlChain))
     ));
 
-    // Owner RemoveMember racing at seq=1 preempts Manager's seq=1!
-    let owner_rm_seq1 = DomainControlRecordV1::sign_with_seal(
+    // 3. Owner RemoveMember racing concurrently at depth=1 (sealing {r_owner}) deterministically
+    //    preempts Manager's entire concurrent branch (invalidating gid and retroactively evicting r_mgr)!
+    let owner_rm_d1 = DomainControlRecordV1::sign_with_seal(
         dom,
-        Some(c0),
+        BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
         0,
         None,
         DomainControlOp::RemoveMember {
             user: mgr_u.user_id(),
         },
-        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        Some(HistorySealV1::Inline(
+            BoundedCanonicalSet::singleton(r_owner.record_id()).expect("s"),
+        )),
         &owner_d,
     );
     let _ = node
-        .apply_domain_control(owner_rm_seq1)
+        .apply_domain_control(owner_rm_d1.clone())
         .await
-        .expect("owner preempts manager seq1");
+        .expect("owner preempts manager depth 1");
     assert_eq!(
         node.effective_role(dom, mgr_u.user_id()).expect("role"),
         None
     );
+    let st_a = node.domain_state(dom).expect("st").expect("st");
+    assert!(st_a.is_phase_preempted(c1_mgr));
+    assert!(
+        !st_a.join_grants().contains_key(&gid),
+        "JoinGrant issued on preempted Manager branch MUST be invalidated"
+    );
+    let recs_a: Vec<_> = node
+        .object_records_async(dom, oid)
+        .await
+        .expect("recs a")
+        .into_iter()
+        .map(|r| r.record_id)
+        .collect();
+    assert_eq!(
+        recs_a,
+        vec![r_owner.record_id()],
+        "record in preempted Manager phase MUST be retroactively evicted while r_owner survives"
+    );
+
+    // 4. Reverse order on a second replica: Owner RemoveMember arrives FIRST, then a concurrent
+    //    rogue Manager branch carrying an EMPTY HistorySeal arrives alongside c1_mgr.
+    //    The preempted rogue Manager seal MUST NOT wipe r_owner, and r_mgr MUST be rejected!
+    let rogue_empty_seal = DomainControlRecordV1::sign_with_seal(
+        dom,
+        BoundedCanonicalSet::singleton(c0).expect("s"),
+        1,
+        0,
+        None,
+        DomainControlOp::RotatePhase,
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &mgr_d,
+    );
+    let node_rev = LocalNode::boot_from_store(
+        owner_d.clone(),
+        hub.register_endpoint(EndpointId::from_bytes([0xAC; 32])),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([0xAC; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot rev");
+    for uc in [&uc_owner, &uc_mgr, &uc_peer_mgr] {
+        node_rev
+            .apply_user_control(uc.clone())
+            .await
+            .expect("rev uc");
+    }
+    node_rev.apply_domain_control(dc0).await.expect("rev dc0");
+    node_rev
+        .apply_domain_control(owner_rm_d1)
+        .await
+        .expect("rev owner_rm");
+    let c1_rogue = node_rev
+        .apply_domain_control(rogue_empty_seal)
+        .await
+        .expect("rev rogue");
+    node_rev
+        .apply_domain_control(mgr_grant_d1)
+        .await
+        .expect("rev mgr_grant");
+    let st_b = node_rev.domain_state(dom).expect("stb").expect("stb");
+    assert!(st_b.is_phase_preempted(c1_rogue));
+    assert!(st_b.is_phase_preempted(c1_mgr));
+    assert!(!st_b.join_grants().contains_key(&gid));
+    node_rev
+        .register_phase_secret(dom, c0, phase_sec.clone())
+        .await
+        .expect("rev sec c0");
+    node_rev
+        .register_phase_secret(dom, c1_mgr, phase_sec)
+        .await
+        .expect("rev sec c1_mgr");
+    assert!(matches!(
+        node_rev
+            .admit_record_with_fabric_ops(r_owner.clone(), AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("rev r_owner"),
+        AcceptOutcome::Admitted { .. }
+    ));
+    assert_eq!(
+        node_rev
+            .admit_record_with_fabric_ops(r_mgr, AdmissionOrigin::Remote, Vec::new())
+            .await
+            .expect("rev r_mgr"),
+        AcceptOutcome::DeterministicallyRejected(KernelError::ClosedPhase),
+        "record in preempted Manager phase MUST hit ClosedPhase on replay"
+    );
+    let recs_b: Vec<_> = node_rev
+        .object_records_async(dom, oid)
+        .await
+        .expect("recs b")
+        .into_iter()
+        .map(|r| r.record_id)
+        .collect();
+    assert_eq!(recs_a, recs_b);
+    assert_eq!(st_a.members(), st_b.members());
 }

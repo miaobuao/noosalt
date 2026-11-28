@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    DeviceIdentity, DomainVisibility, EndpointId, GrantableRole, LocalNode, UserControlOp,
-    UserControlRecordV1, UserIdentity,
+    DeviceIdentity, EndpointId, GrantableRole, LocalNode, UserControlOp, UserControlRecordV1,
+    UserIdentity,
 };
 use peer_fabric::{
     DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, SpaceId, StorageClass,
@@ -81,7 +81,6 @@ async fn boot_node(
     fabric
         .create_domain(DomainGenesisSpec {
             domain: personal.default_domain(),
-            visibility: DomainVisibility::PrivateEncrypted,
             parent_domain: None,
             initial_members: BTreeMap::new(),
         })
