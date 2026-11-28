@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import '../host/trusted_host_gateway.dart';
-import 'stage_projection_script.dart';
+import 'stage_scene_runtime.dart';
 
 /// Strictly opaque Web child CSP:
 /// - `frame-src 'none'` blocks nested iframes & subframe navigations
@@ -57,15 +57,23 @@ String buildNativeStageHtml({
 (function(cfg) {
   'use strict';
   const stageRoot = document.getElementById('spacekernel-stage-root');
-  const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount, visible, lastRect }
+  const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount }
   let activeSurfaceId = null;
   let currentColorScheme = '';
   let ws = null;
   let reconnectDelay = 100;
   let audioCapture = null; // { pid, stream, audioCtx, source, processor, muteGain, chunks, totalSamples, inputSampleRate, startedAtMs, timer }
 
-  $kStageProjectionEngineJs
-  const projection = createStageProjectionEngine();
+  $kStageSceneRuntimeJs
+  const scene = createStageSceneRuntime({
+    stageRoot: stageRoot,
+    onInactiveSurfacePointer: function(sid) {
+      const entry = frames.get(sid);
+      if (!entry || !scene.isVisible(sid)) return;
+      activeSurfaceId = sid;
+      send({ type: 'surface_interacted', surfaceId: sid, pid: entry.pid });
+    }
+  });
 
   function encodePcm16WavBase64(chunks, totalSamples, inputRate) {
     const targetRate = 16000;
@@ -250,6 +258,7 @@ String buildNativeStageHtml({
     const entry = frames.get(surfaceId);
     if (!entry) return;
     frames.delete(surfaceId);
+    scene.unregisterSurface(surfaceId);
     try {
       entry.iframe.inert = true;
       entry.iframe.src = 'about:blank';
@@ -300,7 +309,7 @@ String buildNativeStageHtml({
       document.documentElement.style.colorScheme = scheme;
       iframe.style.colorScheme = scheme;
     }
-    if (role === 'workbench') {
+    if (role === 'wm') {
       iframe.style.left = '0px';
       iframe.style.top = '0px';
       iframe.style.width = '100vw';
@@ -322,10 +331,10 @@ String buildNativeStageHtml({
       pid: pid,
       role: role,
       iframe: iframe,
-      loadCount: 0,
-      visible: role === 'workbench'
+      loadCount: 0
     };
     frames.set(surfaceId, entry);
+    scene.registerSurface(surfaceId, iframe, role);
 
     iframe.addEventListener('load', function() {
       const cur = frames.get(surfaceId);
@@ -353,78 +362,7 @@ String buildNativeStageHtml({
   }
 
   function applyFrame(msg) {
-    const shellLayer = msg.shellLayer === 'overlay' ? 'overlay' : 'bottom';
-    const wbEntry = frames.get('workbench');
-    if (wbEntry) {
-      wbEntry.iframe.style.zIndex = shellLayer === 'overlay' ? '1000' : '1';
-      wbEntry.iframe.style.display = 'block';
-      wbEntry.iframe.inert = false;
-    }
-
-    const surfaces = Array.isArray(msg.surfaces) ? msg.surfaces : [];
-    const seen = new Set(['workbench']);
-    for (const spec of surfaces) {
-      const sid = String(spec.surfaceId || '');
-      if (!sid || sid === 'workbench') continue;
-      seen.add(sid);
-      const entry = frames.get(sid);
-      if (!entry) continue;
-      const wasVisible = entry.visible;
-      const prevRect = entry.lastRect;
-      const visible = Boolean(spec.visible);
-      const rect = spec.rect || { x: 0, y: 0, width: 0, height: 0 };
-      const originRect = projection.parseRect(spec.originRect);
-      entry.visible = visible;
-      if (!visible) {
-        entry.lastRect = null;
-        entry.iframe.inert = true;
-        if (document.activeElement === entry.iframe) {
-          try { entry.iframe.blur(); } catch (_) {}
-        }
-        if (wasVisible && prevRect) {
-          projection.playClose(sid, entry.iframe, prevRect, originRect, function() {
-            if (!entry.visible) entry.iframe.style.display = 'none';
-          });
-        } else {
-          projection.cancelPendingClose(sid);
-          entry.iframe.style.display = 'none';
-        }
-      } else {
-        projection.cancelPendingClose(sid);
-        const nextRect = projection.parseRect({
-          x: Math.round(Number(rect.x || 0)),
-          y: Math.round(Number(rect.y || 0)),
-          width: Math.max(0, Math.round(Number(rect.width || 0))),
-          height: Math.max(0, Math.round(Number(rect.height || 0)))
-        });
-        entry.iframe.inert = false;
-        entry.iframe.style.display = 'block';
-        entry.iframe.style.left = Math.round(Number(rect.x || 0)) + 'px';
-        entry.iframe.style.top = Math.round(Number(rect.y || 0)) + 'px';
-        entry.iframe.style.width = Math.max(0, Math.round(Number(rect.width || 0))) + 'px';
-        entry.iframe.style.height = Math.max(0, Math.round(Number(rect.height || 0))) + 'px';
-        entry.iframe.style.zIndex = String(10 + Math.max(0, Number(spec.zOrder || 0)));
-        if (nextRect) {
-          if (!wasVisible) {
-            projection.playOpen(sid, entry.iframe, nextRect, originRect);
-          } else if (prevRect) {
-            projection.playRelayoutFlip(entry.iframe, prevRect, nextRect);
-          }
-          entry.lastRect = nextRect;
-        }
-      }
-    }
-
-    for (const [sid, entry] of frames.entries()) {
-      if (seen.has(sid)) continue;
-      entry.visible = false;
-      entry.lastRect = null;
-      entry.iframe.inert = true;
-      entry.iframe.style.display = 'none';
-      if (document.activeElement === entry.iframe) {
-        try { entry.iframe.blur(); } catch (_) {}
-      }
-    }
+    scene.applyFrame(msg);
 
     if (typeof msg.focusTarget === 'string' && msg.focusTarget.length > 0) {
       focusSurface(msg.focusTarget);
@@ -440,11 +378,14 @@ String buildNativeStageHtml({
       return;
     }
     const entry = frames.get(target);
-    if (!entry || !entry.visible || entry.iframe.inert) return;
+    if (!entry || !scene.isVisible(target) || entry.iframe.inert) return;
     activeSurfaceId = target;
     try {
-      entry.iframe.focus();
-      entry.iframe.contentWindow?.focus();
+      if (entry.iframe.contentWindow) {
+        entry.iframe.contentWindow.focus();
+      } else {
+        entry.iframe.focus();
+      }
     } catch (_) {}
   }
 
@@ -456,7 +397,7 @@ String buildNativeStageHtml({
     const sid = active.dataset ? active.dataset.surfaceId : null;
     if (!sid || sid === activeSurfaceId) return;
     const entry = frames.get(sid);
-    if (!entry || !entry.visible || entry.iframe.inert) {
+    if (!entry || !scene.isVisible(sid) || entry.iframe.inert) {
       try { active.blur(); } catch (_) {}
       return;
     }

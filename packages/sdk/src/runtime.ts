@@ -1059,7 +1059,10 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     const notifySurfaceInteracted = (ev: Event): void => {
       if (!ev.isTrusted || transport.kind !== "port") return;
       try {
-        transport.port.postMessage({ type: "spacekernel:surface-interacted" });
+        transport.port.postMessage({
+          type: "spacekernel:surface-interacted",
+          eventType: ev.type,
+        });
       } catch {
         // Ignore notifications if the host port is closing.
       }

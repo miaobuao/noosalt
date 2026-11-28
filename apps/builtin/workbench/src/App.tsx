@@ -1,6 +1,6 @@
-import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
-  CONTRACT_SURFACE_WORKBENCH,
+  CONTRACT_SURFACE_WM,
   getSpaceKernel,
   isSpaceKernelError,
   resolveWallpaperMedia,
@@ -17,6 +17,7 @@ import {
   type ResolvedWallpaperMedia,
   type SpaceStatusSummary,
   type SurfaceFrameSpec,
+  type SurfaceTransitionSpec,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import { AppDock } from "./components/AppDock";
@@ -29,7 +30,12 @@ import {
   type ChromeFlightPhase,
   type DragPreviewTarget,
 } from "./components/WorkspaceCanvas";
-import { playChromeParabolicOpen } from "./layout/chromeProjection";
+import { playChromeTransition } from "./layout/chromeProjection";
+import {
+  planCloseTransition,
+  planOpenTransition,
+  planRelayoutTransition,
+} from "./layout/motionPolicy";
 import {
   DROP_PLACEHOLDER_SURFACE_ID,
   closeSurface,
@@ -107,7 +113,7 @@ function defaultViewport(): CompositorViewportInfo {
 function isLaunchableApp(pkg: PackageSummary): boolean {
   return (
     pkg.appId !== "sys.workbench" &&
-    !pkg.provides.includes(CONTRACT_SURFACE_WORKBENCH)
+    !pkg.provides.includes(CONTRACT_SURFACE_WM)
   );
 }
 
@@ -151,8 +157,8 @@ export default function App() {
   const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal(false);
   const [dragActive, setDragActive] = createSignal(false);
   const [dragPreview, setDragPreview] = createSignal<DragPreviewTarget | null>(null);
-  const [activeTarget, setActiveTarget] = createSignal<SurfaceId | "workbench" | "host" | null>(
-    "workbench",
+  const [activeTarget, setActiveTarget] = createSignal<SurfaceId | "wm" | "host" | null>(
+    "wm",
   );
   const [netRect, setNetRect] = createSignal<Rect>({ x: 0, y: 0, width: 1024, height: 720 });
   const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedWallpaperMedia | null>(null);
@@ -183,6 +189,7 @@ export default function App() {
   const pinnedSlotElements = new Map<SurfaceId, HTMLDivElement>();
   const pendingOriginRects = new Map<SurfaceId, Rect>();
   const lastOriginRectBySurface = new Map<SurfaceId, Rect>();
+  const lastVisibleRectBySurface = new Map<SurfaceId, Rect>();
   const activeChromeAnims = new Map<SurfaceId, Animation>();
   let prevVisibleSurfaces = new Set<SurfaceId>();
   let pendingLaunchOrigin: {
@@ -282,7 +289,7 @@ export default function App() {
   const activeSurfaceId = createMemo<SurfaceId | null>(() => {
     if (compact()) return compactActiveSurfaceId();
     const target = activeTarget();
-    if (target && target !== "workbench" && target !== "host") {
+    if (target && target !== "wm" && target !== "host") {
       return target;
     }
     const ws = workspace();
@@ -421,6 +428,39 @@ export default function App() {
     const seen = new Set<SurfaceId>();
     const bySurface = instancesBySurface();
     const isOverlayBlocking = quickSwitcherOpen() || appDrawerOpen();
+    const vp = viewport();
+    const relayoutTransition = planRelayoutTransition(dragActive());
+
+    const pushVisibleSurface = (
+      sid: SurfaceId,
+      rect: Rect,
+      visible: boolean,
+      zOrder: number,
+    ) => {
+      seen.add(sid);
+      const originRect = pendingOriginRects.get(sid);
+      const isOpening = visible && !prevVisibleSurfaces.has(sid);
+      const isClosing = !visible && prevVisibleSurfaces.has(sid);
+      const enterTransition = isOpening
+        ? planOpenTransition(originRect, rect, vp, { restoring: restoringSession })
+        : undefined;
+      const exitTransition = isClosing
+        ? planCloseTransition(
+            originRect ?? lastOriginRectBySurface.get(sid),
+            lastVisibleRectBySurface.get(sid) ?? rect,
+            vp,
+          )
+        : undefined;
+      specs.push({
+        surfaceId: sid,
+        rect,
+        visible,
+        zOrder,
+        ...(enterTransition ? { enterTransition } : {}),
+        ...(exitTransition ? { exitTransition } : {}),
+        ...(visible ? { relayoutTransition } : {}),
+      });
+    };
 
     if (compact()) {
       const activeSid = compactActiveSurfaceId();
@@ -430,20 +470,17 @@ export default function App() {
           const r = el.getBoundingClientRect();
           const inst = bySurface.get(activeSid);
           if (inst && r.width > 0 && r.height > 0) {
-            seen.add(activeSid);
-            const originRect = pendingOriginRects.get(activeSid);
-            specs.push({
-              surfaceId: activeSid,
-              rect: {
+            pushVisibleSurface(
+              activeSid,
+              {
                 x: Math.round(r.left),
                 y: Math.round(r.top),
                 width: Math.round(r.width),
                 height: Math.round(r.height),
               },
-              visible: !isOverlayBlocking,
-              zOrder: 10,
-              ...(originRect ? { originRect } : {}),
-            });
+              !isOverlayBlocking,
+              10,
+            );
           }
         }
       }
@@ -459,20 +496,17 @@ export default function App() {
         const r = el.getBoundingClientRect();
         const inst = bySurface.get(sid);
         if (inst && r.width > 0 && r.height > 0) {
-          seen.add(sid);
-          const originRect = pendingOriginRects.get(sid);
-          specs.push({
-            surfaceId: sid,
-            rect: {
+          pushVisibleSurface(
+            sid,
+            {
               x: Math.round(r.left),
               y: Math.round(r.top),
               width: Math.round(r.width),
               height: Math.round(r.height),
             },
-            visible: true,
-            zOrder: z++,
-            ...(originRect ? { originRect } : {}),
-          });
+            true,
+            z++,
+          );
         }
       }
 
@@ -484,20 +518,17 @@ export default function App() {
         if (el && inst) {
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {
-            seen.add(sid);
-            const originRect = pendingOriginRects.get(sid);
-            specs.push({
-              surfaceId: sid,
-              rect: {
+            pushVisibleSurface(
+              sid,
+              {
                 x: Math.round(r.left),
                 y: Math.round(r.top),
                 width: Math.round(r.width),
                 height: Math.round(r.height),
               },
-              visible: true,
-              zOrder: z++,
-              ...(originRect ? { originRect } : {}),
-            });
+              true,
+              z++,
+            );
           }
         }
       }
@@ -506,23 +537,33 @@ export default function App() {
     for (const inst of instancesById().values()) {
       if (inst.role !== "window" || seen.has(inst.surfaceId)) continue;
       const originRect = pendingOriginRects.get(inst.surfaceId);
+      const exitTransition = prevVisibleSurfaces.has(inst.surfaceId)
+        ? planCloseTransition(
+            originRect ?? lastOriginRectBySurface.get(inst.surfaceId),
+            lastVisibleRectBySurface.get(inst.surfaceId),
+            vp,
+          )
+        : undefined;
       specs.push({
         surfaceId: inst.surfaceId,
         rect: { x: 0, y: 0, width: 0, height: 0 },
         visible: false,
         zOrder: 0,
-        ...(originRect ? { originRect } : {}),
+        ...(exitTransition ? { exitTransition } : {}),
       });
     }
 
     for (const [sid, originRect] of pendingOriginRects.entries()) {
       if (seen.has(sid) || specs.some((s) => s.surfaceId === sid)) continue;
+      const exitTransition = prevVisibleSurfaces.has(sid)
+        ? planCloseTransition(originRect, lastVisibleRectBySurface.get(sid), vp)
+        : undefined;
       specs.push({
         surfaceId: sid,
         rect: { x: 0, y: 0, width: 0, height: 0 },
         visible: false,
         zOrder: 0,
-        originRect,
+        ...(exitTransition ? { exitTransition } : {}),
       });
     }
 
@@ -533,9 +574,10 @@ export default function App() {
     measureCanvasRect();
     const surfaces = collectVisibleSurfaces();
     for (const spec of surfaces) {
-      if (spec.originRect) {
+      const origin = pendingOriginRects.get(spec.surfaceId);
+      if (origin) {
         if (spec.visible) {
-          lastOriginRectBySurface.set(spec.surfaceId, spec.originRect);
+          lastOriginRectBySurface.set(spec.surfaceId, origin);
         }
         pendingOriginRects.delete(spec.surfaceId);
       }
@@ -583,7 +625,7 @@ export default function App() {
     const pendingChromeLaunches: Array<{
       surfaceId: SurfaceId;
       rect: Rect;
-      originRect: Rect | undefined;
+      transition: SurfaceTransitionSpec | undefined;
     }> = [];
     for (const spec of surfaces) {
       if (!spec.visible || spec.rect.width <= 0 || spec.rect.height <= 0) continue;
@@ -592,23 +634,28 @@ export default function App() {
       pendingChromeLaunches.push({
         surfaceId: spec.surfaceId,
         rect: spec.rect,
-        originRect: spec.originRect,
+        transition: spec.enterTransition,
       });
     }
-    prevVisibleSurfaces = new Set(
-      surfaces
-        .filter((s) => s.visible && s.rect.width > 0 && s.rect.height > 0)
-        .map((s) => s.surfaceId),
-    );
+    const nextPrevVisible = new Set<SurfaceId>();
+    for (const s of surfaces) {
+      if (s.visible && s.rect.width > 0 && s.rect.height > 0) {
+        nextPrevVisible.add(s.surfaceId);
+        lastVisibleRectBySurface.set(s.surfaceId, s.rect);
+      } else {
+        lastVisibleRectBySurface.delete(s.surfaceId);
+      }
+    }
+    prevVisibleSurfaces = nextPrevVisible;
     setVisibleSurfaceRects(nextVisibleRects);
 
-    let resolvedActiveTarget: SurfaceId | "workbench" | "host" | null = null;
+    let resolvedActiveTarget: SurfaceId | "wm" | "host" | null = null;
     const commitSentAt = performance.now();
     try {
       const ack = await api.compositor.commitFrame(commit);
       const halfRttMs = Math.max(0, Math.min(40, (performance.now() - commitSentAt) * 0.5));
       for (const item of pendingChromeLaunches) {
-        launchSurfaceChromeFlight(item.surfaceId, item.rect, item.originRect, halfRttMs);
+        launchSurfaceChromeFlight(item.surfaceId, item.rect, item.transition, halfRttMs);
       }
       resolvedActiveTarget = ack.activeTarget;
       setActiveTarget(ack.activeTarget);
@@ -841,7 +888,7 @@ export default function App() {
   function launchSurfaceChromeFlight(
     surfaceId: SurfaceId,
     targetRect: Rect,
-    originRect: Rect | undefined,
+    transition: SurfaceTransitionSpec | undefined,
     initialTimeMs = 0,
   ): void {
     if (typeof document === "undefined") {
@@ -861,10 +908,10 @@ export default function App() {
       return next;
     });
     let animRef: Animation | null = null;
-    animRef = playChromeParabolicOpen(
+    animRef = playChromeTransition(
       chromeEl,
       targetRect,
-      originRect,
+      transition,
       () => {
         if (animRef && activeChromeAnims.get(surfaceId) !== animRef) return;
         activeChromeAnims.delete(surfaceId);
@@ -888,73 +935,76 @@ export default function App() {
     controlEpoch?: number | null,
     opts?: { forceSplit?: boolean; pin?: boolean; originRect?: Rect },
   ): void {
-    setInstancesById((prev) => {
-      const next = new Map(prev);
-      next.set(inst.instanceId, inst);
-      return next;
+    batch(() => {
+      setInstancesById((prev) => {
+        const next = new Map(prev);
+        next.set(inst.instanceId, inst);
+        return next;
+      });
+      if (inst.role !== "window") return;
+      if (opts?.originRect) {
+        pendingOriginRects.set(inst.surfaceId, opts.originRect);
+      } else if (
+        !pendingOriginRects.has(inst.surfaceId) &&
+        pendingLaunchOrigin &&
+        pendingLaunchOrigin.appId === inst.appId &&
+        Date.now() - pendingLaunchOrigin.atMs < 3000
+      ) {
+        pendingOriginRects.set(inst.surfaceId, pendingLaunchOrigin.rect);
+        pendingLaunchOrigin = null;
+      } else if (
+        !pendingOriginRects.has(inst.surfaceId) &&
+        inst.launchOrigin?.kind === "derived_open"
+      ) {
+        const srcEl = resolveSlotElement(inst.launchOrigin.sourceSurfaceId);
+        if (srcEl) {
+          const sr = srcEl.getBoundingClientRect();
+          if (sr.width > 0 && sr.height > 0) {
+            pendingOriginRects.set(inst.surfaceId, {
+              x: Math.round(sr.left + sr.width * 0.42),
+              y: Math.round(sr.top + sr.height * 0.42),
+              width: Math.max(40, Math.round(sr.width * 0.16)),
+              height: Math.max(36, Math.round(sr.height * 0.12)),
+            });
+          }
+        }
+      } else if (!pendingOriginRects.has(inst.surfaceId)) {
+        const dockRect = lookupDockOriginRect(inst);
+        if (dockRect) pendingOriginRects.set(inst.surfaceId, dockRect);
+      }
+      markSurfaceChromeFlight(inst.surfaceId);
+      syncActiveWindow(inst);
+
+      if (!compact() && (opts?.pin || isSurfacePinned(pinnedPane(), inst.surfaceId))) {
+        removeSurfaceFromWorkspace(inst.surfaceId);
+        setPinnedPane((prev) => pinSurfaceToPane(prev, inst.surfaceId));
+        schedulePersist();
+      } else {
+        const canvasRect = liveCanvasRect();
+        updateWorkspace((ws) => {
+          const origin = inst.launchOrigin;
+          if (opts?.forceSplit || (origin && origin.kind === "derived_open")) {
+            const srcSurfaceId =
+              origin && origin.kind === "derived_open"
+                ? origin.sourceSurfaceId
+                : activeSurfaceId();
+            const srcLeaf = srcSurfaceId
+              ? findLeafContainingSurface(ws.root, srcSurfaceId)
+              : null;
+            return planOpen(
+              ws,
+              srcLeaf?.id ?? null,
+              inst.surfaceId,
+              canvasRect,
+              compact(),
+              ws.activeNavEntryId ?? undefined,
+            );
+          }
+          return openInActiveLeaf(ws, inst.surfaceId);
+        });
+      }
     });
     if (inst.role !== "window") return;
-    if (opts?.originRect) {
-      pendingOriginRects.set(inst.surfaceId, opts.originRect);
-    } else if (
-      !pendingOriginRects.has(inst.surfaceId) &&
-      pendingLaunchOrigin &&
-      pendingLaunchOrigin.appId === inst.appId &&
-      Date.now() - pendingLaunchOrigin.atMs < 3000
-    ) {
-      pendingOriginRects.set(inst.surfaceId, pendingLaunchOrigin.rect);
-      pendingLaunchOrigin = null;
-    } else if (
-      !pendingOriginRects.has(inst.surfaceId) &&
-      inst.launchOrigin?.kind === "derived_open"
-    ) {
-      const srcEl = resolveSlotElement(inst.launchOrigin.sourceSurfaceId);
-      if (srcEl) {
-        const sr = srcEl.getBoundingClientRect();
-        if (sr.width > 0 && sr.height > 0) {
-          pendingOriginRects.set(inst.surfaceId, {
-            x: Math.round(sr.left + sr.width * 0.42),
-            y: Math.round(sr.top + sr.height * 0.42),
-            width: Math.max(40, Math.round(sr.width * 0.16)),
-            height: Math.max(36, Math.round(sr.height * 0.12)),
-          });
-        }
-      }
-    } else if (!pendingOriginRects.has(inst.surfaceId)) {
-      const dockRect = lookupDockOriginRect(inst);
-      if (dockRect) pendingOriginRects.set(inst.surfaceId, dockRect);
-    }
-    markSurfaceChromeFlight(inst.surfaceId);
-    syncActiveWindow(inst);
-
-    if (!compact() && (opts?.pin || isSurfacePinned(pinnedPane(), inst.surfaceId))) {
-      removeSurfaceFromWorkspace(inst.surfaceId);
-      setPinnedPane((prev) => pinSurfaceToPane(prev, inst.surfaceId));
-      schedulePersist();
-    } else {
-      const canvasRect = liveCanvasRect();
-      updateWorkspace((ws) => {
-        const origin = inst.launchOrigin;
-        if (opts?.forceSplit || (origin && origin.kind === "derived_open")) {
-          const srcSurfaceId =
-            origin && origin.kind === "derived_open"
-              ? origin.sourceSurfaceId
-              : activeSurfaceId();
-          const srcLeaf = srcSurfaceId
-            ? findLeafContainingSurface(ws.root, srcSurfaceId)
-            : null;
-          return planOpen(
-            ws,
-            srcLeaf?.id ?? null,
-            inst.surfaceId,
-            canvasRect,
-            compact(),
-            ws.activeNavEntryId ?? undefined,
-          );
-        }
-        return openInActiveLeaf(ws, inst.surfaceId);
-      });
-    }
 
     if (grantId && typeof controlEpoch === "number") {
       pendingFocusIntent = {
@@ -1086,7 +1136,7 @@ export default function App() {
     } else if (ev.kind === "seat_focus_changed") {
       setActiveTarget(ev.activeTarget);
       if (
-        ev.activeTarget === "workbench" &&
+        ev.activeTarget === "wm" &&
         (dockMenuOpen() || appDrawerOpen() || quickSwitcherOpen()) &&
         !activeOverlaySession
       ) {
@@ -1124,7 +1174,7 @@ export default function App() {
           pendingOverlayGrantId = ev.grantId;
           pendingFocusIntent = {
             kind: "activate",
-            target: "workbench",
+            target: "wm",
             grantId: ev.grantId,
             controlEpoch: ev.controlEpoch,
           };
@@ -1608,6 +1658,18 @@ export default function App() {
   const showMobileHome = createMemo(
     () => compact() && compactActiveSurfaceId() === null,
   );
+  const mobileHomeReceded = createMemo(
+    () => !showMobileHome() && visibleSurfaceRects().length > 0,
+  );
+  let frozenMobileRunning: InstanceRecord[] = [];
+  const mobileHomeRunningInstances = createMemo(() => {
+    const live = windowInstances();
+    if (showMobileHome()) {
+      frozenMobileRunning = live;
+      return live;
+    }
+    return frozenMobileRunning;
+  });
   const hasWallpaper = createMemo(() => wallpaperMedia() !== null);
   const wallpaperFit = createMemo<HostWallpaperFit>(
     () => (env().wallpaperFit as HostWallpaperFit | undefined) ?? "cover",
@@ -1718,21 +1780,22 @@ export default function App() {
           style={{ position: "absolute", inset: "0" }}
           class={
             showMobileHome()
-              ? "z-0 h-full w-full transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-              : "pointer-events-none z-0 h-full w-full scale-[0.95] opacity-70 transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+              ? "z-0 h-full w-full"
+              : "pointer-events-none z-0 h-full w-full"
           }
           aria-hidden={!showMobileHome()}
         >
           <AppDrawer
             mode="mobile"
             open={true}
+            receded={mobileHomeReceded()}
             dict={dict()}
             spaces={spaces()}
             globalApps={globalApps()}
             spaceAppsByDomain={spaceAppsByDomain()}
             dockPins={effectiveDockPins()}
             aliasedSpaceHexes={aliasedSpaceHexes()}
-            runningInstances={windowInstances()}
+            runningInstances={mobileHomeRunningInstances()}
             onLaunchApp={(appId, spaceHex, opts) => void handleLaunchApp(appId, spaceHex, opts)}
             onToggleDockPin={handleToggleDockPin}
             onMoveSpace={handleMoveSpace}

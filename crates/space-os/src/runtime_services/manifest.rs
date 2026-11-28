@@ -25,7 +25,7 @@ pub const PKG_TERMINAL: &str = "sys.terminal";
 pub const PKG_CHAT: &str = "sys.chat";
 pub const PKG_SETTINGS: &str = "sys.settings";
 
-pub const CONTRACT_SURFACE_WORKBENCH: &str = "sys.surface.workbench@1";
+pub const CONTRACT_SURFACE_WM: &str = "sys.surface.wm@1";
 pub const CONTRACT_SURFACE_FILES: &str = "sys.surface.files@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "sys.builder.tsx@1";

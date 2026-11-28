@@ -36,7 +36,7 @@
         "launchType": "singleton",
         "exported": true,
         "provides": [
-          "sys.surface.workbench@1"
+          "sys.surface.wm@1"
         ],
         "storage": {
           "domainData": {

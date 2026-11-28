@@ -295,9 +295,12 @@
   padding-top: 0.25rem;
 }
 
-.thread-virtual-item:hover,
 .thread-virtual-item:focus-within {
   z-index: 20;
+}
+
+.thread-virtual-item:hover {
+  z-index: 30;
 }
 
 .thread-virtual-item.picker-open {
@@ -387,10 +390,6 @@
   transform: translateY(4px) scale(0.96);
   pointer-events: none;
   transition: opacity 130ms ease, transform 130ms ease;
-}
-
-.thread-virtual-item[data-index="0"] .msg-row.own .quick-reaction-bar {
-  top: calc(100% + 4px);
 }
 
 .quick-reaction-bar::-webkit-scrollbar {

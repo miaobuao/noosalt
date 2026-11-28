@@ -284,9 +284,46 @@ export type FocusIntent =
   | { kind: "preserve" }
   | {
       kind: "activate";
-      target: SurfaceId | "workbench";
+      target: SurfaceId | "wm";
       grantId: string;
       controlEpoch: number;
+    };
+
+export type SurfaceElevation = "none" | "floating" | "raised";
+
+export interface SurfaceVisualStyle {
+  /** Uniform corner radius in CSS px (e.g. 0 for flat tiled pane, 12 for floating window). */
+  borderRadius?: number;
+  /** Declarative shadow elevation tier executed by Stage. */
+  elevation?: SurfaceElevation;
+  /** Surface opacity in [0, 1], default 1. */
+  opacity?: number;
+  /** Optional viewport-space clip rectangle. */
+  clipRect?: CompositorRect;
+}
+
+export type SurfaceTransitionSpec =
+  | { kind: "none" }
+  | {
+      kind: "flip";
+      durationMs: number;
+      easing?: string;
+    }
+  | {
+      kind: "fade_scale";
+      fromScale: number;
+      durationMs: number;
+      easing?: string;
+      borderRadiusPx?: number;
+    }
+  | {
+      kind: "arc";
+      originRect: CompositorRect;
+      arcLiftPx: number;
+      durationMs: number;
+      easing?: string;
+      borderRadiusPx?: number;
+      elevation?: boolean;
     };
 
 export interface SurfaceFrameSpec {
@@ -294,7 +331,16 @@ export interface SurfaceFrameSpec {
   rect: CompositorRect;
   visible: boolean;
   zOrder: number;
-  originRect?: CompositorRect;
+  style?: SurfaceVisualStyle;
+  enterTransition?: SurfaceTransitionSpec;
+  exitTransition?: SurfaceTransitionSpec;
+  relayoutTransition?: SurfaceTransitionSpec;
+  /**
+   * When true, Stage places a transparent pointer-catcher over this surface while it is
+   * unfocused so the first click notifies the active WM (`surface_interacted`) to raise/focus
+   * it without leaking an accidental click into an occluded floating window.
+   */
+  interceptInactivePointer?: boolean;
 }
 
 export interface CompositorFrameCommit {
@@ -312,7 +358,7 @@ export interface CompositorFrameAck {
   accepted: boolean;
   controlEpoch: number;
   revision: number;
-  activeTarget: SurfaceId | "workbench" | "host" | null;
+  activeTarget: SurfaceId | "wm" | "host" | null;
   seatInteractionEpoch: number;
 }
 
@@ -356,7 +402,7 @@ export type CompositorEvent =
     }
   | {
       kind: "seat_focus_changed";
-      activeTarget: SurfaceId | "workbench" | "host" | null;
+      activeTarget: SurfaceId | "wm" | "host" | null;
       controlEpoch: number;
       seatInteractionEpoch: number;
     }

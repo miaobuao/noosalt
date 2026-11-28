@@ -1,6 +1,6 @@
 import { For, Show, createMemo } from "solid-js";
 import {
-  CONTRACT_SURFACE_WORKBENCH,
+  CONTRACT_SURFACE_WM,
   resolveLocalizedText,
   type PackageSummary,
 } from "@spacekernel/sdk";
@@ -60,10 +60,10 @@ export function PackageCard(props: PackageCardProps) {
 
   const desktopUnit = () =>
     (props.pkg.units || []).find((u) =>
-      (u.provides || []).includes(CONTRACT_SURFACE_WORKBENCH),
+      (u.provides || []).includes(CONTRACT_SURFACE_WM),
     ) || null;
   const providesDesktop = () =>
-    (props.pkg.provides || []).includes(CONTRACT_SURFACE_WORKBENCH) ||
+    (props.pkg.provides || []).includes(CONTRACT_SURFACE_WM) ||
     desktopUnit() !== null;
   const isActiveDesktop = () =>
     providesDesktop() &&

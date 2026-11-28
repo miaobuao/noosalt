@@ -1,3 +1,4 @@
+import type { SurfaceTransitionSpec } from "@spacekernel/sdk";
 import type { Rect } from "./types";
 
 function prefersReducedMotion(): boolean {
@@ -15,8 +16,6 @@ function prefersReducedMotion(): boolean {
 interface CenterRect extends Rect {
   cx: number;
   cy: number;
-  right: number;
-  bottom: number;
 }
 
 function toCenterRect(r: Rect): CenterRect | null {
@@ -34,40 +33,29 @@ function toCenterRect(r: Rect): CenterRect | null {
     ...r,
     cx: r.x + r.width / 2,
     cy: r.y + r.height / 2,
-    right: r.x + r.width,
-    bottom: r.y + r.height,
   };
 }
 
-function isCompactViewport(origin: CenterRect, target: CenterRect): boolean {
-  const vw = Math.max(1, window.innerWidth || 1280);
-  const vh = Math.max(1, window.innerHeight || 800);
-  const coverage = (target.width * target.height) / (vw * vh);
-  const originInside =
-    origin.cx >= target.x &&
-    origin.cx <= target.right &&
-    origin.cy >= target.y &&
-    origin.cy <= target.bottom;
-  return originInside || (coverage > 0.72 && vw < 760);
-}
-
 /**
- * Animates a window title bar / tab bar element in lockstep with the Stage's
- * parabolic `playOpen` animation on its companion app iframe.
- *
- * Uses the exact same parabolic trajectory, scale curve, duration, easing, and
- * shared viewport pivot (`targetRect` center expressed in `chromeEl` local coords)
- * so the title bar and app content fly together as a single rigid window.
+ * Executes the exact declarative `SurfaceTransitionSpec` planned by `motionPolicy.ts`
+ * on a Workbench title bar element around the shared viewport pivot (`targetRect` center),
+ * keeping title bar and Stage surface in rigid-body lockstep without duplicating policy.
  */
-export function playChromeParabolicOpen(
+export function playChromeTransition(
   chromeEl: HTMLElement,
   rawTargetRect: Rect,
-  rawOriginRect: Rect | undefined,
+  spec: SurfaceTransitionSpec | undefined,
   onComplete?: () => void,
   initialTimeMs = 0,
 ): Animation | null {
   const target = toCenterRect(rawTargetRect);
-  if (!target || typeof chromeEl.animate !== "function") {
+  if (
+    !target ||
+    !spec ||
+    spec.kind === "none" ||
+    spec.kind === "flip" ||
+    typeof chromeEl.animate !== "function"
+  ) {
     onComplete?.();
     return null;
   }
@@ -86,33 +74,54 @@ export function playChromeParabolicOpen(
     }
   }
 
+  const duration = Math.max(0, spec.durationMs);
+  if (duration <= 0) {
+    onComplete?.();
+    return null;
+  }
+
   const chromeBounds = chromeEl.getBoundingClientRect();
   const pivotX = target.cx - chromeBounds.left;
   const pivotY = target.cy - chromeBounds.top;
   const transformOrigin = `${pivotX.toFixed(1)}px ${pivotY.toFixed(1)}px`;
 
-  const origin = rawOriginRect ? toCenterRect(rawOriginRect) : null;
-  if (!origin) {
+  if (spec.kind === "fade_scale") {
+    const radius = Math.max(0, spec.borderRadiusPx ?? 0);
     try {
       const anim = chromeEl.animate(
         [
           {
             opacity: 0,
             transformOrigin,
-            transform: "scale(0.975)",
-            borderTopLeftRadius: "10px",
-            borderTopRightRadius: "10px",
+            transform: `scale(${spec.fromScale.toFixed(4)})`,
+            ...(radius > 0
+              ? {
+                  borderTopLeftRadius: `${radius.toFixed(1)}px`,
+                  borderTopRightRadius: `${radius.toFixed(1)}px`,
+                }
+              : {}),
           },
           {
             opacity: 1,
             transformOrigin,
             transform: "scale(1)",
-            borderTopLeftRadius: "0px",
-            borderTopRightRadius: "0px",
+            ...(radius > 0
+              ? { borderTopLeftRadius: "0px", borderTopRightRadius: "0px" }
+              : {}),
           },
         ],
-        { duration: 200, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+        {
+          duration,
+          easing: spec.easing ?? "cubic-bezier(0.16, 1, 0.3, 1)",
+        },
       );
+      if (initialTimeMs > 0) {
+        try {
+          anim.currentTime = Math.min(initialTimeMs, duration * 0.5);
+        } catch {
+          // Ignore engines restricting currentTime before ready.
+        }
+      }
       anim.onfinish = anim.oncancel = () => onComplete?.();
       return anim;
     } catch {
@@ -121,13 +130,15 @@ export function playChromeParabolicOpen(
     }
   }
 
+  const origin = toCenterRect(spec.originRect);
+  if (!origin) {
+    onComplete?.();
+    return null;
+  }
+
   const dx0 = origin.cx - target.cx;
   const dy0 = origin.cy - target.cy;
-  const absDx = Math.abs(dx0);
-  const compact = isCompactViewport(origin, target);
-  const arcLift = compact
-    ? Math.min(36, absDx * 0.22)
-    : Math.max(28, Math.min(130, absDx * 0.24));
+  const arcLift = Math.max(0, spec.arcLiftPx);
   const ctrlX = dx0 * 0.5;
   const rawCtrlY = dy0 * 0.5 - arcLift;
   const minSafeCtrlY = Math.min(dy0, -target.height * 0.14);
@@ -142,6 +153,7 @@ export function playChromeParabolicOpen(
       ),
     ),
   );
+  const maxRadius = Math.max(0, spec.borderRadiusPx ?? 0);
 
   const steps = 11;
   const frames: Keyframe[] = [];
@@ -152,28 +164,31 @@ export function playChromeParabolicOpen(
     const x = om * om * dx0 + 2 * om * u * ctrlX;
     const y = om * om * dy0 + 2 * om * u * ctrlY;
     const scale = s0 + (1 - s0) * u;
-    const radius = Math.max(0, Math.min(24, 24 * (1 - u)));
+    const radius = maxRadius > 0 ? Math.max(0, maxRadius * (1 - u)) : 0;
     const opacity = u < 0.16 ? 0.35 + 0.65 * (u / 0.16) : 1;
-    frames.push({
+    const frame: Keyframe = {
       offset: t,
       opacity: Number(opacity.toFixed(3)),
       transformOrigin,
       transform: `translate(${x.toFixed(1)}px,${y.toFixed(1)}px) scale(${scale.toFixed(4)})`,
-      borderTopLeftRadius: `${radius.toFixed(1)}px`,
-      borderTopRightRadius: `${radius.toFixed(1)}px`,
-    });
+    };
+    if (maxRadius > 0) {
+      frame.borderTopLeftRadius = `${radius.toFixed(1)}px`;
+      frame.borderTopRightRadius = `${radius.toFixed(1)}px`;
+    }
+    frames.push(frame);
   }
 
   try {
     const anim = chromeEl.animate(frames, {
-      duration: compact ? 350 : 380,
-      easing: "cubic-bezier(0.22, 0.85, 0.32, 1)",
+      duration,
+      easing: spec.easing ?? "cubic-bezier(0.22, 0.85, 0.32, 1)",
     });
     if (initialTimeMs > 0) {
       try {
-        anim.currentTime = Math.min(initialTimeMs, (compact ? 350 : 380) * 0.5);
+        anim.currentTime = Math.min(initialTimeMs, duration * 0.5);
       } catch {
-        // Ignore engines that restrict setting currentTime before ready.
+        // Ignore engines restricting currentTime before ready.
       }
     }
     anim.onfinish = anim.oncancel = () => onComplete?.();

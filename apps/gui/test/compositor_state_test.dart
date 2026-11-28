@@ -7,7 +7,7 @@ void main() {
   group('Wayland-inspired compositor state machine', () {
     test('enforces controlEpoch, revision, viewportRevision, and forbids bottom + exclusive', () {
       final sm = CompositorStateMachine();
-      final ep1 = sm.activateNewWorkbench();
+      final ep1 = sm.activateNewWm();
       sm.registerSurface('s1');
 
       // bottom + exclusive MUST be rejected!
@@ -77,7 +77,7 @@ void main() {
       );
 
       // New DE controlEpoch immediately rejects old DE frames.
-      final ep2 = sm.activateNewWorkbench();
+      final ep2 = sm.activateNewWm();
       expect(ep2, greaterThan(ep1));
       expect(
         () => sm.commitFrame(
@@ -104,7 +104,7 @@ void main() {
 
     test('StaleFocusGrant blocks late window focus stealing; preserve retries cleanly', () {
       final sm = CompositorStateMachine();
-      final ep = sm.activateNewWorkbench();
+      final ep = sm.activateNewWm();
       sm.registerSurface('s-files');
       sm.registerSurface('s-notes');
       sm.registerSurface('s-late');
@@ -186,7 +186,7 @@ void main() {
 
     test('Dormant dual-pane resume only marks authorized activate target focusEligible', () {
       final sm = CompositorStateMachine();
-      final ep = sm.activateNewWorkbench();
+      final ep = sm.activateNewWm();
       sm.registerSurface('s-primary', state: SurfaceLifecycleState.dormant);
       sm.registerSurface('s-secondary', state: SurfaceLifecycleState.dormant);
 
@@ -206,7 +206,7 @@ void main() {
           shellLayer: ShellLayer.bottom,
         ),
       );
-      expect(out.seatTarget, CompositorStateMachine.seatWorkbench);
+      expect(out.seatTarget, CompositorStateMachine.seatWm);
       final primaryReq = out.dormantResumesRequested.firstWhere((r) => r.surfaceId == 's-primary');
       final secondaryReq = out.dormantResumesRequested.firstWhere((r) => r.surfaceId == 's-secondary');
       expect(primaryReq.focusEligible, isTrue);
@@ -215,7 +215,7 @@ void main() {
 
     test('overlaySession immutability, preOverlayFocusTarget recovery, hostModal lock, dead focus recovery & drag conclusion', () {
       final sm = CompositorStateMachine();
-      final ep = sm.activateNewWorkbench();
+      final ep = sm.activateNewWm();
       sm.registerSurface('s-a');
       sm.registerSurface('s-b');
 
@@ -249,7 +249,7 @@ void main() {
               CompositorSurfacePlacement(surfaceId: 's-b', rect: fullRect, visible: true),
             ],
             activeToplevel: 's-a',
-            keyboardTarget: WorkbenchOverlayFocusProposal(),
+            keyboardTarget: WmOverlayFocusProposal(),
             shellLayer: ShellLayer.overlay,
             overlaySession: OverlaySessionSpec(
               sessionId: 'ov-1',
@@ -267,7 +267,7 @@ void main() {
       );
 
       // Authorized bottom -> overlay via WorkbenchInteractive grant (Cmd+K) records preOverlayFocusTarget = s-a.
-      final kGrant = sm.issueWorkbenchInteractiveGrant(nowMs: 1020);
+      final kGrant = sm.issueWmInteractiveGrant(nowMs: 1020);
       sm.commitFrame(
         controlEpoch: ep,
         nowMs: 1025,
@@ -279,7 +279,7 @@ void main() {
             CompositorSurfacePlacement(surfaceId: 's-b', rect: fullRect, visible: true),
           ],
           activeToplevel: 's-a',
-          keyboardTarget: const WorkbenchOverlayFocusProposal(),
+          keyboardTarget: const WmOverlayFocusProposal(),
           shellLayer: ShellLayer.overlay,
           overlaySession: OverlaySessionSpec(
             sessionId: 'ov-1',
@@ -302,7 +302,7 @@ void main() {
               CompositorSurfacePlacement(surfaceId: 's-a', rect: fullRect, visible: true),
             ],
             activeToplevel: 's-a',
-            keyboardTarget: WorkbenchOverlayFocusProposal(),
+            keyboardTarget: WmOverlayFocusProposal(),
             shellLayer: ShellLayer.overlay,
             overlaySession: OverlaySessionSpec(
               sessionId: 'ov-1',
@@ -353,7 +353,7 @@ void main() {
           shellLayer: ShellLayer.bottom,
         ),
       );
-      expect(hideOut.seatTarget, CompositorStateMachine.seatWorkbench);
+      expect(hideOut.seatTarget, CompositorStateMachine.seatWm);
 
       // Host modal locks Seat to "host" and restores only on exitHostModal; lock clears pending targets.
       sm.commitFrame(
@@ -377,13 +377,13 @@ void main() {
       expect(sm.exitHostModal(), 's-b');
 
       // Crash-loop circuit breaker trips on 2nd abnormal exit within 30s.
-      expect(sm.recordWorkbenchCrash(10000), isFalse);
-      expect(sm.recordWorkbenchCrash(25000), isTrue);
+      expect(sm.recordWmCrash(10000), isFalse);
+      expect(sm.recordWmCrash(25000), isTrue);
     });
 
     test('two-level back arbitration routes focusedApp -> workbench -> systemOs', () {
       final sm = CompositorStateMachine();
-      final ep = sm.activateNewWorkbench();
+      final ep = sm.activateNewWm();
       sm.registerSurface('s-app');
       sm.commitFrame(
         controlEpoch: ep,
@@ -400,19 +400,19 @@ void main() {
         ),
       );
       sm.setAppCanGoBack('s-app', true);
-      sm.setWorkbenchCanHandleBack(true);
+      sm.setWmCanHandleBack(true);
       expect(sm.arbitrateSystemBack(), BackDispatchTarget.focusedApp);
 
       sm.setAppCanGoBack('s-app', false);
-      expect(sm.arbitrateSystemBack(), BackDispatchTarget.workbench);
+      expect(sm.arbitrateSystemBack(), BackDispatchTarget.wm);
 
-      sm.setWorkbenchCanHandleBack(false);
+      sm.setWmCanHandleBack(false);
       expect(sm.arbitrateSystemBack(), BackDispatchTarget.systemOs);
     });
 
     test('observeExternalFocus allows visible split-pane switching but blocks overlay and host modal steals', () {
       final sm = CompositorStateMachine();
-      final ep = sm.activateNewWorkbench();
+      final ep = sm.activateNewWm();
       sm.registerSurface('s-a');
       sm.registerSurface('s-b');
       sm.commitFrame(
@@ -442,7 +442,7 @@ void main() {
       expect(sm.observeExternalFocus('s-b'), isFalse);
 
       // While an exclusive overlay session is active, child surfaces cannot steal focus.
-      final wbGrant = sm.issueWorkbenchInteractiveGrant(nowMs: 1010);
+      final wbGrant = sm.issueWmInteractiveGrant(nowMs: 1010);
       sm.commitFrame(
         controlEpoch: ep,
         nowMs: 1015,
@@ -454,7 +454,7 @@ void main() {
             CompositorSurfacePlacement(surfaceId: 's-b', rect: fullRect, visible: true),
           ],
           activeToplevel: 's-b',
-          keyboardTarget: const WorkbenchOverlayFocusProposal(),
+          keyboardTarget: const WmOverlayFocusProposal(),
           shellLayer: ShellLayer.overlay,
           shellKeyboard: KeyboardInteractivity.exclusive,
           overlaySession: OverlaySessionSpec(
@@ -464,14 +464,14 @@ void main() {
           ),
         ),
       );
-      expect(sm.seatTarget, CompositorStateMachine.seatWorkbench);
+      expect(sm.seatTarget, CompositorStateMachine.seatWm);
       expect(sm.observeExternalFocus('s-a'), isFalse);
-      expect(sm.seatTarget, CompositorStateMachine.seatWorkbench);
+      expect(sm.seatTarget, CompositorStateMachine.seatWm);
 
       // While a host modal is active, neither workbench nor child surfaces can steal focus.
       sm.enterHostModal();
       expect(sm.seatTarget, CompositorStateMachine.seatHost);
-      expect(sm.observeExternalFocus(CompositorStateMachine.seatWorkbench), isFalse);
+      expect(sm.observeExternalFocus(CompositorStateMachine.seatWm), isFalse);
       expect(sm.observeExternalFocus('s-a'), isFalse);
       expect(sm.seatTarget, CompositorStateMachine.seatHost);
     });

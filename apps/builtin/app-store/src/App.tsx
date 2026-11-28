@@ -7,7 +7,7 @@ import {
   onMount,
 } from "solid-js";
 import {
-  CONTRACT_SURFACE_WORKBENCH,
+  CONTRACT_SURFACE_WM,
   PKG_WORKBENCH,
   allLocalizedTextValues,
   localizeError,
@@ -231,7 +231,7 @@ export function App() {
 
   const desktopBinding = createMemo(() => {
     const all = bindings().filter(
-      (b) => b.matchKind === "Contract" && b.key === CONTRACT_SURFACE_WORKBENCH,
+      (b) => b.matchKind === "Contract" && b.key === CONTRACT_SURFACE_WM,
     );
     return (
       all.find((b) => b.scope === "Global") ||

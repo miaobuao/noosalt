@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
+import 'surface_frame_spec.dart';
 
 const String _capWm = 'sys.wm@1';
 const String _capCompositor = 'sys.compositor@1';
@@ -28,6 +29,7 @@ abstract interface class CompositorStageBackend {
     required String shellLayer,
     required List<Map<String, Object?>> surfaces,
     required String? focusTarget,
+    String? seatTarget,
   });
 
   void focusSurface(String target);
@@ -521,10 +523,13 @@ class CompositorController {
   Future<void> _spawnAndMountWorkbench() async {
     final prevWb = _workbenchProc;
     if (prevWb != null) {
-      await backend.unmountSurface(surfaceId: 'workbench', pid: prevWb.pid);
+      await backend.unmountSurface(
+        surfaceId: CompositorStateMachine.seatWm,
+        pid: prevWb.pid,
+      );
       _processesByPid.remove(prevWb.pid);
       _surfaceIdByPid.remove(prevWb.pid);
-      _pidBySurfaceId.remove('workbench');
+      _pidBySurfaceId.remove(CompositorStateMachine.seatWm);
     }
 
     final proc = await gateway.spawnWorkbench(safeMode: _safeMode);
@@ -535,12 +540,12 @@ class CompositorController {
     if (_disposed) return;
     _workbenchProc = proc;
     _processesByPid[proc.pid] = proc;
-    _surfaceIdByPid[proc.pid] = 'workbench';
-    _pidBySurfaceId['workbench'] = proc.pid;
-    state.activateNewWorkbench();
+    _surfaceIdByPid[proc.pid] = CompositorStateMachine.seatWm;
+    _pidBySurfaceId[CompositorStateMachine.seatWm] = proc.pid;
+    state.activateNewWm();
 
     await backend.mountSurface(
-      surfaceId: 'workbench',
+      surfaceId: CompositorStateMachine.seatWm,
       process: proc,
       isWorkbench: true,
     );
@@ -572,7 +577,7 @@ class CompositorController {
     if (!state.observeExternalFocus(surfaceId)) return;
     final wb = _workbenchProc;
     if (wb == null) return;
-    if (surfaceId != 'workbench') {
+    if (surfaceId != CompositorStateMachine.seatWm) {
       final grant = state.issueTargetedGrant(
         surfaceId,
         nowMs: DateTime.now().millisecondsSinceEpoch,
@@ -604,8 +609,8 @@ class CompositorController {
     }
     _domainIdBySurfaceId.remove(surfaceId);
 
-    if (surfaceId == 'workbench') {
-      final tripped = state.recordWorkbenchCrash(
+    if (surfaceId == CompositorStateMachine.seatWm) {
+      final tripped = state.recordWmCrash(
         DateTime.now().millisecondsSinceEpoch,
       );
       try {
@@ -673,7 +678,7 @@ class CompositorController {
     final wb = _workbenchProc;
     if (wb == null) return;
     if (shortcutId != null && shortcutId.isNotEmpty) {
-      final grant = state.issueWorkbenchInteractiveGrant(
+      final grant = state.issueWmInteractiveGrant(
         nowMs: DateTime.now().millisecondsSinceEpoch,
       );
       backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
@@ -710,10 +715,10 @@ class CompositorController {
           return true;
         }
         return false;
-      case BackDispatchTarget.workbench:
+      case BackDispatchTarget.wm:
         final wb = _workbenchProc;
         if (wb == null) return false;
-        final grant = state.issueWorkbenchInteractiveGrant(
+        final grant = state.issueWmInteractiveGrant(
           nowMs: DateTime.now().millisecondsSinceEpoch,
         );
         backend.pushProcessEvent(wb.pid, 'compositor-event', <String, Object?>{
@@ -770,7 +775,7 @@ class CompositorController {
 
       case 'compositor.setCanHandleBack':
         _ensureWorkbenchCapability(callerPid, _capCompositor);
-        state.setWorkbenchCanHandleBack(params['canHandle'] == true);
+        state.setWmCanHandleBack(params['canHandle'] == true);
         return null;
 
       case 'wm.snapshot':
@@ -884,7 +889,7 @@ class CompositorController {
     required String? connectionId,
   }) async {
     final callerTarget = callerPid == _workbenchProc?.pid
-        ? CompositorStateMachine.seatWorkbench
+        ? CompositorStateMachine.seatWm
         : _surfaceIdByPid[callerPid];
     if (callerTarget == null || !state.canInitiateHostOperation(callerTarget)) {
       throw CompositorRpcError(
@@ -957,7 +962,7 @@ class CompositorController {
 
   void _handleWindowSetMeta(int callerPid, Map<String, dynamic> params) {
     final surfaceId = _surfaceIdByPid[callerPid];
-    if (surfaceId == null || surfaceId == 'workbench') {
+    if (surfaceId == null || surfaceId == CompositorStateMachine.seatWm) {
       return;
     }
     final instanceId = _instanceIdBySurfaceId[surfaceId];
@@ -1038,57 +1043,10 @@ class CompositorController {
     final rawSurfaces = params['surfaces'];
     if (rawSurfaces is List) {
       for (final item in rawSurfaces) {
-        if (item is! Map) continue;
-        final sid = item['surfaceId']?.toString() ?? '';
-        if (sid.isEmpty) continue;
-        final visible = item['visible'] == true;
-        final rawRect = item['rect'] is Map
-            ? item['rect'] as Map<Object?, Object?>
-            : const <Object?, Object?>{};
-        final x = (rawRect['x'] as num?)?.toDouble() ?? 0;
-        final y = (rawRect['y'] as num?)?.toDouble() ?? 0;
-        final w = (rawRect['width'] as num?)?.toDouble() ?? 0;
-        final h = (rawRect['height'] as num?)?.toDouble() ?? 0;
-        final zOrder = (item['zOrder'] as num?)?.toInt() ?? 0;
-        Map<String, num>? wireOriginRect;
-        final rawOrigin = item['originRect'];
-        if (rawOrigin is Map) {
-          final ox = (rawOrigin['x'] as num?)?.toDouble();
-          final oy = (rawOrigin['y'] as num?)?.toDouble();
-          final ow = (rawOrigin['width'] as num?)?.toDouble();
-          final oh = (rawOrigin['height'] as num?)?.toDouble();
-          if (ox != null &&
-              oy != null &&
-              ow != null &&
-              oh != null &&
-              ox.isFinite &&
-              oy.isFinite &&
-              ow.isFinite &&
-              oh.isFinite &&
-              ow > 0 &&
-              oh > 0) {
-            wireOriginRect = <String, num>{
-              'x': ox,
-              'y': oy,
-              'width': ow,
-              'height': oh,
-            };
-          }
-        }
-        placements.add(
-          CompositorSurfacePlacement(
-            surfaceId: sid,
-            rect: CompositorRect(x: x, y: y, width: w, height: h),
-            visible: visible,
-          ),
-        );
-        wireSurfaces.add(<String, Object?>{
-          'surfaceId': sid,
-          'visible': visible,
-          'zOrder': zOrder,
-          'rect': <String, num>{'x': x, 'y': y, 'width': w, 'height': h},
-          'originRect': ?wireOriginRect,
-        });
+        final parsed = SurfaceFrameSpecParser.parse(item);
+        if (parsed == null) continue;
+        placements.add(parsed.toPlacement());
+        wireSurfaces.add(parsed.toWireMap());
       }
     }
 
@@ -1098,10 +1056,10 @@ class CompositorController {
       final target = rawIntent['target']?.toString() ?? '';
       final rawGrant = rawIntent['grantId']?.toString();
       final grantId = (rawGrant != null && rawGrant.isNotEmpty) ? rawGrant : null;
-      if (target == 'workbench') {
+      if (target == CompositorStateMachine.seatWm) {
         proposal = shellLayer == ShellLayer.overlay
-            ? const WorkbenchOverlayFocusProposal()
-            : WorkbenchChromeFocusProposal(grantId: grantId);
+            ? const WmOverlayFocusProposal()
+            : WmChromeFocusProposal(grantId: grantId);
       } else if (target.isNotEmpty) {
         proposal = ActivateSurfaceProposal(
           targetSurfaceId: target,
@@ -1140,6 +1098,7 @@ class CompositorController {
       shellLayer: shellLayer == ShellLayer.overlay ? 'overlay' : 'bottom',
       surfaces: wireSurfaces,
       focusTarget: outcome.seatFocusChanged ? outcome.seatTarget : null,
+      seatTarget: outcome.seatTarget,
     );
 
     if (outcome.dormantResumesRequested.isNotEmpty) {

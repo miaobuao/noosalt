@@ -8,6 +8,7 @@ import 'package:gui/src/compositor/compositor_controller.dart';
 import 'package:gui/src/compositor/compositor_state.dart';
 import 'package:gui/src/compositor/stage_page.dart';
 import 'package:gui/src/compositor/stage_server_io.dart';
+import 'package:gui/src/compositor/surface_frame_spec.dart';
 import 'package:gui/src/host/trusted_host_gateway.dart';
 import 'package:gui/src/runtime/host_http_proxy.dart';
 import 'package:gui/src/runtime/local_origin_server_io.dart';
@@ -15,7 +16,14 @@ import 'package:gui/src/runtime/local_origin_server_io.dart';
 class _FakeStageBackend implements CompositorStageBackend {
   final List<({String surfaceId, int pid, bool isWorkbench})> mounted = [];
   final List<({String surfaceId, int pid})> unmounted = [];
-  final List<({String shellLayer, List<Map<String, Object?>> surfaces, String? focusTarget})>
+  final List<
+    ({
+      String shellLayer,
+      List<Map<String, Object?>> surfaces,
+      String? focusTarget,
+      String? seatTarget,
+    })
+  >
       appliedFrames = [];
   final List<String> focusedTargets = [];
   final List<({int pid, String eventName, Map<String, Object?> payload})> events =
@@ -49,11 +57,13 @@ class _FakeStageBackend implements CompositorStageBackend {
     required String shellLayer,
     required List<Map<String, Object?>> surfaces,
     required String? focusTarget,
+    String? seatTarget,
   }) {
     appliedFrames.add((
       shellLayer: shellLayer,
       surfaces: surfaces,
       focusTarget: focusTarget,
+      seatTarget: seatTarget,
     ));
   }
 
@@ -325,6 +335,8 @@ void main() {
           expect(res1.headers.value('origin-agent-cluster'), '?1');
           final body1 = await utf8.decodeStream(res1);
           expect(body1, contains('spacekernel-stage-root'));
+          expect(body1, contains('createStageSceneRuntime'));
+          expect(body1, isNot(contains('innerHTML')));
           expect(body1, contains('loadCount >= 2'));
           expect(body1, contains('contentWindow.length > 0'));
 
@@ -636,9 +648,9 @@ void main() {
           await Future<void>.delayed(Duration.zero);
           expect(ctrl.state.seatTarget, s2);
 
-          // Two workbench crashes within 30s trip circuit breaker -> SessionRescue (safeMode=true)
+          // Two WM crashes within 30s trip circuit breaker -> SessionRescue (safeMode=true)
           await ctrl.handleContainerViolation(
-            surfaceId: 'workbench',
+            surfaceId: CompositorStateMachine.seatWm,
             pid: ctrl.workbenchPid!,
             reason: 'unexpected_reload_or_navigation',
           );
@@ -646,7 +658,7 @@ void main() {
           expect(ctrl.state.controlEpoch, 2);
 
           await ctrl.handleContainerViolation(
-            surfaceId: 'workbench',
+            surfaceId: CompositorStateMachine.seatWm,
             pid: ctrl.workbenchPid!,
             reason: 'nested_subframe_detected',
           );
@@ -699,7 +711,7 @@ void main() {
             'domainHex': '11' * 32,
           });
           final childPid = backend1.mounted
-              .firstWhere((m) => m.surfaceId != 'workbench')
+              .firstWhere((m) => m.surfaceId != CompositorStateMachine.seatWm)
               .pid;
 
           // Emit spaces update: ONLY the child with spaces@1:read receives spaces-changed,
@@ -910,6 +922,165 @@ void main() {
             'path': '/space',
           });
           expect(gw.kernelRpcMethods, contains('$p2:vfs.stat'));
+        } finally {
+          await ctrl.dispose();
+          await gw.dispose();
+        }
+      },
+    );
+
+    test(
+      'SurfaceFrameSpecParser enforces strict bounds, rejects CSS easing injection, and forwards declarative floating CSD window primitives',
+      () async {
+        // 1. Parser bounds & injection defense
+        final malicious = SurfaceFrameSpecParser.parse(<String, Object?>{
+          'surfaceId': 'surf-1',
+          'visible': true,
+          'zOrder': 99999,
+          'rect': {'x': 10, 'y': 20, 'width': 640, 'height': 480},
+          'style': {
+            'borderRadius': 500,
+            'elevation': 'floating',
+            'opacity': 2.5,
+            'clipRect': {'x': 0, 'y': 0, 'width': 600, 'height': 400},
+          },
+          'enterTransition': {
+            'kind': 'arc',
+            'originRect': {'x': 12, 'y': 12, 'width': 40, 'height': 40},
+            'arcLiftPx': 9999,
+            'durationMs': 99999,
+            'easing': 'cubic-bezier(0.2, 0.8, 0.3, 1); background: url(evil)',
+            'borderRadiusPx': 200,
+            'elevation': true,
+          },
+          'relayoutTransition': {'kind': 'none'},
+          'interceptInactivePointer': true,
+        });
+        expect(malicious, isNotNull);
+        expect(malicious!.zOrder, 900);
+        expect(malicious.style!.borderRadius, SurfaceFrameSpecParser.maxBorderRadiusPx);
+        expect(malicious.style!.opacity, 1.0);
+        expect(malicious.style!.elevation, SurfaceElevation.floating);
+        expect(malicious.style!.clipRect, isNotNull);
+        expect(malicious.interceptInactivePointer, isTrue);
+
+        final enter = malicious.enterTransition! as ArcTransition;
+        expect(enter.arcLiftPx, SurfaceFrameSpecParser.maxArcLiftPx);
+        expect(enter.durationMs, SurfaceFrameSpecParser.maxDurationMs);
+        expect(enter.borderRadiusPx, SurfaceFrameSpecParser.maxBorderRadiusPx);
+        expect(enter.easing, 'cubic-bezier(0.22, 0.85, 0.32, 1)');
+        expect(malicious.relayoutTransition, isA<NoneTransition>());
+
+        // Invalid arc originRect collapses safely to NoneTransition
+        final badArc = SurfaceFrameSpecParser.parseTransition(<String, Object?>{
+          'kind': 'arc',
+          'originRect': {'x': 0, 'y': 0, 'width': -5, 'height': 10},
+          'durationMs': 300,
+        });
+        expect(badArc, isA<NoneTransition>());
+
+        // Valid cubic-bezier passes verbatim
+        expect(
+          SurfaceFrameSpecParser.sanitizeEasing(
+            'cubic-bezier(0.16, 1, 0.3, 1)',
+            fallback: 'ease',
+          ),
+          'cubic-bezier(0.16, 1.0, 0.3, 1.0)',
+        );
+        // Out-of-range x1 > 1 is rejected
+        expect(
+          SurfaceFrameSpecParser.sanitizeEasing(
+            'cubic-bezier(1.5, 0, 0.3, 1)',
+            fallback: 'ease',
+          ),
+          'ease',
+        );
+
+        // 2. End-to-end overlapping floating CSD WM frame commit through CompositorController
+        final gw = _FakeHostGateway();
+        final backend = _FakeStageBackend();
+        final ctrl = CompositorController(gateway: gw, backend: backend);
+        try {
+          await ctrl.start();
+          final wbPid = ctrl.workbenchPid!;
+          final r1 = await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+            'appId': 'sys.files',
+            'domainHex': '11' * 32,
+          }) as Map<String, Object?>;
+          final s1 = (r1['instance'] as Map<String, Object?>)['surfaceId'] as String;
+
+          final r2 = await ctrl.dispatchRpc(wbPid, 'wm.launch', <String, dynamic>{
+            'appId': 'sys.chat',
+            'domainHex': '11' * 32,
+          }) as Map<String, Object?>;
+          final s2 = (r2['instance'] as Map<String, Object?>)['surfaceId'] as String;
+
+          final ack = await ctrl.dispatchRpc(
+            wbPid,
+            'compositor.commitFrame',
+            <String, dynamic>{
+              'controlEpoch': ctrl.state.controlEpoch,
+              'revision': 1,
+              'viewportRevision': ctrl.state.viewportRevision,
+              'shellLayer': 'bottom',
+              'focusPolicy': 'on_demand',
+              'focusIntent': {
+                'kind': 'activate',
+                'target': s2,
+                'grantId': r2['grantId'],
+                'controlEpoch': ctrl.state.controlEpoch,
+              },
+              'surfaces': [
+                {
+                  'surfaceId': s1,
+                  'visible': true,
+                  'zOrder': 1,
+                  'rect': {'x': 100, 'y': 80, 'width': 640, 'height': 480},
+                  'style': {
+                    'borderRadius': 12,
+                    'elevation': 'floating',
+                    'opacity': 0.96,
+                    'clipRect': {'x': 100, 'y': 80, 'width': 640, 'height': 480},
+                  },
+                  'relayoutTransition': {'kind': 'none'},
+                  'interceptInactivePointer': true,
+                },
+                {
+                  'surfaceId': s2,
+                  'visible': true,
+                  'zOrder': 2,
+                  'rect': {'x': 240, 'y': 140, 'width': 640, 'height': 480},
+                  'style': {'borderRadius': 12, 'elevation': 'floating'},
+                  'enterTransition': {
+                    'kind': 'fade_scale',
+                    'fromScale': 0.94,
+                    'durationMs': 180,
+                    'borderRadiusPx': 12,
+                  },
+                  'relayoutTransition': {'kind': 'none'},
+                  'interceptInactivePointer': true,
+                },
+              ],
+            },
+          ) as Map<String, Object?>;
+
+          expect(ack['activeTarget'], s2);
+          final applied = backend.appliedFrames.last;
+          expect(applied.seatTarget, s2);
+          expect(applied.surfaces.length, 2);
+          final wireS1 = applied.surfaces.firstWhere((s) => s['surfaceId'] == s1);
+          final wireS2 = applied.surfaces.firstWhere((s) => s['surfaceId'] == s2);
+          expect(wireS1['zOrder'], 1);
+          expect(wireS2['zOrder'], 2);
+          expect((wireS1['style'] as Map)['borderRadius'], 12.0);
+          expect((wireS1['style'] as Map)['elevation'], 'floating');
+          expect((wireS1['relayoutTransition'] as Map)['kind'], 'none');
+          expect(wireS1['interceptInactivePointer'], isTrue);
+          expect((wireS2['enterTransition'] as Map)['kind'], 'fade_scale');
+
+          // Clicking the occluded floating window s1 via Stage shield raises Seat to s1
+          ctrl.handleSurfaceInteracted(s1);
+          expect(ctrl.state.seatTarget, s1);
         } finally {
           await ctrl.dispose();
           await gw.dispose();
