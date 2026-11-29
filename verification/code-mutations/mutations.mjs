@@ -1836,10 +1836,14 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'ensure_can_write_asset MUST require kernel.host.assets.write@1 before committing host assets from VFS or bytes',
     file: 'crates/space-os/src/runtime_services/host_assets.rs',
-    before: `    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
+    before: `    if proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::HostAssetsWrite,
+    )) {
         Ok(())
     } else {`,
-    after: `    if true || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
+    after: `    if true || proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::HostAssetsWrite,
+    )) {
         Ok(())
     } else {`,
     cargoArgs: [
