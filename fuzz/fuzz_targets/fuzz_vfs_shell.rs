@@ -41,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // Execute bounded adversarial shell snippet inside an isolated VFS namespace
-        // across ReadWrite, ReadOnly, ReadOnlyWithTmp, and masked_view boundaries.
+        // across ReadWrite, ReadOnly, ReadOnlyWithTmp, and forked/unbound mount boundaries.
         if raw.len() <= 512 {
             let policy_selector = data.first().copied().unwrap_or(0) % 3;
             shared_runtime().block_on(async {
@@ -64,12 +64,11 @@ fuzz_target!(|data: &[u8]| {
                 );
                 let _ = parent.bind(VfsPath::parse("/secret").unwrap(), secret, false, "secret");
 
-                let masked = Arc::new(
-                    Namespace::masked_view(parent, [VfsPath::parse("/secret").unwrap()])
-                        .expect("masked_view"),
-                );
+                let forked = parent.fork().expect("fork namespace");
+                let _ = forked.unbind(&VfsPath::parse("/secret").unwrap());
+                let child = Arc::new(forked);
 
-                let mut sh = ShellSession::new(masked);
+                let mut sh = ShellSession::new(child);
                 let policy = match policy_selector {
                     0 => ShellFsPolicy::ReadOnly,
                     1 => ShellFsPolicy::ReadOnlyWithTmp,
