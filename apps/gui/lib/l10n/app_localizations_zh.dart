@@ -40,9 +40,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get pasteInviteBundle => '粘贴空间邀请码';
 
   @override
-  String get optionalUserHexPlaceholder => '指定成员身份 ID（可选）';
-
-  @override
   String get approve => '批准';
 
   @override
@@ -56,9 +53,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get verified => '已验签';
-
-  @override
-  String get unverified => '待确认';
 
   @override
   String get createInvite => '生成邀请';
@@ -77,9 +71,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get awaitingApproval => '等待批准';
-
-  @override
-  String get pairingConnecting => '正在连接并验证设备…';
 
   @override
   String get deviceIdLabel => '设备标识';
@@ -130,19 +121,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recoveryFileSaved => '已保存';
 
   @override
-  String get reload => '重新加载';
-
-  @override
   String get root => '根目录';
-
-  @override
-  String get newFolder => '新建文件夹';
-
-  @override
-  String get newFile => '新建文件';
-
-  @override
-  String get importFile => '导入文件';
 
   @override
   String get rename => '重命名';
@@ -169,9 +148,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get fileNamePlaceholder => '文件名称';
 
   @override
-  String get roleOwner => '所有者';
-
-  @override
   String get roleManager => '管理员';
 
   @override
@@ -181,36 +157,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get roleViewer => '只读';
 
   @override
-  String get tabContent => '内容';
-
-  @override
-  String get tabHistory => '历史';
-
-  @override
   String get members => '成员';
-
-  @override
-  String bytesCount(int count) {
-    return '$count 字节';
-  }
 
   @override
   String memberCount(int count) {
     return '$count 位成员';
-  }
-
-  @override
-  String get noSpaces => '暂无空间';
-
-  @override
-  String get emptyFolder => '空目录';
-
-  @override
-  String get noHistoryYet => '暂无历史版本';
-
-  @override
-  String binaryFile(int count) {
-    return '二进制（$count 字节）';
   }
 
   @override
@@ -241,22 +192,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get deletePairingRecordBody => '将该记录从本地配对记录中移除。';
 
   @override
-  String deleteFileTitle(String name) {
-    return '删除“$name”？';
-  }
-
-  @override
-  String get deleteFileBody => '该文件将从当前空间中移除。';
-
-  @override
-  String deleteFolderTitle(String name) {
-    return '删除文件夹“$name”？';
-  }
-
-  @override
-  String get deleteFolderBody => '该文件夹及其内部内容将从当前空间中移除。';
-
-  @override
   String get approvePairingTitle => '批准新设备加入当前身份？';
 
   @override
@@ -267,14 +202,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get rejectPairingBody => '拒绝后该配对请求将立即失效。';
-
-  @override
-  String get editorPlaceholder => '开始输入…';
-
-  @override
-  String versionTag(String code) {
-    return '#$code';
-  }
 
   @override
   String get errInvalidInput => '输入格式无效。';
@@ -323,27 +250,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get errInternal => '工作区发生内部错误。';
-
-  @override
-  String get systemApps => '系统应用';
-
-  @override
-  String get installedApps => '已安装应用';
-
-  @override
-  String get noInstalledApps => '暂未安装空间应用';
-
-  @override
-  String get selectAppPrompt => '选择一个应用开始使用。';
-
-  @override
-  String get grantDirectory => '授权目录';
-
-  @override
-  String get refreshApps => '刷新';
-
-  @override
-  String get mountsLabel => '挂载点';
 
   @override
   String get installStatusBuiltIn => '内置';
@@ -442,14 +348,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get openWithAlways => '始终使用';
 
   @override
-  String get openWithNoHandlerTitle => '无可用应用';
-
-  @override
-  String openWithNoHandlerBody(String mime) {
-    return '已安装的应用中暂无可处理“$mime”的应用，请在应用商店安装对应应用。';
-  }
-
-  @override
   String get saveAsTitle => '另存为';
 
   @override
@@ -492,32 +390,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copyIdentityTooltip => '复制身份 ID';
 
   @override
-  String get youLabel => '我';
-
-  @override
-  String versionNumber(int number) {
-    return 'v$number';
-  }
-
-  @override
-  String get appNameFiles => '文件';
-
-  @override
-  String get appNameTextEditor => '文本编辑器';
-
-  @override
-  String get appNameMembers => '成员';
-
-  @override
-  String get appNameAppStore => '应用商店';
-
-  @override
-  String get capMembersRead => '查看空间成员与角色';
-
-  @override
-  String get capMembersManage => '发起空间邀请与成员变更请求';
-
-  @override
   String get confirmInviteTitle => '确认生成空间邀请';
 
   @override
@@ -548,52 +420,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get done => '完成';
 
   @override
-  String get searchMembersPlaceholder => '搜索成员…';
-
-  @override
-  String get openInSafeMode => '安全模式（内置桌面）';
-
-  @override
   String get exitSafeMode => '退出安全模式';
 
   @override
   String get safeModeBanner => '安全模式 · 正在运行系统内置应用';
-
-  @override
-  String get openWithAction => '打开方式…';
-
-  @override
-  String get packagesTab => '应用列表';
-
-  @override
-  String get defaultAppsTab => '默认打开方式';
-
-  @override
-  String get spacePackagesLabel => '空间应用';
-
-  @override
-  String get systemPackagesLabel => '系统内置';
-
-  @override
-  String get noSpacePackages => '当前空间的 /space/apps 目录暂无可安装应用。';
-
-  @override
-  String get noDefaultApps => '暂无已保存的默认打开方式。';
-
-  @override
-  String get uninstallAction => '卸载';
-
-  @override
-  String get resetAction => '重置';
-
-  @override
-  String get untitledFile => '未命名';
-
-  @override
-  String get saveAsEllipsis => '另存为…';
-
-  @override
-  String get closeTabTooltip => '关闭窗口';
 
   @override
   String get setRecoveryPasswordTitle => '设置恢复密码';
@@ -670,11 +500,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get devicesAndPairing => '设备与配对';
 
   @override
-  String devicesAndPairingWithCount(int count) {
-    return '设备与配对 ($count)';
-  }
-
-  @override
   String get pairingTab => '配对';
 
   @override
@@ -708,9 +533,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get handoverManagementBody => '当前设备将成为身份控制链的管理主机，用于审批后续成员与设备变更。';
 
   @override
-  String get handoverQueuedNotice => '接管请求已加入队列，将在同步当前管理节点后生效。';
-
-  @override
   String get retireDeviceAction => '移除设备';
 
   @override
@@ -720,16 +542,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get retireDeviceBody => '移除后该设备将永久失去此身份与所有空间的访问权限。';
 
   @override
-  String get deviceRetirementQueuedNotice => '移除请求已加入队列，将在同步后生效。';
-
-  @override
   String get noDevices => '暂无设备记录';
-
-  @override
-  String get joiningSpaceWaitingHost => '等待管理节点确认…';
-
-  @override
-  String get joiningSpaceSyncing => '正在同步空间数据…';
 
   @override
   String get technicalDetails => '技术详情';
@@ -746,46 +559,10 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get expandSidebar => '展开侧边栏';
-
-  @override
-  String get collapseSidebar => '收起侧边栏';
-
-  @override
-  String get joiningSpaceApplying => '申请中…';
-
-  @override
-  String get joiningSpaceCancelTooltip => '取消申请';
-
-  @override
-  String get joiningSpaceProgressMeta => '正在同步目录';
-
-  @override
-  String get joiningSpaceProgressBodies => '正在同步文件';
-
-  @override
-  String get inviteAudienceLabel => '邀请方式';
-
-  @override
-  String get inviteAudienceOpen => '开放邀请';
-
-  @override
-  String get inviteAudienceTargeted => '指定成员';
-
-  @override
   String get inviteMaxUsesLabel => '使用次数';
 
   @override
-  String get inviteMaxUsesSingle => '单次';
-
-  @override
   String get inviteMaxUsesUnlimited => '不限次数';
-
-  @override
-  String get inviteMaxUsesCustom => '自定义';
-
-  @override
-  String get inviteMaxUsesInputHint => '次数';
 
   @override
   String inviteMaxUsesCount(int count) {
@@ -799,64 +576,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get inviteExpiryNever => '永不过期';
 
   @override
-  String get inviteExpiry1h => '1 小时';
-
-  @override
-  String get inviteExpiry24h => '24 小时';
-
-  @override
-  String get inviteExpiry7d => '7 天';
-
-  @override
-  String get inviteExpiryCustom => '自定义';
-
-  @override
-  String get inviteExpiryDurationHint => '时长';
-
-  @override
-  String get inviteExpiryUnitMinutes => '分钟';
-
-  @override
-  String get inviteExpiryUnitHours => '小时';
-
-  @override
-  String get inviteExpiryUnitDays => '天';
-
-  @override
   String inviteExpiryAt(String timestamp) {
     return '至 $timestamp';
   }
 
   @override
-  String get activeInvitesTitle => '已签发邀请';
-
-  @override
-  String get noActiveInvites => '暂无已签发邀请。';
-
-  @override
   String get revokeInviteAction => '撤销';
-
-  @override
-  String get grantStatusActive => '有效';
-
-  @override
-  String get grantStatusRevoked => '已撤销';
-
-  @override
-  String get grantStatusExpired => '已过期';
-
-  @override
-  String get grantStatusExhausted => '已耗尽';
-
-  @override
-  String grantUsesSummary(int uses, int limit) {
-    return '$uses / $limit 次';
-  }
-
-  @override
-  String grantUsesUnlimitedSummary(int uses) {
-    return '已用 $uses 次';
-  }
 
   @override
   String get errDuplicateAccount => '该身份已添加到此设备上的其他账号。';
@@ -913,12 +638,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copyIdentityId => '复制身份 ID';
 
   @override
-  String get appNameTerminal => '终端';
-
-  @override
-  String get capBindingsManage => '管理默认契约与文件打开绑定';
-
-  @override
   String get errReadOnly => '该位置为只读，无法写入。';
 
   @override
@@ -937,130 +656,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errUnsupported => '当前环境暂不支持此操作。';
 
   @override
-  String get bindingKindContract => '接口契约';
-
-  @override
-  String get bindingKindExtension => '扩展名';
-
-  @override
-  String get bindingKindMime => '类型';
-
-  @override
-  String get bindingKindMimeFamily => '类型大类';
-
-  @override
-  String get useAsDesktopAction => '设为默认桌面';
-
-  @override
-  String get activeDesktopBadge => '当前桌面';
-
-  @override
-  String get resetDesktopAction => '还原默认桌面';
-
-  @override
-  String get terminalPromptPlaceholder => '输入终端命令…';
-
-  @override
-  String get terminalRunAction => '执行';
-
-  @override
-  String get terminalRestartAction => '重启会话';
-
-  @override
-  String get terminalConnecting => '正在启动终端会话…';
-
-  @override
-  String terminalExited(String code) {
-    return '会话已结束（退出码 $code）';
-  }
-
-  @override
   String get setSpaceIcon => '设置空间图标';
-
-  @override
-  String get resetSpaceIcon => '恢复默认图标';
-
-  @override
-  String get spaceActions => '空间操作';
-
-  @override
-  String get settingsTitle => '设置';
-
-  @override
-  String get settingsAccountSection => '账号';
-
-  @override
-  String get settingsAppearanceSection => '外观与语言';
-
-  @override
-  String get settingsStorageSection => '存储与关于';
-
-  @override
-  String get themeLabel => '主题';
-
-  @override
-  String get themeSystem => '跟随系统';
-
-  @override
-  String get themeLight => '浅色';
-
-  @override
-  String get themeDark => '深色';
-
-  @override
-  String get languageLabel => '语言';
-
-  @override
-  String get languageSystem => '跟随系统';
-
-  @override
-  String get languageEnglish => 'English';
-
-  @override
-  String get languageChinese => '简体中文';
-
-  @override
-  String get unnamedAccount => '未命名账号';
-
-  @override
-  String get identityIdLabel => '身份 ID';
-
-  @override
-  String localAccountsCount(int count) {
-    return '$count 个本地账号';
-  }
-
-  @override
-  String get workspaceStorageLabel => '数据目录';
-
-  @override
-  String get nodeEndpointLabel => '节点端点';
-
-  @override
-  String get listeningAddressesLabel => '监听地址';
-
-  @override
-  String get aboutClientSummary => '去中心化端到端加密协作空间';
-
-  @override
-  String devicesCountSummary(int count) {
-    return '$count 台设备';
-  }
-
-  @override
-  String get appNameDesktop => '桌面';
-
-  @override
-  String get defaultUntitledFileName => '未命名.txt';
 
   @override
   String get recoveryCardFileTypeLabel => '空间恢复卡';
 
   @override
   String get serviceTriggerManual => '手动';
-
-  @override
-  String get personalSpaceBadge => '个人';
 
   @override
   String get packageAvailabilityLabel => '应用可用范围';
@@ -1072,9 +674,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get packageAvailabilityGlobal => '我的全部空间';
 
   @override
-  String get packageCrossSpaceOrigin => '来自其他空间';
-
-  @override
   String openWithSourceSpaceBadge(String space) {
     return '来自 $space';
   }
@@ -1083,36 +682,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get openWithCrossSpaceWarning => '此应用来自其他空间，仅可访问当前打开的这一个文件。';
 
   @override
-  String standaloneExpandDrawer(String app) {
-    return '全屏展开$app';
-  }
-
-  @override
-  String get standaloneCollapseDrawer => '恢复侧栏';
-
-  @override
-  String standaloneCloseDrawer(String app) {
-    return '收起$app';
-  }
-
-  @override
-  String standaloneDetachMountTooltip(String mount) {
-    return '卸载 $mount';
-  }
-
-  @override
-  String standaloneMountDialogTitle(String app) {
-    return '挂载空间到$app';
-  }
-
-  @override
-  String get standaloneMountDialogSubtitle => '选择需要授权的协作空间与读写权限。个人空间数据始终保持隔离。';
-
-  @override
   String get standaloneSelectSpaceLabel => '目标空间';
-
-  @override
-  String get standaloneNoMountableSpaces => '请先创建或加入一个协作空间。';
 
   @override
   String get capNetHttp => '通过宿主代理发起外部 HTTP 请求';
@@ -1195,29 +765,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get httpHostApprovalDeny => '拒绝';
 
   @override
-  String standaloneContextCount(int count) {
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$count 个空间',
-      zero: '上下文',
-    );
-    return '$_temp0';
-  }
-
-  @override
-  String get standaloneContextPopoverTitle => '工作区上下文';
-
-  @override
-  String get standaloneContextPopoverSubtitle => '挂载至 /ctx/* · 个人空间始终隔离';
-
-  @override
-  String get standaloneMountCustomFolder => '挂载自定义子目录…';
-
-  @override
-  String get standaloneSpaceCurrentBadge => '当前';
-
-  @override
   String get capDomainsRead => '读取当前空间下的加密子域';
 
   @override
@@ -1265,26 +812,10 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get setWallpaperConfirmTitle => '设为桌面壁纸？';
-
-  @override
-  String setWallpaperConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-  ) {
-    return '「$app」请求将「$fileName」（$kind，$size）设为当前设备的桌面壁纸。';
-  }
-
-  @override
   String get setWallpaperKindImage => '图片';
 
   @override
   String get setWallpaperKindVideo => '视频';
-
-  @override
-  String get setWallpaperConfirmAction => '设为壁纸';
 
   @override
   String get setHostAssetConfirmAction => '确认应用';

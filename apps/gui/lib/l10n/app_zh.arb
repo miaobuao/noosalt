@@ -10,20 +10,17 @@
   "joinOffer": "加入配对",
   "pastePairingBundle": "粘贴设备配对码",
   "pasteInviteBundle": "粘贴空间邀请码",
-  "optionalUserHexPlaceholder": "指定成员身份 ID（可选）",
   "approve": "批准",
   "reject": "拒绝",
   "approved": "已批准",
   "rejected": "已拒绝",
   "verified": "已验签",
-  "unverified": "待确认",
   "createInvite": "生成邀请",
   "generateOffer": "生成配对码",
   "copyCode": "复制",
   "copied": "已复制",
   "syncNow": "同步",
   "awaitingApproval": "等待批准",
-  "pairingConnecting": "正在连接并验证设备…",
   "deviceIdLabel": "设备标识",
   "ceremonyIdLabel": "配对标识",
   "pairingRejectedStatus": "配对请求已被拒绝",
@@ -40,11 +37,7 @@
   "copyRecoveryText": "复制恢复密文",
   "recoverySavedConfirm": "我已妥善保存",
   "recoveryFileSaved": "已保存",
-  "reload": "重新加载",
   "root": "根目录",
-  "newFolder": "新建文件夹",
-  "newFile": "新建文件",
-  "importFile": "导入文件",
   "rename": "重命名",
   "delete": "删除",
   "save": "保存",
@@ -53,34 +46,12 @@
   "close": "关闭",
   "namePlaceholder": "名称",
   "fileNamePlaceholder": "文件名称",
-  "roleOwner": "所有者",
   "roleManager": "管理员",
   "roleEditor": "编辑者",
   "roleViewer": "只读",
-  "tabContent": "内容",
-  "tabHistory": "历史",
   "members": "成员",
-  "bytesCount": "{count} 字节",
-  "@bytesCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "memberCount": "{count} 位成员",
   "@memberCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "noSpaces": "暂无空间",
-  "emptyFolder": "空目录",
-  "noHistoryYet": "暂无历史版本",
-  "binaryFile": "二进制（{count} 字节）",
-  "@binaryFile": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -96,37 +67,10 @@
   "deletePairingOfferBody": "该配对码将立即作废并从列表中移除。",
   "deletePairingRecordTitle": "删除该配对记录？",
   "deletePairingRecordBody": "将该记录从本地配对记录中移除。",
-  "deleteFileTitle": "删除“{name}”？",
-  "@deleteFileTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "deleteFileBody": "该文件将从当前空间中移除。",
-  "deleteFolderTitle": "删除文件夹“{name}”？",
-  "@deleteFolderTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "deleteFolderBody": "该文件夹及其内部内容将从当前空间中移除。",
   "approvePairingTitle": "批准新设备加入当前身份？",
   "approvePairingBody": "批准后，该设备将共享你的身份并访问全部空间。",
   "rejectPairingTitle": "拒绝该配对请求？",
   "rejectPairingBody": "拒绝后该配对请求将立即失效。",
-  "editorPlaceholder": "开始输入…",
-  "versionTag": "#{code}",
-  "@versionTag": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "errInvalidInput": "输入格式无效。",
   "errNotFound": "未找到目标项目。",
   "errAlreadyExists": "同名项目已存在。",
@@ -143,13 +87,6 @@
   "errWrongPassword": "恢复密码不正确。",
   "errUnsupportedCardType": "当前版本不支持该恢复卡片类型。",
   "errInternal": "工作区发生内部错误。",
-  "systemApps": "系统应用",
-  "installedApps": "已安装应用",
-  "noInstalledApps": "暂未安装空间应用",
-  "selectAppPrompt": "选择一个应用开始使用。",
-  "grantDirectory": "授权目录",
-  "refreshApps": "刷新",
-  "mountsLabel": "挂载点",
   "installStatusBuiltIn": "内置",
   "installStatusNotInstalled": "未安装",
   "installStatusInstalled": "已安装",
@@ -182,15 +119,6 @@
   "openWithScopeGlobal": "全局默认",
   "openWithJustOnce": "仅此一次",
   "openWithAlways": "始终使用",
-  "openWithNoHandlerTitle": "无可用应用",
-  "openWithNoHandlerBody": "已安装的应用中暂无可处理“{mime}”的应用，请在应用商店安装对应应用。",
-  "@openWithNoHandlerBody": {
-    "placeholders": {
-      "mime": {
-        "type": "String"
-      }
-    }
-  },
   "saveAsTitle": "另存为",
   "saveAsDirectoryLabel": "空间目录",
   "saveAsFileNameLabel": "文件名",
@@ -205,21 +133,6 @@
   "syncingStatus": "同步中…",
   "offlineStatus": "离线",
   "copyIdentityTooltip": "复制身份 ID",
-  "youLabel": "我",
-  "versionNumber": "v{number}",
-  "@versionNumber": {
-    "placeholders": {
-      "number": {
-        "type": "int"
-      }
-    }
-  },
-  "appNameFiles": "文件",
-  "appNameTextEditor": "文本编辑器",
-  "appNameMembers": "成员",
-  "appNameAppStore": "应用商店",
-  "capMembersRead": "查看空间成员与角色",
-  "capMembersManage": "发起空间邀请与成员变更请求",
   "confirmInviteTitle": "确认生成空间邀请",
   "confirmInviteSubtitle": "签发一次性空间邀请码前，请核对以下权限范围。",
   "inviteSpaceLabel": "空间",
@@ -230,22 +143,8 @@
   "inviteHistoryIncluded": "包含已有文件与历史版本",
   "inviteSecretNotice": "请直接在此复制一次性邀请码，该密钥不会暴露给沙箱应用。",
   "done": "完成",
-  "searchMembersPlaceholder": "搜索成员…",
-  "openInSafeMode": "安全模式（内置桌面）",
   "exitSafeMode": "退出安全模式",
   "safeModeBanner": "安全模式 · 正在运行系统内置应用",
-  "openWithAction": "打开方式…",
-  "packagesTab": "应用列表",
-  "defaultAppsTab": "默认打开方式",
-  "spacePackagesLabel": "空间应用",
-  "systemPackagesLabel": "系统内置",
-  "noSpacePackages": "当前空间的 /space/apps 目录暂无可安装应用。",
-  "noDefaultApps": "暂无已保存的默认打开方式。",
-  "uninstallAction": "卸载",
-  "resetAction": "重置",
-  "untitledFile": "未命名",
-  "saveAsEllipsis": "另存为…",
-  "closeTabTooltip": "关闭窗口",
   "setRecoveryPasswordTitle": "设置恢复密码",
   "setRecoveryPasswordBody": "为恢复卡片设置加密密码。该密码不会保存在本地设备，请妥善记忆或存入密码管理器。",
   "identityDisplayNameLabel": "显示名称（可选）",
@@ -283,14 +182,6 @@
   "recoverIdentityAction": "验证并恢复",
   "recoveringIdentity": "正在验证并恢复…",
   "devicesAndPairing": "设备与配对",
-  "devicesAndPairingWithCount": "设备与配对 ({count})",
-  "@devicesAndPairingWithCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "pairingTab": "配对",
   "devicesTab": "设备",
   "recoveryAssistSectionTitle": "辅助恢复连接码",
@@ -302,14 +193,10 @@
   "handoverManagementAction": "设为此设备管理",
   "handoverManagementTitle": "确认接管身份管理权？",
   "handoverManagementBody": "当前设备将成为身份控制链的管理主机，用于审批后续成员与设备变更。",
-  "handoverQueuedNotice": "接管请求已加入队列，将在同步当前管理节点后生效。",
   "retireDeviceAction": "移除设备",
   "retireDeviceTitle": "确认移除该设备？",
   "retireDeviceBody": "移除后该设备将永久失去此身份与所有空间的访问权限。",
-  "deviceRetirementQueuedNotice": "移除请求已加入队列，将在同步后生效。",
   "noDevices": "暂无设备记录",
-  "joiningSpaceWaitingHost": "等待管理节点确认…",
-  "joiningSpaceSyncing": "正在同步空间数据…",
   "technicalDetails": "技术详情",
   "advancedOptions": "高级选项",
   "allSpaceFiles": "当前空间全部文件",
@@ -321,20 +208,8 @@
       }
     }
   },
-  "expandSidebar": "展开侧边栏",
-  "collapseSidebar": "收起侧边栏",
-  "joiningSpaceApplying": "申请中…",
-  "joiningSpaceCancelTooltip": "取消申请",
-  "joiningSpaceProgressMeta": "正在同步目录",
-  "joiningSpaceProgressBodies": "正在同步文件",
-  "inviteAudienceLabel": "邀请方式",
-  "inviteAudienceOpen": "开放邀请",
-  "inviteAudienceTargeted": "指定成员",
   "inviteMaxUsesLabel": "使用次数",
-  "inviteMaxUsesSingle": "单次",
   "inviteMaxUsesUnlimited": "不限次数",
-  "inviteMaxUsesCustom": "自定义",
-  "inviteMaxUsesInputHint": "次数",
   "inviteMaxUsesCount": "最多 {count} 次",
   "@inviteMaxUsesCount": {
     "placeholders": {
@@ -345,14 +220,6 @@
   },
   "inviteExpiryLabel": "有效期",
   "inviteExpiryNever": "永不过期",
-  "inviteExpiry1h": "1 小时",
-  "inviteExpiry24h": "24 小时",
-  "inviteExpiry7d": "7 天",
-  "inviteExpiryCustom": "自定义",
-  "inviteExpiryDurationHint": "时长",
-  "inviteExpiryUnitMinutes": "分钟",
-  "inviteExpiryUnitHours": "小时",
-  "inviteExpiryUnitDays": "天",
   "inviteExpiryAt": "至 {timestamp}",
   "@inviteExpiryAt": {
     "placeholders": {
@@ -361,32 +228,7 @@
       }
     }
   },
-  "activeInvitesTitle": "已签发邀请",
-  "noActiveInvites": "暂无已签发邀请。",
   "revokeInviteAction": "撤销",
-  "grantStatusActive": "有效",
-  "grantStatusRevoked": "已撤销",
-  "grantStatusExpired": "已过期",
-  "grantStatusExhausted": "已耗尽",
-  "grantUsesSummary": "{uses} / {limit} 次",
-  "@grantUsesSummary": {
-    "placeholders": {
-      "uses": {
-        "type": "int"
-      },
-      "limit": {
-        "type": "int"
-      }
-    }
-  },
-  "grantUsesUnlimitedSummary": "已用 {uses} 次",
-  "@grantUsesUnlimitedSummary": {
-    "placeholders": {
-      "uses": {
-        "type": "int"
-      }
-    }
-  },
   "errDuplicateAccount": "该身份已添加到此设备上的其他账号。",
   "accountsTitle": "账号",
   "switchAccount": "切换账号",
@@ -404,79 +246,18 @@
   "duplicateIdentityNotice": "该身份已在本设备上使用",
   "switchToExistingAccount": "切换到该账号",
   "copyIdentityId": "复制身份 ID",
-  "appNameTerminal": "终端",
-  "capBindingsManage": "管理默认契约与文件打开绑定",
   "errReadOnly": "该位置为只读，无法写入。",
   "errNotADirectory": "目标路径不是目录。",
   "errIsADirectory": "目标路径是目录。",
   "errSessionInvalidated": "应用会话已关闭或失效。",
   "errCancelled": "操作已取消。",
   "errUnsupported": "当前环境暂不支持此操作。",
-  "bindingKindContract": "接口契约",
-  "bindingKindExtension": "扩展名",
-  "bindingKindMime": "类型",
-  "bindingKindMimeFamily": "类型大类",
-  "useAsDesktopAction": "设为默认桌面",
-  "activeDesktopBadge": "当前桌面",
-  "resetDesktopAction": "还原默认桌面",
-  "terminalPromptPlaceholder": "输入终端命令…",
-  "terminalRunAction": "执行",
-  "terminalRestartAction": "重启会话",
-  "terminalConnecting": "正在启动终端会话…",
-  "terminalExited": "会话已结束（退出码 {code}）",
-  "@terminalExited": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "setSpaceIcon": "设置空间图标",
-  "resetSpaceIcon": "恢复默认图标",
-  "spaceActions": "空间操作",
-  "settingsTitle": "设置",
-  "settingsAccountSection": "账号",
-  "settingsAppearanceSection": "外观与语言",
-  "settingsStorageSection": "存储与关于",
-  "themeLabel": "主题",
-  "themeSystem": "跟随系统",
-  "themeLight": "浅色",
-  "themeDark": "深色",
-  "languageLabel": "语言",
-  "languageSystem": "跟随系统",
-  "languageEnglish": "English",
-  "languageChinese": "简体中文",
-  "unnamedAccount": "未命名账号",
-  "identityIdLabel": "身份 ID",
-  "localAccountsCount": "{count} 个本地账号",
-  "@localAccountsCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "workspaceStorageLabel": "数据目录",
-  "nodeEndpointLabel": "节点端点",
-  "listeningAddressesLabel": "监听地址",
-  "aboutClientSummary": "去中心化端到端加密协作空间",
-  "devicesCountSummary": "{count} 台设备",
-  "@devicesCountSummary": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "appNameDesktop": "桌面",
-  "defaultUntitledFileName": "未命名.txt",
   "recoveryCardFileTypeLabel": "空间恢复卡",
   "serviceTriggerManual": "手动",
-  "personalSpaceBadge": "个人",
   "packageAvailabilityLabel": "应用可用范围",
   "packageAvailabilitySpaceScoped": "仅当前空间",
   "packageAvailabilityGlobal": "我的全部空间",
-  "packageCrossSpaceOrigin": "来自其他空间",
   "openWithSourceSpaceBadge": "来自 {space}",
   "@openWithSourceSpaceBadge": {
     "placeholders": {
@@ -486,42 +267,7 @@
     }
   },
   "openWithCrossSpaceWarning": "此应用来自其他空间，仅可访问当前打开的这一个文件。",
-  "standaloneExpandDrawer": "全屏展开{app}",
-  "@standaloneExpandDrawer": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneCollapseDrawer": "恢复侧栏",
-  "standaloneCloseDrawer": "收起{app}",
-  "@standaloneCloseDrawer": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneDetachMountTooltip": "卸载 {mount}",
-  "@standaloneDetachMountTooltip": {
-    "placeholders": {
-      "mount": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneMountDialogTitle": "挂载空间到{app}",
-  "@standaloneMountDialogTitle": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneMountDialogSubtitle": "选择需要授权的协作空间与读写权限。个人空间数据始终保持隔离。",
   "standaloneSelectSpaceLabel": "目标空间",
-  "standaloneNoMountableSpaces": "请先创建或加入一个协作空间。",
   "capNetHttp": "通过宿主代理发起外部 HTTP 请求",
   "capHostPreferencesRead": "读取客户端外观与语言偏好",
   "capHostPreferencesWrite": "修改客户端外观与语言偏好",
@@ -558,18 +304,6 @@
   "httpHostApprovalAllowOnce": "仅本次允许",
   "httpHostApprovalAlwaysAllow": "始终允许",
   "httpHostApprovalDeny": "拒绝",
-  "standaloneContextCount": "{count, plural, =0{上下文} other{{count} 个空间}}",
-  "@standaloneContextCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "standaloneContextPopoverTitle": "工作区上下文",
-  "standaloneContextPopoverSubtitle": "挂载至 /ctx/* · 个人空间始终隔离",
-  "standaloneMountCustomFolder": "挂载自定义子目录…",
-  "standaloneSpaceCurrentBadge": "当前",
   "capDomainsRead": "读取当前空间下的加密子域",
   "capDomainsReadAll": "跨空间读取加密子域（禁止联网）",
   "capDomainsManage": "创建并管理该应用的加密子域",
@@ -608,27 +342,8 @@
       }
     }
   },
-  "setWallpaperConfirmTitle": "设为桌面壁纸？",
-  "setWallpaperConfirmBody": "「{app}」请求将「{fileName}」（{kind}，{size}）设为当前设备的桌面壁纸。",
-  "@setWallpaperConfirmBody": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      },
-      "fileName": {
-        "type": "String"
-      },
-      "kind": {
-        "type": "String"
-      },
-      "size": {
-        "type": "String"
-      }
-    }
-  },
   "setWallpaperKindImage": "图片",
   "setWallpaperKindVideo": "视频",
-  "setWallpaperConfirmAction": "设为壁纸",
   "setHostAssetConfirmAction": "确认应用",
   "confirmRevokeGrantTitle": "撤销空间邀请？",
   "confirmRevokeGrantBody": "确定要撤销空间「{spaceName}」中的邀请 #{grantShort} 吗？撤销后未领取该邀请码的用户将无法加入。",

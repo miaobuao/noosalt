@@ -40,9 +40,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pasteInviteBundle => 'Paste invitation code';
 
   @override
-  String get optionalUserHexPlaceholder => 'Specific member ID (optional)';
-
-  @override
   String get approve => 'Approve';
 
   @override
@@ -56,9 +53,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get verified => 'Verified';
-
-  @override
-  String get unverified => 'Pending';
 
   @override
   String get createInvite => 'Create Invite';
@@ -77,9 +71,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get awaitingApproval => 'Awaiting Approval';
-
-  @override
-  String get pairingConnecting => 'Connecting & verifying device…';
 
   @override
   String get deviceIdLabel => 'Device ID';
@@ -133,19 +124,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recoveryFileSaved => 'Saved';
 
   @override
-  String get reload => 'Reload';
-
-  @override
   String get root => 'Root';
-
-  @override
-  String get newFolder => 'New Folder';
-
-  @override
-  String get newFile => 'New File';
-
-  @override
-  String get importFile => 'Import';
 
   @override
   String get rename => 'Rename';
@@ -172,9 +151,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get fileNamePlaceholder => 'File name';
 
   @override
-  String get roleOwner => 'Owner';
-
-  @override
   String get roleManager => 'Manager';
 
   @override
@@ -184,18 +160,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get roleViewer => 'Viewer';
 
   @override
-  String get tabContent => 'Content';
-
-  @override
-  String get tabHistory => 'History';
-
-  @override
   String get members => 'Members';
-
-  @override
-  String bytesCount(int count) {
-    return '$count B';
-  }
 
   @override
   String memberCount(int count) {
@@ -206,20 +171,6 @@ class AppLocalizationsEn extends AppLocalizations {
       one: '1 member',
     );
     return '$_temp0';
-  }
-
-  @override
-  String get noSpaces => 'No Spaces';
-
-  @override
-  String get emptyFolder => 'Empty';
-
-  @override
-  String get noHistoryYet => 'No history';
-
-  @override
-  String binaryFile(int count) {
-    return 'Binary ($count B)';
   }
 
   @override
@@ -252,23 +203,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Remove this record from local pairing history.';
 
   @override
-  String deleteFileTitle(String name) {
-    return 'Delete \"$name\"?';
-  }
-
-  @override
-  String get deleteFileBody => 'This file will be removed from the Space.';
-
-  @override
-  String deleteFolderTitle(String name) {
-    return 'Delete folder \"$name\"?';
-  }
-
-  @override
-  String get deleteFolderBody =>
-      'This folder and its contents will be removed from the Space.';
-
-  @override
   String get approvePairingTitle => 'Approve new device?';
 
   @override
@@ -281,14 +215,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get rejectPairingBody =>
       'This pairing request will be permanently rejected.';
-
-  @override
-  String get editorPlaceholder => 'Start writing…';
-
-  @override
-  String versionTag(String code) {
-    return '#$code';
-  }
 
   @override
   String get errInvalidInput => 'Invalid input.';
@@ -342,27 +268,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errInternal => 'Unexpected workspace error.';
-
-  @override
-  String get systemApps => 'System';
-
-  @override
-  String get installedApps => 'Installed';
-
-  @override
-  String get noInstalledApps => 'No custom apps installed';
-
-  @override
-  String get selectAppPrompt => 'Choose an app to get started.';
-
-  @override
-  String get grantDirectory => 'Grant Directory';
-
-  @override
-  String get refreshApps => 'Refresh';
-
-  @override
-  String get mountsLabel => 'Mounts';
 
   @override
   String get installStatusBuiltIn => 'Built-in';
@@ -463,14 +368,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get openWithAlways => 'Always';
 
   @override
-  String get openWithNoHandlerTitle => 'No installed app';
-
-  @override
-  String openWithNoHandlerBody(String mime) {
-    return 'No installed app handles \"$mime\". Install one from App Store.';
-  }
-
-  @override
   String get saveAsTitle => 'Save As';
 
   @override
@@ -514,32 +411,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get copyIdentityTooltip => 'Copy identity ID';
 
   @override
-  String get youLabel => 'You';
-
-  @override
-  String versionNumber(int number) {
-    return 'v$number';
-  }
-
-  @override
-  String get appNameFiles => 'Files';
-
-  @override
-  String get appNameTextEditor => 'Text Editor';
-
-  @override
-  String get appNameMembers => 'Members';
-
-  @override
-  String get appNameAppStore => 'App Store';
-
-  @override
-  String get capMembersRead => 'View space members and roles';
-
-  @override
-  String get capMembersManage => 'Request space invitations and member changes';
-
-  @override
   String get confirmInviteTitle => 'Confirm Space Invitation';
 
   @override
@@ -572,52 +443,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get done => 'Done';
 
   @override
-  String get searchMembersPlaceholder => 'Filter members…';
-
-  @override
-  String get openInSafeMode => 'Safe Mode (Built-in Desktop)';
-
-  @override
   String get exitSafeMode => 'Exit Safe Mode';
 
   @override
   String get safeModeBanner => 'Safe Mode · Running built-in system apps';
-
-  @override
-  String get openWithAction => 'Open with…';
-
-  @override
-  String get packagesTab => 'Packages';
-
-  @override
-  String get defaultAppsTab => 'Default Apps';
-
-  @override
-  String get spacePackagesLabel => 'Space Apps';
-
-  @override
-  String get systemPackagesLabel => 'System Built-in';
-
-  @override
-  String get noSpacePackages => 'No custom apps published in /space/apps yet.';
-
-  @override
-  String get noDefaultApps => 'No saved file-type defaults yet.';
-
-  @override
-  String get uninstallAction => 'Uninstall';
-
-  @override
-  String get resetAction => 'Reset';
-
-  @override
-  String get untitledFile => 'Untitled';
-
-  @override
-  String get saveAsEllipsis => 'Save As…';
-
-  @override
-  String get closeTabTooltip => 'Close window';
 
   @override
   String get setRecoveryPasswordTitle => 'Protect Your Recovery Card';
@@ -699,11 +528,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get devicesAndPairing => 'Devices & Pairing';
 
   @override
-  String devicesAndPairingWithCount(int count) {
-    return 'Devices ($count)';
-  }
-
-  @override
   String get pairingTab => 'Pairing';
 
   @override
@@ -739,10 +563,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'This device will become the primary management host for your identity.';
 
   @override
-  String get handoverQueuedNotice =>
-      'Handover queued and will apply when the current host syncs.';
-
-  @override
   String get retireDeviceAction => 'Retire';
 
   @override
@@ -753,17 +573,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'This device will lose access to your identity and Spaces permanently.';
 
   @override
-  String get deviceRetirementQueuedNotice =>
-      'Device retirement queued and will apply on sync.';
-
-  @override
   String get noDevices => 'No devices recorded';
-
-  @override
-  String get joiningSpaceWaitingHost => 'Waiting for host approval…';
-
-  @override
-  String get joiningSpaceSyncing => 'Syncing space data…';
 
   @override
   String get technicalDetails => 'Technical details';
@@ -780,46 +590,10 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get expandSidebar => 'Expand sidebar';
-
-  @override
-  String get collapseSidebar => 'Collapse sidebar';
-
-  @override
-  String get joiningSpaceApplying => 'Applying…';
-
-  @override
-  String get joiningSpaceCancelTooltip => 'Cancel invitation';
-
-  @override
-  String get joiningSpaceProgressMeta => 'Syncing metadata';
-
-  @override
-  String get joiningSpaceProgressBodies => 'Syncing files';
-
-  @override
-  String get inviteAudienceLabel => 'Invite type';
-
-  @override
-  String get inviteAudienceOpen => 'Open invite';
-
-  @override
-  String get inviteAudienceTargeted => 'Specific member';
-
-  @override
   String get inviteMaxUsesLabel => 'Use limit';
 
   @override
-  String get inviteMaxUsesSingle => '1 use';
-
-  @override
   String get inviteMaxUsesUnlimited => 'Unlimited';
-
-  @override
-  String get inviteMaxUsesCustom => 'Custom';
-
-  @override
-  String get inviteMaxUsesInputHint => 'Uses';
 
   @override
   String inviteMaxUsesCount(int count) {
@@ -839,64 +613,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get inviteExpiryNever => 'Never';
 
   @override
-  String get inviteExpiry1h => '1 hour';
-
-  @override
-  String get inviteExpiry24h => '24 hours';
-
-  @override
-  String get inviteExpiry7d => '7 days';
-
-  @override
-  String get inviteExpiryCustom => 'Custom';
-
-  @override
-  String get inviteExpiryDurationHint => 'Duration';
-
-  @override
-  String get inviteExpiryUnitMinutes => 'min';
-
-  @override
-  String get inviteExpiryUnitHours => 'hr';
-
-  @override
-  String get inviteExpiryUnitDays => 'days';
-
-  @override
   String inviteExpiryAt(String timestamp) {
     return 'Until $timestamp';
   }
 
   @override
-  String get activeInvitesTitle => 'Issued Invitations';
-
-  @override
-  String get noActiveInvites => 'No active invitations yet.';
-
-  @override
   String get revokeInviteAction => 'Revoke';
-
-  @override
-  String get grantStatusActive => 'Active';
-
-  @override
-  String get grantStatusRevoked => 'Revoked';
-
-  @override
-  String get grantStatusExpired => 'Expired';
-
-  @override
-  String get grantStatusExhausted => 'Used up';
-
-  @override
-  String grantUsesSummary(int uses, int limit) {
-    return '$uses / $limit';
-  }
-
-  @override
-  String grantUsesUnlimitedSummary(int uses) {
-    return '$uses uses';
-  }
 
   @override
   String get errDuplicateAccount =>
@@ -955,12 +677,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get copyIdentityId => 'Copy identity ID';
 
   @override
-  String get appNameTerminal => 'Terminal';
-
-  @override
-  String get capBindingsManage => 'Manage default contract & file bindings';
-
-  @override
   String get errReadOnly => 'This location is read-only.';
 
   @override
@@ -980,143 +696,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'This operation is not supported in this environment.';
 
   @override
-  String get bindingKindContract => 'Contract';
-
-  @override
-  String get bindingKindExtension => 'Extension';
-
-  @override
-  String get bindingKindMime => 'MIME';
-
-  @override
-  String get bindingKindMimeFamily => 'MIME Family';
-
-  @override
-  String get useAsDesktopAction => 'Use as Desktop';
-
-  @override
-  String get activeDesktopBadge => 'Active Desktop';
-
-  @override
-  String get resetDesktopAction => 'Reset Desktop';
-
-  @override
-  String get terminalPromptPlaceholder => 'Enter shell command…';
-
-  @override
-  String get terminalRunAction => 'Run';
-
-  @override
-  String get terminalRestartAction => 'Restart';
-
-  @override
-  String get terminalConnecting => 'Starting shell session…';
-
-  @override
-  String terminalExited(String code) {
-    return 'Session exited ($code)';
-  }
-
-  @override
   String get setSpaceIcon => 'Set Space icon';
-
-  @override
-  String get resetSpaceIcon => 'Reset to default icon';
-
-  @override
-  String get spaceActions => 'Space actions';
-
-  @override
-  String get settingsTitle => 'Settings';
-
-  @override
-  String get settingsAccountSection => 'Account';
-
-  @override
-  String get settingsAppearanceSection => 'Appearance & Language';
-
-  @override
-  String get settingsStorageSection => 'Storage & About';
-
-  @override
-  String get themeLabel => 'Theme';
-
-  @override
-  String get themeSystem => 'System';
-
-  @override
-  String get themeLight => 'Light';
-
-  @override
-  String get themeDark => 'Dark';
-
-  @override
-  String get languageLabel => 'Language';
-
-  @override
-  String get languageSystem => 'System';
-
-  @override
-  String get languageEnglish => 'English';
-
-  @override
-  String get languageChinese => '简体中文';
-
-  @override
-  String get unnamedAccount => 'Unnamed account';
-
-  @override
-  String get identityIdLabel => 'Identity ID';
-
-  @override
-  String localAccountsCount(int count) {
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$count local accounts',
-      one: '1 local account',
-    );
-    return '$_temp0';
-  }
-
-  @override
-  String get workspaceStorageLabel => 'Data directory';
-
-  @override
-  String get nodeEndpointLabel => 'Node endpoint';
-
-  @override
-  String get listeningAddressesLabel => 'Listening addresses';
-
-  @override
-  String get aboutClientSummary =>
-      'Decentralized end-to-end encrypted workspace';
-
-  @override
-  String devicesCountSummary(int count) {
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$count devices',
-      one: '1 device',
-    );
-    return '$_temp0';
-  }
-
-  @override
-  String get appNameDesktop => 'Desktop';
-
-  @override
-  String get defaultUntitledFileName => 'untitled.txt';
 
   @override
   String get recoveryCardFileTypeLabel => 'Space Recovery Card';
 
   @override
   String get serviceTriggerManual => 'manual';
-
-  @override
-  String get personalSpaceBadge => 'Personal';
 
   @override
   String get packageAvailabilityLabel => 'App Availability';
@@ -1128,9 +714,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get packageAvailabilityGlobal => 'All my Spaces';
 
   @override
-  String get packageCrossSpaceOrigin => 'From another Space';
-
-  @override
   String openWithSourceSpaceBadge(String space) {
     return 'From $space';
   }
@@ -1140,38 +723,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'This app belongs to another Space and can only access this single file.';
 
   @override
-  String standaloneExpandDrawer(String app) {
-    return 'Expand $app';
-  }
-
-  @override
-  String get standaloneCollapseDrawer => 'Restore side panel';
-
-  @override
-  String standaloneCloseDrawer(String app) {
-    return 'Hide $app';
-  }
-
-  @override
-  String standaloneDetachMountTooltip(String mount) {
-    return 'Detach $mount';
-  }
-
-  @override
-  String standaloneMountDialogTitle(String app) {
-    return 'Mount Space into $app';
-  }
-
-  @override
-  String get standaloneMountDialogSubtitle =>
-      'Choose a collaborative Space and access mode. Personal Space data always remains isolated.';
-
-  @override
   String get standaloneSelectSpaceLabel => 'Space';
-
-  @override
-  String get standaloneNoMountableSpaces =>
-      'Create or join a collaborative Space first.';
 
   @override
   String get capNetHttp => 'Send outbound HTTP requests via Host proxy';
@@ -1265,31 +817,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get httpHostApprovalDeny => 'Deny';
 
   @override
-  String standaloneContextCount(int count) {
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$count Spaces',
-      one: '1 Space',
-      zero: 'Context',
-    );
-    return '$_temp0';
-  }
-
-  @override
-  String get standaloneContextPopoverTitle => 'Workspace Context';
-
-  @override
-  String get standaloneContextPopoverSubtitle =>
-      'Mounted under /ctx/* · Personal Space stays isolated';
-
-  @override
-  String get standaloneMountCustomFolder => 'Custom folder subpath…';
-
-  @override
-  String get standaloneSpaceCurrentBadge => 'Current';
-
-  @override
   String get capDomainsRead => 'Read encrypted sub-domains in this Space';
 
   @override
@@ -1342,26 +869,10 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get setWallpaperConfirmTitle => 'Set as desktop wallpaper?';
-
-  @override
-  String setWallpaperConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-  ) {
-    return '$app wants to set \"$fileName\" ($kind, $size) as the desktop wallpaper on this device.';
-  }
-
-  @override
   String get setWallpaperKindImage => 'Image';
 
   @override
   String get setWallpaperKindVideo => 'Video';
-
-  @override
-  String get setWallpaperConfirmAction => 'Set wallpaper';
 
   @override
   String get setHostAssetConfirmAction => 'Apply asset';

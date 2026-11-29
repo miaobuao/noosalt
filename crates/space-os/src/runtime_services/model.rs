@@ -3,12 +3,6 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use super::error::ClientError;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LockState {
-    Locked,
-    Unlocked,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NodeIdentityState {
     Uninitialized,
@@ -33,13 +27,6 @@ pub enum GrantableRoleKind {
     Manager,
     Editor,
     Viewer,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EntryKind {
-    Directory,
-    File,
-    AppendLog,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,13 +70,6 @@ pub enum BundleKind {
     Pairing,
     Invitation,
     RecoveryAssist,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedRecoveryCard {
-    pub user_hex: String,
-    pub card_id_hex: String,
-    pub card_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -697,19 +677,6 @@ pub struct OpenTargetInfo {
     pub mime: String,
     pub action: String,
     pub writable: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProcessSummaryInfo {
-    pub pid: u64,
-    pub ppid: Option<u64>,
-    pub kind: ProcessKindInfo,
-    pub app_id: String,
-    pub source_space_hex: Option<String>,
-    pub name: BTreeMap<String, String>,
-    pub space_hex: String,
-    pub built_in: bool,
-    pub active_target: Option<OpenTargetInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

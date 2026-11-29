@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
+use peer_fabric::{AccessDomainId, FabricFacade, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use space_vfs::{
@@ -138,24 +138,6 @@ impl LocalFsBackend {
                 package_id: package_id.as_ref().to_owned(),
                 unit_id: unit_id.as_ref().to_owned(),
             },
-        )
-    }
-
-    pub fn for_app_var_scoped(
-        fabric: Arc<dyn FabricFacade>,
-        actor: UserId,
-        space: SpaceId,
-        source_space: Option<SpaceId>,
-        app_id: impl AsRef<str>,
-        unit_id: impl AsRef<str>,
-    ) -> Self {
-        Self::for_unit_var(
-            fabric,
-            actor,
-            space.default_domain(),
-            source_space.map(SpaceId::default_domain),
-            app_id,
-            unit_id,
         )
     }
 

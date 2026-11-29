@@ -9,7 +9,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-futures-util.workspace = true
 js-sys.workspace = true
 send_wrapper.workspace = true
 serde = { workspace = true, features = ["derive"] }

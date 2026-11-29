@@ -219,10 +219,6 @@ pub fn parse_user_id_hex(raw: &str) -> Result<UserId, ClientError> {
     Ok(UserId::from_bytes(bytes))
 }
 
-pub fn normalize_user_hex(raw: &str) -> Result<String, ClientError> {
-    Ok(hex::encode(parse_user_id_hex(raw)?.as_bytes()))
-}
-
 fn map_role(role: Role) -> MemberRole {
     match role {
         Role::Owner => MemberRole::Owner,

@@ -722,15 +722,6 @@ class _IdentityKeyChipState extends State<IdentityKeyChip> {
   }
 }
 
-String localizeRole(AppLocalizations l10n, MemberRoleDto? role) {
-  return switch (role) {
-    MemberRoleDto.owner => l10n.roleOwner,
-    MemberRoleDto.manager => l10n.roleManager,
-    MemberRoleDto.editor => l10n.roleEditor,
-    MemberRoleDto.viewer || null => l10n.roleViewer,
-  };
-}
-
 String localizeGrantableRole(AppLocalizations l10n, GrantableRoleDto role) {
   return switch (role) {
     GrantableRoleDto.manager => l10n.roleManager,
@@ -1046,11 +1037,6 @@ String spaceMonogram(String name) {
     return 'S';
   }
   return String.fromCharCode(trimmed.runes.first).toUpperCase();
-}
-
-Color spaceAccentColor(String spaceHex) {
-  final hash = _fnv1aHash(spaceHex);
-  return _spaceJewelPalettes[hash % _spaceJewelPalettes.length][1];
 }
 
 class _SpaceEmblemMotifPainter extends CustomPainter {

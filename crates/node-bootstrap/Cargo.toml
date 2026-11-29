@@ -39,8 +39,5 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros
 name = "perf_acceptance"
 harness = false
 
-[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen-test.workspace = true
-
 [lints]
 workspace = true

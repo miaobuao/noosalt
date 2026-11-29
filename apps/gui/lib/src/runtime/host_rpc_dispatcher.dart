@@ -261,7 +261,6 @@ class HostRpcDispatcher {
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
   bool _isDark = false;
-  String? _lastHostUpdateJson;
   bool _disposed = false;
 
   HostRpcDispatcher({
@@ -292,7 +291,6 @@ class HostRpcDispatcher {
   Map<String, String> get tokens => _tokens;
   Map<String, Object?> get env => _env;
   bool get isDark => _isDark;
-  bool get isDisposed => _disposed;
 
   static Map<String, Object?> _largeFileToWire(LargeFileDto f) =>
       <String, Object?>{
@@ -373,9 +371,6 @@ class HostRpcDispatcher {
     return _children[pid]?.process;
   }
 
-  OpenTargetDto? initialTargetForPid(BigInt pid) =>
-      _children[pid]?.initialTarget;
-
   List<BigInt> get allLivePids => <BigInt>[
     if (_desktopProc != null) _desktopProc!.pid,
     ..._children.keys,
@@ -385,7 +380,6 @@ class HostRpcDispatcher {
     _desktopProc = desktop;
     _children.clear();
     _setFocus(const _NoActiveFocus());
-    _lastHostUpdateJson = null;
   }
 
   void registerChildProcess(
@@ -419,21 +413,6 @@ class HostRpcDispatcher {
     _space = space;
   }
 
-  /// Apply an updated root mount table (triggered by trusted Host UI or RPC),
-  /// invalidating any cached WebShell instance so shell commands re-bind fresh
-  /// Plan 9 mounts and pushing `host-update` to the running process.
-  void applyRootMounts(List<VfsMountDto> updated) {
-    final desk = _desktopProc;
-    if (desk == null || _disposed) return;
-    _desktopProc = _withUpdatedMounts(desk, updated);
-    _webShell.invalidatePid(desk.pid);
-    final mountsWire = mountsToList(updated);
-    transportDelegate.pushEvent(desk.pid, 'host-update', <String, Object?>{
-      'meta': <String, Object?>{'mounts': mountsWire},
-    });
-    onRootMountsChanged?.call(updated);
-  }
-
   void updateDesignState({
     required Map<String, String> tokens,
     required Map<String, Object?> env,
@@ -444,34 +423,10 @@ class HostRpcDispatcher {
     _isDark = isDark;
   }
 
-  void broadcastHostUpdate({bool force = false}) {
-    if (_disposed) return;
-    final meta = <String, Object?>{'env': _env, 'tokens': _tokens};
-    final serialized = jsonEncode(meta);
-    if (!force && serialized == _lastHostUpdateJson) {
-      return;
-    }
-    _lastHostUpdateJson = serialized;
-    for (final pid in allLivePids) {
-      transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
-        'meta': meta,
-      });
-    }
-  }
-
   void broadcastSpaceChanged(int seq) {
     if (_disposed) return;
     for (final pid in allLivePids) {
       transportDelegate.pushEvent(pid, 'space-changed', <String, Object?>{
-        'seq': seq,
-      });
-    }
-  }
-
-  void broadcastPackagesChanged(int seq) {
-    if (_disposed) return;
-    for (final pid in allLivePids) {
-      transportDelegate.pushEvent(pid, 'packages-changed', <String, Object?>{
         'seq': seq,
       });
     }

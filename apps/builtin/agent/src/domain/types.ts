@@ -176,11 +176,6 @@ export interface PlanApprovalRequestPayload {
   toolCallId: string;
 }
 
-export type RuntimeRequestPayload =
-  | ApprovalRequestPayload
-  | UserInputRequestPayload
-  | PlanApprovalRequestPayload;
-
 export type RuntimeRequestPayloadByKind = {
   approval: ApprovalRequestPayload;
   user_input: UserInputRequestPayload;
@@ -223,8 +218,6 @@ export type RuntimeRequestResolutionByKind = {
   user_input: UserInputResolution;
   plan_approval: PlanApprovalResolution;
 };
-
-export type RuntimeRequestDecision = RuntimeRequestResolution["decision"];
 
 type ExpandStatus<S extends string, Body> = S extends string
   ? { status: S } & Body

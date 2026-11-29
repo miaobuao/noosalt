@@ -40,8 +40,6 @@ export type SessionVfs = Pick<
   "mkdir" | "readdir" | "readText" | "writeText" | "remove" | "readTips" | "readVersionText" | "mergeWrite"
 >;
 
-export const SESSION_SCHEMA_VERSION = 3 as const;
-
 export function sessionDirForMode(mode: SessionStorageMode): string {
   return mode === "local" ? "/var/sessions" : "/data/sessions";
 }

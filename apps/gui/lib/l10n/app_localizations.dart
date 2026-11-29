@@ -158,12 +158,6 @@ abstract class AppLocalizations {
   /// **'Paste invitation code'**
   String get pasteInviteBundle;
 
-  /// No description provided for @optionalUserHexPlaceholder.
-  ///
-  /// In en, this message translates to:
-  /// **'Specific member ID (optional)'**
-  String get optionalUserHexPlaceholder;
-
   /// No description provided for @approve.
   ///
   /// In en, this message translates to:
@@ -193,12 +187,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Verified'**
   String get verified;
-
-  /// No description provided for @unverified.
-  ///
-  /// In en, this message translates to:
-  /// **'Pending'**
-  String get unverified;
 
   /// No description provided for @createInvite.
   ///
@@ -235,12 +223,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Awaiting Approval'**
   String get awaitingApproval;
-
-  /// No description provided for @pairingConnecting.
-  ///
-  /// In en, this message translates to:
-  /// **'Connecting & verifying device…'**
-  String get pairingConnecting;
 
   /// No description provided for @deviceIdLabel.
   ///
@@ -338,35 +320,11 @@ abstract class AppLocalizations {
   /// **'Saved'**
   String get recoveryFileSaved;
 
-  /// No description provided for @reload.
-  ///
-  /// In en, this message translates to:
-  /// **'Reload'**
-  String get reload;
-
   /// No description provided for @root.
   ///
   /// In en, this message translates to:
   /// **'Root'**
   String get root;
-
-  /// No description provided for @newFolder.
-  ///
-  /// In en, this message translates to:
-  /// **'New Folder'**
-  String get newFolder;
-
-  /// No description provided for @newFile.
-  ///
-  /// In en, this message translates to:
-  /// **'New File'**
-  String get newFile;
-
-  /// No description provided for @importFile.
-  ///
-  /// In en, this message translates to:
-  /// **'Import'**
-  String get importFile;
 
   /// No description provided for @rename.
   ///
@@ -416,12 +374,6 @@ abstract class AppLocalizations {
   /// **'File name'**
   String get fileNamePlaceholder;
 
-  /// No description provided for @roleOwner.
-  ///
-  /// In en, this message translates to:
-  /// **'Owner'**
-  String get roleOwner;
-
   /// No description provided for @roleManager.
   ///
   /// In en, this message translates to:
@@ -440,59 +392,17 @@ abstract class AppLocalizations {
   /// **'Viewer'**
   String get roleViewer;
 
-  /// No description provided for @tabContent.
-  ///
-  /// In en, this message translates to:
-  /// **'Content'**
-  String get tabContent;
-
-  /// No description provided for @tabHistory.
-  ///
-  /// In en, this message translates to:
-  /// **'History'**
-  String get tabHistory;
-
   /// No description provided for @members.
   ///
   /// In en, this message translates to:
   /// **'Members'**
   String get members;
 
-  /// No description provided for @bytesCount.
-  ///
-  /// In en, this message translates to:
-  /// **'{count} B'**
-  String bytesCount(int count);
-
   /// No description provided for @memberCount.
   ///
   /// In en, this message translates to:
   /// **'{count, plural, =1{1 member} other{{count} members}}'**
   String memberCount(int count);
-
-  /// No description provided for @noSpaces.
-  ///
-  /// In en, this message translates to:
-  /// **'No Spaces'**
-  String get noSpaces;
-
-  /// No description provided for @emptyFolder.
-  ///
-  /// In en, this message translates to:
-  /// **'Empty'**
-  String get emptyFolder;
-
-  /// No description provided for @noHistoryYet.
-  ///
-  /// In en, this message translates to:
-  /// **'No history'**
-  String get noHistoryYet;
-
-  /// No description provided for @binaryFile.
-  ///
-  /// In en, this message translates to:
-  /// **'Binary ({count} B)'**
-  String binaryFile(int count);
 
   /// No description provided for @preview.
   ///
@@ -548,30 +458,6 @@ abstract class AppLocalizations {
   /// **'Remove this record from local pairing history.'**
   String get deletePairingRecordBody;
 
-  /// No description provided for @deleteFileTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Delete \"{name}\"?'**
-  String deleteFileTitle(String name);
-
-  /// No description provided for @deleteFileBody.
-  ///
-  /// In en, this message translates to:
-  /// **'This file will be removed from the Space.'**
-  String get deleteFileBody;
-
-  /// No description provided for @deleteFolderTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Delete folder \"{name}\"?'**
-  String deleteFolderTitle(String name);
-
-  /// No description provided for @deleteFolderBody.
-  ///
-  /// In en, this message translates to:
-  /// **'This folder and its contents will be removed from the Space.'**
-  String get deleteFolderBody;
-
   /// No description provided for @approvePairingTitle.
   ///
   /// In en, this message translates to:
@@ -595,18 +481,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'This pairing request will be permanently rejected.'**
   String get rejectPairingBody;
-
-  /// No description provided for @editorPlaceholder.
-  ///
-  /// In en, this message translates to:
-  /// **'Start writing…'**
-  String get editorPlaceholder;
-
-  /// No description provided for @versionTag.
-  ///
-  /// In en, this message translates to:
-  /// **'#{code}'**
-  String versionTag(String code);
 
   /// No description provided for @errInvalidInput.
   ///
@@ -703,48 +577,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Unexpected workspace error.'**
   String get errInternal;
-
-  /// No description provided for @systemApps.
-  ///
-  /// In en, this message translates to:
-  /// **'System'**
-  String get systemApps;
-
-  /// No description provided for @installedApps.
-  ///
-  /// In en, this message translates to:
-  /// **'Installed'**
-  String get installedApps;
-
-  /// No description provided for @noInstalledApps.
-  ///
-  /// In en, this message translates to:
-  /// **'No custom apps installed'**
-  String get noInstalledApps;
-
-  /// No description provided for @selectAppPrompt.
-  ///
-  /// In en, this message translates to:
-  /// **'Choose an app to get started.'**
-  String get selectAppPrompt;
-
-  /// No description provided for @grantDirectory.
-  ///
-  /// In en, this message translates to:
-  /// **'Grant Directory'**
-  String get grantDirectory;
-
-  /// No description provided for @refreshApps.
-  ///
-  /// In en, this message translates to:
-  /// **'Refresh'**
-  String get refreshApps;
-
-  /// No description provided for @mountsLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Mounts'**
-  String get mountsLabel;
 
   /// No description provided for @installStatusBuiltIn.
   ///
@@ -938,18 +770,6 @@ abstract class AppLocalizations {
   /// **'Always'**
   String get openWithAlways;
 
-  /// No description provided for @openWithNoHandlerTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'No installed app'**
-  String get openWithNoHandlerTitle;
-
-  /// No description provided for @openWithNoHandlerBody.
-  ///
-  /// In en, this message translates to:
-  /// **'No installed app handles \"{mime}\". Install one from App Store.'**
-  String openWithNoHandlerBody(String mime);
-
   /// No description provided for @saveAsTitle.
   ///
   /// In en, this message translates to:
@@ -1034,54 +854,6 @@ abstract class AppLocalizations {
   /// **'Copy identity ID'**
   String get copyIdentityTooltip;
 
-  /// No description provided for @youLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'You'**
-  String get youLabel;
-
-  /// No description provided for @versionNumber.
-  ///
-  /// In en, this message translates to:
-  /// **'v{number}'**
-  String versionNumber(int number);
-
-  /// No description provided for @appNameFiles.
-  ///
-  /// In en, this message translates to:
-  /// **'Files'**
-  String get appNameFiles;
-
-  /// No description provided for @appNameTextEditor.
-  ///
-  /// In en, this message translates to:
-  /// **'Text Editor'**
-  String get appNameTextEditor;
-
-  /// No description provided for @appNameMembers.
-  ///
-  /// In en, this message translates to:
-  /// **'Members'**
-  String get appNameMembers;
-
-  /// No description provided for @appNameAppStore.
-  ///
-  /// In en, this message translates to:
-  /// **'App Store'**
-  String get appNameAppStore;
-
-  /// No description provided for @capMembersRead.
-  ///
-  /// In en, this message translates to:
-  /// **'View space members and roles'**
-  String get capMembersRead;
-
-  /// No description provided for @capMembersManage.
-  ///
-  /// In en, this message translates to:
-  /// **'Request space invitations and member changes'**
-  String get capMembersManage;
-
   /// No description provided for @confirmInviteTitle.
   ///
   /// In en, this message translates to:
@@ -1142,18 +914,6 @@ abstract class AppLocalizations {
   /// **'Done'**
   String get done;
 
-  /// No description provided for @searchMembersPlaceholder.
-  ///
-  /// In en, this message translates to:
-  /// **'Filter members…'**
-  String get searchMembersPlaceholder;
-
-  /// No description provided for @openInSafeMode.
-  ///
-  /// In en, this message translates to:
-  /// **'Safe Mode (Built-in Desktop)'**
-  String get openInSafeMode;
-
   /// No description provided for @exitSafeMode.
   ///
   /// In en, this message translates to:
@@ -1165,78 +925,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Safe Mode · Running built-in system apps'**
   String get safeModeBanner;
-
-  /// No description provided for @openWithAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Open with…'**
-  String get openWithAction;
-
-  /// No description provided for @packagesTab.
-  ///
-  /// In en, this message translates to:
-  /// **'Packages'**
-  String get packagesTab;
-
-  /// No description provided for @defaultAppsTab.
-  ///
-  /// In en, this message translates to:
-  /// **'Default Apps'**
-  String get defaultAppsTab;
-
-  /// No description provided for @spacePackagesLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Space Apps'**
-  String get spacePackagesLabel;
-
-  /// No description provided for @systemPackagesLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'System Built-in'**
-  String get systemPackagesLabel;
-
-  /// No description provided for @noSpacePackages.
-  ///
-  /// In en, this message translates to:
-  /// **'No custom apps published in /space/apps yet.'**
-  String get noSpacePackages;
-
-  /// No description provided for @noDefaultApps.
-  ///
-  /// In en, this message translates to:
-  /// **'No saved file-type defaults yet.'**
-  String get noDefaultApps;
-
-  /// No description provided for @uninstallAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Uninstall'**
-  String get uninstallAction;
-
-  /// No description provided for @resetAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Reset'**
-  String get resetAction;
-
-  /// No description provided for @untitledFile.
-  ///
-  /// In en, this message translates to:
-  /// **'Untitled'**
-  String get untitledFile;
-
-  /// No description provided for @saveAsEllipsis.
-  ///
-  /// In en, this message translates to:
-  /// **'Save As…'**
-  String get saveAsEllipsis;
-
-  /// No description provided for @closeTabTooltip.
-  ///
-  /// In en, this message translates to:
-  /// **'Close window'**
-  String get closeTabTooltip;
 
   /// No description provided for @setRecoveryPasswordTitle.
   ///
@@ -1376,12 +1064,6 @@ abstract class AppLocalizations {
   /// **'Devices & Pairing'**
   String get devicesAndPairing;
 
-  /// No description provided for @devicesAndPairingWithCount.
-  ///
-  /// In en, this message translates to:
-  /// **'Devices ({count})'**
-  String devicesAndPairingWithCount(int count);
-
   /// No description provided for @pairingTab.
   ///
   /// In en, this message translates to:
@@ -1448,12 +1130,6 @@ abstract class AppLocalizations {
   /// **'This device will become the primary management host for your identity.'**
   String get handoverManagementBody;
 
-  /// No description provided for @handoverQueuedNotice.
-  ///
-  /// In en, this message translates to:
-  /// **'Handover queued and will apply when the current host syncs.'**
-  String get handoverQueuedNotice;
-
   /// No description provided for @retireDeviceAction.
   ///
   /// In en, this message translates to:
@@ -1472,29 +1148,11 @@ abstract class AppLocalizations {
   /// **'This device will lose access to your identity and Spaces permanently.'**
   String get retireDeviceBody;
 
-  /// No description provided for @deviceRetirementQueuedNotice.
-  ///
-  /// In en, this message translates to:
-  /// **'Device retirement queued and will apply on sync.'**
-  String get deviceRetirementQueuedNotice;
-
   /// No description provided for @noDevices.
   ///
   /// In en, this message translates to:
   /// **'No devices recorded'**
   String get noDevices;
-
-  /// No description provided for @joiningSpaceWaitingHost.
-  ///
-  /// In en, this message translates to:
-  /// **'Waiting for host approval…'**
-  String get joiningSpaceWaitingHost;
-
-  /// No description provided for @joiningSpaceSyncing.
-  ///
-  /// In en, this message translates to:
-  /// **'Syncing space data…'**
-  String get joiningSpaceSyncing;
 
   /// No description provided for @technicalDetails.
   ///
@@ -1520,89 +1178,17 @@ abstract class AppLocalizations {
   /// **'Folder: {path}'**
   String spaceFolderPath(String path);
 
-  /// No description provided for @expandSidebar.
-  ///
-  /// In en, this message translates to:
-  /// **'Expand sidebar'**
-  String get expandSidebar;
-
-  /// No description provided for @collapseSidebar.
-  ///
-  /// In en, this message translates to:
-  /// **'Collapse sidebar'**
-  String get collapseSidebar;
-
-  /// No description provided for @joiningSpaceApplying.
-  ///
-  /// In en, this message translates to:
-  /// **'Applying…'**
-  String get joiningSpaceApplying;
-
-  /// No description provided for @joiningSpaceCancelTooltip.
-  ///
-  /// In en, this message translates to:
-  /// **'Cancel invitation'**
-  String get joiningSpaceCancelTooltip;
-
-  /// No description provided for @joiningSpaceProgressMeta.
-  ///
-  /// In en, this message translates to:
-  /// **'Syncing metadata'**
-  String get joiningSpaceProgressMeta;
-
-  /// No description provided for @joiningSpaceProgressBodies.
-  ///
-  /// In en, this message translates to:
-  /// **'Syncing files'**
-  String get joiningSpaceProgressBodies;
-
-  /// No description provided for @inviteAudienceLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Invite type'**
-  String get inviteAudienceLabel;
-
-  /// No description provided for @inviteAudienceOpen.
-  ///
-  /// In en, this message translates to:
-  /// **'Open invite'**
-  String get inviteAudienceOpen;
-
-  /// No description provided for @inviteAudienceTargeted.
-  ///
-  /// In en, this message translates to:
-  /// **'Specific member'**
-  String get inviteAudienceTargeted;
-
   /// No description provided for @inviteMaxUsesLabel.
   ///
   /// In en, this message translates to:
   /// **'Use limit'**
   String get inviteMaxUsesLabel;
 
-  /// No description provided for @inviteMaxUsesSingle.
-  ///
-  /// In en, this message translates to:
-  /// **'1 use'**
-  String get inviteMaxUsesSingle;
-
   /// No description provided for @inviteMaxUsesUnlimited.
   ///
   /// In en, this message translates to:
   /// **'Unlimited'**
   String get inviteMaxUsesUnlimited;
-
-  /// No description provided for @inviteMaxUsesCustom.
-  ///
-  /// In en, this message translates to:
-  /// **'Custom'**
-  String get inviteMaxUsesCustom;
-
-  /// No description provided for @inviteMaxUsesInputHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Uses'**
-  String get inviteMaxUsesInputHint;
 
   /// No description provided for @inviteMaxUsesCount.
   ///
@@ -1622,113 +1208,17 @@ abstract class AppLocalizations {
   /// **'Never'**
   String get inviteExpiryNever;
 
-  /// No description provided for @inviteExpiry1h.
-  ///
-  /// In en, this message translates to:
-  /// **'1 hour'**
-  String get inviteExpiry1h;
-
-  /// No description provided for @inviteExpiry24h.
-  ///
-  /// In en, this message translates to:
-  /// **'24 hours'**
-  String get inviteExpiry24h;
-
-  /// No description provided for @inviteExpiry7d.
-  ///
-  /// In en, this message translates to:
-  /// **'7 days'**
-  String get inviteExpiry7d;
-
-  /// No description provided for @inviteExpiryCustom.
-  ///
-  /// In en, this message translates to:
-  /// **'Custom'**
-  String get inviteExpiryCustom;
-
-  /// No description provided for @inviteExpiryDurationHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Duration'**
-  String get inviteExpiryDurationHint;
-
-  /// No description provided for @inviteExpiryUnitMinutes.
-  ///
-  /// In en, this message translates to:
-  /// **'min'**
-  String get inviteExpiryUnitMinutes;
-
-  /// No description provided for @inviteExpiryUnitHours.
-  ///
-  /// In en, this message translates to:
-  /// **'hr'**
-  String get inviteExpiryUnitHours;
-
-  /// No description provided for @inviteExpiryUnitDays.
-  ///
-  /// In en, this message translates to:
-  /// **'days'**
-  String get inviteExpiryUnitDays;
-
   /// No description provided for @inviteExpiryAt.
   ///
   /// In en, this message translates to:
   /// **'Until {timestamp}'**
   String inviteExpiryAt(String timestamp);
 
-  /// No description provided for @activeInvitesTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Issued Invitations'**
-  String get activeInvitesTitle;
-
-  /// No description provided for @noActiveInvites.
-  ///
-  /// In en, this message translates to:
-  /// **'No active invitations yet.'**
-  String get noActiveInvites;
-
   /// No description provided for @revokeInviteAction.
   ///
   /// In en, this message translates to:
   /// **'Revoke'**
   String get revokeInviteAction;
-
-  /// No description provided for @grantStatusActive.
-  ///
-  /// In en, this message translates to:
-  /// **'Active'**
-  String get grantStatusActive;
-
-  /// No description provided for @grantStatusRevoked.
-  ///
-  /// In en, this message translates to:
-  /// **'Revoked'**
-  String get grantStatusRevoked;
-
-  /// No description provided for @grantStatusExpired.
-  ///
-  /// In en, this message translates to:
-  /// **'Expired'**
-  String get grantStatusExpired;
-
-  /// No description provided for @grantStatusExhausted.
-  ///
-  /// In en, this message translates to:
-  /// **'Used up'**
-  String get grantStatusExhausted;
-
-  /// No description provided for @grantUsesSummary.
-  ///
-  /// In en, this message translates to:
-  /// **'{uses} / {limit}'**
-  String grantUsesSummary(int uses, int limit);
-
-  /// No description provided for @grantUsesUnlimitedSummary.
-  ///
-  /// In en, this message translates to:
-  /// **'{uses} uses'**
-  String grantUsesUnlimitedSummary(int uses);
 
   /// No description provided for @errDuplicateAccount.
   ///
@@ -1832,18 +1322,6 @@ abstract class AppLocalizations {
   /// **'Copy identity ID'**
   String get copyIdentityId;
 
-  /// No description provided for @appNameTerminal.
-  ///
-  /// In en, this message translates to:
-  /// **'Terminal'**
-  String get appNameTerminal;
-
-  /// No description provided for @capBindingsManage.
-  ///
-  /// In en, this message translates to:
-  /// **'Manage default contract & file bindings'**
-  String get capBindingsManage;
-
   /// No description provided for @errReadOnly.
   ///
   /// In en, this message translates to:
@@ -1880,227 +1358,11 @@ abstract class AppLocalizations {
   /// **'This operation is not supported in this environment.'**
   String get errUnsupported;
 
-  /// No description provided for @bindingKindContract.
-  ///
-  /// In en, this message translates to:
-  /// **'Contract'**
-  String get bindingKindContract;
-
-  /// No description provided for @bindingKindExtension.
-  ///
-  /// In en, this message translates to:
-  /// **'Extension'**
-  String get bindingKindExtension;
-
-  /// No description provided for @bindingKindMime.
-  ///
-  /// In en, this message translates to:
-  /// **'MIME'**
-  String get bindingKindMime;
-
-  /// No description provided for @bindingKindMimeFamily.
-  ///
-  /// In en, this message translates to:
-  /// **'MIME Family'**
-  String get bindingKindMimeFamily;
-
-  /// No description provided for @useAsDesktopAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Use as Desktop'**
-  String get useAsDesktopAction;
-
-  /// No description provided for @activeDesktopBadge.
-  ///
-  /// In en, this message translates to:
-  /// **'Active Desktop'**
-  String get activeDesktopBadge;
-
-  /// No description provided for @resetDesktopAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Reset Desktop'**
-  String get resetDesktopAction;
-
-  /// No description provided for @terminalPromptPlaceholder.
-  ///
-  /// In en, this message translates to:
-  /// **'Enter shell command…'**
-  String get terminalPromptPlaceholder;
-
-  /// No description provided for @terminalRunAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Run'**
-  String get terminalRunAction;
-
-  /// No description provided for @terminalRestartAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Restart'**
-  String get terminalRestartAction;
-
-  /// No description provided for @terminalConnecting.
-  ///
-  /// In en, this message translates to:
-  /// **'Starting shell session…'**
-  String get terminalConnecting;
-
-  /// No description provided for @terminalExited.
-  ///
-  /// In en, this message translates to:
-  /// **'Session exited ({code})'**
-  String terminalExited(String code);
-
   /// No description provided for @setSpaceIcon.
   ///
   /// In en, this message translates to:
   /// **'Set Space icon'**
   String get setSpaceIcon;
-
-  /// No description provided for @resetSpaceIcon.
-  ///
-  /// In en, this message translates to:
-  /// **'Reset to default icon'**
-  String get resetSpaceIcon;
-
-  /// No description provided for @spaceActions.
-  ///
-  /// In en, this message translates to:
-  /// **'Space actions'**
-  String get spaceActions;
-
-  /// No description provided for @settingsTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Settings'**
-  String get settingsTitle;
-
-  /// No description provided for @settingsAccountSection.
-  ///
-  /// In en, this message translates to:
-  /// **'Account'**
-  String get settingsAccountSection;
-
-  /// No description provided for @settingsAppearanceSection.
-  ///
-  /// In en, this message translates to:
-  /// **'Appearance & Language'**
-  String get settingsAppearanceSection;
-
-  /// No description provided for @settingsStorageSection.
-  ///
-  /// In en, this message translates to:
-  /// **'Storage & About'**
-  String get settingsStorageSection;
-
-  /// No description provided for @themeLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Theme'**
-  String get themeLabel;
-
-  /// No description provided for @themeSystem.
-  ///
-  /// In en, this message translates to:
-  /// **'System'**
-  String get themeSystem;
-
-  /// No description provided for @themeLight.
-  ///
-  /// In en, this message translates to:
-  /// **'Light'**
-  String get themeLight;
-
-  /// No description provided for @themeDark.
-  ///
-  /// In en, this message translates to:
-  /// **'Dark'**
-  String get themeDark;
-
-  /// No description provided for @languageLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Language'**
-  String get languageLabel;
-
-  /// No description provided for @languageSystem.
-  ///
-  /// In en, this message translates to:
-  /// **'System'**
-  String get languageSystem;
-
-  /// No description provided for @languageEnglish.
-  ///
-  /// In en, this message translates to:
-  /// **'English'**
-  String get languageEnglish;
-
-  /// No description provided for @languageChinese.
-  ///
-  /// In en, this message translates to:
-  /// **'简体中文'**
-  String get languageChinese;
-
-  /// No description provided for @unnamedAccount.
-  ///
-  /// In en, this message translates to:
-  /// **'Unnamed account'**
-  String get unnamedAccount;
-
-  /// No description provided for @identityIdLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Identity ID'**
-  String get identityIdLabel;
-
-  /// No description provided for @localAccountsCount.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =1{1 local account} other{{count} local accounts}}'**
-  String localAccountsCount(int count);
-
-  /// No description provided for @workspaceStorageLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Data directory'**
-  String get workspaceStorageLabel;
-
-  /// No description provided for @nodeEndpointLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Node endpoint'**
-  String get nodeEndpointLabel;
-
-  /// No description provided for @listeningAddressesLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Listening addresses'**
-  String get listeningAddressesLabel;
-
-  /// No description provided for @aboutClientSummary.
-  ///
-  /// In en, this message translates to:
-  /// **'Decentralized end-to-end encrypted workspace'**
-  String get aboutClientSummary;
-
-  /// No description provided for @devicesCountSummary.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =1{1 device} other{{count} devices}}'**
-  String devicesCountSummary(int count);
-
-  /// No description provided for @appNameDesktop.
-  ///
-  /// In en, this message translates to:
-  /// **'Desktop'**
-  String get appNameDesktop;
-
-  /// No description provided for @defaultUntitledFileName.
-  ///
-  /// In en, this message translates to:
-  /// **'untitled.txt'**
-  String get defaultUntitledFileName;
 
   /// No description provided for @recoveryCardFileTypeLabel.
   ///
@@ -2113,12 +1375,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'manual'**
   String get serviceTriggerManual;
-
-  /// No description provided for @personalSpaceBadge.
-  ///
-  /// In en, this message translates to:
-  /// **'Personal'**
-  String get personalSpaceBadge;
 
   /// No description provided for @packageAvailabilityLabel.
   ///
@@ -2138,12 +1394,6 @@ abstract class AppLocalizations {
   /// **'All my Spaces'**
   String get packageAvailabilityGlobal;
 
-  /// No description provided for @packageCrossSpaceOrigin.
-  ///
-  /// In en, this message translates to:
-  /// **'From another Space'**
-  String get packageCrossSpaceOrigin;
-
   /// No description provided for @openWithSourceSpaceBadge.
   ///
   /// In en, this message translates to:
@@ -2156,53 +1406,11 @@ abstract class AppLocalizations {
   /// **'This app belongs to another Space and can only access this single file.'**
   String get openWithCrossSpaceWarning;
 
-  /// No description provided for @standaloneExpandDrawer.
-  ///
-  /// In en, this message translates to:
-  /// **'Expand {app}'**
-  String standaloneExpandDrawer(String app);
-
-  /// No description provided for @standaloneCollapseDrawer.
-  ///
-  /// In en, this message translates to:
-  /// **'Restore side panel'**
-  String get standaloneCollapseDrawer;
-
-  /// No description provided for @standaloneCloseDrawer.
-  ///
-  /// In en, this message translates to:
-  /// **'Hide {app}'**
-  String standaloneCloseDrawer(String app);
-
-  /// No description provided for @standaloneDetachMountTooltip.
-  ///
-  /// In en, this message translates to:
-  /// **'Detach {mount}'**
-  String standaloneDetachMountTooltip(String mount);
-
-  /// No description provided for @standaloneMountDialogTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Mount Space into {app}'**
-  String standaloneMountDialogTitle(String app);
-
-  /// No description provided for @standaloneMountDialogSubtitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Choose a collaborative Space and access mode. Personal Space data always remains isolated.'**
-  String get standaloneMountDialogSubtitle;
-
   /// No description provided for @standaloneSelectSpaceLabel.
   ///
   /// In en, this message translates to:
   /// **'Space'**
   String get standaloneSelectSpaceLabel;
-
-  /// No description provided for @standaloneNoMountableSpaces.
-  ///
-  /// In en, this message translates to:
-  /// **'Create or join a collaborative Space first.'**
-  String get standaloneNoMountableSpaces;
 
   /// No description provided for @capNetHttp.
   ///
@@ -2360,36 +1568,6 @@ abstract class AppLocalizations {
   /// **'Deny'**
   String get httpHostApprovalDeny;
 
-  /// No description provided for @standaloneContextCount.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =0{Context} =1{1 Space} other{{count} Spaces}}'**
-  String standaloneContextCount(int count);
-
-  /// No description provided for @standaloneContextPopoverTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Workspace Context'**
-  String get standaloneContextPopoverTitle;
-
-  /// No description provided for @standaloneContextPopoverSubtitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Mounted under /ctx/* · Personal Space stays isolated'**
-  String get standaloneContextPopoverSubtitle;
-
-  /// No description provided for @standaloneMountCustomFolder.
-  ///
-  /// In en, this message translates to:
-  /// **'Custom folder subpath…'**
-  String get standaloneMountCustomFolder;
-
-  /// No description provided for @standaloneSpaceCurrentBadge.
-  ///
-  /// In en, this message translates to:
-  /// **'Current'**
-  String get standaloneSpaceCurrentBadge;
-
   /// No description provided for @capDomainsRead.
   ///
   /// In en, this message translates to:
@@ -2468,23 +1646,6 @@ abstract class AppLocalizations {
     String slot,
   );
 
-  /// No description provided for @setWallpaperConfirmTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Set as desktop wallpaper?'**
-  String get setWallpaperConfirmTitle;
-
-  /// No description provided for @setWallpaperConfirmBody.
-  ///
-  /// In en, this message translates to:
-  /// **'{app} wants to set \"{fileName}\" ({kind}, {size}) as the desktop wallpaper on this device.'**
-  String setWallpaperConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-  );
-
   /// No description provided for @setWallpaperKindImage.
   ///
   /// In en, this message translates to:
@@ -2496,12 +1657,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Video'**
   String get setWallpaperKindVideo;
-
-  /// No description provided for @setWallpaperConfirmAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Set wallpaper'**
-  String get setWallpaperConfirmAction;
 
   /// No description provided for @setHostAssetConfirmAction.
   ///

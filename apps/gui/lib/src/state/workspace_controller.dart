@@ -28,31 +28,6 @@ List<GrantableRoleDto> invitableRolesForRole(MemberRoleDto? role) {
   };
 }
 
-String roleLabel(MemberRoleDto role) {
-  return switch (role) {
-    MemberRoleDto.owner => 'Owner',
-    MemberRoleDto.manager => 'Manager',
-    MemberRoleDto.editor => 'Editor',
-    MemberRoleDto.viewer => 'Viewer',
-  };
-}
-
-String grantableRoleLabel(GrantableRoleDto role) {
-  return switch (role) {
-    GrantableRoleDto.manager => 'Manager',
-    GrantableRoleDto.editor => 'Editor',
-    GrantableRoleDto.viewer => 'Viewer',
-  };
-}
-
-MemberRoleDto memberRoleFromGrantable(GrantableRoleDto role) {
-  return switch (role) {
-    GrantableRoleDto.manager => MemberRoleDto.manager,
-    GrantableRoleDto.editor => MemberRoleDto.editor,
-    GrantableRoleDto.viewer => MemberRoleDto.viewer,
-  };
-}
-
 String shortHex(String hex, {int head = 8, int tail = 6}) {
   if (hex.length <= head + tail + 3) {
     return hex;
@@ -192,8 +167,6 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     return null;
   }
 
-  NodeStatusDto? statusForNode(BigInt nodeId) => sessionForNode(nodeId)?.status;
-
   int spaceEventSeqForNode(BigInt nodeId) =>
       sessionForNode(nodeId)?.spaceEventSeq ?? 0;
 
@@ -259,11 +232,6 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   int get packagesEventSeq => activeAccount?.packagesEventSeq ?? 0;
 
-  bool get canEditSelectedSpace {
-    final r = selectedSpace?.role;
-    return r != null && r != MemberRoleDto.viewer;
-  }
-
   int get pendingPairingsCount =>
       activeAccount?.pendingApproverPairingsCount ?? 0;
 
@@ -327,14 +295,6 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     AccountSession session,
     WorkspaceRoutePath route,
   );
-
-  Future<void> refreshAll({bool background = false}) async {
-    final session = activeAccount;
-    if (session == null) {
-      return;
-    }
-    await _refreshSession(session, background: background);
-  }
 
   Future<void> _refreshSession(
     AccountSession session, {

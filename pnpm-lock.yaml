@@ -203,12 +203,6 @@ importers:
       '@codemirror/view':
         specifier: 6.43.15
         version: 6.43.15
-      '@lezer/common':
-        specifier: 1.5.6
-        version: 1.5.6
-      '@lezer/markdown':
-        specifier: 1.8.1
-        version: 1.8.1
       '@spacekernel/editor-core':
         specifier: workspace:*
         version: link:../../../packages/editor-core
@@ -329,9 +323,6 @@ importers:
       '@spacekernel/ui':
         specifier: workspace:*
         version: link:../../../packages/ui
-      '@tanstack/solid-virtual':
-        specifier: 3.13.55
-        version: 3.13.55(solid-js@1.9.20)
       solid-js:
         specifier: 1.9.20
         version: 1.9.20
@@ -362,12 +353,6 @@ importers:
 
   packages/editor-core:
     dependencies:
-      '@codemirror/autocomplete':
-        specifier: 6.20.4
-        version: 6.20.4
-      '@codemirror/commands':
-        specifier: 6.11.1
-        version: 6.11.1
       '@codemirror/lang-css':
         specifier: 6.3.1
         version: 6.3.1

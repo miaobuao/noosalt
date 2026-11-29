@@ -52,10 +52,6 @@ impl ClientError {
         Self::new(ClientErrorCode::NotFound, message)
     }
 
-    pub fn already_exists(message: impl Into<String>) -> Self {
-        Self::new(ClientErrorCode::AlreadyExists, message)
-    }
-
     pub fn duplicate_account(message: impl Into<String>) -> Self {
         Self::new(ClientErrorCode::DuplicateAccount, message)
     }

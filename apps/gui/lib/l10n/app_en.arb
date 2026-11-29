@@ -10,20 +10,17 @@
   "joinOffer": "Join Pairing",
   "pastePairingBundle": "Paste pairing code",
   "pasteInviteBundle": "Paste invitation code",
-  "optionalUserHexPlaceholder": "Specific member ID (optional)",
   "approve": "Approve",
   "reject": "Reject",
   "approved": "Approved",
   "rejected": "Rejected",
   "verified": "Verified",
-  "unverified": "Pending",
   "createInvite": "Create Invite",
   "generateOffer": "Generate Offer",
   "copyCode": "Copy",
   "copied": "Copied",
   "syncNow": "Sync",
   "awaitingApproval": "Awaiting Approval",
-  "pairingConnecting": "Connecting & verifying device…",
   "deviceIdLabel": "Device ID",
   "ceremonyIdLabel": "Pairing ID",
   "pairingRejectedStatus": "Pairing was rejected",
@@ -40,11 +37,7 @@
   "copyRecoveryText": "Copy Recovery Text",
   "recoverySavedConfirm": "I Have Saved It",
   "recoveryFileSaved": "Saved",
-  "reload": "Reload",
   "root": "Root",
-  "newFolder": "New Folder",
-  "newFile": "New File",
-  "importFile": "Import",
   "rename": "Rename",
   "delete": "Delete",
   "save": "Save",
@@ -53,34 +46,12 @@
   "close": "Close",
   "namePlaceholder": "Name",
   "fileNamePlaceholder": "File name",
-  "roleOwner": "Owner",
   "roleManager": "Manager",
   "roleEditor": "Editor",
   "roleViewer": "Viewer",
-  "tabContent": "Content",
-  "tabHistory": "History",
   "members": "Members",
-  "bytesCount": "{count} B",
-  "@bytesCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "memberCount": "{count, plural, =1{1 member} other{{count} members}}",
   "@memberCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "noSpaces": "No Spaces",
-  "emptyFolder": "Empty",
-  "noHistoryYet": "No history",
-  "binaryFile": "Binary ({count} B)",
-  "@binaryFile": {
     "placeholders": {
       "count": {
         "type": "int"
@@ -96,37 +67,10 @@
   "deletePairingOfferBody": "This pairing code will be invalidated immediately.",
   "deletePairingRecordTitle": "Delete pairing record?",
   "deletePairingRecordBody": "Remove this record from local pairing history.",
-  "deleteFileTitle": "Delete \"{name}\"?",
-  "@deleteFileTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "deleteFileBody": "This file will be removed from the Space.",
-  "deleteFolderTitle": "Delete folder \"{name}\"?",
-  "@deleteFolderTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "deleteFolderBody": "This folder and its contents will be removed from the Space.",
   "approvePairingTitle": "Approve new device?",
   "approvePairingBody": "This device will share your identity and access all Spaces.",
   "rejectPairingTitle": "Reject pairing request?",
   "rejectPairingBody": "This pairing request will be permanently rejected.",
-  "editorPlaceholder": "Start writing…",
-  "versionTag": "#{code}",
-  "@versionTag": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "errInvalidInput": "Invalid input.",
   "errNotFound": "Target item was not found.",
   "errAlreadyExists": "An item with that name already exists.",
@@ -143,13 +87,6 @@
   "errWrongPassword": "Incorrect recovery password.",
   "errUnsupportedCardType": "This recovery card format is not supported by this version.",
   "errInternal": "Unexpected workspace error.",
-  "systemApps": "System",
-  "installedApps": "Installed",
-  "noInstalledApps": "No custom apps installed",
-  "selectAppPrompt": "Choose an app to get started.",
-  "grantDirectory": "Grant Directory",
-  "refreshApps": "Refresh",
-  "mountsLabel": "Mounts",
   "installStatusBuiltIn": "Built-in",
   "installStatusNotInstalled": "Not Installed",
   "installStatusInstalled": "Installed",
@@ -182,15 +119,6 @@
   "openWithScopeGlobal": "All Spaces",
   "openWithJustOnce": "Just once",
   "openWithAlways": "Always",
-  "openWithNoHandlerTitle": "No installed app",
-  "openWithNoHandlerBody": "No installed app handles \"{mime}\". Install one from App Store.",
-  "@openWithNoHandlerBody": {
-    "placeholders": {
-      "mime": {
-        "type": "String"
-      }
-    }
-  },
   "saveAsTitle": "Save As",
   "saveAsDirectoryLabel": "Space Folder",
   "saveAsFileNameLabel": "File Name",
@@ -205,21 +133,6 @@
   "syncingStatus": "Syncing…",
   "offlineStatus": "Offline",
   "copyIdentityTooltip": "Copy identity ID",
-  "youLabel": "You",
-  "versionNumber": "v{number}",
-  "@versionNumber": {
-    "placeholders": {
-      "number": {
-        "type": "int"
-      }
-    }
-  },
-  "appNameFiles": "Files",
-  "appNameTextEditor": "Text Editor",
-  "appNameMembers": "Members",
-  "appNameAppStore": "App Store",
-  "capMembersRead": "View space members and roles",
-  "capMembersManage": "Request space invitations and member changes",
   "confirmInviteTitle": "Confirm Space Invitation",
   "confirmInviteSubtitle": "Review the exact invitation scope before signing a one-time invitation code.",
   "inviteSpaceLabel": "Space",
@@ -230,22 +143,8 @@
   "inviteHistoryIncluded": "Include existing files & history",
   "inviteSecretNotice": "Copy this one-time code directly here. It is not shared with sandboxed apps.",
   "done": "Done",
-  "searchMembersPlaceholder": "Filter members…",
-  "openInSafeMode": "Safe Mode (Built-in Desktop)",
   "exitSafeMode": "Exit Safe Mode",
   "safeModeBanner": "Safe Mode · Running built-in system apps",
-  "openWithAction": "Open with…",
-  "packagesTab": "Packages",
-  "defaultAppsTab": "Default Apps",
-  "spacePackagesLabel": "Space Apps",
-  "systemPackagesLabel": "System Built-in",
-  "noSpacePackages": "No custom apps published in /space/apps yet.",
-  "noDefaultApps": "No saved file-type defaults yet.",
-  "uninstallAction": "Uninstall",
-  "resetAction": "Reset",
-  "untitledFile": "Untitled",
-  "saveAsEllipsis": "Save As…",
-  "closeTabTooltip": "Close window",
   "setRecoveryPasswordTitle": "Protect Your Recovery Card",
   "setRecoveryPasswordBody": "Set a password to encrypt your recovery card. It is never stored on this device.",
   "identityDisplayNameLabel": "Display Name (Optional)",
@@ -283,14 +182,6 @@
   "recoverIdentityAction": "Verify & Recover",
   "recoveringIdentity": "Recovering…",
   "devicesAndPairing": "Devices & Pairing",
-  "devicesAndPairingWithCount": "Devices ({count})",
-  "@devicesAndPairingWithCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "pairingTab": "Pairing",
   "devicesTab": "Devices",
   "recoveryAssistSectionTitle": "Recovery Assist",
@@ -302,14 +193,10 @@
   "handoverManagementAction": "Make Host",
   "handoverManagementTitle": "Take over management?",
   "handoverManagementBody": "This device will become the primary management host for your identity.",
-  "handoverQueuedNotice": "Handover queued and will apply when the current host syncs.",
   "retireDeviceAction": "Retire",
   "retireDeviceTitle": "Retire this device?",
   "retireDeviceBody": "This device will lose access to your identity and Spaces permanently.",
-  "deviceRetirementQueuedNotice": "Device retirement queued and will apply on sync.",
   "noDevices": "No devices recorded",
-  "joiningSpaceWaitingHost": "Waiting for host approval…",
-  "joiningSpaceSyncing": "Syncing space data…",
   "technicalDetails": "Technical details",
   "advancedOptions": "Advanced options",
   "allSpaceFiles": "All files in this Space",
@@ -321,20 +208,8 @@
       }
     }
   },
-  "expandSidebar": "Expand sidebar",
-  "collapseSidebar": "Collapse sidebar",
-  "joiningSpaceApplying": "Applying…",
-  "joiningSpaceCancelTooltip": "Cancel invitation",
-  "joiningSpaceProgressMeta": "Syncing metadata",
-  "joiningSpaceProgressBodies": "Syncing files",
-  "inviteAudienceLabel": "Invite type",
-  "inviteAudienceOpen": "Open invite",
-  "inviteAudienceTargeted": "Specific member",
   "inviteMaxUsesLabel": "Use limit",
-  "inviteMaxUsesSingle": "1 use",
   "inviteMaxUsesUnlimited": "Unlimited",
-  "inviteMaxUsesCustom": "Custom",
-  "inviteMaxUsesInputHint": "Uses",
   "inviteMaxUsesCount": "{count, plural, =1{1 use} other{{count} uses}}",
   "@inviteMaxUsesCount": {
     "placeholders": {
@@ -345,14 +220,6 @@
   },
   "inviteExpiryLabel": "Expires",
   "inviteExpiryNever": "Never",
-  "inviteExpiry1h": "1 hour",
-  "inviteExpiry24h": "24 hours",
-  "inviteExpiry7d": "7 days",
-  "inviteExpiryCustom": "Custom",
-  "inviteExpiryDurationHint": "Duration",
-  "inviteExpiryUnitMinutes": "min",
-  "inviteExpiryUnitHours": "hr",
-  "inviteExpiryUnitDays": "days",
   "inviteExpiryAt": "Until {timestamp}",
   "@inviteExpiryAt": {
     "placeholders": {
@@ -361,32 +228,7 @@
       }
     }
   },
-  "activeInvitesTitle": "Issued Invitations",
-  "noActiveInvites": "No active invitations yet.",
   "revokeInviteAction": "Revoke",
-  "grantStatusActive": "Active",
-  "grantStatusRevoked": "Revoked",
-  "grantStatusExpired": "Expired",
-  "grantStatusExhausted": "Used up",
-  "grantUsesSummary": "{uses} / {limit}",
-  "@grantUsesSummary": {
-    "placeholders": {
-      "uses": {
-        "type": "int"
-      },
-      "limit": {
-        "type": "int"
-      }
-    }
-  },
-  "grantUsesUnlimitedSummary": "{uses} uses",
-  "@grantUsesUnlimitedSummary": {
-    "placeholders": {
-      "uses": {
-        "type": "int"
-      }
-    }
-  },
   "errDuplicateAccount": "This identity is already registered in another account on this device.",
   "accountsTitle": "Accounts",
   "switchAccount": "Switch account",
@@ -404,79 +246,18 @@
   "duplicateIdentityNotice": "This identity is already present on this device",
   "switchToExistingAccount": "Switch to this account",
   "copyIdentityId": "Copy identity ID",
-  "appNameTerminal": "Terminal",
-  "capBindingsManage": "Manage default contract & file bindings",
   "errReadOnly": "This location is read-only.",
   "errNotADirectory": "Path is not a directory.",
   "errIsADirectory": "Path is a directory.",
   "errSessionInvalidated": "App session was closed or invalidated.",
   "errCancelled": "Operation was cancelled.",
   "errUnsupported": "This operation is not supported in this environment.",
-  "bindingKindContract": "Contract",
-  "bindingKindExtension": "Extension",
-  "bindingKindMime": "MIME",
-  "bindingKindMimeFamily": "MIME Family",
-  "useAsDesktopAction": "Use as Desktop",
-  "activeDesktopBadge": "Active Desktop",
-  "resetDesktopAction": "Reset Desktop",
-  "terminalPromptPlaceholder": "Enter shell command…",
-  "terminalRunAction": "Run",
-  "terminalRestartAction": "Restart",
-  "terminalConnecting": "Starting shell session…",
-  "terminalExited": "Session exited ({code})",
-  "@terminalExited": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "setSpaceIcon": "Set Space icon",
-  "resetSpaceIcon": "Reset to default icon",
-  "spaceActions": "Space actions",
-  "settingsTitle": "Settings",
-  "settingsAccountSection": "Account",
-  "settingsAppearanceSection": "Appearance & Language",
-  "settingsStorageSection": "Storage & About",
-  "themeLabel": "Theme",
-  "themeSystem": "System",
-  "themeLight": "Light",
-  "themeDark": "Dark",
-  "languageLabel": "Language",
-  "languageSystem": "System",
-  "languageEnglish": "English",
-  "languageChinese": "简体中文",
-  "unnamedAccount": "Unnamed account",
-  "identityIdLabel": "Identity ID",
-  "localAccountsCount": "{count, plural, =1{1 local account} other{{count} local accounts}}",
-  "@localAccountsCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "workspaceStorageLabel": "Data directory",
-  "nodeEndpointLabel": "Node endpoint",
-  "listeningAddressesLabel": "Listening addresses",
-  "aboutClientSummary": "Decentralized end-to-end encrypted workspace",
-  "devicesCountSummary": "{count, plural, =1{1 device} other{{count} devices}}",
-  "@devicesCountSummary": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "appNameDesktop": "Desktop",
-  "defaultUntitledFileName": "untitled.txt",
   "recoveryCardFileTypeLabel": "Space Recovery Card",
   "serviceTriggerManual": "manual",
-  "personalSpaceBadge": "Personal",
   "packageAvailabilityLabel": "App Availability",
   "packageAvailabilitySpaceScoped": "This Space only",
   "packageAvailabilityGlobal": "All my Spaces",
-  "packageCrossSpaceOrigin": "From another Space",
   "openWithSourceSpaceBadge": "From {space}",
   "@openWithSourceSpaceBadge": {
     "placeholders": {
@@ -486,42 +267,7 @@
     }
   },
   "openWithCrossSpaceWarning": "This app belongs to another Space and can only access this single file.",
-  "standaloneExpandDrawer": "Expand {app}",
-  "@standaloneExpandDrawer": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneCollapseDrawer": "Restore side panel",
-  "standaloneCloseDrawer": "Hide {app}",
-  "@standaloneCloseDrawer": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneDetachMountTooltip": "Detach {mount}",
-  "@standaloneDetachMountTooltip": {
-    "placeholders": {
-      "mount": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneMountDialogTitle": "Mount Space into {app}",
-  "@standaloneMountDialogTitle": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      }
-    }
-  },
-  "standaloneMountDialogSubtitle": "Choose a collaborative Space and access mode. Personal Space data always remains isolated.",
   "standaloneSelectSpaceLabel": "Space",
-  "standaloneNoMountableSpaces": "Create or join a collaborative Space first.",
   "capNetHttp": "Send outbound HTTP requests via Host proxy",
   "capHostPreferencesRead": "Read client appearance and language preferences",
   "capHostPreferencesWrite": "Update client appearance and language preferences",
@@ -558,18 +304,6 @@
   "httpHostApprovalAllowOnce": "Allow for session",
   "httpHostApprovalAlwaysAllow": "Always allow",
   "httpHostApprovalDeny": "Deny",
-  "standaloneContextCount": "{count, plural, =0{Context} =1{1 Space} other{{count} Spaces}}",
-  "@standaloneContextCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "standaloneContextPopoverTitle": "Workspace Context",
-  "standaloneContextPopoverSubtitle": "Mounted under /ctx/* · Personal Space stays isolated",
-  "standaloneMountCustomFolder": "Custom folder subpath…",
-  "standaloneSpaceCurrentBadge": "Current",
   "capDomainsRead": "Read encrypted sub-domains in this Space",
   "capDomainsReadAll": "Read encrypted sub-domains across your Spaces (offline only)",
   "capDomainsManage": "Create and manage this app's encrypted sub-domains",
@@ -608,27 +342,8 @@
       }
     }
   },
-  "setWallpaperConfirmTitle": "Set as desktop wallpaper?",
-  "setWallpaperConfirmBody": "{app} wants to set \"{fileName}\" ({kind}, {size}) as the desktop wallpaper on this device.",
-  "@setWallpaperConfirmBody": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      },
-      "fileName": {
-        "type": "String"
-      },
-      "kind": {
-        "type": "String"
-      },
-      "size": {
-        "type": "String"
-      }
-    }
-  },
   "setWallpaperKindImage": "Image",
   "setWallpaperKindVideo": "Video",
-  "setWallpaperConfirmAction": "Set wallpaper",
   "setHostAssetConfirmAction": "Apply asset",
   "confirmRevokeGrantTitle": "Revoke invitation?",
   "confirmRevokeGrantBody": "Revoke invitation #{grantShort} in \"{spaceName}\"? Anyone who has not yet redeemed it will no longer be able to join.",

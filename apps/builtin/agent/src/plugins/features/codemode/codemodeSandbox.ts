@@ -26,7 +26,6 @@ import { sliceHead, sliceTail } from "../../../utils/truncate.ts";
 export const validateCodemodeSyntaxBalance = validateJsSyntaxBalance;
 
 export const CODEMODE_TOOL_NAME = "codemode";
-export const CODEMODE_STORE_ENTRY_TYPE = "codemode-store";
 export const CODEMODE_OPTIONS_PREFIX = "// @options:";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 export const DEFAULT_TIMEOUT_MS = 60_000;

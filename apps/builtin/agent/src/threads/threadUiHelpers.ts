@@ -1,4 +1,4 @@
-import type { ThreadShell, TimelineItem } from "../domain/types.ts";
+import type { ThreadShell } from "../domain/types.ts";
 
 export type AgentLayoutTier = "drawer" | "medium-wide" | "wide";
 
@@ -119,11 +119,4 @@ export function findFeedBlockIndexByEntryUuid<
   return blocks.findIndex(
     (b) => b.entryUuid === clean || b.key === clean || b.key === `u_${clean}`,
   );
-}
-
-export function findTimelineItemIndexById(
-  timeline: ReadonlyArray<TimelineItem>,
-  targetId: string,
-): number {
-  return timeline.findIndex((item) => item.id === targetId);
 }
