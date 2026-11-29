@@ -125,8 +125,8 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
 WASM_BINDGEN_USE_BROWSER = "1"
 
 [tasks.check-web-browser]
-description = "Run real multi-tab, cross-tab IDB blocked, SIGKILL crash recovery, and dual-browser Relay E2E checks in Playwright"
-run = "node verification/web-browser/check.mjs"
+description = "Run parallel Playwright E2E checks (multi-tab, IDB blocked, SIGKILL recovery, Relay sync, sandbox isolation, and UI)"
+run = "pnpm exec playwright test -c verification/web-browser/playwright.config.mjs"
 
 [tasks.build-android]
 description = "Build size-optimized per-ABI Android release APKs (arm64-v8a, armeabi-v7a, x86_64)"

@@ -431,17 +431,8 @@
   outline-offset: 2px;
 }
 
-.msg-row:hover .msg-bubble-wrap::before,
-.msg-row:focus-within .msg-bubble-wrap::before,
-.msg-row.picker-open .msg-bubble-wrap::before {
-  content: "";
-  position: absolute;
-  left: -4px;
-  right: -4px;
-  bottom: 100%;
-  height: 28px;
-  z-index: 15;
-}
+/* Hover bridge is unnecessary because .quick-reaction-bar overlaps the top of .msg-bubble;
+   avoid extending an invisible ::before above the message that intercepts pointer events on the row above. */
 
 .quick-reaction-bar {
   position: absolute;
@@ -480,7 +471,7 @@
 }
 
 .msg-row:hover .quick-reaction-bar,
-.msg-row:focus-within .quick-reaction-bar,
+.msg-row:has(.msg-bubble-wrap:focus-visible, .quick-reaction-bar:focus-within) .quick-reaction-bar,
 .msg-row.picker-open .quick-reaction-bar {
   opacity: 1;
   transform: translateY(0) scale(1);

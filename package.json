@@ -9,6 +9,7 @@
     "test": "node --test apps/builtin/workbench/tests/layout.test.mjs apps/builtin/workbench/tests/prefs.test.mjs apps/builtin/workbench/tests/motionPolicy.test.mjs apps/builtin/app-store/tests/storeSync.test.mjs apps/builtin/chat/tests/chat.test.mjs apps/builtin/files/tests/uploadRunner.test.mjs apps/builtin/files/tests/crossSpaceFiles.test.mjs packages/media-viewer/tests/mediaViewer.test.mjs packages/ui/tests/fuzzy.test.mjs packages/ui/tests/avatar.test.mjs packages/board/tests/board.test.mjs apps/builtin/agent/tests/agent_core.test.mjs apps/builtin/agent/tests/model_catalog.test.mjs apps/builtin/agent/tests/scroll_follow.test.mjs apps/builtin/agent/tests/worker_sandbox.test.mjs apps/builtin/agent/tests/workspace.test.mjs apps/builtin/markdown/tests/markdown.test.mjs apps/builtin/text-editor/tests/document.test.mjs packages/editor-core/tests/pinchZoom.test.mjs packages/sdk/tests/runtime.test.mjs packages/sdk/tests/crdtBundle.test.mjs packages/sdk/tests/errors.test.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@tailwindcss/vite": "^4.3.5",
     "solid-js": "1.9.20",
     "tailwindcss": "^4.3.5",
