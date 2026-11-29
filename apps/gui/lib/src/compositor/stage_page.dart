@@ -58,6 +58,7 @@ String buildNativeStageHtml({
   'use strict';
   const stageRoot = document.getElementById('spacekernel-stage-root');
   const frames = new Map(); // surfaceId -> { pid, role, iframe, loadCount }
+  const workers = new Map(); // workerId -> { pid, iframe, origin, terminateToken, loadCount }
   let activeSurfaceId = null;
   let currentColorScheme = '';
   let ws = null;
@@ -361,6 +362,95 @@ String buildNativeStageHtml({
     stageRoot.appendChild(iframe);
   }
 
+  function destroyWorker(workerId, violationReason) {
+    const entry = workers.get(workerId);
+    if (!entry) return;
+    workers.delete(workerId);
+    try {
+      if (entry.iframe.contentWindow && entry.terminateToken && entry.origin) {
+        entry.iframe.contentWindow.postMessage(
+          { type: 'spacekernel:worker-terminate', token: entry.terminateToken },
+          entry.origin
+        );
+      }
+    } catch (_) {}
+    try {
+      entry.iframe.inert = true;
+      entry.iframe.src = 'about:blank';
+      entry.iframe.remove();
+    } catch (_) {}
+    if (violationReason) {
+      send({
+        type: 'container_violation',
+        surfaceId: workerId,
+        pid: entry.pid,
+        reason: violationReason
+      });
+    }
+  }
+
+  function mountWorker(msg) {
+    const workerId = String(msg.workerId || '');
+    const pid = Number(msg.pid || 0);
+    const url = String(msg.launchUrl || '');
+    const origin = String(msg.origin || '');
+    const terminateToken = String(msg.terminateToken || '');
+    if (!workerId || !url || !origin) return;
+    if (workers.has(workerId)) {
+      destroyWorker(workerId, null);
+    }
+
+    const iframe = document.createElement('iframe');
+    iframe.className = 'ns-worker-frame';
+    iframe.dataset.workerId = workerId;
+    iframe.dataset.pid = String(pid);
+    iframe.dataset.role = 'worker';
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.setAttribute('allow', "microphone 'none'");
+    iframe.style.position = 'fixed';
+    iframe.style.left = '0px';
+    iframe.style.top = '0px';
+    iframe.style.width = '0px';
+    iframe.style.height = '0px';
+    iframe.style.border = '0';
+    iframe.style.display = 'none';
+    iframe.inert = true;
+
+    const entry = {
+      pid: pid,
+      iframe: iframe,
+      origin: origin,
+      terminateToken: terminateToken,
+      loadCount: 0
+    };
+    workers.set(workerId, entry);
+
+    iframe.addEventListener('load', function() {
+      const cur = workers.get(workerId);
+      if (!cur || cur.iframe !== iframe) return;
+      cur.loadCount += 1;
+      let nestedFrames = 0;
+      try {
+        nestedFrames = iframe.contentWindow ? iframe.contentWindow.length : 0;
+      } catch (_) {
+        nestedFrames = 0;
+      }
+      if (cur.loadCount >= 2) {
+        destroyWorker(workerId, 'unexpected_reload_or_navigation');
+        return;
+      }
+      if (nestedFrames > 0) {
+        destroyWorker(workerId, 'nested_subframe_detected');
+        return;
+      }
+      send({ type: 'worker_loaded', workerId: workerId, pid: pid });
+    });
+
+    iframe.src = url;
+    stageRoot.appendChild(iframe);
+  }
+
   function applyFrame(msg) {
     scene.applyFrame(msg);
 
@@ -453,6 +543,12 @@ String buildNativeStageHtml({
           break;
         case 'unmount_surface':
           destroySurface(String(msg.surfaceId || ''), null);
+          break;
+        case 'mount_worker':
+          mountWorker(msg);
+          break;
+        case 'unmount_worker':
+          destroyWorker(String(msg.workerId || ''), null);
           break;
         case 'apply_frame':
           applyFrame(msg);
