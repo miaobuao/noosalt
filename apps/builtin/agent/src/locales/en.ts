@@ -53,7 +53,7 @@ export const en = {
   approveSession: "Allow session",
   denyTool: "Deny",
   approvalBannerTitle: "Confirm change",
-  approvalReadOnlyHint: "Read-only tools run automatically inside mounted /ctx/* paths.",
+  approvalReadOnlyHint: "Read-only tools run automatically inside granted workspace folders.",
   copyCode: "Copy",
   copyMessage: "Copy message",
   copied: "Copied",

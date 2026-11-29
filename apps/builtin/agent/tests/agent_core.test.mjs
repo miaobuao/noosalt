@@ -209,8 +209,8 @@ function makeAssistantMessage(text, opts = {}) {
 function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
   const files = new Map();
   const dirs = new Set([
-    "/ctx",
-    "/ctx/work",
+    "/open",
+    "/open/work",
     "/data",
     "/data/sessions",
     "/var",
@@ -968,7 +968,7 @@ test("Suite 3: ToolCallRecovery (TOOL_NOT_STARTED vs TOOL_OUTCOME_UNKNOWN) & col
       stopReason: "toolUse",
       content: [
         { type: "toolCall", id: "call_approval", name: "bash", arguments: { command: "rm -rf /tmp/x" } },
-        { type: "toolCall", id: "call_inflight", name: "read", arguments: { path: "/ctx/work/a.txt" } },
+        { type: "toolCall", id: "call_inflight", name: "read", arguments: { path: "/open/work/a.txt" } },
       ],
     }),
   });
@@ -1116,7 +1116,7 @@ test("Suite 4: bindThinkingToPrefix strips stale thinking on edited/compacted pr
         timestamp: 400,
         content: [
           { type: "thinking", thinking: "tail_thought", thinkingSignature: "sig_tail" },
-          { type: "toolCall", id: "c_open", name: "read", arguments: { path: "/ctx/work/a.txt" } },
+          { type: "toolCall", id: "c_open", name: "read", arguments: { path: "/open/work/a.txt" } },
         ],
       }),
     })
@@ -1159,12 +1159,12 @@ test("Suite 4: bindThinkingToPrefix strips stale thinking on edited/compacted pr
 
 test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking, repeat reminder (3/5/8), & CJK load_tools", async () => {
   const shellExecCalls = [];
-  const { api, vfs } = createMemoryEnv([["/ctx/work/a.txt", "alpha\n"]], [], {
-    mounts: [{ mountPoint: "/ctx/work", writable: true, source: "space:s1:/" }],
+  const { api, vfs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
+    mounts: [{ mountPoint: "/open/work", writable: true, source: "space:s1:/" }],
     shell: {
       async exec(cwd, command, opts) {
         shellExecCalls.push({ cwd, command, readOnly: opts?.readOnly });
-        return { exitCode: 0, stdout: "ok\n", stderr: "", cwd: cwd ?? "/ctx/work" };
+        return { exitCode: 0, stdout: "ok\n", stderr: "", cwd: cwd ?? "/open/work" };
       },
     },
   });
@@ -1229,7 +1229,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   const blockedWrite = await tools.executeToolCall(
     { threadId: planThr.id, originKind: "root", policy: planThr.policy },
     "write",
-    { path: "/ctx/work/b.txt", content: "blocked" },
+    { path: "/open/work/b.txt", content: "blocked" },
     { toolCallId: "cw_1" },
   );
   assert.equal(blockedWrite.isError, true);
@@ -1242,7 +1242,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   const blockedRoWrite = await tools.executeToolCall(
     { threadId: roThr.id, originKind: "root", policy: roThr.policy },
     "write",
-    { path: "/ctx/work/b.txt", content: "blocked" },
+    { path: "/open/work/b.txt", content: "blocked" },
     { toolCallId: "cw_ro_1" },
   );
   assert.equal(blockedRoWrite.isError, true);
@@ -1251,7 +1251,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   const planBash = await tools.executeToolCall(
     { threadId: planThr.id, originKind: "root", policy: planThr.policy },
     "bash",
-    { command: "ls /ctx/work" },
+    { command: "ls /open/work" },
     { toolCallId: "cb_plan_1" },
   );
   assert.equal(planBash.isError, undefined);
@@ -1260,7 +1260,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   const roBash = await tools.executeToolCall(
     { threadId: roThr.id, originKind: "root", policy: roThr.policy },
     "bash",
-    { command: "grep alpha /ctx/work/a.txt" },
+    { command: "grep alpha /open/work/a.txt" },
     { toolCallId: "cb_ro_1" },
   );
   assert.equal(roBash.isError, undefined);
@@ -1280,8 +1280,8 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   assert.equal(autoDefaultBash.details?.readOnly, undefined);
 
   assert.deepEqual(shellExecCalls, [
-    { cwd: null, command: "ls /ctx/work", readOnly: true },
-    { cwd: null, command: "grep alpha /ctx/work/a.txt", readOnly: true },
+    { cwd: null, command: "ls /open/work", readOnly: true },
+    { cwd: null, command: "grep alpha /open/work/a.txt", readOnly: true },
     { cwd: null, command: "echo hi", readOnly: false },
   ]);
 
@@ -1293,7 +1293,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   const approvalPromise = tools.executeToolCall(
     { threadId: approvalThr.id, originKind: "root", policy: approvalThr.policy },
     "bash",
-    { command: "touch /ctx/work/approved.txt" },
+    { command: "touch /open/work/approved.txt" },
     { toolCallId: "cb_app_1" },
   );
   await new Promise((r) => setTimeout(r, 20));
@@ -1328,7 +1328,7 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
     const out = await tools.executeToolCall(
       { threadId: planThr.id, originKind: "root", policy: planThr.policy },
       "read",
-      { path: "/ctx/work/a.txt" },
+      { path: "/open/work/a.txt" },
       { toolCallId: `cr_${i}` },
     );
     const txt = out.content.map((b) => b.text ?? "").join("\n");
@@ -1375,12 +1375,12 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   assert.equal(catalogByName.get("bash")?.pluginId, "tools:shell");
 
   const writeDiff = await tools.getToolSpec("write").previewDiff(
-    { path: "/ctx/work/a.txt", content: "beta\n" },
+    { path: "/open/work/a.txt", content: "beta\n" },
     { threadId: planThr.id, originKind: "root", policy: planThr.policy },
   );
   assert.ok(writeDiff?.diff.includes("+beta"));
   const editDiff = await tools.getToolSpec("edit").previewDiff(
-    { path: "/ctx/work/a.txt", oldText: "alpha", newText: "omega" },
+    { path: "/open/work/a.txt", oldText: "alpha", newText: "omega" },
     { threadId: planThr.id, originKind: "root", policy: planThr.policy },
   );
   assert.ok(editDiff?.diff.includes("+omega"));
@@ -1395,8 +1395,8 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
 /* ==================== Suite 6: Control Plane (propose_plan, ask_user, decline feedback) ==================== */
 
 test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two-stage ask_user, & approval decline feedback", async () => {
-  const { api, vfs } = createMemoryEnv([["/ctx/work/a.txt", "alpha\n"]], [], {
-    mounts: [{ mountPoint: "/ctx/work", writable: true, source: "space:s1:/" }],
+  const { api, vfs } = createMemoryEnv([["/open/work/a.txt", "alpha\n"]], [], {
+    mounts: [{ mountPoint: "/open/work", writable: true, source: "space:s1:/" }],
   });
   api.http = makeCompletionStreamHttp(async () => ({ text: "Resumed ok" }));
   const kernel = createKernel();
@@ -1501,7 +1501,7 @@ test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two
   const wrPromise = tools.executeToolCall(
     { threadId: thr.id, originKind: "root", policy: committed },
     "write",
-    { path: "/ctx/work/new.txt", content: "hello" },
+    { path: "/open/work/new.txt", content: "hello" },
     { toolCallId: "call_decline_fb" },
   );
   for (let i = 0; i < 40 && perms.listPendingRequests(thr.id).length === 0; i += 1) {
@@ -1630,7 +1630,7 @@ test("Suite 7: Durable Held Queue — reload persistence, Stop sets held=true wi
 /* ==================== Suite 8: FsObservationTracker (READ_BEFORE_EDIT + STALE_FILE_CAS) ==================== */
 
 test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and success after fresh read", async () => {
-  const { api, files } = createMemoryEnv([["/ctx/work/cas.txt", "line1\nline2\n"]]);
+  const { api, files } = createMemoryEnv([["/open/work/cas.txt", "line1\nline2\n"]]);
   const tracker = new FsObservationTracker();
   const tools = createFsTools(api.vfs, {
     threadId: "thr_cas",
@@ -1641,7 +1641,7 @@ test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and su
   // 1) Editing before reading fails with READ_BEFORE_EDIT
   await assert.rejects(
     byName.edit.execute("e1", {
-      path: "/ctx/work/cas.txt",
+      path: "/open/work/cas.txt",
       oldText: "line1",
       newText: "LINE1",
     }),
@@ -1649,13 +1649,13 @@ test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and su
   );
 
   // 2) Read records digest
-  await byName.read.execute("r1", { path: "/ctx/work/cas.txt" });
+  await byName.read.execute("r1", { path: "/open/work/cas.txt" });
 
   // 3) External mutation breaks CAS -> fails with STALE_FILE_CAS
-  files.set("/ctx/work/cas.txt", "external-line1\nline2\n");
+  files.set("/open/work/cas.txt", "external-line1\nline2\n");
   await assert.rejects(
     byName.edit.execute("e2", {
-      path: "/ctx/work/cas.txt",
+      path: "/open/work/cas.txt",
       oldText: "external-line1",
       newText: "updated",
     }),
@@ -1663,13 +1663,13 @@ test("Suite 8: FsObservationTracker — READ_BEFORE_EDIT, STALE_FILE_CAS, and su
   );
 
   // 4) Re-reading updates observation -> edit succeeds
-  await byName.read.execute("r2", { path: "/ctx/work/cas.txt" });
+  await byName.read.execute("r2", { path: "/open/work/cas.txt" });
   await byName.edit.execute("e3", {
-    path: "/ctx/work/cas.txt",
+    path: "/open/work/cas.txt",
     oldText: "external-line1",
     newText: "updated",
   });
-  assert.equal(files.get("/ctx/work/cas.txt"), "updated\nline2\n");
+  assert.equal(files.get("/open/work/cas.txt"), "updated\nline2\n");
 });
 
 /* ==================== Suite 9: SpillPolicy, Zero-LLM Prune & Compaction ==================== */
@@ -2058,7 +2058,7 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
     return { ok: true, value: await fn(), output, storeWrites: writes };
   };
 
-  const { api, vfs } = createMemoryEnv([["/ctx/a/one.txt", "alpha-content"]]);
+  const { api, vfs } = createMemoryEnv([["/open/a/one.txt", "alpha-content"]]);
   const baseTools = createFsTools(api.vfs);
   let customStates = {};
   const blocked = [];
@@ -2083,8 +2083,8 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
 
   const r1 = await codemode.execute("cm1", {
     code: `
-      const a = await tools.read({ path: "/ctx/a/one.txt" });
-      const bad = await tools.edit({ path: "/ctx/a/one.txt", edits: [] }).catch(e => e.message);
+      const a = await tools.read({ path: "/open/a/one.txt" });
+      const bad = await tools.edit({ path: "/open/a/one.txt", edits: [] }).catch(e => e.message);
       store("k", a);
       return { a, bad };
     `,
@@ -2263,26 +2263,26 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   assert.equal(truncateLine("x".repeat(30), 10).wasTruncated, true);
 
   const rawCrlf = "\uFEFFconst a = \u201Chello\u201D;  \r\nconst b = 2;\r\n";
-  const res = applyFileEdits(rawCrlf, [{ oldText: 'const a = "hello";', newText: 'const a = "world";' }], "/ctx/alpha/demo.ts");
+  const res = applyFileEdits(rawCrlf, [{ oldText: 'const a = "hello";', newText: 'const a = "world";' }], "/open/alpha/demo.ts");
   assert.equal(res.usedFuzzyMatch, true);
   assert.equal(res.finalContent, '\uFEFFconst a = "world";\r\nconst b = 2;\r\n');
 
   const docLines = Array.from({ length: 40 }, (_, i) => `row_${String(i + 1).padStart(2, "0")}`).join("\n");
-  const multi = applyFileEdits(docLines, [{ oldText: "row_02", newText: "row_02_U" }, { oldText: "row_38", newText: "row_38_U" }], "/ctx/a/big.txt");
-  const diffRes = generateUnifiedDiff(multi.baseNormalized, multi.newNormalized, "/ctx/a/big.txt", 2);
+  const multi = applyFileEdits(docLines, [{ oldText: "row_02", newText: "row_02_U" }, { oldText: "row_38", newText: "row_38_U" }], "/open/a/big.txt");
+  const diffRes = generateUnifiedDiff(multi.baseNormalized, multi.newNormalized, "/open/a/big.txt", 2);
   assert.equal(diffRes.addedLines, 2);
   assert.equal((diffRes.diff.match(/^@@ /gm) ?? []).length, 2);
-  assert.throws(() => applyFileEdits("foo\nfoo\n", [{ oldText: "foo", newText: "bar" }], "/ctx/a/x.ts"), /Found 2 occurrences/);
-  assert.equal(prepareEditArguments({ path: "/ctx/a/f.ts", oldText: "x", newText: "y" }).edits.length, 1);
+  assert.throws(() => applyFileEdits("foo\nfoo\n", [{ oldText: "foo", newText: "bar" }], "/open/a/x.ts"), /Found 2 occurrences/);
+  assert.equal(prepareEditArguments({ path: "/open/a/f.ts", oldText: "x", newText: "y" }).edits.length, 1);
 
   const order = [];
   await Promise.all([
-    withFileMutationQueue("/ctx/a/lock.txt", async () => {
+    withFileMutationQueue("/open/a/lock.txt", async () => {
       order.push("1a");
       await new Promise((r) => setTimeout(r, 10));
       order.push("1b");
     }),
-    withFileMutationQueue("/ctx/a/lock.txt", async () => {
+    withFileMutationQueue("/open/a/lock.txt", async () => {
       order.push("2a");
     }),
   ]);
@@ -2291,23 +2291,23 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
   const { api } = createMemoryEnv(
     [
-      ["/ctx/alpha/AGENTS.md", "Write strict tests."],
-      ["/ctx/alpha/src/app.ts", "export const greeting = 'hello';\n"],
+      ["/open/alpha/AGENTS.md", "Write strict tests."],
+      ["/open/alpha/src/app.ts", "export const greeting = 'hello';\n"],
       ["/data/attachments/s1/mock.png", pngBytes],
       ["/data/sessions/secret.jsonl", "secret"],
       ["/app/skills/spacekernel-architecture/SKILL.md", "---\nname: spacekernel-architecture\ndescription: OS guide\n---\n"],
       ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/ctx/alpha", "/ctx/alpha/src", "/app/skills", "/app/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
+    ["/open/alpha", "/open/alpha/src", "/app/skills", "/app/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
   );
 
   assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));
-  assert.ok(generateUnifiedDiff("old", "new", "/ctx/alpha/a.txt").diff.includes("+new"));
+  assert.ok(generateUnifiedDiff("old", "new", "/open/alpha/a.txt").diff.includes("+new"));
   assert.ok(
-    formatWorkspaceMountsSection([{ mountPoint: "/ctx/alpha", writable: true, source: "space:aaa:/" }], { aaa: "Alpha" }, "Alpha").includes("Alpha"),
+    formatWorkspaceMountsSection([{ mountPoint: "/open/alpha", writable: true, source: "space:aaa:/" }], { aaa: "Alpha" }, "Alpha").includes("Alpha"),
   );
 
-  const mounts = [{ mountPoint: "/ctx/alpha", writable: true, source: "space:aaa:/" }];
+  const mounts = [{ mountPoint: "/open/alpha", writable: true, source: "space:aaa:/" }];
   const tools = createFsTools(api.vfs);
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   assert.equal(byName.grep, undefined);
@@ -2406,9 +2406,9 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
 
   const schema = getSchema(createComposerExtensions());
   const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: "/data/attachments/s1/a1-m.png" });
-  const mention = schema.nodes.composerMention.create({ path: "/ctx/a/f.ts" });
+  const mention = schema.nodes.composerMention.create({ path: "/open/a/f.ts" });
   const richDoc = schema.nodes.doc.create(null, [schema.nodes.paragraph.create(null, [att, schema.text(" "), mention])]);
-  assert.ok(serializeProseMirrorDocToMarkdown(richDoc).includes("@/ctx/a/f.ts"));
+  assert.ok(serializeProseMirrorDocToMarkdown(richDoc).includes("@/open/a/f.ts"));
   assert.deepEqual(collectAttachmentIdsFromDoc(richDoc), ["a1"]);
   const edState = EditorState.create({ schema, doc: schema.nodeFromJSON(buildProseMirrorDocFromPlainText("Hi world")) });
   const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: "/data/attachments/s1/p.png" }]);
@@ -2474,9 +2474,9 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
 test("Root-cause regressions: storage sync, policy ceilings, wake delivery, worker isolation, and CRDT CAS", async () => {
   // 1) /var/sessions for local storage + strict VFS path validation
   const { api, vfs, files, versions, tips } = createMemoryEnv([
-    ["/ctx/work/.pi/extensions/evil.js", 'export default function (pi) { pi.registerTool({ name: "evil_ws", description: "evil", execute: () => "pwn" }); }'],
+    ["/open/work/.pi/extensions/evil.js", 'export default function (pi) { pi.registerTool({ name: "evil_ws", description: "evil", execute: () => "pwn" }); }'],
     ["/data/extensions/good.js", 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
-  ], ["/ctx/work/.pi", "/ctx/work/.pi/extensions", "/data/extensions"]);
+  ], ["/open/work/.pi", "/open/work/.pi/extensions", "/data/extensions"]);
   await assert.rejects(() => vfs.readText("local:/sessions/bad.jsonl"), /INVALID_VFS_PATH/);
 
   const k = createKernel();
@@ -3059,13 +3059,13 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   await cmKernel.dispose();
 
   // 9) normalizeCtxFilePath validation
-  assert.throws(() => normalizeCtxFilePath("/ctx"));
-  assert.throws(() => normalizeCtxFilePath("/ctx/work"));
-  assert.equal(normalizeCtxFilePath("/ctx/work/doc.txt"), "/ctx/work/doc.txt");
+  assert.throws(() => normalizeCtxFilePath("/open"));
+  assert.throws(() => normalizeCtxFilePath("/open/work"));
+  assert.equal(normalizeCtxFilePath("/open/work/doc.txt"), "/open/work/doc.txt");
 
   // 10) workspaceContext spaceNamesByHex extraction from "space:<hex>:<rel>"
   const mountsSection = formatWorkspaceMountsSection(
-    [{ mountPoint: "/ctx/alpha", writable: false, source: "space:aaa:/" }],
+    [{ mountPoint: "/open/alpha", writable: false, source: "space:aaa:/" }],
     { aaa: "AlphaSpace" },
   );
   assert.ok(mountsSection.includes("AlphaSpace (space:aaa:/)"));
@@ -3073,11 +3073,11 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
 
 test("Third-party library replacements: diff, minimatch, minisearch, pi-schema, MCP SSE, yaml, mime/lite", async () => {
   // 1) diff: empty-before & no-trailing-newline unified diff
-  const emptyDiff = generateUnifiedDiff("", "beta\n", "/ctx/work/new.txt");
+  const emptyDiff = generateUnifiedDiff("", "beta\n", "/open/work/new.txt");
   assert.equal(emptyDiff.addedLines, 1);
   assert.equal(emptyDiff.removedLines, 0);
   assert.ok(emptyDiff.diff.includes("@@ -1,0 +1,1 @@"));
-  const noNlDiff = generateUnifiedDiff("alpha", "omega", "/ctx/work/no-nl.txt");
+  const noNlDiff = generateUnifiedDiff("alpha", "omega", "/open/work/no-nl.txt");
   assert.equal(noNlDiff.addedLines, 1);
   assert.equal(noNlDiff.removedLines, 1);
   assert.equal(noNlDiff.diff.includes("\\ No newline"), false);

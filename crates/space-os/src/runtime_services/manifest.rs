@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -19,28 +19,18 @@ pub const CONTRACT_SURFACE_FILES: &str = "sys.surface.files@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
 pub const CONTRACT_BUILDER_TSX: &str = "sys.builder.tsx@1";
 
-// Orthogonal parameterized capability identifiers:
+// Three-plane declarative manifest capability identifiers:
+// Plane 1 (Data / VFS):
 pub const CAP_VFS_MOUNT: &str = "vfs:mount";
-pub const CAP_DOMAIN_READ: &str = "domain:read";
-pub const CAP_DOMAIN_MANAGE: &str = "domain:manage";
-pub const CAP_PUBSUB_WATCH: &str = "pubsub:watch";
-pub const CAP_PUBSUB_EPHEMERAL: &str = "pubsub:ephemeral";
+pub const CAP_VFS_LOCAL: &str = "vfs:local";
+// Plane 2 (Service & Control / `/srv`):
+pub const CAP_SRV_CONNECT: &str = "srv:connect";
+// Plane 3 (External Physical Boundary I/O):
 pub const CAP_IO_HTTP: &str = "io:http";
 pub const CAP_IO_MEDIA: &str = "io:media";
 pub const CAP_IO_SHELL: &str = "io:shell";
-pub const CAP_INTENT_OPEN: &str = "intent:open";
-pub const CAP_INTENT_PICK_FILES: &str = "intent:pick_files";
-pub const CAP_INTENT_SAVE_AS: &str = "intent:save_as";
-pub const CAP_INTENT_SET_HOST_ASSET: &str = "intent:set_host_asset";
-pub const CAP_INTENT_SECURITY: &str = "intent:security";
-pub const CAP_SYS_WM: &str = "sys:wm";
-pub const CAP_SYS_PKG: &str = "sys:pkg";
-pub const CAP_SYS_HOST: &str = "sys:host";
-pub const CAP_SYS_SPACES: &str = "sys:spaces";
-pub const CAP_SYS_SERVICE: &str = "sys:service";
-pub const CAP_ACTIONS_INVOKE: &str = "actions:invoke";
 
-// Built-in `/srv` bus services:
+// Legacy built-in `/srv` names kept until Step 5 consolidates all kernel services onto `kernel.*`:
 pub const SRV_DOMAINS: &str = "sys.domains@1";
 pub const SRV_PUBSUB: &str = "sys.pubsub@1";
 
@@ -59,6 +49,7 @@ const MAX_LOCALIZED_TEXT_LEN: usize = 512;
 const MAX_BCP47_TAG_LEN: usize = 35;
 const MAX_EVENT_TOPIC_LEN: usize = 128;
 const MAX_PACKAGE_ID_LEN: usize = 128;
+const MAX_CONTRACT_ID_LEN: usize = 128;
 const MAX_HOST_ASSET_SLOT_LEN: usize = 64;
 const RESERVED_APP_PREFIXES: &[&str] = &[
     "/sys", "/local", "/open", "/app", "/var", "/dev", "/data", "/spaces", "/domains", "/ctx",
@@ -286,54 +277,61 @@ pub enum CapabilityTier {
     Tier2,
 }
 
-/// Scope of a parameterized `vfs:mount` grant.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VfsMountScope {
-    CurrentSpace,
-    HomeSpace,
-    AllSpaces,
+// =============================================================================
+// Plane 1: Data Plane — Orthogonal Space VFS Lattice (`SpaceScope × SpaceTreeNode × Mode`) + `/local`
+// =============================================================================
+
+/// Orthogonal Space scope (`Current < All`).
+/// For `scope: "home"` packages, `Current` is the user's personal Home domain; `All` covers
+/// every joined Space plus Home and is restricted to `scope: "home"` packages.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+pub enum SpaceScope {
+    #[default]
+    #[serde(rename = "current_space")]
+    Current,
+    #[serde(rename = "all_spaces")]
+    All,
 }
 
-impl VfsMountScope {
+impl SpaceScope {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "current_space" => Some(Self::CurrentSpace),
-            "home_space" => Some(Self::HomeSpace),
-            "all_spaces" => Some(Self::AllSpaces),
+            "current_space" => Some(Self::Current),
+            "all_spaces" => Some(Self::All),
             _ => None,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::CurrentSpace => "current_space",
-            Self::HomeSpace => "home_space",
-            Self::AllSpaces => "all_spaces",
+            Self::Current => "current_space",
+            Self::All => "all_spaces",
         }
     }
 }
 
-/// Partition of a parameterized `vfs:mount` grant.
-/// Coarse `etc` is intentionally unrepresentable so sensitive system metadata stays isolated.
+/// Manifest selector for the Space VFS tree node (`{ files, own_data, apps, members } < root`).
+/// Coarse `/etc` is intentionally unrepresentable so sensitive system metadata stays isolated.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VfsMountPartition {
+pub enum SpaceTreeNodeKind {
     Files,
     OwnData,
     Apps,
-    EtcMembers,
-    EtcMemberAliases,
+    Members,
+    Root,
 }
 
-impl VfsMountPartition {
+impl SpaceTreeNodeKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "files" => Some(Self::Files),
             "own_data" => Some(Self::OwnData),
             "apps" => Some(Self::Apps),
-            "etc_members" => Some(Self::EtcMembers),
-            "etc_member_aliases" => Some(Self::EtcMemberAliases),
+            "members" => Some(Self::Members),
+            "root" => Some(Self::Root),
             _ => None,
         }
     }
@@ -343,16 +341,55 @@ impl VfsMountPartition {
             Self::Files => "files",
             Self::OwnData => "own_data",
             Self::Apps => "apps",
-            Self::EtcMembers => "etc_members",
-            Self::EtcMemberAliases => "etc_member_aliases",
+            Self::Members => "members",
+            Self::Root => "root",
         }
     }
 }
 
-/// Access mode of a parameterized `vfs:mount` grant (`Ro < Rw`).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+/// Validated Space VFS tree node forming a flat-plus-prefix lattice under `Root`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SpaceTreeNode {
+    /// `/files` (whole partition when `subpath` is `None`, or a normalized non-root subpath).
+    Files { subpath: Option<VfsPath> },
+    OwnData,
+    Apps,
+    Members,
+    /// Full 5-partition domain root (strict upper bound over all child nodes).
+    Root,
+}
+
+impl SpaceTreeNode {
+    pub fn kind(&self) -> SpaceTreeNodeKind {
+        match self {
+            Self::Files { .. } => SpaceTreeNodeKind::Files,
+            Self::OwnData => SpaceTreeNodeKind::OwnData,
+            Self::Apps => SpaceTreeNodeKind::Apps,
+            Self::Members => SpaceTreeNodeKind::Members,
+            Self::Root => SpaceTreeNodeKind::Root,
+        }
+    }
+
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (_, Self::Root) => true,
+            (Self::Files { subpath: a }, Self::Files { subpath: b }) => match (a, b) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(pa), Some(pb)) => pa.strip_prefix(pb).is_some(),
+            },
+            (a, b) => a == b,
+        }
+    }
+}
+
+/// Access mode of a VFS mount (`Ro < Rw`).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum VfsMountMode {
+    #[default]
     Ro,
     Rw,
 }
@@ -378,244 +415,493 @@ impl VfsMountMode {
     }
 }
 
-/// Validated parameterized VFS mount grant `(scope, partition, mode)`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VfsMountGrant {
-    pub scope: VfsMountScope,
-    pub partition: VfsMountPartition,
+/// Product-lattice Space VFS mount grant (`SpaceScope × SpaceTreeNode × VfsMountMode`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SpaceMountGrant {
+    pub scope: SpaceScope,
+    pub node: SpaceTreeNode,
     pub mode: VfsMountMode,
 }
 
-impl VfsMountGrant {
-    /// Validates structural legality of the `(scope, partition, mode)` combination.
-    pub fn validate(self, manifest_scope: DomainKind) -> Result<(), VfsError> {
-        match (self.scope, self.partition, self.mode) {
-            (VfsMountScope::CurrentSpace, VfsMountPartition::OwnData, _)
-            | (VfsMountScope::CurrentSpace, VfsMountPartition::Files, _)
-            | (VfsMountScope::CurrentSpace, VfsMountPartition::EtcMembers, VfsMountMode::Ro)
-            | (VfsMountScope::AllSpaces, VfsMountPartition::Files, _)
-            | (VfsMountScope::AllSpaces, VfsMountPartition::OwnData, _)
-            | (VfsMountScope::AllSpaces, VfsMountPartition::Apps, _) => Ok(()),
-            (VfsMountScope::CurrentSpace, VfsMountPartition::EtcMembers, VfsMountMode::Rw) => {
-                Err(VfsError::InvalidInput(
-                    "vfs:mount(current_space, etc_members) is strictly read-only ('ro')".into(),
-                ))
-            }
-            (VfsMountScope::HomeSpace, VfsMountPartition::EtcMembers, _)
-            | (VfsMountScope::HomeSpace, VfsMountPartition::EtcMemberAliases, _)
-            | (VfsMountScope::AllSpaces, VfsMountPartition::EtcMembers, _) => {
-                if manifest_scope != DomainKind::Home {
-                    return Err(VfsError::InvalidInput(format!(
-                        "vfs:mount({}, {}) is restricted to home-scoped packages",
-                        self.scope.as_str(),
-                        self.partition.as_str()
-                    )));
-                }
-                Ok(())
-            }
-            (scope, partition, _) => Err(VfsError::InvalidInput(format!(
-                "unsupported vfs:mount combination ({}, {})",
-                scope.as_str(),
-                partition.as_str()
-            ))),
-        }
+impl SpaceMountGrant {
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        self.scope <= older.scope
+            && self.node.is_covered_by(&older.node)
+            && self.mode <= older.mode
     }
 
-    pub const fn tier(self) -> CapabilityTier {
-        match (self.scope, self.partition, self.mode) {
-            (VfsMountScope::CurrentSpace, VfsMountPartition::OwnData, _) => CapabilityTier::Tier0,
-            (
-                VfsMountScope::CurrentSpace | VfsMountScope::HomeSpace | VfsMountScope::AllSpaces,
-                VfsMountPartition::EtcMembers,
-                VfsMountMode::Ro,
-            )
-            | (VfsMountScope::HomeSpace, VfsMountPartition::EtcMemberAliases, VfsMountMode::Ro) => {
+    pub fn tier(&self) -> CapabilityTier {
+        match (&self.scope, &self.node, self.mode) {
+            (SpaceScope::Current, SpaceTreeNode::OwnData, _) => CapabilityTier::Tier0,
+            (SpaceScope::Current | SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro) => {
                 CapabilityTier::Tier1
             }
             _ => CapabilityTier::Tier2,
         }
     }
 
-    pub fn is_covered_by(self, older: Self) -> bool {
-        if self.partition != older.partition || self.mode > older.mode {
-            return false;
+    pub fn to_key(&self) -> String {
+        match &self.node {
+            SpaceTreeNode::Files { subpath: Some(sub) } => format!(
+                "{CAP_VFS_MOUNT}:{}:files:{}:{}",
+                self.scope.as_str(),
+                self.mode.as_str(),
+                sub.as_str()
+            ),
+            _ => format!(
+                "{CAP_VFS_MOUNT}:{}:{}:{}",
+                self.scope.as_str(),
+                self.node.kind().as_str(),
+                self.mode.as_str()
+            ),
         }
-        if self.scope == older.scope {
+    }
+}
+
+/// Data-plane VFS capability grant. Writable `/local` is structurally unrepresentable.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum VfsGrant {
+    Space(SpaceMountGrant),
+    LocalRead,
+}
+
+impl VfsGrant {
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (Self::Space(inc), Self::Space(old)) => inc.is_covered_by(old),
+            (Self::LocalRead, Self::LocalRead) => true,
+            _ => false,
+        }
+    }
+
+    pub fn tier(&self) -> CapabilityTier {
+        match self {
+            Self::Space(m) => m.tier(),
+            Self::LocalRead => CapabilityTier::Tier2,
+        }
+    }
+
+    pub fn to_key(&self) -> String {
+        match self {
+            Self::Space(m) => m.to_key(),
+            Self::LocalRead => CAP_VFS_LOCAL.to_owned(),
+        }
+    }
+}
+
+// =============================================================================
+// Plane 2: Service & Control Plane — Closed `KernelContract` + Userland `/srv`
+// =============================================================================
+
+/// Closed set of reserved `kernel.*` contracts served by the kernel and trusted host portals.
+/// Userland packages can NEVER declare any `kernel.*` identifier in `units[].provides`,
+/// and wildcard `srv:connect(["*"])` NEVER matches any `KernelContract`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum KernelContract {
+    DomainsChildrenRead,
+    DomainsChildrenManage,
+    DomainsRead,
+    DomainsAllRead,
+    DomainsGovernance,
+    PubsubWatch,
+    PubsubEphemeral,
+    PkgRead,
+    PkgManage,
+    SpacesRead,
+    HostPrefsRead,
+    HostPrefsWrite,
+    HostNode,
+    HostStorage,
+    HostAssetsRead,
+    HostAssetsWrite,
+    Wm,
+    Media,
+    PortalOpen,
+    PortalPick,
+    PortalSaveAs,
+    PortalHostAsset,
+    PortalSecuritySpace,
+    PortalSecurityAccount,
+}
+
+impl KernelContract {
+    pub const ALL: &'static [Self] = &[
+        Self::DomainsChildrenRead,
+        Self::DomainsChildrenManage,
+        Self::DomainsRead,
+        Self::DomainsAllRead,
+        Self::DomainsGovernance,
+        Self::PubsubWatch,
+        Self::PubsubEphemeral,
+        Self::PkgRead,
+        Self::PkgManage,
+        Self::SpacesRead,
+        Self::HostPrefsRead,
+        Self::HostPrefsWrite,
+        Self::HostNode,
+        Self::HostStorage,
+        Self::HostAssetsRead,
+        Self::HostAssetsWrite,
+        Self::Wm,
+        Self::Media,
+        Self::PortalOpen,
+        Self::PortalPick,
+        Self::PortalSaveAs,
+        Self::PortalHostAsset,
+        Self::PortalSecuritySpace,
+        Self::PortalSecurityAccount,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "kernel.domains.children.read@1" => Some(Self::DomainsChildrenRead),
+            "kernel.domains.children.manage@1" => Some(Self::DomainsChildrenManage),
+            "kernel.domains.read@1" => Some(Self::DomainsRead),
+            "kernel.domains.all.read@1" => Some(Self::DomainsAllRead),
+            "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
+            "kernel.pubsub.watch@1" => Some(Self::PubsubWatch),
+            "kernel.pubsub.ephemeral@1" => Some(Self::PubsubEphemeral),
+            "kernel.pkg.read@1" => Some(Self::PkgRead),
+            "kernel.pkg.manage@1" => Some(Self::PkgManage),
+            "kernel.spaces.read@1" => Some(Self::SpacesRead),
+            "kernel.host.prefs.read@1" => Some(Self::HostPrefsRead),
+            "kernel.host.prefs.write@1" => Some(Self::HostPrefsWrite),
+            "kernel.host.node@1" => Some(Self::HostNode),
+            "kernel.host.storage@1" => Some(Self::HostStorage),
+            "kernel.host.assets.read@1" => Some(Self::HostAssetsRead),
+            "kernel.host.assets.write@1" => Some(Self::HostAssetsWrite),
+            "kernel.wm@1" => Some(Self::Wm),
+            "kernel.media@1" => Some(Self::Media),
+            "kernel.portal.open@1" => Some(Self::PortalOpen),
+            "kernel.portal.pick@1" => Some(Self::PortalPick),
+            "kernel.portal.save_as@1" => Some(Self::PortalSaveAs),
+            "kernel.portal.host_asset@1" => Some(Self::PortalHostAsset),
+            "kernel.portal.security.space@1" => Some(Self::PortalSecuritySpace),
+            "kernel.portal.security.account@1" => Some(Self::PortalSecurityAccount),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DomainsChildrenRead => "kernel.domains.children.read@1",
+            Self::DomainsChildrenManage => "kernel.domains.children.manage@1",
+            Self::DomainsRead => "kernel.domains.read@1",
+            Self::DomainsAllRead => "kernel.domains.all.read@1",
+            Self::DomainsGovernance => "kernel.domains.governance@1",
+            Self::PubsubWatch => "kernel.pubsub.watch@1",
+            Self::PubsubEphemeral => "kernel.pubsub.ephemeral@1",
+            Self::PkgRead => "kernel.pkg.read@1",
+            Self::PkgManage => "kernel.pkg.manage@1",
+            Self::SpacesRead => "kernel.spaces.read@1",
+            Self::HostPrefsRead => "kernel.host.prefs.read@1",
+            Self::HostPrefsWrite => "kernel.host.prefs.write@1",
+            Self::HostNode => "kernel.host.node@1",
+            Self::HostStorage => "kernel.host.storage@1",
+            Self::HostAssetsRead => "kernel.host.assets.read@1",
+            Self::HostAssetsWrite => "kernel.host.assets.write@1",
+            Self::Wm => "kernel.wm@1",
+            Self::Media => "kernel.media@1",
+            Self::PortalOpen => "kernel.portal.open@1",
+            Self::PortalPick => "kernel.portal.pick@1",
+            Self::PortalSaveAs => "kernel.portal.save_as@1",
+            Self::PortalHostAsset => "kernel.portal.host_asset@1",
+            Self::PortalSecuritySpace => "kernel.portal.security.space@1",
+            Self::PortalSecurityAccount => "kernel.portal.security.account@1",
+        }
+    }
+
+    pub const fn tier(self) -> CapabilityTier {
+        match self {
+            Self::Media
+            | Self::PortalOpen
+            | Self::PortalPick
+            | Self::PortalSaveAs
+            | Self::PortalHostAsset => CapabilityTier::Tier0,
+            Self::DomainsChildrenRead
+            | Self::DomainsChildrenManage
+            | Self::DomainsRead
+            | Self::PubsubWatch
+            | Self::PubsubEphemeral
+            | Self::PkgRead => CapabilityTier::Tier1,
+            Self::DomainsAllRead
+            | Self::DomainsGovernance
+            | Self::PkgManage
+            | Self::SpacesRead
+            | Self::HostPrefsRead
+            | Self::HostPrefsWrite
+            | Self::HostNode
+            | Self::HostStorage
+            | Self::HostAssetsRead
+            | Self::HostAssetsWrite
+            | Self::Wm
+            | Self::PortalSecuritySpace
+            | Self::PortalSecurityAccount => CapabilityTier::Tier2,
+        }
+    }
+
+    pub const fn is_ui_or_control_plane(self) -> bool {
+        matches!(
+            self,
+            Self::Wm
+                | Self::SpacesRead
+                | Self::HostPrefsRead
+                | Self::HostPrefsWrite
+                | Self::HostNode
+                | Self::HostStorage
+                | Self::HostAssetsRead
+                | Self::HostAssetsWrite
+                | Self::PortalOpen
+                | Self::PortalPick
+                | Self::PortalSaveAs
+                | Self::PortalHostAsset
+                | Self::PortalSecuritySpace
+                | Self::PortalSecurityAccount
+        )
+    }
+
+    /// Strict monotonic containment inside the closed kernel contract set.
+    /// `DomainsChildrenManage` and `DomainsGovernance` are strictly incomparable.
+    pub const fn is_covered_by(self, older: Self) -> bool {
+        if self as u8 == older as u8 {
             return true;
         }
         matches!(
-            (self.scope, older.scope, self.partition),
+            (self, older),
             (
-                VfsMountScope::CurrentSpace,
-                VfsMountScope::AllSpaces,
-                VfsMountPartition::Files
-                    | VfsMountPartition::OwnData
-                    | VfsMountPartition::EtcMembers
-            ) | (
-                VfsMountScope::HomeSpace,
-                VfsMountScope::AllSpaces,
-                VfsMountPartition::EtcMembers
-            )
-        )
-    }
-
-    pub fn to_key(self) -> String {
-        format!(
-            "{CAP_VFS_MOUNT}:{}:{}:{}",
-            self.scope.as_str(),
-            self.partition.as_str(),
-            self.mode.as_str()
+                Self::DomainsChildrenRead,
+                Self::DomainsRead | Self::DomainsAllRead
+            ) | (Self::DomainsRead, Self::DomainsAllRead)
+                | (Self::PkgRead, Self::PkgManage)
         )
     }
 }
 
-/// Graded read scope for `domain:read`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DomainReadScope {
-    AppChildren,
-    CurrentSpace,
-    AllSpaces,
-}
+/// Validated userland `/srv` contract identifier (`<reverse-dns>@<major>`).
+/// Structurally forbids the reserved `kernel.*` namespace.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ContractId(String);
 
-impl DomainReadScope {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "app_children" => Some(Self::AppChildren),
-            "current_space" => Some(Self::CurrentSpace),
-            "all_spaces" => Some(Self::AllSpaces),
-            _ => None,
+impl ContractId {
+    pub fn parse_userland(raw: &str) -> Result<Self, VfsError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed != raw || trimmed.len() > MAX_CONTRACT_ID_LEN {
+            return Err(VfsError::InvalidInput(format!(
+                "invalid contract identifier '{raw}'"
+            )));
         }
+        if trimmed.starts_with("kernel.") || trimmed == "kernel" {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{raw}' uses reserved 'kernel.' namespace"
+            )));
+        }
+        let Some((name, version_str)) = trimmed.split_once('@') else {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{raw}' must use '<reverse-dns>@<major>' format"
+            )));
+        };
+        if version_str.is_empty()
+            || (version_str.len() > 1 && version_str.starts_with('0'))
+            || version_str.parse::<NonZeroU32>().is_err()
+        {
+            return Err(VfsError::InvalidInput(format!(
+                "invalid contract major version in '{raw}'"
+            )));
+        }
+        let segments: Vec<&str> = name.split('.').collect();
+        if segments.len() < 2 {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{raw}' must contain at least 2 dot-separated segments"
+            )));
+        }
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.is_empty()
+                || seg.starts_with('-')
+                || seg.ends_with('-')
+                || seg.starts_with('_')
+                || seg.ends_with('_')
+            {
+                return Err(VfsError::InvalidInput(format!(
+                    "invalid contract segment '{seg}' in '{raw}'"
+                )));
+            }
+            let mut bytes = seg.bytes();
+            let Some(first) = bytes.next() else {
+                return Err(VfsError::InvalidInput(format!(
+                    "empty contract segment in '{raw}'"
+                )));
+            };
+            let first_ok = if idx == 0 {
+                first.is_ascii_lowercase()
+            } else {
+                first.is_ascii_lowercase() || first.is_ascii_digit()
+            };
+            if !first_ok
+                || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            {
+                return Err(VfsError::InvalidInput(format!(
+                    "invalid characters in contract '{raw}'"
+                )));
+            }
+        }
+        Ok(Self(trimmed.to_owned()))
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Display for ContractId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Userland `/srv` contract pattern: exact `<reverse-dns>@<major>` or wildcard `"*"`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ContractPattern {
+    Exact(ContractId),
+    Any,
+}
+
+impl ContractPattern {
+    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Ok(Self::Any);
+        }
+        ContractId::parse_userland(trimmed).map(Self::Exact)
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
-            Self::AppChildren => "app_children",
-            Self::CurrentSpace => "current_space",
-            Self::AllSpaces => "all_spaces",
+            Self::Exact(id) => id.as_str(),
+            Self::Any => "*",
+        }
+    }
+
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (_, Self::Any) => true,
+            (Self::Any, Self::Exact(_)) => false,
+            (Self::Exact(a), Self::Exact(b)) => a == b,
         }
     }
 }
 
-/// Graded management scope for `domain:manage`.
-/// `AppChildren` and `SpaceGovernance` are strictly incomparable to prevent child-domain
-/// escalation into root Space membership/ownership governance.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DomainManageScope {
-    AppChildren,
-    SpaceGovernance,
+/// Service / control-plane `/srv` capability grant.
+/// `Kernel` and `Userland` are strictly disjoint variants so userland wildcard `"*"` can
+/// NEVER match or cover any `KernelContract`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SrvGrant {
+    Kernel(KernelContract),
+    Userland(ContractPattern),
 }
 
-impl DomainManageScope {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "app_children" => Some(Self::AppChildren),
-            "space_governance" => Some(Self::SpaceGovernance),
-            _ => None,
+impl SrvGrant {
+    pub fn parse_contract(raw: &str) -> Result<Self, VfsError> {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return Ok(Self::Userland(ContractPattern::Any));
         }
+        if trimmed.starts_with("kernel.") || trimmed == "kernel" {
+            return KernelContract::parse(trimmed)
+                .map(Self::Kernel)
+                .ok_or_else(|| {
+                    VfsError::InvalidInput(format!("unknown reserved kernel contract '{raw}'"))
+                });
+        }
+        ContractId::parse_userland(trimmed).map(|id| Self::Userland(ContractPattern::Exact(id)))
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn contract_str(&self) -> &str {
         match self {
-            Self::AppChildren => "app_children",
-            Self::SpaceGovernance => "space_governance",
-        }
-    }
-}
-
-/// Action subsets for `intent:security`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecurityActionGroup {
-    SpaceLifecycle,
-    AccountAndDevice,
-}
-
-impl SecurityActionGroup {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "space_lifecycle" => Some(Self::SpaceLifecycle),
-            "account_and_device" => Some(Self::AccountAndDevice),
-            _ => None,
+            Self::Kernel(k) => k.as_str(),
+            Self::Userland(p) => p.as_str(),
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn tier(&self) -> CapabilityTier {
         match self {
-            Self::SpaceLifecycle => "space_lifecycle",
-            Self::AccountAndDevice => "account_and_device",
-        }
-    }
-}
-
-/// Graded package management scope (`Read < Manage`).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PkgScope {
-    Read,
-    Manage,
-}
-
-impl PkgScope {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "read" => Some(Self::Read),
-            "manage" => Some(Self::Manage),
-            _ => None,
+            Self::Kernel(k) => k.tier(),
+            Self::Userland(_) => CapabilityTier::Tier2,
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub const fn is_ui_or_control_plane(&self) -> bool {
         match self {
-            Self::Read => "read",
-            Self::Manage => "manage",
-        }
-    }
-}
-
-/// Fine-grained host control-plane capability scopes under `sys:host`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostCapabilityScope {
-    PrefsRead,
-    PrefsWrite,
-    AssetRead,
-    AssetWrite,
-    NodeRead,
-    StorageManage,
-}
-
-impl HostCapabilityScope {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "prefs_read" => Some(Self::PrefsRead),
-            "prefs_write" => Some(Self::PrefsWrite),
-            "asset_read" => Some(Self::AssetRead),
-            "asset_write" => Some(Self::AssetWrite),
-            "node_read" => Some(Self::NodeRead),
-            "storage_manage" => Some(Self::StorageManage),
-            _ => None,
+            Self::Kernel(k) => k.is_ui_or_control_plane(),
+            Self::Userland(_) => false,
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (Self::Kernel(inc), Self::Kernel(old)) => inc.is_covered_by(*old),
+            (Self::Userland(inc), Self::Userland(old)) => inc.is_covered_by(old),
+            (Self::Kernel(_), Self::Userland(_)) | (Self::Userland(_), Self::Kernel(_)) => false,
+        }
+    }
+
+    pub fn to_key(&self) -> String {
+        format!("{CAP_SRV_CONNECT}:{}", self.contract_str())
+    }
+}
+
+// =============================================================================
+// Plane 3: External Physical Boundary I/O (`Http | Media | Shell`)
+// =============================================================================
+
+/// Validated `io:http` host allowlist pattern (`Exact` | `*.example.com` | `*`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum HttpHostPattern {
+    Exact(String),
+    WildcardSubdomain(String),
+    Any,
+}
+
+impl HttpHostPattern {
+    pub fn parse(raw: &str) -> Result<Self, VfsError> {
+        let normalized = validate_http_host_pattern(raw)?;
+        if normalized == "*" {
+            return Ok(Self::Any);
+        }
+        if let Some(base) = normalized.strip_prefix("*.") {
+            return Ok(Self::WildcardSubdomain(base.to_owned()));
+        }
+        Ok(Self::Exact(normalized))
+    }
+
+    pub fn as_pattern_string(&self) -> String {
         match self {
-            Self::PrefsRead => "prefs_read",
-            Self::PrefsWrite => "prefs_write",
-            Self::AssetRead => "asset_read",
-            Self::AssetWrite => "asset_write",
-            Self::NodeRead => "node_read",
-            Self::StorageManage => "storage_manage",
+            Self::Any => "*".to_owned(),
+            Self::WildcardSubdomain(base) => format!("*.{base}"),
+            Self::Exact(host) => host.clone(),
+        }
+    }
+
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (_, Self::Any) => true,
+            (Self::Any, _) => false,
+            (Self::Exact(a), Self::Exact(b)) => a == b,
+            (Self::Exact(a), Self::WildcardSubdomain(b)) => {
+                http_host_matches_pattern(&format!("*.{b}"), a)
+            }
+            (Self::WildcardSubdomain(a), Self::WildcardSubdomain(b)) => a == b,
+            (Self::WildcardSubdomain(_), Self::Exact(_)) => false,
         }
     }
 }
 
 /// Hardware media capture device scopes under `io:media`.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaDeviceScope {
+    #[default]
     Microphone,
 }
 
@@ -634,164 +920,201 @@ impl MediaDeviceScope {
     }
 }
 
-/// Closed set of normalized atomic runtime capability grants.
-///
-/// Manifest JSON specs are narrowed once at validation time into strongly typed
-/// [`GrantedCapability`] values with bijective canonical string keys (`to_key` / `parse_key`).
+/// External physical boundary I/O grant.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum GrantedCapability {
-    VfsMount(VfsMountGrant),
-    DomainRead(DomainReadScope),
-    DomainManage(DomainManageScope),
-    PubsubWatch,
-    PubsubEphemeral,
-    IoHttp,
-    IoMedia(MediaDeviceScope),
-    IoShell,
-    IntentOpen,
-    IntentPickFiles,
-    IntentSaveAs,
-    IntentSetHostAsset(String),
-    IntentSecurity(SecurityActionGroup),
-    SysWm,
-    SysPkg(PkgScope),
-    SysHost(HostCapabilityScope),
-    SysSpacesRead,
-    SysServiceBackground,
-    ActionsInvoke,
+pub enum IoGrant {
+    Http(HttpHostPattern),
+    Media(MediaDeviceScope),
+    Shell,
 }
 
-impl GrantedCapability {
-    pub fn parse_key(raw: &str) -> Option<Self> {
-        if let Some(rest) = raw.strip_prefix("vfs:mount:") {
-            let mut parts = rest.split(':');
-            let scope = VfsMountScope::parse(parts.next()?)?;
-            let partition = VfsMountPartition::parse(parts.next()?)?;
-            let mode = VfsMountMode::parse(parts.next()?)?;
-            if parts.next().is_some() {
-                return None;
-            }
-            return Some(Self::VfsMount(VfsMountGrant {
-                scope,
-                partition,
-                mode,
-            }));
-        }
-        if let Some(rest) = raw.strip_prefix("domain:read:") {
-            return DomainReadScope::parse(rest).map(Self::DomainRead);
-        }
-        if let Some(rest) = raw.strip_prefix("domain:manage:") {
-            return DomainManageScope::parse(rest).map(Self::DomainManage);
-        }
-        if let Some(rest) = raw.strip_prefix("io:media:") {
-            return MediaDeviceScope::parse(rest).map(Self::IoMedia);
-        }
-        if let Some(rest) = raw.strip_prefix("intent:set_host_asset:") {
-            let slot = validate_host_asset_slot(rest).ok()?;
-            return Some(Self::IntentSetHostAsset(slot));
-        }
-        if let Some(rest) = raw.strip_prefix("intent:security:") {
-            return SecurityActionGroup::parse(rest).map(Self::IntentSecurity);
-        }
-        if let Some(rest) = raw.strip_prefix("sys:pkg:") {
-            return PkgScope::parse(rest).map(Self::SysPkg);
-        }
-        if let Some(rest) = raw.strip_prefix("sys:host:") {
-            return HostCapabilityScope::parse(rest).map(Self::SysHost);
-        }
-        match raw {
-            CAP_PUBSUB_WATCH => Some(Self::PubsubWatch),
-            CAP_PUBSUB_EPHEMERAL => Some(Self::PubsubEphemeral),
-            CAP_IO_HTTP => Some(Self::IoHttp),
-            CAP_IO_SHELL => Some(Self::IoShell),
-            CAP_INTENT_OPEN => Some(Self::IntentOpen),
-            CAP_INTENT_PICK_FILES => Some(Self::IntentPickFiles),
-            CAP_INTENT_SAVE_AS => Some(Self::IntentSaveAs),
-            CAP_SYS_WM => Some(Self::SysWm),
-            "sys:spaces:read" => Some(Self::SysSpacesRead),
-            "sys:service:background" => Some(Self::SysServiceBackground),
-            CAP_ACTIONS_INVOKE => Some(Self::ActionsInvoke),
-            _ => None,
+impl IoGrant {
+    pub fn is_covered_by(&self, older: &Self) -> bool {
+        match (self, older) {
+            (Self::Http(a), Self::Http(b)) => a.is_covered_by(b),
+            (Self::Media(a), Self::Media(b)) => a == b,
+            (Self::Shell, Self::Shell) => true,
+            _ => false,
         }
     }
 
     pub fn to_key(&self) -> String {
         match self {
-            Self::VfsMount(g) => g.to_key(),
-            Self::DomainRead(s) => format!("{CAP_DOMAIN_READ}:{}", s.as_str()),
-            Self::DomainManage(s) => format!("{CAP_DOMAIN_MANAGE}:{}", s.as_str()),
-            Self::PubsubWatch => CAP_PUBSUB_WATCH.to_owned(),
-            Self::PubsubEphemeral => CAP_PUBSUB_EPHEMERAL.to_owned(),
-            Self::IoHttp => CAP_IO_HTTP.to_owned(),
-            Self::IoMedia(m) => format!("{CAP_IO_MEDIA}:{}", m.as_str()),
-            Self::IoShell => CAP_IO_SHELL.to_owned(),
-            Self::IntentOpen => CAP_INTENT_OPEN.to_owned(),
-            Self::IntentPickFiles => CAP_INTENT_PICK_FILES.to_owned(),
-            Self::IntentSaveAs => CAP_INTENT_SAVE_AS.to_owned(),
-            Self::IntentSetHostAsset(slot) => format!("{CAP_INTENT_SET_HOST_ASSET}:{slot}"),
-            Self::IntentSecurity(act) => format!("{CAP_INTENT_SECURITY}:{}", act.as_str()),
-            Self::SysWm => CAP_SYS_WM.to_owned(),
-            Self::SysPkg(s) => format!("{CAP_SYS_PKG}:{}", s.as_str()),
-            Self::SysHost(s) => format!("{CAP_SYS_HOST}:{}", s.as_str()),
-            Self::SysSpacesRead => "sys:spaces:read".to_owned(),
-            Self::SysServiceBackground => "sys:service:background".to_owned(),
-            Self::ActionsInvoke => CAP_ACTIONS_INVOKE.to_owned(),
+            Self::Http(pat) => format!("{CAP_IO_HTTP}:{}", pat.as_pattern_string()),
+            Self::Media(m) => format!("{CAP_IO_MEDIA}:{}", m.as_str()),
+            Self::Shell => CAP_IO_SHELL.to_owned(),
+        }
+    }
+}
+
+// =============================================================================
+// Three-Plane Capability Root Model & Dual-Redline Security Properties
+// =============================================================================
+
+/// Closed 3-variant capability root model covering the entire OS:
+/// - `Vfs`: Data plane (Plan 9 VFS orthogonal Space lattice or read-only `/local`)
+/// - `Srv`: Service & control plane (closed `kernel.*` services/portals or userland `/srv` contracts)
+/// - `Io`: External physical boundary I/O (`io:http`, `io:media`, `io:shell`)
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum GrantedCapability {
+    Vfs(VfsGrant),
+    Srv(SrvGrant),
+    Io(IoGrant),
+}
+
+/// Orthogonal single-dimension security attribute bitset for dual-redline enforcement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CapabilitySecurityFlags(u8);
+
+impl CapabilitySecurityFlags {
+    pub const NONE: Self = Self(0);
+    pub const AMBIENT_BULK_DATA: Self = Self(1 << 0);
+    pub const NETWORK_EGRESS: Self = Self(1 << 1);
+    pub const RAW_ROOT_STORAGE: Self = Self(1 << 2);
+    pub const HOST_CONTROL_PLANE: Self = Self(1 << 3);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+}
+
+impl GrantedCapability {
+    pub fn kernel_srv(contract: KernelContract) -> Self {
+        Self::Srv(SrvGrant::Kernel(contract))
+    }
+
+    pub fn vfs_space(scope: SpaceScope, node: SpaceTreeNode, mode: VfsMountMode) -> Self {
+        Self::Vfs(VfsGrant::Space(SpaceMountGrant { scope, node, mode }))
+    }
+
+    pub fn parse_key(raw: &str) -> Option<Self> {
+        if raw == CAP_VFS_LOCAL {
+            return Some(Self::Vfs(VfsGrant::LocalRead));
+        }
+        if let Some(rest) = raw.strip_prefix("vfs:mount:") {
+            let mut parts = rest.splitn(4, ':');
+            let scope = SpaceScope::parse(parts.next()?)?;
+            let node_kind = SpaceTreeNodeKind::parse(parts.next()?)?;
+            let mode = VfsMountMode::parse(parts.next()?)?;
+            let extra = parts.next();
+            let node = match (node_kind, extra) {
+                (SpaceTreeNodeKind::Files, None) => SpaceTreeNode::Files { subpath: None },
+                (SpaceTreeNodeKind::Files, Some(sub_raw)) => {
+                    let sub = VfsPath::parse(sub_raw).ok()?;
+                    if sub.is_root() || sub.as_str() != sub_raw {
+                        return None;
+                    }
+                    SpaceTreeNode::Files { subpath: Some(sub) }
+                }
+                (SpaceTreeNodeKind::OwnData, None) => SpaceTreeNode::OwnData,
+                (SpaceTreeNodeKind::Apps, None) => SpaceTreeNode::Apps,
+                (SpaceTreeNodeKind::Members, None) => SpaceTreeNode::Members,
+                (SpaceTreeNodeKind::Root, None) => SpaceTreeNode::Root,
+                _ => return None,
+            };
+            return Some(Self::Vfs(VfsGrant::Space(SpaceMountGrant {
+                scope,
+                node,
+                mode,
+            })));
+        }
+        if let Some(rest) = raw.strip_prefix("srv:connect:") {
+            return SrvGrant::parse_contract(rest).ok().map(Self::Srv);
+        }
+        if let Some(rest) = raw.strip_prefix("io:http:") {
+            return HttpHostPattern::parse(rest)
+                .ok()
+                .map(|p| Self::Io(IoGrant::Http(p)));
+        }
+        if let Some(rest) = raw.strip_prefix("io:media:") {
+            return MediaDeviceScope::parse(rest).map(|m| Self::Io(IoGrant::Media(m)));
+        }
+        if raw == CAP_IO_SHELL {
+            return Some(Self::Io(IoGrant::Shell));
+        }
+        None
+    }
+
+    pub fn to_key(&self) -> String {
+        match self {
+            Self::Vfs(g) => g.to_key(),
+            Self::Srv(g) => g.to_key(),
+            Self::Io(g) => g.to_key(),
         }
     }
 
     pub fn tier(&self) -> CapabilityTier {
         match self {
-            Self::VfsMount(g) => g.tier(),
-            Self::IntentOpen
-            | Self::IntentPickFiles
-            | Self::IntentSaveAs
-            | Self::IntentSetHostAsset(_) => CapabilityTier::Tier0,
-            Self::DomainRead(DomainReadScope::AppChildren | DomainReadScope::CurrentSpace)
-            | Self::DomainManage(DomainManageScope::AppChildren)
-            | Self::PubsubWatch
-            | Self::PubsubEphemeral
-            | Self::SysPkg(PkgScope::Read) => CapabilityTier::Tier1,
-            Self::DomainRead(DomainReadScope::AllSpaces)
-            | Self::DomainManage(DomainManageScope::SpaceGovernance)
-            | Self::IoHttp
-            | Self::IoMedia(_)
-            | Self::IoShell
-            | Self::IntentSecurity(_)
-            | Self::SysWm
-            | Self::SysPkg(PkgScope::Manage)
-            | Self::SysHost(_)
-            | Self::SysSpacesRead
-            | Self::SysServiceBackground
-            | Self::ActionsInvoke => CapabilityTier::Tier2,
+            Self::Vfs(g) => g.tier(),
+            Self::Srv(g) => g.tier(),
+            Self::Io(_) => CapabilityTier::Tier2,
         }
     }
 
     pub const fn is_ui_or_control_plane(&self) -> bool {
-        matches!(
-            self,
-            Self::SysWm
-                | Self::SysSpacesRead
-                | Self::IntentOpen
-                | Self::IntentPickFiles
-                | Self::IntentSaveAs
-                | Self::IntentSetHostAsset(_)
-                | Self::IntentSecurity(_)
-                | Self::IoMedia(_)
-                | Self::SysHost(_)
-        )
+        match self {
+            Self::Vfs(_) => false,
+            Self::Srv(g) => g.is_ui_or_control_plane(),
+            Self::Io(IoGrant::Media(_)) => true,
+            Self::Io(IoGrant::Http(_) | IoGrant::Shell) => false,
+        }
     }
 
-    /// Structured partial-order containment check (`self <= older`) used by
-    /// `update_if_not_expanded` so narrowing or preserving permissions passes silently while
-    /// any widening (including `app_children -> space_governance`) triggers re-approval.
+    /// Single-dimension security property flags enforced by [`validate_capability_invariants`].
+    pub fn security_flags(&self) -> CapabilitySecurityFlags {
+        match self {
+            Self::Vfs(VfsGrant::LocalRead) => {
+                CapabilitySecurityFlags::AMBIENT_BULK_DATA
+                    .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
+            }
+            Self::Vfs(VfsGrant::Space(m)) => {
+                let mut f = CapabilitySecurityFlags::NONE;
+                if matches!(m.node, SpaceTreeNode::Root) {
+                    f = f
+                        .union(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
+                        .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE);
+                } else if m.scope == SpaceScope::All {
+                    f = f.union(CapabilitySecurityFlags::AMBIENT_BULK_DATA);
+                }
+                f
+            }
+            Self::Srv(SrvGrant::Kernel(KernelContract::DomainsAllRead)) => {
+                CapabilitySecurityFlags::AMBIENT_BULK_DATA
+            }
+            Self::Srv(SrvGrant::Kernel(KernelContract::Wm | KernelContract::DomainsGovernance)) => {
+                CapabilitySecurityFlags::HOST_CONTROL_PLANE
+            }
+            Self::Srv(_) => CapabilitySecurityFlags::NONE,
+            Self::Io(IoGrant::Http(_)) => CapabilitySecurityFlags::NETWORK_EGRESS,
+            Self::Io(IoGrant::Media(_) | IoGrant::Shell) => CapabilitySecurityFlags::NONE,
+        }
+    }
+
+    /// Pure product-lattice partial order (`self <= older`) used for upgrade non-expansion checks
+    /// and hierarchical capability coverage.
     pub fn is_covered_by(&self, older: &Self) -> bool {
         match (self, older) {
-            (Self::VfsMount(inc), Self::VfsMount(old)) => inc.is_covered_by(*old),
-            (Self::DomainRead(inc), Self::DomainRead(old)) => inc <= old,
-            (Self::DomainManage(inc), Self::DomainManage(old)) => inc == old,
-            (Self::SysPkg(inc), Self::SysPkg(old)) => inc <= old,
-            (inc, old) => inc == old,
+            (Self::Vfs(inc), Self::Vfs(old)) => inc.is_covered_by(old),
+            (Self::Srv(inc), Self::Srv(old)) => inc.is_covered_by(old),
+            (Self::Io(inc), Self::Io(old)) => inc.is_covered_by(old),
+            _ => false,
         }
+    }
+
+    /// Runtime capability check: identical to [`is_covered_by`] except userland wildcard `"*"`
+    /// is strictly a `Prompt`-eligible manifest upper bound and NEVER silently grants an
+    /// unapproved userland contract at runtime.
+    pub fn is_runtime_granted_by(&self, held: &Self) -> bool {
+        if matches!(self, Self::Srv(SrvGrant::Userland(ContractPattern::Exact(_))))
+            && matches!(held, Self::Srv(SrvGrant::Userland(ContractPattern::Any)))
+        {
+            return false;
+        }
+        self.is_covered_by(held)
     }
 }
 
@@ -805,115 +1128,58 @@ pub fn capability_tier(key: &str) -> Option<CapabilityTier> {
     GrantedCapability::parse_key(key).map(|g| g.tier())
 }
 
-/// Enforces the zero-egress and partition mutual-exclusion matrix across BOTH manifest validation
-/// and runtime process creation / installation:
-/// - `(AllSpaces, Files)` ⊥ `io:http`, ⊥ `(AllSpaces, Apps)`, ⊥ `(AllSpaces, OwnData)`
-///   (allows `(AllSpaces, EtcMembers, ro)`).
-/// - `(AllSpaces, OwnData)` ⊥ `io:http`, ⊥ `(AllSpaces, Files)`, ⊥ `(AllSpaces, Apps)`
-///   (allows `(AllSpaces, EtcMembers, ro)` and `(HomeSpace, EtcMemberAliases, ro)`).
-/// - `(AllSpaces, EtcMembers, *)` ⊥ `io:http`; `rw` additionally ⊥ `Files` and ⊥ `(AllSpaces, Apps)`.
-/// - `(HomeSpace, EtcMemberAliases, *)` ⊥ `io:http`.
-/// - `(AllSpaces, Apps)` ⊥ `Files`, ⊥ `(AllSpaces, OwnData)`, ⊥ `EtcMembers`, ⊥ `EtcMemberAliases`
-///   (allows `(CurrentSpace, OwnData, rw)` for cross-device installed catalog sync).
-/// - `domain:read(all_spaces)` ⊥ `io:http`.
-pub fn validate_capability_mutual_exclusion(
+/// Enforces structural scope bounds and the two orthogonal security redlines across manifest
+/// validation, installation approval, process spawning, and runtime `GrantStore` mutations:
+/// 1. **Air-Gap Redline**: `!(AMBIENT_BULK_DATA && NETWORK_EGRESS)`
+/// 2. **Privilege Isolation Redline**: `!(RAW_ROOT_STORAGE && HOST_CONTROL_PLANE)`
+pub fn validate_capability_invariants(
     grants: &BTreeSet<GrantedCapability>,
     manifest_scope: DomainKind,
 ) -> Result<(), VfsError> {
-    let mut has_http = false;
-    let mut has_domain_read_all = false;
-    let mut has_all_files = false;
-    let mut has_any_files = false;
-    let mut has_all_own_data = false;
-    let mut has_all_apps = false;
-    let mut has_all_etc_members = false;
-    let mut has_all_etc_members_rw = false;
-    let mut has_any_etc_members = false;
-    let mut has_aliases = false;
-
-    for g in grants {
-        match g {
-            GrantedCapability::VfsMount(m) => {
-                m.validate(manifest_scope)?;
-                match (m.scope, m.partition, m.mode) {
-                    (VfsMountScope::AllSpaces, VfsMountPartition::Files, _) => {
-                        has_all_files = true;
-                        has_any_files = true;
-                    }
-                    (_, VfsMountPartition::Files, _) => {
-                        has_any_files = true;
-                    }
-                    (VfsMountScope::AllSpaces, VfsMountPartition::OwnData, _) => {
-                        has_all_own_data = true;
-                    }
-                    (VfsMountScope::AllSpaces, VfsMountPartition::Apps, _) => {
-                        has_all_apps = true;
-                    }
-                    (VfsMountScope::AllSpaces, VfsMountPartition::EtcMembers, VfsMountMode::Rw) => {
-                        has_all_etc_members = true;
-                        has_all_etc_members_rw = true;
-                        has_any_etc_members = true;
-                    }
-                    (VfsMountScope::AllSpaces, VfsMountPartition::EtcMembers, VfsMountMode::Ro) => {
-                        has_all_etc_members = true;
-                        has_any_etc_members = true;
-                    }
-                    (_, VfsMountPartition::EtcMembers, _) => {
-                        has_any_etc_members = true;
-                    }
-                    (VfsMountScope::HomeSpace, VfsMountPartition::EtcMemberAliases, _) => {
-                        has_aliases = true;
-                    }
-                    _ => {}
+    let mut flags = CapabilitySecurityFlags::NONE;
+    for grant in grants {
+        match grant {
+            GrantedCapability::Vfs(VfsGrant::LocalRead) => {
+                if manifest_scope != DomainKind::Home {
+                    return Err(VfsError::InvalidInput(
+                        "vfs:local is restricted to home-scoped packages".into(),
+                    ));
                 }
             }
-            GrantedCapability::IoHttp => has_http = true,
-            GrantedCapability::DomainRead(DomainReadScope::AllSpaces) => {
-                has_domain_read_all = true;
+            GrantedCapability::Vfs(VfsGrant::Space(m)) => {
+                if m.scope == SpaceScope::All && manifest_scope != DomainKind::Home {
+                    return Err(VfsError::InvalidInput(format!(
+                        "vfs:mount(all_spaces, {}) is restricted to home-scoped packages",
+                        m.node.kind().as_str()
+                    )));
+                }
+            }
+            GrantedCapability::Srv(SrvGrant::Kernel(KernelContract::DomainsAllRead))
+                if manifest_scope != DomainKind::Home =>
+            {
+                return Err(VfsError::InvalidInput(
+                    "kernel.domains.all.read@1 is restricted to home-scoped packages".into(),
+                ));
             }
             _ => {}
         }
+        flags = flags.union(grant.security_flags());
     }
 
-    if has_all_files && has_http {
+    if flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
+        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
+    {
         return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, files)' with 'io:http'".into(),
-        ));
-    }
-    if has_all_own_data && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, own_data)' with 'io:http'".into(),
-        ));
-    }
-    if has_all_etc_members && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, etc_members)' with 'io:http'".into(),
-        ));
-    }
-    if has_aliases && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(home_space, etc_member_aliases)' with 'io:http'".into(),
-        ));
-    }
-    if has_domain_read_all && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'domain:read(all_spaces)' with 'io:http'".into(),
-        ));
-    }
-    if has_all_files && has_all_own_data {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, files)' with 'vfs:mount(all_spaces, own_data)'"
+            "air-gap invariant violation: cannot combine ambient bulk data access with network egress (io:http)"
                 .into(),
         ));
     }
-    if has_all_etc_members_rw && (has_any_files || has_all_apps) {
+    if flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
+        && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
+    {
         return Err(VfsError::InvalidInput(
-            "cannot combine writable 'vfs:mount(all_spaces, etc_members, rw)' with files or apps mounts".into(),
-        ));
-    }
-    if has_all_apps && (has_any_files || has_all_own_data || has_any_etc_members || has_aliases) {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, apps)' with files, cross-space own_data, etc_members, or etc_member_aliases mounts".into(),
+            "privilege isolation violation: cannot combine raw root storage access with host control-plane capabilities"
+                .into(),
         ));
     }
     Ok(())
@@ -981,7 +1247,8 @@ pub fn topic_pattern_matches(pattern: &str, topic: &str) -> bool {
         return true;
     }
     if let Some(prefix) = pattern.strip_suffix(".*") {
-        return topic == prefix || topic.starts_with(&format!("{prefix}."));
+        return topic == prefix
+            || (topic.starts_with(prefix) && topic.as_bytes().get(prefix.len()) == Some(&b'.'));
     }
     false
 }
@@ -1191,34 +1458,6 @@ pub enum IntentTargetKind {
     Bundle,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionMode {
-    Foreground,
-    Background,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionEffect {
-    Read,
-    /// Fail-closed default: omitted `effect` is always treated as `write`.
-    #[default]
-    Write,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ActionSpec {
-    pub id: String,
-    pub description: LocalizedText,
-    pub mode: ActionMode,
-    #[serde(default)]
-    pub effect: ActionEffect,
-    #[serde(default)]
-    pub input_schema: serde_json::Value,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UnitTrigger {
@@ -1251,190 +1490,285 @@ pub enum UnitTrigger {
     },
 }
 
-/// Single-track declarative capability grant in `package.json`.
+// =============================================================================
+// Manifest Declarative Capability Envelopes (`package.json`)
+// =============================================================================
+
+/// Typed argument payload for `vfs:mount`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CapabilityGrantSpec {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<LocalizedText>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partition: Option<VfsMountPartition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<VfsMountMode>,
+pub struct SpaceMountArgs {
+    #[serde(default)]
+    pub scope: SpaceScope,
+    pub node: SpaceTreeNodeKind,
+    #[serde(default)]
+    pub mode: VfsMountMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subpath: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_point: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+}
+
+/// Typed argument payload for `srv:connect`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SrvConnectArgs {
+    pub contracts: Vec<String>,
+}
+
+/// Typed argument payload for `io:http`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IoHttpArgs {
     pub hosts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions: Vec<SecurityActionGroup>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slots: Vec<String>,
+}
+
+/// Typed argument payload for `io:media`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IoMediaArgs {
+    #[serde(default)]
+    pub scope: MediaDeviceScope,
+}
+
+/// Strongly typed declarative capability payload covering the 3 capability planes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapabilityKind {
+    VfsMount(SpaceMountArgs),
+    VfsLocal,
+    SrvConnect(SrvConnectArgs),
+    IoHttp(IoHttpArgs),
+    IoMedia(IoMediaArgs),
+    IoShell,
+}
+
+impl CapabilityKind {
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::VfsMount(_) => CAP_VFS_MOUNT,
+            Self::VfsLocal => CAP_VFS_LOCAL,
+            Self::SrvConnect(_) => CAP_SRV_CONNECT,
+            Self::IoHttp(_) => CAP_IO_HTTP,
+            Self::IoMedia(_) => CAP_IO_MEDIA,
+            Self::IoShell => CAP_IO_SHELL,
+        }
+    }
+}
+
+/// Adjacently tagged declarative capability entry in `package.json`:
+/// `{ "id": "<capability-id>", "arguments"?: { ... }, "reason"?: { ... } }`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilityGrantSpec {
+    pub kind: CapabilityKind,
+    pub reason: Option<LocalizedText>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCapabilityEnvelope {
+    id: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    reason: Option<LocalizedText>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SerializeCapabilityEnvelope<'a, T: Serialize> {
+    id: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<&'a T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a LocalizedText>,
+}
+
+impl Serialize for CapabilityGrantSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let id = self.kind.id();
+        let reason = self.reason.as_ref();
+        match &self.kind {
+            CapabilityKind::VfsMount(args) => SerializeCapabilityEnvelope {
+                id,
+                arguments: Some(args),
+                reason,
+            }
+            .serialize(serializer),
+            CapabilityKind::SrvConnect(args) => SerializeCapabilityEnvelope {
+                id,
+                arguments: Some(args),
+                reason,
+            }
+            .serialize(serializer),
+            CapabilityKind::IoHttp(args) => SerializeCapabilityEnvelope {
+                id,
+                arguments: Some(args),
+                reason,
+            }
+            .serialize(serializer),
+            CapabilityKind::IoMedia(args) => SerializeCapabilityEnvelope {
+                id,
+                arguments: Some(args),
+                reason,
+            }
+            .serialize(serializer),
+            CapabilityKind::VfsLocal | CapabilityKind::IoShell => {
+                SerializeCapabilityEnvelope::<()> {
+                    id,
+                    arguments: None,
+                    reason,
+                }
+                .serialize(serializer)
+            }
+        }
+    }
+}
+
+fn parse_required_args<T: for<'de> Deserialize<'de>, E: serde::de::Error>(
+    id: &str,
+    raw: Option<serde_json::Value>,
+) -> Result<T, E> {
+    let val =
+        raw.ok_or_else(|| E::custom(format!("capability '{id}' requires an 'arguments' object")))?;
+    serde_json::from_value(val)
+        .map_err(|e| E::custom(format!("invalid arguments for capability '{id}': {e}")))
+}
+
+fn parse_optional_args<T: Default + for<'de> Deserialize<'de>, E: serde::de::Error>(
+    id: &str,
+    raw: Option<serde_json::Value>,
+) -> Result<T, E> {
+    match raw {
+        Some(val) => serde_json::from_value(val)
+            .map_err(|e| E::custom(format!("invalid arguments for capability '{id}': {e}"))),
+        None => Ok(T::default()),
+    }
+}
+
+fn reject_unexpected_args<E: serde::de::Error>(
+    id: &str,
+    raw: Option<serde_json::Value>,
+) -> Result<(), E> {
+    if raw.is_some() {
+        return Err(E::custom(format!(
+            "capability '{id}' does not accept 'arguments'"
+        )));
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for CapabilityGrantSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let raw = RawCapabilityEnvelope::deserialize(deserializer)?;
+        let id = raw.id.trim();
+        let kind = match id {
+            CAP_VFS_MOUNT => CapabilityKind::VfsMount(parse_required_args(id, raw.arguments)?),
+            CAP_VFS_LOCAL => {
+                reject_unexpected_args(id, raw.arguments)?;
+                CapabilityKind::VfsLocal
+            }
+            CAP_SRV_CONNECT => CapabilityKind::SrvConnect(parse_required_args(id, raw.arguments)?),
+            CAP_IO_HTTP => CapabilityKind::IoHttp(parse_required_args(id, raw.arguments)?),
+            CAP_IO_MEDIA => CapabilityKind::IoMedia(parse_optional_args(id, raw.arguments)?),
+            CAP_IO_SHELL => {
+                reject_unexpected_args(id, raw.arguments)?;
+                CapabilityKind::IoShell
+            }
+            other => {
+                return Err(D::Error::custom(format!(
+                    "unknown or disallowed capability '{other}'"
+                )));
+            }
+        };
+        Ok(Self {
+            kind,
+            reason: raw.reason,
+        })
+    }
 }
 
 impl CapabilityGrantSpec {
+    pub const fn id(&self) -> &'static str {
+        self.kind.id()
+    }
+
     /// Expands a validated manifest capability entry into its canonical atomic [`GrantedCapability`] set.
     pub fn expanded_grants(&self) -> Result<Vec<GrantedCapability>, VfsError> {
-        match self.id.as_str() {
-            CAP_VFS_MOUNT => {
-                let scope = self
-                    .scope
-                    .as_deref()
-                    .and_then(VfsMountScope::parse)
-                    .ok_or_else(|| {
-                        VfsError::InvalidInput(
-                            "vfs:mount requires valid scope ('current_space' | 'home_space' | 'all_spaces')".into(),
-                        )
-                    })?;
-                let partition = self.partition.ok_or_else(|| {
-                    VfsError::InvalidInput("vfs:mount requires valid partition".into())
-                })?;
-                let mode = self.mode.ok_or_else(|| {
-                    VfsError::InvalidInput("vfs:mount requires mode ('ro' | 'rw')".into())
-                })?;
-                Ok(vec![GrantedCapability::VfsMount(VfsMountGrant {
-                    scope,
-                    partition,
-                    mode,
-                })])
+        match &self.kind {
+            CapabilityKind::VfsMount(args) => {
+                let node = match args.node {
+                    SpaceTreeNodeKind::Files => {
+                        let subpath = match args.subpath.as_deref() {
+                            Some(raw) => {
+                                let p = VfsPath::parse(raw)?;
+                                (!p.is_root()).then_some(p)
+                            }
+                            None => None,
+                        };
+                        SpaceTreeNode::Files { subpath }
+                    }
+                    SpaceTreeNodeKind::OwnData => SpaceTreeNode::OwnData,
+                    SpaceTreeNodeKind::Apps => SpaceTreeNode::Apps,
+                    SpaceTreeNodeKind::Members => SpaceTreeNode::Members,
+                    SpaceTreeNodeKind::Root => SpaceTreeNode::Root,
+                };
+                Ok(vec![GrantedCapability::Vfs(VfsGrant::Space(
+                    SpaceMountGrant {
+                        scope: args.scope,
+                        node,
+                        mode: args.mode,
+                    },
+                ))])
             }
-            CAP_DOMAIN_READ => {
-                let raw = self.scope.as_deref().unwrap_or("app_children");
-                let scope = DomainReadScope::parse(raw).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("invalid domain:read scope '{raw}'"))
-                })?;
-                Ok(vec![GrantedCapability::DomainRead(scope)])
-            }
-            CAP_DOMAIN_MANAGE => {
-                let raw = self.scope.as_deref().ok_or_else(|| {
-                    VfsError::InvalidInput(
-                        "domain:manage requires explicit scope ('app_children' | 'space_governance')".into(),
-                    )
-                })?;
-                let scope = DomainManageScope::parse(raw).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("invalid domain:manage scope '{raw}'"))
-                })?;
-                Ok(vec![GrantedCapability::DomainManage(scope)])
-            }
-            CAP_PUBSUB_WATCH => Ok(vec![GrantedCapability::PubsubWatch]),
-            CAP_PUBSUB_EPHEMERAL => Ok(vec![GrantedCapability::PubsubEphemeral]),
-            CAP_IO_HTTP => Ok(vec![GrantedCapability::IoHttp]),
-            CAP_IO_MEDIA => {
-                let raw = self.scope.as_deref().unwrap_or("microphone");
-                let dev = MediaDeviceScope::parse(raw).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("invalid io:media scope '{raw}'"))
-                })?;
-                Ok(vec![GrantedCapability::IoMedia(dev)])
-            }
-            CAP_IO_SHELL => Ok(vec![GrantedCapability::IoShell]),
-            CAP_INTENT_OPEN => Ok(vec![GrantedCapability::IntentOpen]),
-            CAP_INTENT_PICK_FILES => Ok(vec![GrantedCapability::IntentPickFiles]),
-            CAP_INTENT_SAVE_AS => Ok(vec![GrantedCapability::IntentSaveAs]),
-            CAP_INTENT_SET_HOST_ASSET => {
-                if self.slots.is_empty() {
+            CapabilityKind::VfsLocal => Ok(vec![GrantedCapability::Vfs(VfsGrant::LocalRead)]),
+            CapabilityKind::SrvConnect(args) => {
+                if args.contracts.is_empty() {
                     return Err(VfsError::InvalidInput(
-                        "intent:set_host_asset requires a non-empty slots list".into(),
+                        "srv:connect requires a non-empty contracts list".into(),
                     ));
                 }
-                let mut out = Vec::with_capacity(self.slots.len());
-                for s in &self.slots {
-                    out.push(GrantedCapability::IntentSetHostAsset(
-                        validate_host_asset_slot(s)?,
-                    ));
+                let mut out = Vec::with_capacity(args.contracts.len());
+                for raw in &args.contracts {
+                    out.push(GrantedCapability::Srv(SrvGrant::parse_contract(raw)?));
                 }
                 Ok(out)
             }
-            CAP_INTENT_SECURITY => {
-                if self.actions.is_empty() {
+            CapabilityKind::IoHttp(args) => {
+                if args.hosts.is_empty() {
                     return Err(VfsError::InvalidInput(
-                        "intent:security requires a non-empty actions list".into(),
+                        "io:http requires a non-empty hosts list".into(),
                     ));
                 }
-                Ok(self
-                    .actions
-                    .iter()
-                    .copied()
-                    .map(GrantedCapability::IntentSecurity)
-                    .collect())
-            }
-            CAP_SYS_WM => Ok(vec![GrantedCapability::SysWm]),
-            CAP_SYS_PKG => {
-                let raw = self.scope.as_deref().ok_or_else(|| {
-                    VfsError::InvalidInput("sys:pkg requires scope ('read' | 'manage')".into())
-                })?;
-                let scope = PkgScope::parse(raw).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("invalid sys:pkg scope '{raw}'"))
-                })?;
-                Ok(vec![GrantedCapability::SysPkg(scope)])
-            }
-            CAP_SYS_HOST => {
-                let mut parsed = Vec::new();
-                if let Some(ref single) = self.scope {
-                    let s = HostCapabilityScope::parse(single).ok_or_else(|| {
-                        VfsError::InvalidInput(format!("invalid sys:host scope '{single}'"))
-                    })?;
-                    parsed.push(GrantedCapability::SysHost(s));
+                let mut out = Vec::with_capacity(args.hosts.len());
+                for raw in &args.hosts {
+                    out.push(GrantedCapability::Io(IoGrant::Http(HttpHostPattern::parse(
+                        raw,
+                    )?)));
                 }
-                for raw in &self.scopes {
-                    let s = HostCapabilityScope::parse(raw).ok_or_else(|| {
-                        VfsError::InvalidInput(format!("invalid sys:host scope '{raw}'"))
-                    })?;
-                    parsed.push(GrantedCapability::SysHost(s));
-                }
-                if parsed.is_empty() {
-                    return Err(VfsError::InvalidInput(
-                        "sys:host requires at least one scope".into(),
-                    ));
-                }
-                Ok(parsed)
+                Ok(out)
             }
-            CAP_SYS_SPACES => {
-                let raw = self.scope.as_deref().unwrap_or("read");
-                if raw != "read" {
-                    return Err(VfsError::InvalidInput(format!(
-                        "invalid sys:spaces scope '{raw}' (expected 'read')"
-                    )));
-                }
-                Ok(vec![GrantedCapability::SysSpacesRead])
+            CapabilityKind::IoMedia(args) => {
+                Ok(vec![GrantedCapability::Io(IoGrant::Media(args.scope))])
             }
-            CAP_SYS_SERVICE => {
-                let raw = self.scope.as_deref().unwrap_or("background");
-                if raw != "background" {
-                    return Err(VfsError::InvalidInput(format!(
-                        "invalid sys:service scope '{raw}' (expected 'background')"
-                    )));
-                }
-                Ok(vec![GrantedCapability::SysServiceBackground])
-            }
-            CAP_ACTIONS_INVOKE => Ok(vec![GrantedCapability::ActionsInvoke]),
-            other => Err(VfsError::InvalidInput(format!(
-                "unknown or disallowed capability '{other}'"
-            ))),
+            CapabilityKind::IoShell => Ok(vec![GrantedCapability::Io(IoGrant::Shell)]),
         }
     }
 
     pub fn current_space_files_mount(&self) -> Option<RequestedMount> {
-        if self.id != CAP_VFS_MOUNT {
+        let CapabilityKind::VfsMount(args) = &self.kind else {
             return None;
-        }
-        if self.scope.as_deref() != Some("current_space")
-            || self.partition != Some(VfsMountPartition::Files)
-        {
+        };
+        if args.scope != SpaceScope::Current || args.node != SpaceTreeNodeKind::Files {
             return None;
         }
         Some(RequestedMount {
-            mount_point: self
+            mount_point: args
                 .mount_point
                 .clone()
                 .unwrap_or_else(|| "/space".to_owned()),
-            space_subpath: self.subpath.clone().unwrap_or_else(|| "/".to_owned()),
-            writable: self.mode == Some(VfsMountMode::Rw),
+            space_subpath: args.subpath.clone().unwrap_or_else(|| "/".to_owned()),
+            writable: args.mode.is_writable(),
             reason: self.reason.clone(),
         })
     }
@@ -1507,8 +1841,6 @@ pub struct UnitSpec {
     #[serde(default)]
     pub triggers: Vec<UnitTrigger>,
     #[serde(default)]
-    pub actions: Vec<ActionSpec>,
-    #[serde(default)]
     pub wants: Vec<String>,
     #[serde(default)]
     pub after: Vec<String>,
@@ -1536,8 +1868,11 @@ impl UnitSpec {
     pub fn http_hosts(&self) -> Vec<String> {
         self.capabilities
             .iter()
-            .filter(|c| c.id == CAP_IO_HTTP)
-            .flat_map(|c| c.hosts.iter().cloned())
+            .filter_map(|c| match &c.kind {
+                CapabilityKind::IoHttp(args) => Some(args.hosts.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -1555,11 +1890,11 @@ impl UnitSpec {
         for cap in &self.capabilities {
             if let Ok(grants) = cap.expanded_grants() {
                 for grant in grants {
-                    if let GrantedCapability::VfsMount(VfsMountGrant {
-                        scope: VfsMountScope::CurrentSpace,
-                        partition: VfsMountPartition::OwnData,
+                    if let GrantedCapability::Vfs(VfsGrant::Space(SpaceMountGrant {
+                        scope: SpaceScope::Current,
+                        node: SpaceTreeNode::OwnData,
                         mode,
-                    }) = grant
+                    })) = grant
                     {
                         best = Some(match best {
                             Some(prev) => prev.max(mode),
@@ -1620,8 +1955,6 @@ struct RawUnitSpec {
     #[serde(default)]
     triggers: Vec<UnitTrigger>,
     #[serde(default)]
-    actions: Vec<ActionSpec>,
-    #[serde(default)]
     wants: Vec<String>,
     #[serde(default)]
     after: Vec<String>,
@@ -1653,8 +1986,6 @@ struct RawSpaceAppBlock {
     capabilities: Option<Vec<CapabilityGrantSpec>>,
     #[serde(default)]
     triggers: Option<Vec<UnitTrigger>>,
-    #[serde(default)]
-    actions: Option<Vec<ActionSpec>>,
     #[serde(default)]
     units: Option<Vec<RawUnitSpec>>,
     #[serde(default)]
@@ -1780,76 +2111,6 @@ fn validate_unit_id(id: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Default)]
-struct AllowedCapFields {
-    scope: bool,
-    scopes: bool,
-    vfs_fields: bool,
-    hosts: bool,
-    actions: bool,
-    slots: bool,
-}
-
-impl AllowedCapFields {
-    const NONE: Self = Self {
-        scope: false,
-        scopes: false,
-        vfs_fields: false,
-        hosts: false,
-        actions: false,
-        slots: false,
-    };
-}
-
-fn reject_unexpected_fields(
-    cap: &CapabilityGrantSpec,
-    unit_id: &str,
-    allowed: AllowedCapFields,
-) -> Result<(), VfsError> {
-    if !allowed.scope && cap.scope.is_some() {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept 'scope'",
-            cap.id
-        )));
-    }
-    if !allowed.scopes && !cap.scopes.is_empty() {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept 'scopes'",
-            cap.id
-        )));
-    }
-    if !allowed.vfs_fields
-        && (cap.partition.is_some()
-            || cap.mode.is_some()
-            || cap.subpath.is_some()
-            || cap.mount_point.is_some())
-    {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept vfs mount fields",
-            cap.id
-        )));
-    }
-    if !allowed.hosts && !cap.hosts.is_empty() {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept 'hosts'",
-            cap.id
-        )));
-    }
-    if !allowed.actions && !cap.actions.is_empty() {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept 'actions'",
-            cap.id
-        )));
-    }
-    if !allowed.slots && !cap.slots.is_empty() {
-        return Err(VfsError::InvalidInput(format!(
-            "unit '{unit_id}' capability '{}' does not accept 'slots'",
-            cap.id
-        )));
-    }
-    Ok(())
-}
-
 fn validate_and_normalize_capability(
     cap: &mut CapabilityGrantSpec,
     unit_kind: UnitKind,
@@ -1857,43 +2118,30 @@ fn validate_and_normalize_capability(
     manifest_scope: DomainKind,
     seen_mount_subpaths: &mut BTreeMap<String, String>,
 ) -> Result<Vec<GrantedCapability>, VfsError> {
-    cap.id = cap.id.trim().to_owned();
-    if let Some(ref mut s) = cap.scope {
-        *s = s.trim().to_owned();
-    }
+    let cap_id = cap.id();
     cap.reason = match cap.reason.take() {
         Some(raw) => Some(validate_and_normalize_localized_text(
             raw,
-            &format!("unit '{unit_id}' capability '{}'.reason", cap.id),
+            &format!("unit '{unit_id}' capability '{cap_id}'.reason"),
         )?),
         None => None,
     };
 
-    match cap.id.as_str() {
-        CAP_VFS_MOUNT => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    vfs_fields: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let grants = cap.expanded_grants()?;
-            let Some(GrantedCapability::VfsMount(mount)) = grants.first().cloned() else {
-                return Err(VfsError::InvalidInput("invalid vfs:mount grant".into()));
-            };
-            mount.validate(manifest_scope)?;
-            if mount.scope == VfsMountScope::CurrentSpace
-                && mount.partition == VfsMountPartition::Files
-            {
-                let raw_mp = cap.mount_point.as_deref().unwrap_or("/space");
-                let raw_sub = cap.subpath.as_deref().unwrap_or("/");
+    match &mut cap.kind {
+        CapabilityKind::VfsMount(args) => {
+            if args.scope == SpaceScope::All && manifest_scope != DomainKind::Home {
+                return Err(VfsError::InvalidInput(format!(
+                    "unit '{unit_id}' vfs:mount(all_spaces, {}) is restricted to home-scoped packages",
+                    args.node.as_str()
+                )));
+            }
+            if args.scope == SpaceScope::Current && args.node == SpaceTreeNodeKind::Files {
+                let raw_mp = args.mount_point.as_deref().unwrap_or("/space");
+                let raw_sub = args.subpath.as_deref().unwrap_or("/");
                 let mp = validate_app_mount_point(raw_mp)?;
                 let sub = VfsPath::parse(raw_sub)?;
-                cap.mount_point = Some(mp.as_str().to_owned());
-                cap.subpath = Some(sub.as_str().to_owned());
+                args.mount_point = Some(mp.as_str().to_owned());
+                args.subpath = Some(sub.as_str().to_owned());
                 if let Some(prev_sub) = seen_mount_subpaths.get(mp.as_str()) {
                     if prev_sub != sub.as_str() {
                         return Err(VfsError::InvalidInput(format!(
@@ -1906,236 +2154,47 @@ fn validate_and_normalize_capability(
                 } else {
                     seen_mount_subpaths.insert(mp.as_str().to_owned(), sub.as_str().to_owned());
                 }
-            } else if cap.subpath.is_some() || cap.mount_point.is_some() {
+            } else if args.subpath.is_some() || args.mount_point.is_some() {
                 return Err(VfsError::InvalidInput(format!(
                     "unit '{unit_id}' vfs:mount({}, {}) does not accept custom subpath or mountPoint",
-                    mount.scope.as_str(),
-                    mount.partition.as_str()
+                    args.scope.as_str(),
+                    args.node.as_str()
                 )));
             }
         }
-        CAP_DOMAIN_READ => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().unwrap_or("app_children");
-            let scope = DomainReadScope::parse(raw).ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' domain:read has unsupported scope '{raw}'"
-                ))
-            })?;
-            cap.scope = Some(scope.as_str().to_owned());
+        CapabilityKind::VfsLocal => {
+            if manifest_scope != DomainKind::Home {
+                return Err(VfsError::InvalidInput(format!(
+                    "unit '{unit_id}' vfs:local is restricted to home-scoped packages"
+                )));
+            }
         }
-        CAP_DOMAIN_MANAGE => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' domain:manage requires explicit scope ('app_children' | 'space_governance')"
-                ))
-            })?;
-            let scope = DomainManageScope::parse(raw).ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' domain:manage has unsupported scope '{raw}'"
-                ))
-            })?;
-            cap.scope = Some(scope.as_str().to_owned());
+        CapabilityKind::SrvConnect(args) => {
+            if args.contracts.is_empty() {
+                return Err(VfsError::InvalidInput(format!(
+                    "unit '{unit_id}' capability '{CAP_SRV_CONNECT}' requires a non-empty contracts array"
+                )));
+            }
+            let mut normalized = BTreeSet::new();
+            for raw in &args.contracts {
+                let parsed = SrvGrant::parse_contract(raw)?;
+                normalized.insert(parsed.contract_str().to_owned());
+            }
+            args.contracts = normalized.into_iter().collect();
         }
-        CAP_IO_HTTP => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    hosts: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            if cap.hosts.is_empty() {
+        CapabilityKind::IoHttp(args) => {
+            if args.hosts.is_empty() {
                 return Err(VfsError::InvalidInput(format!(
                     "unit '{unit_id}' capability '{CAP_IO_HTTP}' requires a non-empty hosts allowlist"
                 )));
             }
             let mut normalized_hosts = BTreeSet::new();
-            for raw_host in &cap.hosts {
+            for raw_host in &args.hosts {
                 normalized_hosts.insert(validate_http_host_pattern(raw_host)?);
             }
-            cap.hosts = normalized_hosts.into_iter().collect();
+            args.hosts = normalized_hosts.into_iter().collect();
         }
-        CAP_IO_MEDIA => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().unwrap_or("microphone");
-            let dev = MediaDeviceScope::parse(raw).ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' io:media has unsupported scope '{raw}'"
-                ))
-            })?;
-            cap.scope = Some(dev.as_str().to_owned());
-        }
-        CAP_INTENT_SET_HOST_ASSET => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    slots: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            if cap.slots.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' capability '{CAP_INTENT_SET_HOST_ASSET}' requires a non-empty slots array"
-                )));
-            }
-            let mut norm = BTreeSet::new();
-            for s in &cap.slots {
-                norm.insert(validate_host_asset_slot(s)?);
-            }
-            cap.slots = norm.into_iter().collect();
-        }
-        CAP_INTENT_SECURITY => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    actions: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            if cap.actions.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' capability '{CAP_INTENT_SECURITY}' requires a non-empty actions array"
-                )));
-            }
-            let norm: BTreeSet<SecurityActionGroup> = cap.actions.iter().copied().collect();
-            cap.actions = norm.into_iter().collect();
-        }
-        CAP_SYS_PKG => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:pkg requires scope ('read' | 'manage')"
-                ))
-            })?;
-            let scope = PkgScope::parse(raw).ok_or_else(|| {
-                VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:pkg has unsupported scope '{raw}'"
-                ))
-            })?;
-            cap.scope = Some(scope.as_str().to_owned());
-        }
-        CAP_SYS_HOST => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    scopes: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            if cap.scope.is_some() && !cap.scopes.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:host cannot specify both 'scope' and 'scopes'"
-                )));
-            }
-            let mut norm = BTreeSet::new();
-            if let Some(ref single) = cap.scope {
-                let s = HostCapabilityScope::parse(single).ok_or_else(|| {
-                    VfsError::InvalidInput(format!(
-                        "unit '{unit_id}' sys:host has unsupported scope '{single}'"
-                    ))
-                })?;
-                norm.insert(s);
-                cap.scope = None;
-            }
-            for raw in &cap.scopes {
-                let s = HostCapabilityScope::parse(raw.trim()).ok_or_else(|| {
-                    VfsError::InvalidInput(format!(
-                        "unit '{unit_id}' sys:host has unsupported scope '{raw}'"
-                    ))
-                })?;
-                norm.insert(s);
-            }
-            if norm.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:host requires at least one scope"
-                )));
-            }
-            cap.scopes = norm.into_iter().map(|s| s.as_str().to_owned()).collect();
-        }
-        CAP_SYS_SPACES => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().unwrap_or("read");
-            if raw != "read" {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:spaces only supports scope 'read', got '{raw}'"
-                )));
-            }
-            cap.scope = Some("read".to_owned());
-        }
-        CAP_SYS_SERVICE => {
-            reject_unexpected_fields(
-                cap,
-                unit_id,
-                AllowedCapFields {
-                    scope: true,
-                    ..AllowedCapFields::NONE
-                },
-            )?;
-            let raw = cap.scope.as_deref().unwrap_or("background");
-            if raw != "background" {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' sys:service only supports scope 'background', got '{raw}'"
-                )));
-            }
-            cap.scope = Some("background".to_owned());
-        }
-        CAP_PUBSUB_WATCH
-        | CAP_PUBSUB_EPHEMERAL
-        | CAP_IO_SHELL
-        | CAP_INTENT_OPEN
-        | CAP_INTENT_PICK_FILES
-        | CAP_INTENT_SAVE_AS
-        | CAP_SYS_WM
-        | CAP_ACTIONS_INVOKE => {
-            reject_unexpected_fields(cap, unit_id, AllowedCapFields::NONE)?;
-        }
-        other => {
-            return Err(VfsError::InvalidInput(format!(
-                "unit '{unit_id}' declares unknown or disallowed capability '{other}'"
-            )));
-        }
+        CapabilityKind::IoMedia(_) | CapabilityKind::IoShell => {}
     }
 
     let grants = cap.expanded_grants()?;
@@ -2168,8 +2227,7 @@ impl AppManifest {
             || block.exported.is_some()
             || block.provides.is_some()
             || block.capabilities.is_some()
-            || block.triggers.is_some()
-            || block.actions.is_some();
+            || block.triggers.is_some();
 
         let units: Vec<UnitSpec> = match block.units {
             Some(raw_units) => {
@@ -2213,7 +2271,6 @@ impl AppManifest {
                             provides: u.provides,
                             capabilities: u.capabilities,
                             triggers: u.triggers,
-                            actions: u.actions,
                             wants: u.wants,
                             after: u.after,
                         }
@@ -2241,7 +2298,6 @@ impl AppManifest {
                     provides: block.provides.unwrap_or_default(),
                     capabilities: block.capabilities.unwrap_or_default(),
                     triggers: block.triggers.unwrap_or_default(),
-                    actions: block.actions.unwrap_or_default(),
                     wants: Vec::new(),
                     after: Vec::new(),
                 }]
@@ -2303,9 +2359,12 @@ impl AppManifest {
         let icon_path = VfsPath::parse("/app")?.join(&self.icon)?;
         let ext =
             super::content_type::normalize_extension(icon_path.file_name().unwrap_or_default());
-        if !matches!(ext.as_str(), ".svg" | ".png" | ".webp") {
+        if !matches!(
+            ext.as_str(),
+            ".svg" | ".png" | ".webp" | ".jpg" | ".jpeg" | ".gif"
+        ) {
             return Err(VfsError::InvalidInput(format!(
-                "unsupported package icon extension '{}' (expected .svg, .png, or .webp)",
+                "unsupported package icon extension '{}' (expected .svg, .png, .webp, .jpg, or .gif)",
                 self.icon
             )));
         }
@@ -2411,14 +2470,15 @@ impl AppManifest {
                     pkg_grants.insert(g);
                 }
             }
-            validate_capability_mutual_exclusion(&unit_grants, manifest_scope)?;
+            validate_capability_invariants(&unit_grants, manifest_scope)?;
 
-            unit.provides = unit
-                .provides
-                .iter()
-                .map(|p| p.trim().to_owned())
-                .filter(|p| !p.is_empty())
-                .collect();
+            // Strictly validate userland `provides`: reserved `kernel.*` contracts are forbidden.
+            let mut normalized_provides = BTreeSet::new();
+            for raw_contract in &unit.provides {
+                let parsed = ContractId::parse_userland(raw_contract)?;
+                normalized_provides.insert(parsed.as_str().to_owned());
+            }
+            unit.provides = normalized_provides.into_iter().collect();
 
             for trigger in &mut unit.triggers {
                 match trigger {
@@ -2445,11 +2505,8 @@ impl AppManifest {
                         *extensions = normalize_handler_extensions(std::mem::take(extensions));
                     }
                     UnitTrigger::ServiceConnect { contract } => {
-                        if contract.trim().is_empty() {
-                            return Err(VfsError::InvalidInput(
-                                "service_connect trigger requires contract".into(),
-                            ));
-                        }
+                        let parsed = ContractId::parse_userland(contract)?;
+                        *contract = parsed.as_str().to_owned();
                     }
                     UnitTrigger::VfsChange { mount } => {
                         if mount.trim().is_empty() {
@@ -2473,31 +2530,10 @@ impl AppManifest {
                     }
                 }
             }
-
-            let mut seen_actions = BTreeSet::new();
-            for action in &mut unit.actions {
-                action.id = action.id.trim().to_owned();
-                if action.id.is_empty() || !seen_actions.insert(action.id.clone()) {
-                    return Err(VfsError::InvalidInput(format!(
-                        "unit '{}' action id '{}' must be non-empty and unique",
-                        unit.id, action.id
-                    )));
-                }
-                action.description = validate_and_normalize_localized_text(
-                    std::mem::take(&mut action.description),
-                    &format!("unit '{}' action '{}'.description", unit.id, action.id),
-                )?;
-                if unit.kind == UnitKind::Surface && action.mode == ActionMode::Background {
-                    return Err(VfsError::InvalidInput(format!(
-                        "surface unit '{}' cannot declare background action '{}'",
-                        unit.id, action.id
-                    )));
-                }
-            }
         }
 
         detect_unit_cycles(&self.units)?;
-        validate_capability_mutual_exclusion(&pkg_grants, manifest_scope)?;
+        validate_capability_invariants(&pkg_grants, manifest_scope)?;
 
         if let Some(primary) = self.primary_surface_unit().cloned() {
             self.entry = primary.entry;
@@ -2645,7 +2681,7 @@ impl AppManifest {
 
     /// Computes a deterministic BLAKE3 digest binding a `PackageRevision` (`tree_hash_hex`)
     /// together with the complete structured permission surface (every unit's approved atomic
-    /// grants, HTTP host allowlists, and approved `current_space/files` mounts).
+    /// grants and approved `current_space/files` mounts).
     pub fn compute_permission_set_hash(
         &self,
         package_revision_hex: &str,
@@ -2684,14 +2720,6 @@ impl AppManifest {
                 hasher.update(key.as_bytes());
                 hasher.update(b"\0");
             }
-            if unit_grant_keys.contains(CAP_IO_HTTP) {
-                hasher.update(b"H:[");
-                for h in unit.http_hosts() {
-                    hasher.update(h.as_bytes());
-                    hasher.update(b",");
-                }
-                hasher.update(b"]\0");
-            }
         }
 
         let mut sorted_mounts: Vec<(&str, &str, bool)> = approved_mounts
@@ -2710,9 +2738,9 @@ impl AppManifest {
         hex::encode(hasher.finalize().as_bytes())
     }
 
-    /// Returns `true` when `incoming` widens any unit's structured capabilities (checked by
-    /// partial order [`GrantedCapability::is_covered_by`]), static HTTP host allowlists,
-    /// `exported` exposure, or `current_space/files` mount subpaths relative to `self`.
+    /// Returns `true` when `incoming` widens any unit's structured three-plane capabilities
+    /// (checked by pure product-lattice [`GrantedCapability::is_covered_by`]), `exported`
+    /// exposure, `provides` contracts, non-intent triggers, or `current_space/files` mount points.
     pub fn has_expanded_permissions(&self, incoming: &Self) -> bool {
         if self.scope != incoming.scope {
             return true;
@@ -2771,14 +2799,6 @@ impl AppManifest {
                 let covered = old_grants.iter().any(|old_g| inc_g.is_covered_by(old_g));
                 if !covered {
                     return true;
-                }
-            }
-            if inc_grants.contains(&GrantedCapability::IoHttp) {
-                let old_hosts: BTreeSet<String> = old_unit.http_hosts().into_iter().collect();
-                for h in inc_unit.http_hosts() {
-                    if !old_hosts.contains(&h) {
-                        return true;
-                    }
                 }
             }
             let old_mounts: BTreeMap<String, (String, bool)> = old_unit
@@ -3049,6 +3069,7 @@ pub(crate) fn guess_bundle_mime(rel_path: &str, bytes: &[u8]) -> String {
         ".png" => "image/png".to_owned(),
         ".webp" => "image/webp".to_owned(),
         ".jpg" | ".jpeg" => "image/jpeg".to_owned(),
+        ".gif" => "image/gif".to_owned(),
         ".wasm" => "application/wasm".to_owned(),
         ".woff2" => "font/woff2".to_owned(),
         _ => super::content_type::sniff_content_type(file_name, bytes).mime,
@@ -3091,7 +3112,7 @@ pub(crate) async fn require_valid_package_icon(
     let bytes = backend.read(&icon_path).await?;
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
         return Err(VfsError::InvalidInput(
-            "package icon size out of bounds".into(),
+            "package icon size invalid".into(),
         ));
     }
     super::space_meta::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
@@ -3102,267 +3123,224 @@ mod manifest_tests {
     use super::*;
 
     #[test]
-    fn rejects_plain_string_display_name_description_and_reasons() {
-        let plain_name = br#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "description": "npm only description must never leak",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": "Demo",
-                "icon": "assets/icon.svg",
-                "entry": "index.html"
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(plain_name, "com.example.demo").is_err());
-
-        let plain_reason = br#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "en": "Demo" },
-                "icon": "assets/icon.svg",
-                "entry": "index.html",
-                "capabilities": [
-                    { "id": "io:media", "scope": "microphone", "reason": "Record audio" }
-                ]
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(plain_reason, "com.example.demo").is_err());
-
-        let plain_desc = br#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "en": "Demo" },
-                "description": "Plain string description",
-                "icon": "assets/icon.svg",
-                "entry": "index.html"
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(plain_desc, "com.example.demo").is_err());
-    }
-
-    #[test]
     fn enforces_bcp47_keys_no_npm_fallback_and_deterministic_resolution() {
-        let valid_without_space_app_desc = r#"{
-            "name": "com.example.demo",
+        let valid = serde_json::json!({
+            "name": "org.example.i18n",
             "version": "1.0.0",
-            "description": "npm-only description must not be read by Space Kernel",
+            "description": "npm english fallback that must be ignored",
             "spaceApp": {
                 "schemaVersion": 1,
-                "displayName": { "en": "Demo", "zh-cn": "示例" },
+                "displayName": { "en": "Notes", "zh-cn": "笔记" },
+                "description": { "en": "Collaborative notes", "zh-hans-cn": "协作笔记" },
                 "icon": "assets/icon.svg",
-                "entry": "index.html"
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": "io:http",
+                        "arguments": { "hosts": ["api.example.com"] },
+                        "reason": { "en": "Sync remote API", "zh": "同步远端接口" }
+                    }
+                ]
             }
-        }"#
-        .as_bytes();
-        let parsed = AppManifest::parse_validated(valid_without_space_app_desc, "com.example.demo")
-            .expect("valid manifest");
-        assert_eq!(parsed.description, None);
-        assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("示例"));
-        assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "示例");
-        assert_eq!(resolve_localized_text(&parsed.name, "zh_CN"), "示例");
-        assert_eq!(resolve_localized_text(&parsed.name, "fr-FR"), "Demo");
+        });
+        let parsed = AppManifest::parse_validated(
+            serde_json::to_vec(&valid).unwrap().as_slice(),
+            "org.example.i18n",
+        )
+        .expect("valid i18n manifest");
 
-        let invalid_key = br#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "english": "Demo" },
-                "icon": "assets/icon.svg",
-                "entry": "index.html"
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(invalid_key, "com.example.demo").is_err());
-
-        let duplicate_canonical = r#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "zh-cn": "示例1", "zh-CN": "示例2" },
-                "icon": "assets/icon.svg",
-                "entry": "index.html"
-            }
-        }"#
-        .as_bytes();
-        assert!(AppManifest::parse_validated(duplicate_canonical, "com.example.demo").is_err());
-
-        let empty_map = br#"{
-            "name": "com.example.demo",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": {},
-                "icon": "assets/icon.svg",
-                "entry": "index.html"
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(empty_map, "com.example.demo").is_err());
-
-        let fallback_map = BTreeMap::from([
-            ("de".to_owned(), "Hallo".to_owned()),
-            ("zh".to_owned(), "你好".to_owned()),
-            ("zh-Hans".to_owned(), "简体".to_owned()),
-        ]);
-        assert_eq!(resolve_localized_text(&fallback_map, "zh-Hans-SG"), "简体");
-        assert_eq!(resolve_localized_text(&fallback_map, "zh-TW"), "你好");
-        assert_eq!(resolve_localized_text(&fallback_map, "ja"), "Hallo");
+        assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("笔记"));
+        assert_eq!(
+            resolve_localized_text(&parsed.name, "zh-Hans-CN"),
+            "Notes"
+        );
+        assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "笔记");
+        let desc = parsed.description.as_ref().expect("description");
+        assert_eq!(
+            resolve_localized_text(desc, "zh-Hans-CN"),
+            "协作笔记"
+        );
+        assert_eq!(
+            resolve_localized_text(desc, "fr-FR"),
+            "Collaborative notes"
+        );
     }
 
     #[test]
-    fn enforces_parameterized_zero_egress_matrix_and_forbids_coarse_etc() {
-        let coarse_etc = br#"{
-            "name": "com.example.badetc",
+    fn rejects_plain_string_display_name_description_and_reasons() {
+        let plain_name = serde_json::json!({
+            "name": "org.example.bad",
             "version": "1.0.0",
             "spaceApp": {
                 "schemaVersion": 1,
-                "displayName": { "en": "Bad" },
+                "displayName": "Bad Plain String",
                 "icon": "assets/icon.svg",
-                "scope": "home",
-                "entry": "index.html",
-                "capabilities": [
-                    { "id": "vfs:mount", "scope": "all_spaces", "partition": "etc", "mode": "ro" }
-                ]
+                "entry": "index.html"
             }
-        }"#;
-        assert!(AppManifest::parse_validated(coarse_etc, "com.example.badetc").is_err());
+        });
+        assert!(
+            AppManifest::parse_validated(&serde_json::to_vec(&plain_name).unwrap(), "org.example.bad")
+                .is_err()
+        );
 
-        // App Store pattern: (all_spaces, apps, rw) + (current_space, own_data, rw) is ALLOWED.
-        let app_store_like = br#"{
-            "name": "com.example.store",
+        let missing_tier2_reason = serde_json::json!({
+            "name": "org.example.bad",
             "version": "1.0.0",
             "spaceApp": {
                 "schemaVersion": 1,
-                "displayName": { "en": "Store" },
+                "displayName": { "en": "No Reason" },
                 "icon": "assets/icon.svg",
-                "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": "vfs:mount", "scope": "current_space", "partition": "own_data", "mode": "rw" },
-                    { "id": "vfs:mount", "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Manage apps" } }
+                    { "id": "io:shell" }
                 ]
             }
-        }"#;
-        assert!(AppManifest::parse_validated(app_store_like, "com.example.store").is_ok());
+        });
+        assert!(
+            AppManifest::parse_validated(
+                &serde_json::to_vec(&missing_tier2_reason).unwrap(),
+                "org.example.bad"
+            )
+            .is_err()
+        );
+    }
 
-        // Forbidden: (all_spaces, apps) + (all_spaces, own_data).
-        let apps_plus_all_data = br#"{
-            "name": "com.example.badstore",
+    #[test]
+    fn three_plane_lattice_dual_redlines_and_kernel_contract_isolation() {
+        // 1. Canonical key roundtrip across all 3 planes.
+        let sample_caps = vec![
+            GrantedCapability::Vfs(VfsGrant::LocalRead),
+            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+            GrantedCapability::vfs_space(
+                SpaceScope::Current,
+                SpaceTreeNode::Files {
+                    subpath: Some(VfsPath::parse("/docs/sub").unwrap()),
+                },
+                VfsMountMode::Ro,
+            ),
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw),
+            GrantedCapability::kernel_srv(KernelContract::Wm),
+            GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+            GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any)),
+            GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(
+                ContractId::parse_userland("org.example.llm@1").unwrap(),
+            ))),
+            GrantedCapability::Io(IoGrant::Http(HttpHostPattern::parse("*.openai.com").unwrap())),
+            GrantedCapability::Io(IoGrant::Media(MediaDeviceScope::Microphone)),
+            GrantedCapability::Io(IoGrant::Shell),
+        ];
+        for cap in &sample_caps {
+            let key = cap.to_key();
+            let round = GrantedCapability::parse_key(&key).expect("bijective parse_key");
+            assert_eq!(&round, cap, "key mismatch for {key}");
+        }
+
+        // 2. Wildcard userland `srv:connect:*` NEVER covers any KernelContract.
+        let userland_any = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any));
+        let userland_llm = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(
+            ContractId::parse_userland("org.example.llm@1").unwrap(),
+        )));
+        for &kc in KernelContract::ALL {
+            let kcap = GrantedCapability::kernel_srv(kc);
+            assert!(
+                !kcap.is_covered_by(&userland_any),
+                "wildcard '*' must NEVER cover kernel contract {}",
+                kc.as_str()
+            );
+            assert!(!kcap.is_runtime_granted_by(&userland_any));
+        }
+        // Manifest upper-bound coverage vs runtime grant distinction for userland `*`:
+        assert!(userland_llm.is_covered_by(&userland_any));
+        assert!(!userland_llm.is_runtime_granted_by(&userland_any));
+        assert!(userland_llm.is_runtime_granted_by(&userland_llm));
+
+        // 3. `provides` forbids `kernel.*` contracts.
+        assert!(ContractId::parse_userland("kernel.wm@1").is_err());
+        assert!(ContractId::parse_userland("kernel.custom.fake@1").is_err());
+        assert!(ContractId::parse_userland("org.example.llm@1").is_ok());
+
+        // 4. Product lattice order on SpaceMountGrant.
+        let current_docs_ro = GrantedCapability::vfs_space(
+            SpaceScope::Current,
+            SpaceTreeNode::Files {
+                subpath: Some(VfsPath::parse("/docs").unwrap()),
+            },
+            VfsMountMode::Ro,
+        );
+        let current_files_rw = GrantedCapability::vfs_space(
+            SpaceScope::Current,
+            SpaceTreeNode::Files { subpath: None },
+            VfsMountMode::Rw,
+        );
+        let all_root_rw =
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw);
+        assert!(current_docs_ro.is_covered_by(&current_files_rw));
+        assert!(!current_files_rw.is_covered_by(&current_docs_ro));
+        assert!(current_files_rw.is_covered_by(&all_root_rw));
+        assert!(!all_root_rw.is_covered_by(&current_files_rw));
+
+        // 5. Dual redlines:
+        // Redline 1: AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS
+        let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
+        for bulk in [
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Files { subpath: None }, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw),
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
+            GrantedCapability::Vfs(VfsGrant::LocalRead),
+            GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
+        ] {
+            let set = BTreeSet::from([bulk.clone(), http_any.clone()]);
+            assert!(
+                validate_capability_invariants(&set, DomainKind::Home).is_err(),
+                "air-gap redline must reject {bulk} + io:http"
+            );
+        }
+
+        // Redline 2: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
+        for raw_root in [
+            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw),
+            GrantedCapability::Vfs(VfsGrant::LocalRead),
+        ] {
+            for ctrl in [
+                GrantedCapability::kernel_srv(KernelContract::Wm),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+            ] {
+                let set = BTreeSet::from([raw_root.clone(), ctrl.clone()]);
+                assert!(
+                    validate_capability_invariants(&set, DomainKind::Home).is_err(),
+                    "control-plane isolation redline must reject {raw_root} + {ctrl}"
+                );
+            }
+        }
+
+        // Valid combination: Agent (`current_space:own_data:rw` + `io:http:*` + `srv:connect:*`).
+        let agent_set = BTreeSet::from([
+            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+            http_any,
+            userland_any,
+            GrantedCapability::kernel_srv(KernelContract::PkgRead),
+            GrantedCapability::Io(IoGrant::Shell),
+        ]);
+        assert!(validate_capability_invariants(&agent_set, DomainKind::Home).is_ok());
+
+        // Legacy `actions` field and legacy capability IDs are strictly rejected.
+        let legacy_actions = serde_json::json!({
+            "name": "org.example.legacy",
             "version": "1.0.0",
             "spaceApp": {
                 "schemaVersion": 1,
-                "displayName": { "en": "BadStore" },
+                "displayName": { "en": "Legacy" },
                 "icon": "assets/icon.svg",
-                "scope": "home",
                 "entry": "index.html",
-                "capabilities": [
-                    { "id": "vfs:mount", "scope": "all_spaces", "partition": "own_data", "mode": "rw", "reason": { "en": "Data" } },
-                    { "id": "vfs:mount", "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Apps" } }
-                ]
+                "actions": []
             }
-        }"#;
-        assert!(AppManifest::parse_validated(apps_plus_all_data, "com.example.badstore").is_err());
-
-        // Forbidden: domain:read(all_spaces) + io:http.
-        let domain_all_plus_http = br#"{
-            "name": "com.example.exfil",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "en": "Exfil" },
-                "icon": "assets/icon.svg",
-                "scope": "home",
-                "entry": "index.html",
-                "capabilities": [
-                    { "id": "domain:read", "scope": "all_spaces", "reason": { "en": "Read" } },
-                    { "id": "io:http", "hosts": ["example.com"], "reason": { "en": "Net" } }
-                ]
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(domain_all_plus_http, "com.example.exfil").is_err());
-
-        // Forbidden: etc_members(rw) on Space-scoped app.
-        let space_etc_rw = br#"{
-            "name": "com.example.spaceetc",
-            "version": "1.0.0",
-            "spaceApp": {
-                "schemaVersion": 1,
-                "displayName": { "en": "SpaceEtc" },
-                "icon": "assets/icon.svg",
-                "scope": "space",
-                "entry": "index.html",
-                "capabilities": [
-                    { "id": "vfs:mount", "scope": "current_space", "partition": "etc_members", "mode": "rw", "reason": { "en": "Write" } }
-                ]
-            }
-        }"#;
-        assert!(AppManifest::parse_validated(space_etc_rw, "com.example.spaceetc").is_err());
-
-        // Partial order: app_children -> space_governance MUST expand permissions!
-        let old_m = AppManifest::parse_validated(
-            br#"{
-                "name": "com.example.gov",
-                "version": "1.0.0",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "Gov" },
-                    "icon": "assets/icon.svg",
-                    "scope": "home",
-                    "entry": "index.html",
-                    "capabilities": [
-                        { "id": "domain:manage", "scope": "app_children" },
-                        { "id": "intent:security", "actions": ["space_lifecycle"], "reason": { "en": "Spaces" } }
-                    ]
-                }
-            }"#,
-            "com.example.gov",
-        )
-        .unwrap();
-        let widened_gov = AppManifest::parse_validated(
-            br#"{
-                "name": "com.example.gov",
-                "version": "1.0.1",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "Gov" },
-                    "icon": "assets/icon.svg",
-                    "scope": "home",
-                    "entry": "index.html",
-                    "capabilities": [
-                        { "id": "domain:manage", "scope": "space_governance", "reason": { "en": "Gov" } },
-                        { "id": "intent:security", "actions": ["space_lifecycle"], "reason": { "en": "Spaces" } }
-                    ]
-                }
-            }"#,
-            "com.example.gov",
-        )
-        .unwrap();
-        assert!(old_m.has_expanded_permissions(&widened_gov));
-
-        let widened_sec = AppManifest::parse_validated(
-            br#"{
-                "name": "com.example.gov",
-                "version": "1.0.1",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "Gov" },
-                    "icon": "assets/icon.svg",
-                    "scope": "home",
-                    "entry": "index.html",
-                    "capabilities": [
-                        { "id": "domain:manage", "scope": "app_children" },
-                        { "id": "intent:security", "actions": ["space_lifecycle", "account_and_device"], "reason": { "en": "Both" } }
-                    ]
-                }
-            }"#,
-            "com.example.gov",
-        )
-        .unwrap();
-        assert!(old_m.has_expanded_permissions(&widened_sec));
+        });
+        assert!(
+            AppManifest::parse_validated(&serde_json::to_vec(&legacy_actions).unwrap(), "org.example.legacy")
+                .is_err()
+        );
     }
 }

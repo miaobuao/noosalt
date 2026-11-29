@@ -5,6 +5,7 @@ import {
   type VfsBeginWriteOptions,
   type VfsDirEntry,
   type VfsFileTip,
+  type VfsMountInfo,
   type VfsReadChunk,
   type VfsStat,
   type VfsWriteChunkAck,
@@ -43,6 +44,15 @@ export class TransferError extends Error {
 export interface ParsedVolumePath {
   spaceHex: string;
   mountRoot: string;
+  relativePath: string;
+  canonicalPath: string;
+}
+
+export type SpacePartitionName = "files" | "data" | "apps" | "etc" | "share";
+
+export interface ParsedSpacePath {
+  spaceHex: string;
+  partition: SpacePartitionName | null;
   relativePath: string;
   canonicalPath: string;
 }
@@ -95,6 +105,91 @@ export interface TransferParams {
 
 const DEFAULT_CHUNK_BYTES = 1024 * 1024;
 const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})\/files(?:(\/.*))?$/;
+const SPACE_ROOT_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/(files|data|apps|etc|share)(?:(\/.*))?)?$/;
+const SPACE_MOUNT_HEX_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/files)?$/;
+
+export function parseSpaceHexFromMount(mountPoint: string): string | null {
+  const canonical = canonicalizeVfsPath(mountPoint);
+  if (!canonical) return null;
+  const m = SPACE_MOUNT_HEX_RE.exec(canonical);
+  return m ? m[1]!.toLowerCase() : null;
+}
+
+export function parseSpacePath(fullPath: string): ParsedSpacePath | null {
+  const canonical = canonicalizeVfsPath(fullPath);
+  if (!canonical) return null;
+  const m = SPACE_ROOT_PATH_RE.exec(canonical);
+  if (!m) return null;
+  const spaceHex = m[1]!.toLowerCase();
+  const partition = (m[2] as SpacePartitionName | undefined) ?? null;
+  const rel = m[3] && m[3].length > 0 ? m[3] : "/";
+  return {
+    spaceHex,
+    partition,
+    relativePath: rel,
+    canonicalPath: canonical,
+  };
+}
+
+export function isFilesPartitionPath(fullPath: string): boolean {
+  const canonical = canonicalizeVfsPath(fullPath);
+  if (!canonical) return false;
+  const sp = parseSpacePath(canonical);
+  if (sp) {
+    return sp.partition === "files";
+  }
+  return (
+    canonical === "/space" ||
+    canonical.startsWith("/space/") ||
+    canonical.startsWith("/domains/") ||
+    canonical.startsWith("/open/")
+  );
+}
+
+export function isWritableVfsPath(
+  fullPath: string,
+  mounts: readonly Pick<VfsMountInfo, "mountPoint" | "writable">[],
+  spaces: readonly Pick<SpaceStatusSummary, "spaceHex" | "canWrite">[],
+  cwdStatReadonly?: boolean | null,
+): boolean {
+  const canonical = canonicalizeVfsPath(fullPath);
+  if (!canonical) return false;
+  if (
+    canonical === "/" ||
+    canonical === "/spaces" ||
+    canonical === "/local" ||
+    canonical.startsWith("/local/") ||
+    canonical === "/sys" ||
+    canonical.startsWith("/sys/") ||
+    canonical === "/app" ||
+    canonical.startsWith("/app/") ||
+    canonical === "/dev" ||
+    canonical.startsWith("/dev/")
+  ) {
+    return false;
+  }
+  const sp = parseSpacePath(canonical);
+  if (sp && sp.partition === null) {
+    return false;
+  }
+  if (cwdStatReadonly === true) {
+    return false;
+  }
+  const matching = mounts.filter(
+    (mt) =>
+      mt.mountPoint === "/" ||
+      canonical === mt.mountPoint ||
+      canonical.startsWith(`${mt.mountPoint}/`),
+  );
+  if (matching.length === 0) return false;
+  matching.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
+  if (!matching[0]?.writable) return false;
+  if (sp) {
+    const summary = spaces.find((s) => s.spaceHex.toLowerCase() === sp.spaceHex);
+    if (summary && !summary.canWrite) return false;
+  }
+  return true;
+}
 
 export function isSafeSegment(name: string): boolean {
   if (!name || name === "." || name === "..") return false;
@@ -236,10 +331,15 @@ export async function transferCrossSpaceEntry(
   }
 
   const srcVol = parseVolumePath(canonicalSource);
-  if (srcVol && srcVol.relativePath === "/") {
+  const srcSpace = parseSpacePath(canonicalSource);
+  if (
+    canonicalSource === "/spaces" ||
+    canonicalSource === "/local" ||
+    (srcSpace && srcSpace.relativePath === "/")
+  ) {
     throw new TransferError(
       "volume_root",
-      "Cannot copy or move a Space volume root.",
+      "Cannot copy or move a Space partition or volume root.",
     );
   }
 

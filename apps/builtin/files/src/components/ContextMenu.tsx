@@ -10,7 +10,11 @@ import {
   cn,
 } from "@spacekernel/ui";
 import type { FilesDict } from "../locales";
-import type { TransferMode } from "../transfer/crossSpaceTransfer";
+import {
+  isFilesPartitionPath,
+  parseVolumePath,
+  type TransferMode,
+} from "../transfer/crossSpaceTransfer";
 
 export type ContextMenuTarget =
   | { x: number; y: number; kind: "background" }
@@ -31,7 +35,7 @@ export interface ContextMenuProps {
   dict: FilesDict;
   onDismiss: () => void;
   onOpenDir: (fullPath: string) => void;
-  onOpenFile: (fullPath: string, forceChooser: boolean) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
   onSetWallpaper: (fullPath: string) => void;
   onResolveConflict: (item: VfsDirEntry, fullPath: string) => void;
   onTogglePinFolder: (fullPath: string, name: string) => void;
@@ -77,6 +81,9 @@ export function ContextMenu(props: ContextMenuProps) {
 
     const { item, fullPath } = t;
     const isDir = item.kind === "Directory";
+    const isAppendLog = item.kind === "AppendLog";
+    const canExternalOpen = !isDir && !isAppendLog && isFilesPartitionPath(fullPath);
+    const canPin = isDir && parseVolumePath(fullPath)?.relativePath !== "/" && Boolean(parseVolumePath(fullPath));
     const list: MenuEntry[] = [];
     if (isDir) {
       list.push({
@@ -84,11 +91,19 @@ export function ContextMenu(props: ContextMenuProps) {
         label: props.dict.openFolder,
         onSelect: () => props.onOpenDir(fullPath),
       });
-      const pinned = props.isPinnedFolder?.(fullPath) ?? false;
+      if (canPin) {
+        const pinned = props.isPinnedFolder?.(fullPath) ?? false;
+        list.push({
+          kind: "action",
+          label: pinned ? props.dict.unpinFromPlaces : props.dict.pinToPlaces,
+          onSelect: () => props.onTogglePinFolder(fullPath, item.name),
+        });
+      }
+    } else if (!canExternalOpen) {
       list.push({
         kind: "action",
-        label: pinned ? props.dict.unpinFromPlaces : props.dict.pinToPlaces,
-        onSelect: () => props.onTogglePinFolder(fullPath, item.name),
+        label: props.dict.inspectItem,
+        onSelect: () => props.onOpenFile(fullPath, false, item),
       });
     } else {
       const conflicts = props.conflictCountFor?.(fullPath) ?? 0;
@@ -103,12 +118,12 @@ export function ContextMenu(props: ContextMenuProps) {
         {
           kind: "action",
           label: props.dict.open,
-          onSelect: () => props.onOpenFile(fullPath, false),
+          onSelect: () => props.onOpenFile(fullPath, false, item),
         },
         {
           kind: "action",
           label: props.dict.openWith,
-          onSelect: () => props.onOpenFile(fullPath, true),
+          onSelect: () => props.onOpenFile(fullPath, true, item),
         },
       );
       const mediaSpec = resolveMediaSpec(item.name);
@@ -121,20 +136,22 @@ export function ContextMenu(props: ContextMenuProps) {
       }
     }
 
-    list.push(
-      { kind: "divider" },
-      {
-        kind: "action",
-        label: props.dict.copyItem,
-        onSelect: () => props.onCopy(item, fullPath),
-      },
-    );
-    if (props.canWrite) {
-      list.push({
-        kind: "action",
-        label: props.dict.cutItem,
-        onSelect: () => props.onCut(item, fullPath),
-      });
+    if (!isAppendLog && isFilesPartitionPath(fullPath)) {
+      list.push(
+        { kind: "divider" },
+        {
+          kind: "action",
+          label: props.dict.copyItem,
+          onSelect: () => props.onCopy(item, fullPath),
+        },
+      );
+      if (props.canWrite) {
+        list.push({
+          kind: "action",
+          label: props.dict.cutItem,
+          onSelect: () => props.onCut(item, fullPath),
+        });
+      }
     }
 
     if (props.canWrite) {

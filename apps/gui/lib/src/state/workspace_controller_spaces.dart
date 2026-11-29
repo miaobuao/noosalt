@@ -173,184 +173,121 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         port: port,
       );
 
-  Future<ApprovedHttpHostDto> procApproveHttpHost({
-    required BigInt pid,
-    required String host,
-    required int port,
-    required bool persist,
+  Future<List<SpacePickerEntryDto>> portalListSpacePickerEntries({
+    required String spaceHex,
+    required String subpath,
     BigInt? nodeId,
-  }) =>
-      gateway.procApproveHttpHost(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        host: host,
-        port: port,
-        persist: persist,
-      );
+  }) => gateway.portalListSpacePickerEntries(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    spaceHex: spaceHex,
+    subpath: subpath,
+  );
 
-  Future<bool> revokeApprovedHttpHost({
+  Future<PickedHandleOutcomeDto> portalGrantPickedSpaceHandle({
+    required BigInt pid,
+    required String spaceHex,
+    required String subpath,
+    required String kind,
+    required bool writable,
+    required bool persistent,
+    String? displayNameOverride,
+    BigInt? nodeId,
+  }) => gateway.portalGrantPickedSpaceHandle(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    spaceHex: spaceHex,
+    subpath: subpath,
+    kind: kind,
+    writable: writable,
+    persistent: persistent,
+    displayNameOverride: displayNameOverride,
+  );
+
+  Future<PickedHandleOutcomeDto> portalGrantPickedHostFile({
+    required BigInt pid,
+    required String fileName,
+    required List<int> bytes,
+    BigInt? nodeId,
+  }) => gateway.portalGrantPickedHostFile(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    fileName: fileName,
+    bytes: bytes,
+  );
+
+  Future<PermissionQueryDto> permissionsQuery({
+    required BigInt pid,
+    required PermissionTargetDto target,
+    BigInt? nodeId,
+  }) => gateway.permissionsQuery(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    target: target,
+  );
+
+  Future<PermissionRequestOutcomeDto> permissionsPrepareRequest({
+    required BigInt pid,
+    required PermissionTargetDto target,
+    BigInt? nodeId,
+  }) => gateway.permissionsPrepareRequest(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    target: target,
+  );
+
+  Future<PermissionCommitDto> permissionsCommitApproval({
+    required BigInt pid,
+    required String approvalId,
+    required PermissionDecisionDto decision,
+    BigInt? nodeId,
+  }) => gateway.permissionsCommitApproval(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    approvalId: approvalId,
+    decision: decision,
+  );
+
+  Future<PermissionCommitDto> permissionsRevokeSelf({
+    required BigInt pid,
+    required PermissionTargetDto target,
+    BigInt? nodeId,
+  }) => gateway.permissionsRevokeSelf(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    target: target,
+  );
+
+  Future<List<SubjectPermissionsDto>> permissionsListForActor({
+    BigInt? nodeId,
+  }) => gateway.permissionsListForActor(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+  );
+
+  Future<PermissionCommitDto> permissionsSetByHost({
     required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
-    required String host,
-    required int port,
+    required PermissionTargetDto target,
+    required PermissionDecisionDto decision,
     BigInt? nodeId,
-  }) =>
-      gateway.revokeApprovedHttpHost(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        contextDomainHex: contextDomainHex,
-        packageRefKey: packageRefKey,
-        unitId: unitId,
-        host: host,
-        port: port,
-      );
-
-  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({BigInt? nodeId}) =>
-      gateway.listApprovedHttpHosts(nodeId: nodeId ?? _requireActiveNodeId());
+  }) => gateway.permissionsSetByHost(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    contextDomainHex: contextDomainHex,
+    packageRefKey: packageRefKey,
+    unitId: unitId,
+    target: target,
+    decision: decision,
+  );
 
   Future<BigInt> mergeAppDataConflicts({
     required String domainHex,
     required String domainLocalKey,
     BigInt? nodeId,
-  }) =>
-      gateway.mergeAppDataConflicts(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        domainHex: domainHex,
-        domainLocalKey: domainLocalKey,
-      );
-
-  Future<List<VfsMountDto>> procGrantMount({
-    required BigInt pid,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
-    BigInt? nodeId,
-  }) =>
-      gateway.procGrantMount(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        mountPoint: mountPoint,
-        spaceSubpath: spaceSubpath,
-        writable: writable,
-      );
-
-  Future<List<VfsMountDto>> procGrantSpaceMount({
-    required BigInt pid,
-    required String spaceHex,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
-    BigInt? nodeId,
-  }) =>
-      gateway.procGrantSpaceMount(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        spaceHex: spaceHex,
-        mountPoint: mountPoint,
-        spaceSubpath: spaceSubpath,
-        writable: writable,
-      );
-
-  Future<List<VfsMountDto>> procRevokeMount({
-    required BigInt pid,
-    required String mountPoint,
-    BigInt? nodeId,
-  }) =>
-      gateway.procRevokeMount(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        mountPoint: mountPoint,
-      );
-
-  Future<List<PackageSummaryDto>> pkgListInstalled(
-    BigInt pid, {
-    BigInt? nodeId,
-  }) =>
-      gateway.pkgListInstalled(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-      );
-
-  Future<PackageSummaryDto> pkgInspectSource(
-    BigInt pid,
-    String sourcePath, {
-    String? sourceSpaceHex,
-    BigInt? nodeId,
-  }) =>
-      gateway.pkgInspectSource(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        sourceSpaceHex: sourceSpaceHex,
-        sourcePath: sourcePath,
-      );
-
-  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
-    required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required List<AppMountSpecDto> approvedMounts,
-    List<String> approvedCapabilities = const [],
-    PackageAvailabilityDto availability = PackageAvailabilityDto.spaceScoped,
-    required int installedAtMs,
-    String? expectedSourceHashHex,
-    BigInt? nodeId,
-  }) async {
-    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    final outcome = await gateway.pkgInstallFromSource(
-      nodeId: resolvedNodeId,
-      pid: pid,
-      sourceSpaceHex: sourceSpaceHex,
-      sourcePath: sourcePath,
-      approvedMounts: approvedMounts,
-      approvedCapabilities: approvedCapabilities,
-      availability: availability,
-      installedAtMs: BigInt.from(installedAtMs),
-      expectedSourceHashHex: expectedSourceHashHex,
-    );
-    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
-    _safeNotify();
-    return outcome;
-  }
-
-  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
-    required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required int installedAtMs,
-    BigInt? nodeId,
-  }) async {
-    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    final outcome = await gateway.pkgUpdateIfNotExpanded(
-      nodeId: resolvedNodeId,
-      pid: pid,
-      sourceSpaceHex: sourceSpaceHex,
-      sourcePath: sourcePath,
-      installedAtMs: BigInt.from(installedAtMs),
-    );
-    if (!outcome.reapprovalRequired) {
-      sessionForNode(resolvedNodeId)?.packagesEventSeq++;
-      _safeNotify();
-    }
-    return outcome;
-  }
-
-  Future<PackageUninstallOutcomeDto> pkgUninstall(
-    BigInt pid,
-    String appId, {
-    String? sourceSpaceHex,
-    BigInt? nodeId,
-  }) async {
-    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    final outcome = await gateway.pkgUninstall(
-      nodeId: resolvedNodeId,
-      pid: pid,
-      sourceSpaceHex: sourceSpaceHex,
-      appId: appId,
-    );
-    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
-    _safeNotify();
-    return outcome;
-  }
+  }) => gateway.mergeAppDataConflicts(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    domainHex: domainHex,
+    domainLocalKey: domainLocalKey,
+  );
 
   Future<OpenResolutionDto> sysResolveOpen({
     required BigInt callerPid,
@@ -458,57 +395,4 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         callerPid: callerPid,
         sessionId: sessionId,
       );
-
-  Future<List<BindingEntryDto>> bindingsList(
-    BigInt pid, {
-    BigInt? nodeId,
-  }) =>
-      gateway.bindingsList(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-      );
-
-  Future<void> bindingsSet({
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
-    required String targetPackageId,
-    String? targetSourceSpaceHex,
-    String? targetUnitId,
-    BigInt? nodeId,
-  }) async {
-    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    await gateway.bindingsSet(
-      nodeId: resolvedNodeId,
-      pid: pid,
-      scope: scope,
-      matchKind: matchKind,
-      key: key,
-      targetPackageId: targetPackageId,
-      targetSourceSpaceHex: targetSourceSpaceHex,
-      targetUnitId: targetUnitId,
-    );
-    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
-    _safeNotify();
-  }
-
-  Future<void> bindingsClear({
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
-    BigInt? nodeId,
-  }) async {
-    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
-    await gateway.bindingsClear(
-      nodeId: resolvedNodeId,
-      pid: pid,
-      scope: scope,
-      matchKind: matchKind,
-      key: key,
-    );
-    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
-    _safeNotify();
-  }
 }

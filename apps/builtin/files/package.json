@@ -29,52 +29,83 @@
         ],
         "capabilities": [
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
-              "en": "Display joined Space names, roles, and trust boundaries in Places",
-              "zh": "在位置侧边栏展示空间名称、角色与信任边界"
+              "en": "Display joined Space names, roles, and trust boundaries in Places and the physical root",
+              "zh": "在常用位置与物理根视图展示空间名称、角色与信任边界"
+            }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pkg.read@1"
+              ]
             }
           },
           {
             "id": "vfs:mount",
-            "scope": "current_space",
-            "partition": "own_data",
-            "mode": "rw"
-          },
-          {
-            "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "files",
-            "mode": "rw",
-            "reason": {
-              "en": "Browse, organize, and transfer files across joined Space volumes",
-              "zh": "跨已加入空间卷浏览、整理和传输文件"
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "rw"
             }
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "etc_members",
-            "mode": "ro"
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "root",
+              "mode": "rw"
+            },
+            "reason": {
+              "en": "Browse and manage Space volumes and their underlying partitions across joined Spaces",
+              "zh": "浏览与管理已加入空间卷及其底层分区"
+            }
           },
           {
-            "id": "intent:open"
+            "id": "vfs:local",
+            "reason": {
+              "en": "Inspect read-only device local configuration and package state under /local",
+              "zh": "只读浏览本机 /local 系统配置与应用包状态"
+            }
           },
           {
-            "id": "intent:pick_files"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.open@1"
+              ]
+            }
           },
           {
-            "id": "intent:set_host_asset",
-            "slots": [
-              "workbench.backdrop"
-            ]
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.pick@1"
+              ]
+            }
           },
           {
-            "id": "intent:security",
-            "actions": [
-              "space_lifecycle"
-            ],
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.host_asset@1"
+              ]
+            }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.security.space@1"
+              ]
+            },
             "reason": {
               "en": "Trigger trusted host dialogs to create or join Space volumes from Places",
               "zh": "从侧边栏触发受信任宿主弹窗以创建或加入空间"

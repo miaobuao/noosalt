@@ -6,7 +6,6 @@ use std::fs::OpenOptions;
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
-use std::num::NonZeroU64;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,11 +14,11 @@ use std::time::Duration;
 
 use peer_fabric::{
     AccessDomainId, ApproverPairingSnapshot, ApproverPairingStateSnapshot, CLIENT_IDENTITY_PROFILE,
-    DeviceId, DeviceRef, DomainControlOp, DomainGenesisSpec, DomainSyncPhase,
-    EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade, GrantAudience,
-    GrantableRole, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantLifecycle,
-    JoinGrantState, NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
-    RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId, UserDeviceStatus, UserId, WireValue,
+    DeviceId, DeviceRef, DomainGenesisSpec, DomainSyncPhase, EncryptedRecoveryCard,
+    EnrolleePairingPhase, FabricEvent, FabricFacade, GrantableRole, InvitationBundleV1,
+    InvitationClaimPhase, InvitationId, NodeIdentityStatus, ObjectId, OperationId, PairingBundleV1,
+    PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId, UserDeviceStatus,
+    UserId, WireValue,
 };
 use space_vfs::{
     VfsError, VfsLogEvent, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection,
@@ -33,18 +32,16 @@ use super::accounts::{
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
+use super::grants::HandleResourceKind;
 use super::host_assets;
 use super::manifest::{
-    ApprovedMount, DomainKind, GrantedCapability, LaunchType, SecurityActionGroup, UnitActivation,
-    UnitKind,
+    DomainKind, GrantedCapability, KernelContract, LaunchType, UnitActivation, UnitKind,
 };
-use super::media::{self, SafeImageBounds, SafeRasterImage};
+use super::media::SafeRasterImage;
 use super::member_profiles;
 use super::model::*;
 use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
-use super::package::{
-    PackageAvailabilityScope, PackageInstallStatus, PackageSummary, UpdateIfNotExpandedOutcome,
-};
+use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
 use super::process::{
     CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
     OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager, TargetKind,
@@ -380,14 +377,6 @@ fn map_grantable_role(role: GrantableRole) -> GrantableRoleKind {
     }
 }
 
-fn grantable_role_into_kernel(role: GrantableRoleKind) -> GrantableRole {
-    match role {
-        GrantableRoleKind::Manager => GrantableRole::Manager,
-        GrantableRoleKind::Editor => GrantableRole::Editor,
-        GrantableRoleKind::Viewer => GrantableRole::Viewer,
-    }
-}
-
 fn map_device_status(status: UserDeviceStatus) -> DeviceStatusKind {
     match status {
         UserDeviceStatus::ManagementHost => DeviceStatusKind::ManagementHost,
@@ -441,23 +430,6 @@ fn map_claimer_phase(phase: InvitationClaimPhase) -> InvitationPhaseKind {
         InvitationClaimPhase::Admitted => InvitationPhaseKind::Admitted,
         InvitationClaimPhase::PendingHost => InvitationPhaseKind::PendingHost,
         InvitationClaimPhase::Rejected => InvitationPhaseKind::Rejected,
-    }
-}
-
-fn map_grant_lifecycle(g: &JoinGrantState, now_secs: u64) -> GrantLifecycleKind {
-    match g.lifecycle() {
-        JoinGrantLifecycle::Revoked => GrantLifecycleKind::Revoked,
-        JoinGrantLifecycle::Exhausted => GrantLifecycleKind::Exhausted,
-        JoinGrantLifecycle::Active => {
-            if g.spec()
-                .expires_at_unix_secs
-                .is_some_and(|exp| now_secs > exp)
-            {
-                GrantLifecycleKind::Expired
-            } else {
-                GrantLifecycleKind::Active
-            }
-        }
     }
 }
 
@@ -593,15 +565,6 @@ fn unmap_binding_scope(s: BindingScopeKind) -> BindingScope {
     }
 }
 
-fn map_binding_match_kind(k: BindingMatchKind) -> BindingMatchKindInfo {
-    match k {
-        BindingMatchKind::Contract => BindingMatchKindInfo::Contract,
-        BindingMatchKind::Extension => BindingMatchKindInfo::Extension,
-        BindingMatchKind::MimeExact => BindingMatchKindInfo::MimeExact,
-        BindingMatchKind::MimeFamily => BindingMatchKindInfo::MimeFamily,
-    }
-}
-
 fn unmap_binding_match_kind(k: BindingMatchKindInfo) -> BindingMatchKind {
     match k {
         BindingMatchKindInfo::Contract => BindingMatchKind::Contract,
@@ -615,13 +578,6 @@ fn map_package_availability(a: PackageAvailabilityScope) -> PackageAvailabilityK
     match a {
         PackageAvailabilityScope::Global => PackageAvailabilityKind::Global,
         PackageAvailabilityScope::SpaceScoped => PackageAvailabilityKind::SpaceScoped,
-    }
-}
-
-fn unmap_package_availability(a: PackageAvailabilityKind) -> PackageAvailabilityScope {
-    match a {
-        PackageAvailabilityKind::Global => PackageAvailabilityScope::Global,
-        PackageAvailabilityKind::SpaceScoped => PackageAvailabilityScope::SpaceScoped,
     }
 }
 
@@ -2207,34 +2163,6 @@ pub async fn cancel_pending_invitation(
     .await
 }
 
-fn map_join_grant_state(
-    domain: AccessDomainId,
-    space: Option<SpaceId>,
-    g: JoinGrantState,
-    now_secs: u64,
-) -> SpaceGrantInfo {
-    let lifecycle = map_grant_lifecycle(&g, now_secs);
-    let spec = g.spec();
-    let audience = match spec.audience {
-        GrantAudience::Targeted(u) => GrantAudienceInfo::Targeted {
-            user_hex: hex::encode(u.as_bytes()),
-        },
-        GrantAudience::Open { max_uses } => GrantAudienceInfo::Open { max_uses },
-    };
-    SpaceGrantInfo {
-        grant_id_hex: hex::encode(spec.grant_id.as_bytes()),
-        domain_hex: hex::encode(domain.as_bytes()),
-        space_hex: space.map(|s| hex::encode(s.as_bytes())),
-        issuer_hex: hex::encode(spec.issuer.user.as_bytes()),
-        role: map_grantable_role(spec.role),
-        include_history: spec.include_history,
-        audience,
-        expires_at_unix_secs: spec.expires_at_unix_secs.and_then(NonZeroU64::new),
-        uses: g.uses(),
-        lifecycle,
-    }
-}
-
 pub async fn members_list(
     node_id: u64,
     pid: u64,
@@ -2405,198 +2333,6 @@ pub async fn members_set_alias(
     .await
 }
 
-pub async fn members_create_invitation(
-    node_id: u64,
-    pid: u64,
-    role: GrantableRoleKind,
-    audience: GrantAudienceInfo,
-    expires_at_unix_secs: Option<NonZeroU64>,
-    space_hex: Option<String>,
-) -> Result<InvitationCreated, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), false)
-            .map_err(|e| ClientError::from_vfs("members invite", &e))?;
-        let kernel_audience = match audience {
-            GrantAudienceInfo::Targeted { user_hex } => {
-                let user = UserId::from_bytes(parse_hex_32(&user_hex, "expected_user")?);
-                GrantAudience::Targeted(user)
-            }
-            GrantAudienceInfo::Open { max_uses } => GrantAudience::Open { max_uses },
-        };
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
-        let hint_space_name = backend.space_name().await.ok().flatten();
-        let domain = space.default_domain();
-        let (inv_id, bundle) = fabric
-            .create_invitation(
-                domain,
-                Some(space),
-                grantable_role_into_kernel(role),
-                kernel_audience,
-                expires_at_unix_secs,
-                hint_space_name,
-            )
-            .await
-            .map_err(|e| ClientError::from_fabric("members invite", &e))?;
-        Ok(InvitationCreated {
-            invitation_hex: hex::encode(inv_id.as_bytes()),
-            domain_hex: hex::encode(domain.as_bytes()),
-            bundle_hex: bundle.to_hex(),
-        })
-    })
-    .await
-}
-
-pub async fn members_list_grants(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<Vec<SpaceGrantInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), true)
-            .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
-        let domain = space.default_domain();
-        let grants = fabric
-            .list_domain_grants(domain)
-            .await
-            .map_err(|e| ClientError::from_fabric("members list grants", &e))?;
-        let now_secs = now_epoch_ms() / 1000;
-        Ok(grants
-            .into_iter()
-            .map(|g| map_join_grant_state(domain, Some(space), g, now_secs))
-            .collect())
-    })
-    .await
-}
-
-pub async fn members_revoke_grant(
-    node_id: u64,
-    pid: u64,
-    grant_id_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResult, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), false)
-            .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?;
-        let domain = space.default_domain();
-        let grant_id = InvitationId::from_bytes(parse_hex_32(&grant_id_hex, "grant_id")?);
-        let cid = fabric
-            .revoke_domain_grant(domain, grant_id)
-            .await
-            .map_err(|e| ClientError::from_fabric("members revoke grant", &e))?;
-        Ok(ManagementActionResult {
-            control_hex: hex::encode(cid.as_bytes()),
-        })
-    })
-    .await
-}
-
-pub async fn members_set_role(
-    node_id: u64,
-    pid: u64,
-    user_hex: String,
-    role: GrantableRoleKind,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResult, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), false)
-            .map_err(|e| ClientError::from_vfs("members set role", &e))?;
-        let user = UserId::from_bytes(parse_hex_32(&user_hex, "user_hex")?);
-        let cid = fabric
-            .apply_domain_control(
-                space.default_domain(),
-                DomainControlOp::SetMemberRole {
-                    user,
-                    role: grantable_role_into_kernel(role),
-                },
-            )
-            .await
-            .map_err(|e| ClientError::from_fabric("members set role", &e))?;
-        Ok(ManagementActionResult {
-            control_hex: hex::encode(cid.as_bytes()),
-        })
-    })
-    .await
-}
-
-pub async fn members_remove_member(
-    node_id: u64,
-    pid: u64,
-    user_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResult, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), false)
-            .map_err(|e| ClientError::from_vfs("members remove member", &e))?;
-        let user = UserId::from_bytes(parse_hex_32(&user_hex, "user_hex")?);
-        let cid = fabric
-            .apply_domain_control(
-                space.default_domain(),
-                DomainControlOp::RemoveMember { user },
-            )
-            .await
-            .map_err(|e| ClientError::from_fabric("members remove member", &e))?;
-        Ok(ManagementActionResult {
-            control_hex: hex::encode(cid.as_bytes()),
-        })
-    })
-    .await
-}
-
-pub async fn members_transfer_ownership(
-    node_id: u64,
-    pid: u64,
-    new_owner_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResult, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space) = pm
-            .ensure_governable_space(pid, space_hex.as_deref(), false)
-            .map_err(|e| ClientError::from_vfs("members transfer ownership", &e))?;
-        let new_owner = UserId::from_bytes(parse_hex_32(&new_owner_hex, "new_owner_hex")?);
-        let cid = fabric
-            .apply_domain_control(
-                space.default_domain(),
-                DomainControlOp::TransferOwnership { new_owner },
-            )
-            .await
-            .map_err(|e| ClientError::from_fabric("members transfer ownership", &e))?;
-        Ok(ManagementActionResult {
-            control_hex: hex::encode(cid.as_bytes()),
-        })
-    })
-    .await
-}
-
-pub async fn proc_check_security_action(
-    node_id: u64,
-    pid: u64,
-    group: SecurityActionGroupKind,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let core_group = match group {
-            SecurityActionGroupKind::SpaceLifecycle => SecurityActionGroup::SpaceLifecycle,
-            SecurityActionGroupKind::AccountAndDevice => SecurityActionGroup::AccountAndDevice,
-        };
-        let _ = pm
-            .ensure_security_action(pid, core_group)
-            .map_err(|e| ClientError::from_vfs("security action", &e))?;
-        Ok(())
-    })
-    .await
-}
-
 // ==================== Apps, Packages, Open/SaveAs, Bindings ====================
 
 pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
@@ -2636,268 +2372,202 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> 
     .await
 }
 
-pub async fn proc_grant_mount(
+async fn sync_hot_permission_revocations(
     node_id: u64,
-    pid: u64,
-    mount_point: String,
-    space_subpath: String,
-    writable: bool,
-) -> Result<Vec<VfsMountInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let mounts = pm
-            .grant_process_mount(pid, &mount_point, &space_subpath, writable)
-            .await
-            .map_err(|e| ClientError::from_vfs("grant mount", &e))?;
-        if let Ok(service_bus) = get_node_service_bus(node_id) {
-            service_bus.prune_for_pid(pid, &pm);
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &ProcessManager,
+    streaming: &StreamingSessionRegistry,
+    pids: &[u64],
+) {
+    if pids.is_empty() {
+        return;
+    }
+    if let Ok(service_bus) = get_node_service_bus(node_id) {
+        service_bus.disconnect_revoked_for_pids(pids, pm);
+        for &pid in pids {
+            service_bus.prune_for_pid(pid, pm);
         }
+    }
+    for &pid in pids {
         if let Ok(proc_ref) = pm.process(pid) {
             streaming
                 .abort_stale_vfs_writes_for_pid(
-                    &fabric,
+                    fabric,
                     pid,
                     proc_ref.namespace.mount_revocation_epoch(),
                 )
                 .await;
         }
-        Ok(map_mounts(mounts))
-    })
-    .await
+    }
 }
 
-pub async fn proc_revoke_mount(
+pub async fn portal_list_space_picker_entries(
     node_id: u64,
-    pid: u64,
-    mount_point: String,
-) -> Result<Vec<VfsMountInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let mounts = pm
-            .revoke_process_mount(pid, &mount_point)
-            .map_err(|e| ClientError::from_vfs("revoke mount", &e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(shell_state) = get_node_shell_state(node_id) {
-            shell_state.remove_pids(&[pid]).await;
-        }
-        if let Ok(service_bus) = get_node_service_bus(node_id) {
-            service_bus.prune_for_pid(pid, &pm);
-        }
-        if let Ok(proc_ref) = pm.process(pid) {
-            streaming
-                .abort_stale_vfs_writes_for_pid(
-                    &fabric,
-                    pid,
-                    proc_ref.namespace.mount_revocation_epoch(),
-                )
-                .await;
-        }
-        Ok(map_mounts(mounts))
-    })
-    .await
-}
-
-pub async fn proc_grant_space_mount(
-    node_id: u64,
-    pid: u64,
     space_hex: String,
-    mount_point: String,
-    space_subpath: String,
-    writable: bool,
-) -> Result<Vec<VfsMountInfo>, ClientError> {
+    subpath: String,
+) -> Result<Vec<SpacePickerEntryInfo>, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let (_, pm) = get_node_vfs(node_id)?;
         let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
-        let mounts = pm
-            .grant_space_mount(pid, target_space, &mount_point, &space_subpath, writable)
+        pm.list_space_picker_entries(target_space, &subpath)
             .await
-            .map_err(|e| ClientError::from_vfs("grant space mount", &e))?;
-        if let Ok(service_bus) = get_node_service_bus(node_id) {
-            service_bus.prune_for_pid(pid, &pm);
-        }
-        if let Ok(proc_ref) = pm.process(pid) {
-            streaming
-                .abort_stale_vfs_writes_for_pid(
-                    &fabric,
-                    pid,
-                    proc_ref.namespace.mount_revocation_epoch(),
-                )
-                .await;
-        }
-        Ok(map_mounts(mounts))
-    })
-    .await
-}
-
-pub async fn pkg_list_installed(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let list = pm
-            .list_installed_packages_for_pid(pid)
-            .await
-            .map_err(|e| ClientError::from_vfs("list installed packages", &e))?;
-        Ok(list.into_iter().map(map_package_summary).collect())
-    })
-    .await
-}
-
-pub async fn pkg_inspect_source(
-    node_id: u64,
-    pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-) -> Result<PackageSummaryInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let pkg = pm
-            .inspect_source_package_for_pid(pid, source_space_hex.as_deref(), &source_path)
-            .await
-            .map_err(|e| ClientError::from_vfs("inspect package", &e))?;
-        Ok(map_package_summary(pkg))
+            .map_err(|e| ClientError::from_vfs("list space picker entries", &e))
     })
     .await
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    reason = "explicit API parameters match bridge portal picker call contract"
 )]
-pub async fn pkg_install_from_source(
+pub async fn portal_grant_picked_space_handle(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-    approved_mounts: Vec<AppMountSpec>,
-    approved_capabilities: Vec<String>,
-    availability: PackageAvailabilityKind,
-    installed_at_ms: u64,
-    expected_source_hash_hex: Option<String>,
-) -> Result<PackageInstallOutcomeInfo, ClientError> {
+    space_hex: String,
+    subpath: String,
+    kind: String,
+    writable: bool,
+    persistent: bool,
+    display_name_override: Option<String>,
+) -> Result<PickedHandleOutcomeInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let mounts = approved_mounts
-            .into_iter()
-            .map(|m| ApprovedMount {
-                mount_point: m.mount_point,
-                space_subpath: m.space_subpath,
-                writable: m.writable,
-            })
-            .collect();
+        let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parsed_kind = HandleResourceKind::parse(&kind)
+            .map_err(|e| ClientError::from_vfs("picked handle kind", &e))?;
         let outcome = pm
-            .install_from_source_for_pid(
+            .grant_picked_space_handle(
                 pid,
-                source_space_hex.as_deref(),
-                &source_path,
-                mounts,
-                approved_capabilities,
-                unmap_package_availability(availability),
-                installed_at_ms,
-                expected_source_hash_hex.as_deref(),
+                target_space,
+                &subpath,
+                parsed_kind,
+                writable,
+                persistent,
+                display_name_override.as_deref(),
             )
             .await
-            .map_err(|e| ClientError::from_vfs("install package", &e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !outcome.killed_pids.is_empty()
-            && let Ok(shell_state) = get_node_shell_state(node_id)
-        {
-            shell_state.remove_pids(&outcome.killed_pids).await;
-        }
-        if !outcome.killed_pids.is_empty() {
-            if let Ok(service_bus) = get_node_service_bus(node_id) {
-                service_bus.remove_pids(&outcome.killed_pids);
-            }
-            streaming
-                .abort_for_pids(&fabric, &outcome.killed_pids)
-                .await;
-        }
-        Ok(PackageInstallOutcomeInfo {
-            summary: map_package_summary(outcome.summary),
-            killed_pids: outcome.killed_pids,
-        })
+            .map_err(|e| ClientError::from_vfs("grant picked space handle", &e))?;
+        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &[pid]).await;
+        Ok(outcome)
     })
     .await
 }
 
-pub async fn pkg_update_if_not_expanded(
+pub async fn portal_grant_picked_host_file(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-    installed_at_ms: u64,
-) -> Result<PackageUpdateOutcomeInfo, ClientError> {
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<PickedHandleOutcomeInfo, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let outcome = pm
-            .update_if_not_expanded_for_pid(
-                pid,
-                source_space_hex.as_deref(),
-                &source_path,
-                installed_at_ms,
-            )
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.grant_picked_host_file(pid, &file_name, bytes)
             .await
-            .map_err(|e| ClientError::from_vfs("update package", &e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !outcome.killed_pids.is_empty()
-            && let Ok(shell_state) = get_node_shell_state(node_id)
-        {
-            shell_state.remove_pids(&outcome.killed_pids).await;
-        }
-        if !outcome.killed_pids.is_empty() {
-            if let Ok(service_bus) = get_node_service_bus(node_id) {
-                service_bus.remove_pids(&outcome.killed_pids);
-            }
-            streaming
-                .abort_for_pids(&fabric, &outcome.killed_pids)
-                .await;
-        }
-        let (reapproval_required, summary) = match outcome.outcome {
-            UpdateIfNotExpandedOutcome::Unchanged(s) | UpdateIfNotExpandedOutcome::Updated(s) => {
-                (false, s)
-            }
-            UpdateIfNotExpandedOutcome::ReapprovalRequired(s) => (true, s),
-        };
-        Ok(PackageUpdateOutcomeInfo {
-            reapproval_required,
-            summary: map_package_summary(summary),
-            killed_pids: outcome.killed_pids,
-        })
+            .map_err(|e| ClientError::from_vfs("grant picked host file", &e))
     })
     .await
 }
 
-pub async fn pkg_uninstall(
+pub async fn permissions_query(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    app_id: String,
-) -> Result<PackageUninstallOutcomeInfo, ClientError> {
+    target: PermissionTargetInput,
+) -> Result<PermissionQueryInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.permissions_query(pid, &target)
+            .await
+            .map_err(|e| ClientError::from_vfs("permissions query", &e))
+    })
+    .await
+}
+
+pub async fn permissions_prepare_request(
+    node_id: u64,
+    pid: u64,
+    target: PermissionTargetInput,
+) -> Result<PermissionRequestOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.permissions_prepare_request(pid, &target)
+            .await
+            .map_err(|e| ClientError::from_vfs("permissions prepare request", &e))
+    })
+    .await
+}
+
+pub async fn permissions_commit_approval(
+    node_id: u64,
+    pid: u64,
+    approval_id: String,
+    decision: PermissionDecisionKind,
+) -> Result<PermissionCommitInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let outcome = pm
-            .uninstall_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
+            .permissions_commit_approval(pid, &approval_id, decision)
             .await
-            .map_err(|e| ClientError::from_vfs("uninstall package", &e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !outcome.killed_pids.is_empty()
-            && let Ok(shell_state) = get_node_shell_state(node_id)
-        {
-            shell_state.remove_pids(&outcome.killed_pids).await;
-        }
-        if !outcome.killed_pids.is_empty() {
-            if let Ok(service_bus) = get_node_service_bus(node_id) {
-                service_bus.remove_pids(&outcome.killed_pids);
-            }
-            streaming
-                .abort_for_pids(&fabric, &outcome.killed_pids)
-                .await;
-        }
-        Ok(PackageUninstallOutcomeInfo {
-            removed: outcome.removed,
-            killed_pids: outcome.killed_pids,
-        })
+            .map_err(|e| ClientError::from_vfs("permissions commit approval", &e))?;
+        let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
+        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        Ok(outcome)
+    })
+    .await
+}
+
+pub async fn permissions_revoke_self(
+    node_id: u64,
+    pid: u64,
+    target: PermissionTargetInput,
+) -> Result<PermissionCommitInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let outcome = pm
+            .permissions_revoke_self(pid, &target)
+            .await
+            .map_err(|e| ClientError::from_vfs("permissions revoke self", &e))?;
+        let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
+        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        Ok(outcome)
+    })
+    .await
+}
+
+pub async fn permissions_list_for_actor(
+    node_id: u64,
+) -> Result<Vec<SubjectPermissionsInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.permissions_list_for_actor()
+            .await
+            .map_err(|e| ClientError::from_vfs("permissions list for actor", &e))
+    })
+    .await
+}
+
+pub async fn permissions_set_by_host(
+    node_id: u64,
+    context_domain_hex: String,
+    package_ref_key: String,
+    unit_id: String,
+    target: PermissionTargetInput,
+    decision: PermissionDecisionKind,
+) -> Result<PermissionCommitInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let outcome = pm
+            .permissions_set_by_host(
+                &context_domain_hex,
+                &package_ref_key,
+                &unit_id,
+                &target,
+                decision,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("permissions set by host", &e))?;
+        let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
+        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        Ok(outcome)
     })
     .await
 }
@@ -3110,10 +2780,10 @@ pub async fn sys_write_save_as_chunk(
         let caller = pm
             .process(caller_pid)
             .map_err(|e| ClientError::from_vfs("save as chunk pid", &e))?;
-        if !caller.has_capability(&GrantedCapability::IntentSaveAs) {
+        if !caller.has_capability(&GrantedCapability::kernel_srv(KernelContract::PortalSaveAs)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                "permission denied: intent:save_as required",
+                "permission denied: kernel.portal.save_as@1 required",
             ));
         }
         let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
@@ -3215,80 +2885,6 @@ pub async fn sys_abort_save_as(
     .await
 }
 
-pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let list = pm
-            .list_bindings_for_pid(pid)
-            .await
-            .map_err(|e| ClientError::from_vfs("list bindings", &e))?;
-        Ok(list
-            .into_iter()
-            .map(|b| BindingEntryInfo {
-                scope: map_binding_scope(b.scope),
-                match_kind: map_binding_match_kind(b.match_kind),
-                key: b.key,
-                target_package_id: b.target_package_id,
-                target_source_space_hex: b.target_source_space_hex,
-                target_unit_id: b.target_unit_id,
-            })
-            .collect())
-    })
-    .await
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
-)]
-pub async fn bindings_set(
-    node_id: u64,
-    pid: u64,
-    scope: BindingScopeKind,
-    match_kind: BindingMatchKindInfo,
-    key: String,
-    target_package_id: String,
-    target_source_space_hex: Option<String>,
-    target_unit_id: Option<String>,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.set_binding_for_pid(
-            pid,
-            unmap_binding_scope(scope),
-            unmap_binding_match_kind(match_kind),
-            &key,
-            &target_package_id,
-            target_source_space_hex,
-            target_unit_id,
-        )
-        .await
-        .map_err(|e| ClientError::from_vfs("set binding", &e))
-    })
-    .await
-}
-
-pub async fn bindings_clear(
-    node_id: u64,
-    pid: u64,
-    scope: BindingScopeKind,
-    match_kind: BindingMatchKindInfo,
-    key: String,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.clear_binding_for_pid(
-            pid,
-            unmap_binding_scope(scope),
-            unmap_binding_match_kind(match_kind),
-            &key,
-        )
-        .await
-        .map_err(|e| ClientError::from_vfs("clear binding", &e))
-    })
-    .await
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
@@ -3357,66 +2953,6 @@ pub async fn proc_check_http_target(
         pm.check_process_http_target(pid, &scheme, &host, port)
             .await
             .map_err(|e| ClientError::from_vfs("check http target", &e))
-    })
-    .await
-}
-
-pub async fn proc_approve_http_host(
-    node_id: u64,
-    pid: u64,
-    host: String,
-    port: u16,
-    persist: bool,
-) -> Result<ApprovedHttpHostInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.approve_process_http_host(pid, &host, port, persist)
-            .await
-            .map_err(|e| ClientError::from_vfs("approve http host", &e))
-    })
-    .await
-}
-
-pub async fn revoke_approved_http_host(
-    node_id: u64,
-    context_domain_hex: String,
-    package_ref_key: String,
-    unit_id: String,
-    host: String,
-    port: u16,
-) -> Result<bool, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let actor = fabric
-            .local_user()
-            .await
-            .map_err(|e| ClientError::from_fabric("revoke http host local_user", &e))?;
-        pm.revoke_approved_http_host(
-            actor,
-            &context_domain_hex,
-            &package_ref_key,
-            &unit_id,
-            &host,
-            port,
-        )
-        .await
-        .map_err(|e| ClientError::from_vfs("revoke http host", &e))
-    })
-    .await
-}
-
-pub async fn list_approved_http_hosts(
-    node_id: u64,
-) -> Result<Vec<ApprovedHttpHostInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let actor = fabric
-            .local_user()
-            .await
-            .map_err(|e| ClientError::from_fabric("list http hosts local_user", &e))?;
-        pm.list_approved_http_hosts(actor)
-            .await
-            .map_err(|e| ClientError::from_vfs("list http hosts", &e))
     })
     .await
 }
@@ -3553,19 +3089,6 @@ pub async fn proc_close_instance(
             }
             None => Ok(None),
         }
-    })
-    .await
-}
-
-pub async fn proc_set_suspendable(
-    node_id: u64,
-    pid: u64,
-    suspendable: bool,
-) -> Result<bool, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        pm.set_instance_suspendable(pid, suspendable)
-            .map_err(|e| ClientError::from_vfs("set suspendable", &e))
     })
     .await
 }
@@ -4370,72 +3893,6 @@ pub async fn sys_commit_host_asset_from_vfs(
     .await
 }
 
-pub async fn host_set_asset_bytes(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    file_name: String,
-    bytes: Vec<u8>,
-) -> Result<HostAssetInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        host_assets::set_host_asset_bytes(&fabric, &pm, caller_pid, &slot, &file_name, &bytes).await
-    })
-    .await
-}
-
-pub async fn host_clear_asset(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        host_assets::clear_host_asset(&fabric, &pm, caller_pid, &slot).await
-    })
-    .await
-}
-
-pub async fn host_get_asset_meta(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-) -> Result<Option<HostAssetInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        host_assets::get_host_asset_meta(&fabric, &pm, caller_pid, &slot).await
-    })
-    .await
-}
-
-pub async fn host_read_asset_range(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    offset: u64,
-    len: u64,
-) -> Result<VfsReadChunkInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        host_assets::read_host_asset_range(&fabric, &pm, caller_pid, &slot, offset, len).await
-    })
-    .await
-}
-
-fn map_image_bounds(bounds: Option<SafeImageBoundsInfo>) -> SafeImageBounds {
-    match bounds {
-        Some(b) => SafeImageBounds {
-            max_bytes: b.max_bytes,
-            max_width: b.max_width,
-            max_height: b.max_height,
-            max_frames: b.max_frames,
-            max_total_pixels: b.max_total_pixels,
-        }
-        .clamped(),
-        None => SafeImageBounds::AVATAR_DEFAULT,
-    }
-}
-
 fn map_safe_raster(img: SafeRasterImage) -> SafeRasterImageInfo {
     SafeRasterImageInfo {
         bytes: img.bytes,
@@ -4448,26 +3905,4 @@ fn map_safe_raster(img: SafeRasterImage) -> SafeRasterImageInfo {
         animated: img.animated,
         creator_user_hex: img.creator_user_hex,
     }
-}
-
-pub async fn media_sanitize_raster(
-    bytes: Vec<u8>,
-    bounds: Option<SafeImageBoundsInfo>,
-) -> Result<SafeRasterImageInfo, ClientError> {
-    let img = media::sanitize_raster(&bytes, map_image_bounds(bounds))?;
-    Ok(map_safe_raster(img))
-}
-
-pub async fn media_read_safe_image(
-    node_id: u64,
-    caller_pid: u64,
-    path: String,
-    bounds: Option<SafeImageBoundsInfo>,
-) -> Result<SafeRasterImageInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let img = media::read_safe_image(&pm, caller_pid, &path, map_image_bounds(bounds)).await?;
-        Ok(map_safe_raster(img))
-    })
-    .await
 }

@@ -4,11 +4,11 @@ import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
 import 'surface_frame_spec.dart';
 
-const String _capWm = 'sys:wm';
-const String _capSpacesRead = 'sys:spaces:read';
+const String _capWm = 'srv:connect:kernel.wm@1';
+const String _capSpacesRead = 'srv:connect:kernel.spaces.read@1';
 const String _capMediaMicrophone = 'io:media:microphone';
-const String _capHostAssetRead = 'sys:host:asset_read';
-const String _capHostAssetWrite = 'sys:host:asset_write';
+const String _capHostAssetRead = 'srv:connect:kernel.host.assets.read@1';
+const String _capHostAssetWrite = 'srv:connect:kernel.host.assets.write@1';
 
 /// Platform-agnostic Stage transport hooks implemented by
 /// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
@@ -94,9 +94,9 @@ class CompositorController {
   static const Set<String> _foregroundHostOpMethods = <String>{
     'host.openSecurityAction',
     'pkg.installFromSource',
-    'sys.requestMount',
-    'sys.requestSpaceMount',
-    'sys.pickFiles',
+    'portal.pick',
+    'permissions.request',
+    'permissions.setByHost',
     'sys.saveAs',
     'sys.beginSaveAs',
     'sys.open',
@@ -111,9 +111,9 @@ class CompositorController {
   static const Set<String> _modalHostOpMethods = <String>{
     'host.openSecurityAction',
     'pkg.installFromSource',
-    'sys.requestMount',
-    'sys.requestSpaceMount',
-    'sys.pickFiles',
+    'portal.pick',
+    'permissions.request',
+    'permissions.setByHost',
     'sys.saveAs',
     'sys.beginSaveAs',
     'sys.setHostAsset',
@@ -527,7 +527,6 @@ class CompositorController {
           'launchType': proc.launchType,
           'role': 'window',
           'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
-          'suspendable': false,
           'activeTarget': ev.launchTarget,
           'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
           'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,
@@ -837,17 +836,6 @@ class CompositorController {
           params: params,
           connectionId: connectionId,
         );
-
-      case 'lifecycle.setSuspendable':
-        await gateway.setSuspendable(
-          pid: callerPid,
-          suspendable: params['suspendable'] == true,
-        );
-        return null;
-
-      case 'lifecycle.ackSuspend':
-        // Acknowledged checkpoint; runtime suspend orchestration completes cleanly.
-        return null;
 
       case 'nav.setCanGoBack':
         final sid = _surfaceIdByPid[callerPid];
@@ -1211,7 +1199,6 @@ class CompositorController {
       'launchType': proc.launchType,
       'role': 'window',
       'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
-      'suspendable': false,
       'activeTarget': _initialTargetBySurfaceId[res.surfaceId],
       'windowTitle': _windowMetaBySurfaceId[res.surfaceId]?.title,
       'windowSubtitle': _windowMetaBySurfaceId[res.surfaceId]?.subtitle,
@@ -1254,22 +1241,11 @@ class CompositorController {
             'state': 'Running',
             'pid': ?parsedPid,
           },
-          'suspending' => <String, Object?>{
-            'state': 'Suspending',
-            'pid': ?parsedPid,
-            'suspendReqId': (rawState['suspendReqId'] as num?)?.toInt() ?? 0,
-          },
-          'resuming' => <String, Object?>{
-            'state': 'Resuming',
-            'opId': (rawState['opId'] as num?)?.toInt() ?? 0,
-          },
           _ => const <String, Object?>{'state': 'Dormant'},
         };
 
         final lifecycleState = switch (kind) {
           'running' => SurfaceLifecycleState.running,
-          'suspending' => SurfaceLifecycleState.suspending,
-          'resuming' => SurfaceLifecycleState.resuming,
           _ => SurfaceLifecycleState.dormant,
         };
         _instanceIdBySurfaceId[surfaceId] = instanceId;
@@ -1302,7 +1278,6 @@ class CompositorController {
           'launchType': m['launchType']?.toString() ?? 'singleton',
           'role': 'window',
           'lifecycle': lifecycle,
-          'suspendable': m['suspendable'] == true,
           'activeTarget': _initialTargetBySurfaceId[surfaceId],
           'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
           'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,
@@ -1393,7 +1368,6 @@ class CompositorController {
         'launchType': proc.launchType,
         'role': 'window',
         'lifecycle': <String, Object?>{'state': 'Running', 'pid': proc.pid},
-        'suspendable': false,
         'activeTarget': _initialTargetBySurfaceId[surfaceId],
         'windowTitle': _windowMetaBySurfaceId[surfaceId]?.title,
         'windowSubtitle': _windowMetaBySurfaceId[surfaceId]?.subtitle,

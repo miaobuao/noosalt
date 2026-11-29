@@ -1,9 +1,7 @@
 import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
 import {
-  allocateCtxMountPoint,
   isScratchDirPath,
   loadWorkspaces,
-  normalizeSpaceSubpath,
   removeWorkspaceRecord,
   upsertWorkspaceRecord,
   type WorkspaceStoreVfs,
@@ -13,6 +11,7 @@ import {
   formatResolvedWorkspaceSection,
   formatWorkspaceInstructionsSection,
   formatWorkspaceMountsSection,
+  isWorkspaceHandleMount,
   MAX_TOTAL_PROJECT_INSTRUCTIONS_BYTES,
   type InstructionDiscoveryRoot,
   type ProjectInstructionFile,
@@ -69,7 +68,6 @@ export interface WorkspaceService {
   createWorkspace(input: CreateWorkspaceInput): Promise<AgentWorkspace>;
   updateWorkspace(workspaceId: string, patch: UpdateWorkspaceInput): Promise<AgentWorkspace>;
   deleteWorkspace(workspaceId: string): Promise<void>;
-  allocateMountPoint(label: string, fallbackSeed?: string): string;
   isMountPointReferencedByOtherWorkspace(mountPoint: string, excludeWorkspaceId?: string): boolean;
   resolveThreadWorkspace(
     workspaceId?: string | null,
@@ -97,43 +95,23 @@ function formatMountSourceLabel(
   return source;
 }
 
-function parseSpaceMountSubpath(source: string): { spaceHex: string; subpath: string } | null {
-  if (!source.startsWith("space:")) return null;
-  const rest = source.slice("space:".length);
-  const colonIdx = rest.indexOf(":");
-  if (colonIdx <= 0) {
-    return { spaceHex: rest.toLowerCase(), subpath: "/" };
-  }
-  return {
-    spaceHex: rest.slice(0, colonIdx).toLowerCase(),
-    subpath: normalizeSpaceSubpath(rest.slice(colonIdx + 1)),
-  };
-}
-
 function matchLiveMount(
   folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
-  ctxMounts: ReadonlyArray<VfsMountInfo>,
+  openMounts: ReadonlyArray<VfsMountInfo>,
 ): VfsMountInfo | null {
-  const exactMp = ctxMounts.find((m) => m.mountPoint === folder.mountPoint);
-  if (exactMp) return exactMp;
-  const targetSubpath = normalizeSpaceSubpath(folder.spaceSubpath);
-  for (const m of ctxMounts) {
-    const parsed = parseSpaceMountSubpath(m.source);
-    if (
-      parsed &&
-      parsed.spaceHex === folder.spaceHex.toLowerCase() &&
-      parsed.subpath === targetSubpath
-    ) {
-      return m;
-    }
-  }
-  return null;
+  return (
+    openMounts.find(
+      (m) =>
+        m.mountPoint === folder.mountPoint ||
+        m.mountPoint === `/open/${folder.handleId}`,
+    ) ?? null
+  );
 }
 
 /**
  * Authoritative workspace runtime service owning:
  * - Persisted named multi-folder Workspaces (`/data/config/workspaces.json`)
- * - Live process `/ctx/*` and `/scratch` mounts & Space display names
+ * - Live process `/open/*` and `/scratch` mounts & Space display names
  * - Per-thread workspace resolution (named workspace or automatic per-thread scratch workspace)
  * - Scoped multi-folder `AGENTS.md`/`CLAUDE.md` discovery into `ContextRegistry`
  */
@@ -182,7 +160,7 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
 
       const getCtxMounts = (): VfsMountInfo[] =>
         snapshot.mounts
-          .filter((m) => m.mountPoint.startsWith("/ctx/"))
+          .filter(isWorkspaceHandleMount)
           .slice()
           .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint));
 
@@ -270,10 +248,12 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
           const live = matchLiveMount(folder, ctxMounts);
           const effectivePath = live?.mountPoint ?? folder.mountPoint;
           if (live) referencedCtxMountPoints.add(live.mountPoint);
-          const spaceName = snapshot.spaceNamesByHex[folder.spaceHex];
+          const spaceName = folder.spaceHex
+            ? snapshot.spaceNamesByHex[folder.spaceHex]
+            : undefined;
           const sourceLabel = spaceName
-            ? `${spaceName}${folder.spaceSubpath !== "/" ? `:${folder.spaceSubpath}` : ""}`
-            : `space:${folder.spaceHex.slice(0, 8)}${folder.spaceSubpath !== "/" ? `:${folder.spaceSubpath}` : ""}`;
+            ? spaceName
+            : live?.source || `handle:${folder.handleId}`;
           return {
             id: folder.id,
             kind: "space",
@@ -284,8 +264,8 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
             writable: live ? live.writable : false,
             desiredWritable: folder.writable,
             sourceLabel,
-            spaceHex: folder.spaceHex,
-            spaceSubpath: folder.spaceSubpath,
+            handleId: folder.handleId,
+            ...(folder.spaceHex ? { spaceHex: folder.spaceHex } : {}),
           };
         });
 
@@ -455,7 +435,7 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
         hasWritableCtxMount() {
           return (
             hasScratchMount() ||
-            snapshot.mounts.some((m) => m.mountPoint.startsWith("/ctx/") && m.writable)
+            snapshot.mounts.some((m) => isWorkspaceHandleMount(m) && m.writable)
           );
         },
 
@@ -579,19 +559,6 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
             workspaces = workspaces.filter((w) => w.id !== workspaceId);
           }
           emitWorkspacesChanged("workspace:deleted");
-        },
-
-        allocateMountPoint(label, fallbackSeed) {
-          const used = new Set<string>();
-          for (const m of snapshot.mounts) {
-            if (m.mountPoint.startsWith("/ctx/")) used.add(m.mountPoint);
-          }
-          for (const ws of workspaces) {
-            for (const f of ws.folders) {
-              if (f.kind === "space") used.add(f.mountPoint);
-            }
-          }
-          return allocateCtxMountPoint(label, used, fallbackSeed);
         },
 
         isMountPointReferencedByOtherWorkspace(mountPoint, excludeWorkspaceId) {

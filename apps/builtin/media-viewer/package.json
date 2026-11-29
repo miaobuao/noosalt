@@ -25,13 +25,20 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "intent:save_as"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.save_as@1"
+              ]
+            }
           },
           {
-            "id": "intent:set_host_asset",
-            "slots": [
-              "workbench.backdrop"
-            ]
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.host_asset@1"
+              ]
+            }
           }
         ],
         "triggers": [

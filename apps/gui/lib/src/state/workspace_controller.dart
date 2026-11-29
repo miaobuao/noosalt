@@ -95,6 +95,37 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
 
   HostAssetInfoDto? cachedHostAsset(String slot) => _hostAssets[slot];
 
+  void updateCachedHostAsset(String slot, HostAssetInfoDto? info) {
+    final prev = _hostAssets[slot];
+    if (info == prev) return;
+    if (info == null) {
+      _hostAssets.remove(slot);
+    } else {
+      _hostAssets[info.slot] = info;
+    }
+    _safeNotify();
+  }
+
+  void notifySpaceMutated({BigInt? nodeId}) {
+    final targetNodeId = nodeId ?? this.nodeId;
+    if (targetNodeId == null) return;
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.spaceEventSeq++;
+      _safeNotify();
+    }
+  }
+
+  void notifyPackagesMutated({BigInt? nodeId}) {
+    final targetNodeId = nodeId ?? this.nodeId;
+    if (targetNodeId == null) return;
+    final session = sessionForNode(targetNodeId);
+    if (session != null) {
+      session.packagesEventSeq++;
+      _safeNotify();
+    }
+  }
+
   SafeRasterImageDto? get activeSelfAvatar {
     final acct = activeAccount;
     if (acct == null ||

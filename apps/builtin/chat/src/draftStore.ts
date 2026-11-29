@@ -1,4 +1,7 @@
-import type { PickedFilePayload } from "@spacekernel/sdk";
+export interface ChatAttachmentFile {
+  name: string;
+  bytes: Uint8Array;
+}
 
 export const DRAFTS_DIR = "/var/drafts";
 export const DRAFT_SCHEMA_VERSION = 1;
@@ -16,7 +19,7 @@ export interface DraftVfsAdapter {
 
 export type DraftAttachment =
   | { kind: "none" }
-  | { kind: "ready"; file: PickedFilePayload }
+  | { kind: "ready"; file: ChatAttachmentFile }
   | { kind: "corrupt"; name: string };
 
 export const NO_DRAFT_ATTACHMENT: DraftAttachment = { kind: "none" };
@@ -183,7 +186,7 @@ async function cleanupGenerationParts(
 async function writeImmutableAttachmentChunks(
   vfs: DraftVfsAdapter,
   prefix: string,
-  attachment: PickedFilePayload | null,
+  attachment: ChatAttachmentFile | null,
   chunkBytes: number,
 ): Promise<AttachmentMetaV1 | null> {
   if (!attachment) {

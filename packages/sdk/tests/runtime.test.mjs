@@ -233,20 +233,21 @@ test("strips AbortSignal from RPC params in saveAs, requestMount, and createInvi
   saveAc.abort();
   await assert.rejects(saveP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
-  // 2. sys.requestMount (object form)
-  const mountAc = new AbortController();
-  const mountP = api.sys.requestMount({
-    mountPoint: "/space/shared",
-    spaceSubpath: "/",
+  // 2. portal.pick (strips AbortSignal and cancels cleanly)
+  const pickAc = new AbortController();
+  const pickP = api.portal.pick({
+    kind: "directory",
     writable: true,
-    signal: mountAc.signal,
+    persistent: true,
+    signal: pickAc.signal,
   });
   await Promise.resolve();
   assert.equal(port.sent.length, 2);
   assert.equal("signal" in port.sent[1].payload.params, false);
-  assert.equal(port.sent[1].payload.params.mountPoint, "/space/shared");
-  mountAc.abort();
-  await assert.rejects(mountP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
+  assert.equal(port.sent[1].payload.method, "portal.pick");
+  assert.equal(port.sent[1].payload.params.kind, "directory");
+  pickAc.abort();
+  await assert.rejects(pickP, (err) => err.name === "SpaceKernelError" && err.code === "Cancelled");
 
   // 3. members.createInvite
   const inviteAc = new AbortController();
@@ -375,22 +376,38 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
         headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
       });
     }
-    if (parsed.method === "sys.pickFiles") {
-      const replyFrame = encodeBinaryRpcFrame(
-        {
+    if (parsed.method === "portal.pick") {
+      return new Response(
+        JSON.stringify({
           ok: true,
-          binaryMode: "files",
-          files: [
-            { name: "a.bin", offset: 0, length: 2 },
-            { name: "b.bin", offset: 2, length: 3 },
+          result: [
+            {
+              handleId: "hi_1",
+              kind: "file",
+              path: "/open/hi_1/a.bin",
+              displayName: "a.bin",
+              writable: false,
+              persistent: false,
+              spaceHex: null,
+              size: 2,
+            },
+            {
+              handleId: "hi_2",
+              kind: "file",
+              path: "/open/hi_2/b.bin",
+              displayName: "b.bin",
+              writable: false,
+              persistent: false,
+              spaceHex: null,
+              size: 3,
+            },
           ],
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
         },
-        new Uint8Array([1, 2, 3, 4, 5]),
       );
-      return new Response(replyFrame, {
-        status: 200,
-        headers: { "Content-Type": SPACEKERNEL_FRAME_MIME },
-      });
     }
     if (parsed.method === "vfs.mkdir") {
       mkdirParams.push(parsed.params);
@@ -485,12 +502,12 @@ test("native loopback transport uses binary framing, X-SpaceKernel-Token, replac
   assert.equal("exitCode" in ptyRes, false, "Idle PTY result must omit exitCode");
   assert.deepEqual(Array.from(ptyRes.output), [111, 107]);
 
-  const picked = await api.sys.pickFiles();
+  const picked = await api.portal.pick({ kind: "file", source: "device", multiple: true });
   assert.equal(picked.length, 2);
-  assert.equal(picked[0].name, "a.bin");
-  assert.deepEqual(Array.from(picked[0].bytes), [1, 2]);
-  assert.equal(picked[1].name, "b.bin");
-  assert.deepEqual(Array.from(picked[1].bytes), [3, 4, 5]);
+  assert.equal(picked[0].displayName, "a.bin");
+  assert.equal(picked[0].path, "/open/hi_1/a.bin");
+  assert.equal(picked[1].displayName, "b.bin");
+  assert.equal(picked[1].path, "/open/hi_2/b.bin");
 
   await api.vfs.mkdir("/space/apps", { writePolicy: "managers_only" });
   await api.vfs.mkdir("/space/default");
@@ -582,7 +599,7 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   assert.deepEqual(metaSeen, { status: 200, contentType: "text/event-stream" });
   assert.deepEqual(chunks, ["data: hi\n\n"]);
 
-  // 2. vfs.readVersionText + sys.requestSpaceMount + sys.revokeMount
+  // 2. vfs.readVersionText + portal.pick + permissions.revoke
   const verP = api.vfs.readVersionText("/data/sessions/s1.jsonl", "ver_1");
   await Promise.resolve();
   assert.equal(port.sent[1].payload.method, "vfs.readVersion");
@@ -590,28 +607,45 @@ test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support a
   port.respond({ id: port.sent[1].payload.id, ok: true, result: { text: "{\"v\":1}\n" } });
   assert.equal(await verP, "{\"v\":1}\n");
 
-  const mountP = api.sys.requestSpaceMount({
-    spaceHex: "space_a",
-    mountPoint: "/ctx/alpha",
-    spaceSubpath: "/",
+  const pickDirP = api.portal.pick({
+    kind: "directory",
     writable: true,
+    persistent: true,
   });
   await Promise.resolve();
-  assert.equal(port.sent[2].payload.method, "sys.requestSpaceMount");
+  assert.equal(port.sent[2].payload.method, "portal.pick");
   port.respond({
     id: port.sent[2].payload.id,
     ok: true,
-    result: [{ mountPoint: "/ctx/alpha", writable: true, source: "space:space_a:/" }],
+    result: [
+      {
+        handleId: "hs_alpha",
+        kind: "directory",
+        path: "/open/hs_alpha",
+        displayName: "Alpha",
+        writable: true,
+        persistent: true,
+        spaceHex: "space_a",
+        size: null,
+      },
+    ],
   });
-  const granted = await mountP;
+  const granted = await pickDirP;
   assert.equal(granted.length, 1);
-  assert.equal(granted[0].mountPoint, "/ctx/alpha");
+  assert.equal(granted[0].path, "/open/hs_alpha");
 
-  const revokeP = api.sys.revokeMount("/ctx/alpha");
+  const revokeP = api.permissions.revoke({ kind: "handle", handleId: "hs_alpha" });
   await Promise.resolve();
-  assert.equal(port.sent[3].payload.method, "sys.revokeMount");
-  port.respond({ id: port.sent[3].payload.id, ok: true, result: [] });
-  assert.deepEqual(await revokeP, []);
+  assert.equal(port.sent[3].payload.method, "permissions.revoke");
+  assert.deepEqual(port.sent[3].payload.params, {
+    target: { kind: "handle", handleId: "hs_alpha" },
+  });
+  port.respond({
+    id: port.sent[3].payload.id,
+    ok: true,
+    result: { state: "prompt", persistence: null },
+  });
+  assert.deepEqual(await revokeP, { state: "prompt", persistence: null });
 
   // 3. shell.exec forwards readOnly only when enabled and strips AbortSignal
   const shellAc = new AbortController();
@@ -1157,20 +1191,6 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
   port1.respond({ id: port1.sent[1].payload.id, ok: true, result: [] });
   assert.deepEqual(await listP, []);
 
-  // Before-suspend callback triggers lifecycle.ackSuspend
-  let checkpointed = false;
-  stageApi.lifecycle.onBeforeSuspend(async () => {
-    checkpointed = true;
-  });
-  port1.respond({
-    event: "lifecycle-before-suspend",
-    suspendReqId: "susp-7",
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(checkpointed, true);
-  assert.equal(port1.sent[2].payload.method, "lifecycle.ackSuspend");
-  assert.deepEqual(port1.sent[2].payload.params, { suspendReqId: "susp-7" });
-
   // Nav back & host action
   let backed = false;
   stageApi.nav.onBack(() => {
@@ -1181,9 +1201,9 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
 
   const secP = stageApi.host.openSecurityAction("create_space");
   await Promise.resolve();
-  assert.equal(port1.sent[3].payload.method, "host.openSecurityAction");
-  assert.deepEqual(port1.sent[3].payload.params, { action: "create_space" });
-  port1.respond({ id: port1.sent[3].payload.id, ok: true, result: null });
+  assert.equal(port1.sent[2].payload.method, "host.openSecurityAction");
+  assert.deepEqual(port1.sent[2].payload.params, { action: "create_space" });
+  port1.respond({ id: port1.sent[2].payload.id, ok: true, result: null });
   await secP;
 });
 

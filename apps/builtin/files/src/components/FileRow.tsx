@@ -19,13 +19,15 @@ export interface FileRowProps {
   fullPath: string;
   isAppPkg: boolean;
   canWrite: boolean;
+  canExternalOpen?: boolean;
+  sublabelOverride?: string | null;
   selected: boolean;
   conflictCount?: number;
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
   onOpenDir: (fullPath: string) => void;
-  onOpenFile: (fullPath: string, forceChooser: boolean) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
   onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onRename: (fullPath: string, name: string) => void;
   onDelete: (fullPath: string, name: string, isDir: boolean) => void;
@@ -41,6 +43,7 @@ export interface FileRowProps {
 
 export function FileRow(props: FileRowProps) {
   const isDir = () => props.item.kind === "Directory";
+  const isAppendLog = () => props.item.kind === "AppendLog";
   const policyLabel = () => {
     const policy = props.item.writePolicy;
     if (policy === "managers_only") {
@@ -85,7 +88,7 @@ export function FileRow(props: FileRowProps) {
         onClick={() => {
           props.onSelect(props.fullPath);
           if (isDir()) props.onOpenDir(props.fullPath);
-          else props.onOpenFile(props.fullPath, false);
+          else props.onOpenFile(props.fullPath, false, props.item);
         }}
       >
         <FileThumbnail
@@ -98,6 +101,11 @@ export function FileRow(props: FileRowProps) {
           variant="row"
         />
         <span class="ns-truncate">{props.item.name}</span>
+        <Show when={isAppendLog()}>
+          <span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-semibold tracking-wide text-amber-700 uppercase dark:text-amber-300">
+            LOG
+          </span>
+        </Show>
       </button>
 
       <Show when={(props.conflictCount ?? 0) > 1}>
@@ -138,7 +146,7 @@ export function FileRow(props: FileRowProps) {
         )}
       </Show>
 
-      <Show when={!isDir() && typeof props.item.size === "number"}>
+      <Show when={!isDir() && !isAppendLog() && typeof props.item.size === "number"}>
         <span
           class="shrink-0 text-[0.75rem] whitespace-nowrap text-ui-muted"
           title={props.dict.bytesExact(props.item.size)}
@@ -146,14 +154,20 @@ export function FileRow(props: FileRowProps) {
           {props.dict.formatSize(props.item.size)}
         </span>
       </Show>
+      <Show when={isAppendLog()}>
+        <span class="shrink-0 text-[0.75rem] whitespace-nowrap text-ui-muted">
+          {props.dict.appendLogBadge}
+        </span>
+      </Show>
       <Show when={isDir()}>
         <span class="shrink-0 text-[0.75rem] whitespace-nowrap text-ui-muted">
-          {props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel}
+          {props.sublabelOverride ??
+            (props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel)}
         </span>
       </Show>
 
       <div class="entry-actions pointer-events-none flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-140 group-focus-within:pointer-events-auto group-focus-within:max-w-[180px] group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:max-w-[180px] group-hover:opacity-100 max-[540px]:pointer-events-auto max-[540px]:max-w-[180px] max-[540px]:opacity-100">
-        <Show when={!isDir()}>
+        <Show when={!isDir() && !isAppendLog() && (props.canExternalOpen ?? true)}>
           <NsIconButton
             size="sm"
             data-open-with={props.item.name}
@@ -162,7 +176,7 @@ export function FileRow(props: FileRowProps) {
             aria-label={props.dict.openWith}
             onClick={(e) => {
               e.stopPropagation();
-              props.onOpenFile(props.fullPath, true);
+              props.onOpenFile(props.fullPath, true, props.item);
             }}
           >
             <ExternalLinkIcon size={14} strokeWidth={2} />

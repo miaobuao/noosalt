@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU64;
 
 use super::error::ClientError;
 
@@ -256,13 +256,6 @@ pub enum ProfileAvatarUpdate {
     Clear,
 }
 
-/// Security portal action groups enforced under `intent:security`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SecurityActionGroupKind {
-    SpaceLifecycle,
-    AccountAndDevice,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileVersionInfo {
     pub version_hex: String,
@@ -313,13 +306,6 @@ pub struct ApproverPairingInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InvitationCreated {
-    pub invitation_hex: String,
-    pub domain_hex: String,
-    pub bundle_hex: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvitationClaimed {
     pub invitation_hex: String,
     pub domain_hex: String,
@@ -338,34 +324,6 @@ pub struct PendingInvitationInfo {
     pub phase: InvitationPhaseKind,
     pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter_hex: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum GrantAudienceInfo {
-    Targeted { user_hex: String },
-    Open { max_uses: Option<NonZeroU32> },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrantLifecycleKind {
-    Active,
-    Revoked,
-    Exhausted,
-    Expired,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SpaceGrantInfo {
-    pub grant_id_hex: String,
-    pub domain_hex: String,
-    pub space_hex: Option<String>,
-    pub issuer_hex: String,
-    pub role: GrantableRoleKind,
-    pub include_history: bool,
-    pub audience: GrantAudienceInfo,
-    pub expires_at_unix_secs: Option<NonZeroU64>,
-    pub uses: u32,
-    pub lifecycle: GrantLifecycleKind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -403,9 +361,18 @@ pub struct BinaryAttachment {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingHostApprovalPrompt {
+    pub approval_id: String,
+    pub contract: String,
+    pub operation: String,
+    pub details_json: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCallResponse {
     pub result_json: String,
     pub binary: Option<BinaryAttachment>,
+    pub pending_approval: Option<PendingHostApprovalPrompt>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -725,16 +692,6 @@ pub struct SaveBindingSpec {
     pub match_kind: BindingMatchKindInfo,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BindingEntryInfo {
-    pub scope: BindingScopeKind,
-    pub match_kind: BindingMatchKindInfo,
-    pub key: String,
-    pub target_package_id: String,
-    pub target_source_space_hex: Option<String>,
-    pub target_unit_id: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenHandlerMatchTierKind {
     Exact,
@@ -766,16 +723,6 @@ pub enum HttpHostPolicyDecision {
     Denied {
         reason: String,
     },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ApprovedHttpHostInfo {
-    pub actor_hex: String,
-    pub context_domain_hex: String,
-    pub package_ref_key: String,
-    pub unit_id: String,
-    pub host: String,
-    pub port: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -829,25 +776,6 @@ impl CommittedOpenOutcome {
 pub struct CommittedOpenInfo {
     pub outcome: CommittedOpenOutcome,
     pub target: OpenTargetInfo,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageInstallOutcomeInfo {
-    pub summary: PackageSummaryInfo,
-    pub killed_pids: Vec<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageUpdateOutcomeInfo {
-    pub reapproval_required: bool,
-    pub summary: PackageSummaryInfo,
-    pub killed_pids: Vec<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageUninstallOutcomeInfo {
-    pub removed: bool,
-    pub killed_pids: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1091,15 +1019,6 @@ pub struct AccountsWorkspace {
     pub preferences: ClientPreferences,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SafeImageBoundsInfo {
-    pub max_bytes: u64,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub max_frames: u32,
-    pub max_total_pixels: u64,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SafeRasterImageInfo {
     pub bytes: Vec<u8>,
@@ -1111,4 +1030,119 @@ pub struct SafeRasterImageInfo {
     pub frames: u32,
     pub animated: bool,
     pub creator_user_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PickedHandleInfo {
+    pub handle_id: String,
+    pub kind: String,
+    pub path: String,
+    pub display_name: String,
+    pub writable: bool,
+    pub persistent: bool,
+    pub space_hex: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PickedHandleOutcomeInfo {
+    pub handle: PickedHandleInfo,
+    pub mounts: Vec<VfsMountInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PermissionTargetInput {
+    Capability {
+        key: String,
+    },
+    HttpEndpoint {
+        scheme: String,
+        host: String,
+        port: u16,
+    },
+    Handle {
+        handle_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionStateKind {
+    Granted,
+    Prompt,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionPersistenceKind {
+    Session,
+    Persistent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionDecisionKind {
+    GrantSession,
+    GrantPersistent,
+    Prompt,
+    Deny,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionQueryInfo {
+    pub state: PermissionStateKind,
+    pub persistence: Option<PermissionPersistenceKind>,
+    pub handle: Option<PickedHandleInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionRequestOutcomeInfo {
+    pub state: PermissionStateKind,
+    pub persistence: Option<PermissionPersistenceKind>,
+    pub approval_id: Option<String>,
+    pub reason: Option<String>,
+    pub handle: Option<PickedHandleInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionProcessUpdateInfo {
+    pub pid: u64,
+    pub mounts: Vec<VfsMountInfo>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionCommitInfo {
+    pub state: PermissionStateKind,
+    pub persistence: Option<PermissionPersistenceKind>,
+    pub handle: Option<PickedHandleInfo>,
+    pub updates: Vec<PermissionProcessUpdateInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubjectGrantItemInfo {
+    pub target: PermissionTargetInput,
+    pub state: PermissionStateKind,
+    pub persistence: Option<PermissionPersistenceKind>,
+    pub handle: Option<PickedHandleInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubjectPermissionsInfo {
+    pub actor_hex: String,
+    pub context_domain_hex: String,
+    pub package_ref_key: String,
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub unit_id: String,
+    pub app_name: BTreeMap<String, String>,
+    pub icon_data_url: Option<String>,
+    pub scope: DomainKindInfo,
+    pub entries: Vec<SubjectGrantItemInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpacePickerEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
 }

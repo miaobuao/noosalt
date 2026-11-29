@@ -25,7 +25,6 @@ export const en = {
   splitRight: "Split Right",
   splitDown: "Split Down",
   dormant: "Suspended",
-  resuming: "Resuming...",
   emptyWorkspaceTitle: "Open an app to start",
   emptyWorkspaceHint: "Pick a pinned app from the Dock or open the App Drawer.",
   openDrawerAction: "Open App Drawer",

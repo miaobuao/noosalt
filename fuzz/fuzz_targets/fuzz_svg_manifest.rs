@@ -28,17 +28,19 @@ fn escape_json_str(raw: &str) -> String {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Raw SVG sanitizer & icon magic-byte sniffer must never panic or accept active SVG vectors.
+    // 1. SVG & raster icon validators must never panic and must block active SVG XSS vectors.
     if validate_safe_svg(data).is_ok() {
-        let text = std::str::from_utf8(data).expect("validated SVG must be UTF-8");
-        let lower = text.to_ascii_lowercase();
+        let lower = String::from_utf8_lossy(data).to_ascii_lowercase();
         assert!(!lower.contains("<script"));
         assert!(!lower.contains("<foreignobject"));
         assert!(!lower.contains("javascript:"));
     }
-    let _ = validate_and_encode_icon("icon.svg", data);
-    let _ = validate_and_encode_icon("icon.png", data);
-    let _ = validate_and_encode_icon("icon.bin", data);
+    for ext in ["icon.svg", "icon.png", "icon.webp", "icon.gif", "icon.bin"] {
+        if let Ok((detected_ext, data_url)) = validate_and_encode_icon(ext, data) {
+            assert!(matches!(detected_ext, "svg" | "png" | "jpg" | "webp" | "gif"));
+            assert!(data_url.starts_with("data:image/"));
+        }
+    }
 
     // 2. Raw manifest parsing on arbitrary bytes.
     let _ = SpaceManifest::parse_validated(data);
@@ -85,26 +87,29 @@ fuzz_target!(|data: &[u8]| {
         let ver_esc = escape_json_str(&ver);
         let host_esc = escape_json_str(&host);
         let mount_esc = escape_json_str(&mount);
-        let topic_esc = escape_json_str(&topic);
+        let _topic_esc = escape_json_str(&topic);
 
         let mut caps = Vec::new();
         if with_http {
             caps.push(format!(
-                r#"{{"id":"sys.net@1:http","hosts":["{host_esc}"]}}"#
+                r#"{{"id":"io:http","arguments":{{"hosts":["{host_esc}"]}},"reason":{{"en":"Net"}}}}"#
             ));
         }
         if with_files {
-            caps.push(r#"{"id":"sys.spaces@1:mount_files"}"#.to_owned());
+            caps.push(
+                r#"{"id":"vfs:mount","arguments":{"scope":"all_spaces","node":"files","mode":"ro"},"reason":{"en":"Browse files"}}"#
+                    .to_owned(),
+            );
         }
         let caps_json = caps.join(",");
         let app_json = format!(
-            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}],"mounts":[{{"mountPoint":"{mount_esc}","kind":"space_files"}}],"events":{{"subscribe":["{topic_esc}"]}}}}}}"#
+            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"scope":"home","displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}]}}}}"#
         );
         let parsed = AppManifest::parse_validated(app_json.as_bytes(), &pkg);
         if with_http && with_files {
             assert!(
                 parsed.is_err(),
-                "mutual exclusion violated: spaces@1:mount_files combined with net@1:http"
+                "mutual exclusion violated: vfs:mount(all_spaces, files) combined with io:http"
             );
         }
 

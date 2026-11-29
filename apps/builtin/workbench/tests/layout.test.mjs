@@ -411,7 +411,6 @@ test("resolveInstanceTitle prioritizes live windowTitle, then activeTarget, then
     launchType: "specified",
     role: "window",
     lifecycle: { state: "Running", pid: 7 },
-    suspendable: false,
     activeTarget: { path: "/space/notes.md", name: "notes.md", mime: "text/markdown", writable: true },
   };
   assert.equal(resolveInstanceTitle({ ...base, windowTitle: "draft.md" }, "zh"), "draft.md");

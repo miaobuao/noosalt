@@ -4,6 +4,10 @@ export const filesZh: FilesDict = {
   root: "根目录",
   places: "位置",
   spacesSection: "空间卷",
+  systemSection: "系统位置",
+  systemRootLabel: "系统根目录",
+  localDeviceLabel: "本机系统",
+  allSpacesLabel: "全部空间",
   newSpace: "新建空间",
   joinSpace: "加入空间",
   removeSpace: "移除空间",
@@ -22,6 +26,35 @@ export const filesZh: FilesDict = {
   open: "打开",
   openFolder: "打开文件夹",
   openWith: "打开方式…",
+  inspectItem: "预览内容",
+  appendLogBadge: "追加日志",
+  previewBinarySummary: (sizeText: string) =>
+    `二进制文件（${sizeText}），暂不支持文本预览。`,
+  previewEmptyFile: "空文件 (0 B)",
+  previewEmptyLog: "暂无日志记录。",
+  previewLoading: "正在读取内容…",
+  previewRecordsCount: (n: number) => `共 ${n} 条日志记录`,
+  previewLoadOlder: "加载更早记录",
+  previewTruncated: (shownText: string, totalText: string) =>
+    `仅显示前 ${shownText}（共 ${totalText}）。`,
+  partitionHint: (name: string): string | null => {
+    switch (name) {
+      case "files":
+        return "用户文件工作区";
+      case "data":
+        return "应用私有加密数据";
+      case "apps":
+        return "空间应用包目录";
+      case "etc":
+        return "成员资料与配置";
+      case "share":
+        return "外部授权共享目录";
+      default:
+        return null;
+    }
+  },
+  copyPath: "复制路径",
+  pathCopied: "已复制路径",
   setAsWallpaper: "设为桌面壁纸",
   wallpaperUpdated: "桌面壁纸已更新",
   moreActions: "更多操作",

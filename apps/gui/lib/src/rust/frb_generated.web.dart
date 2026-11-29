@@ -72,9 +72,6 @@ abstract class GuiBridgeLibApiImplPlatform
   AppMountSpecDto dco_decode_app_mount_spec_dto(dynamic raw);
 
   @protected
-  ApprovedHttpHostDto dco_decode_approved_http_host_dto(dynamic raw);
-
-  @protected
   ApproverPairingDto dco_decode_approver_pairing_dto(dynamic raw);
 
   @protected
@@ -82,9 +79,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   BinaryAttachmentDto dco_decode_binary_attachment_dto(dynamic raw);
-
-  @protected
-  BindingEntryDto dco_decode_binding_entry_dto(dynamic raw);
 
   @protected
   BindingMatchKindDto dco_decode_binding_match_kind_dto(dynamic raw);
@@ -118,14 +112,6 @@ abstract class GuiBridgeLibApiImplPlatform
   EnrolleePairingDto dco_decode_box_autoadd_enrollee_pairing_dto(dynamic raw);
 
   @protected
-  GrantAudienceSpecDto dco_decode_box_autoadd_grant_audience_spec_dto(
-    dynamic raw,
-  );
-
-  @protected
-  HostAssetInfoDto dco_decode_box_autoadd_host_asset_info_dto(dynamic raw);
-
-  @protected
   int dco_decode_box_autoadd_i_32(dynamic raw);
 
   @protected
@@ -144,6 +130,21 @@ abstract class GuiBridgeLibApiImplPlatform
   PairingCandidateDto dco_decode_box_autoadd_pairing_candidate_dto(dynamic raw);
 
   @protected
+  PendingHostApprovalPromptDto
+  dco_decode_box_autoadd_pending_host_approval_prompt_dto(dynamic raw);
+
+  @protected
+  PermissionPersistenceDto dco_decode_box_autoadd_permission_persistence_dto(
+    dynamic raw,
+  );
+
+  @protected
+  PermissionTargetDto dco_decode_box_autoadd_permission_target_dto(dynamic raw);
+
+  @protected
+  PickedHandleDto dco_decode_box_autoadd_picked_handle_dto(dynamic raw);
+
+  @protected
   ProfileAvatarUpdateDto dco_decode_box_autoadd_profile_avatar_update_dto(
     dynamic raw,
   );
@@ -154,9 +155,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  SafeImageBoundsDto dco_decode_box_autoadd_safe_image_bounds_dto(dynamic raw);
-
-  @protected
   SafeRasterImageDto dco_decode_box_autoadd_safe_raster_image_dto(dynamic raw);
 
   @protected
@@ -164,9 +162,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
-
-  @protected
-  int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
@@ -234,15 +229,6 @@ abstract class GuiBridgeLibApiImplPlatform
   FileVersionDto dco_decode_file_version_dto(dynamic raw);
 
   @protected
-  GrantAudienceDto dco_decode_grant_audience_dto(dynamic raw);
-
-  @protected
-  GrantAudienceSpecDto dco_decode_grant_audience_spec_dto(dynamic raw);
-
-  @protected
-  GrantLifecycleDto dco_decode_grant_lifecycle_dto(dynamic raw);
-
-  @protected
   GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw);
 
   @protected
@@ -269,9 +255,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   InvitationClaimedDto dco_decode_invitation_claimed_dto(dynamic raw);
-
-  @protected
-  InvitationCreatedDto dco_decode_invitation_created_dto(dynamic raw);
 
   @protected
   InvitationPhaseDto dco_decode_invitation_phase_dto(dynamic raw);
@@ -303,13 +286,7 @@ abstract class GuiBridgeLibApiImplPlatform
   List<AppMountSpecDto> dco_decode_list_app_mount_spec_dto(dynamic raw);
 
   @protected
-  List<ApprovedHttpHostDto> dco_decode_list_approved_http_host_dto(dynamic raw);
-
-  @protected
   List<ApproverPairingDto> dco_decode_list_approver_pairing_dto(dynamic raw);
-
-  @protected
-  List<BindingEntryDto> dco_decode_list_binding_entry_dto(dynamic raw);
 
   @protected
   List<DeviceInfoDto> dco_decode_list_device_info_dto(dynamic raw);
@@ -345,6 +322,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<PermissionProcessUpdateDto>
+  dco_decode_list_permission_process_update_dto(dynamic raw);
+
+  @protected
   Uint64List dco_decode_list_prim_u_64_strict(dynamic raw);
 
   @protected
@@ -372,13 +353,21 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<SpaceGrantDto> dco_decode_list_space_grant_dto(dynamic raw);
+  List<SpacePickerEntryDto> dco_decode_list_space_picker_entry_dto(dynamic raw);
 
   @protected
   List<SpaceStorageDto> dco_decode_list_space_storage_dto(dynamic raw);
 
   @protected
   List<SpaceSummaryDto> dco_decode_list_space_summary_dto(dynamic raw);
+
+  @protected
+  List<SubjectGrantItemDto> dco_decode_list_subject_grant_item_dto(dynamic raw);
+
+  @protected
+  List<SubjectPermissionsDto> dco_decode_list_subject_permissions_dto(
+    dynamic raw,
+  );
 
   @protected
   List<UnitSummaryDto> dco_decode_list_unit_summary_dto(dynamic raw);
@@ -465,9 +454,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  HostAssetInfoDto? dco_decode_opt_box_autoadd_host_asset_info_dto(dynamic raw);
-
-  @protected
   int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
 
   @protected
@@ -490,9 +476,15 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  SafeImageBoundsDto? dco_decode_opt_box_autoadd_safe_image_bounds_dto(
-    dynamic raw,
-  );
+  PendingHostApprovalPromptDto?
+  dco_decode_opt_box_autoadd_pending_host_approval_prompt_dto(dynamic raw);
+
+  @protected
+  PermissionPersistenceDto?
+  dco_decode_opt_box_autoadd_permission_persistence_dto(dynamic raw);
+
+  @protected
+  PickedHandleDto? dco_decode_opt_box_autoadd_picked_handle_dto(dynamic raw);
 
   @protected
   SafeRasterImageDto? dco_decode_opt_box_autoadd_safe_raster_image_dto(
@@ -506,9 +498,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
-
-  @protected
-  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
@@ -525,9 +514,6 @@ abstract class GuiBridgeLibApiImplPlatform
   PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw);
 
   @protected
-  PackageInstallOutcomeDto dco_decode_package_install_outcome_dto(dynamic raw);
-
-  @protected
   PackageInstallStatusDto dco_decode_package_install_status_dto(dynamic raw);
 
   @protected
@@ -537,21 +523,55 @@ abstract class GuiBridgeLibApiImplPlatform
   PackageTargetDto dco_decode_package_target_dto(dynamic raw);
 
   @protected
-  PackageUninstallOutcomeDto dco_decode_package_uninstall_outcome_dto(
-    dynamic raw,
-  );
-
-  @protected
-  PackageUpdateOutcomeDto dco_decode_package_update_outcome_dto(dynamic raw);
-
-  @protected
   PairingCandidateDto dco_decode_pairing_candidate_dto(dynamic raw);
 
   @protected
   PairingOfferDto dco_decode_pairing_offer_dto(dynamic raw);
 
   @protected
+  PendingHostApprovalPromptDto dco_decode_pending_host_approval_prompt_dto(
+    dynamic raw,
+  );
+
+  @protected
   PendingInvitationDto dco_decode_pending_invitation_dto(dynamic raw);
+
+  @protected
+  PermissionCommitDto dco_decode_permission_commit_dto(dynamic raw);
+
+  @protected
+  PermissionDecisionDto dco_decode_permission_decision_dto(dynamic raw);
+
+  @protected
+  PermissionPersistenceDto dco_decode_permission_persistence_dto(dynamic raw);
+
+  @protected
+  PermissionProcessUpdateDto dco_decode_permission_process_update_dto(
+    dynamic raw,
+  );
+
+  @protected
+  PermissionQueryDto dco_decode_permission_query_dto(dynamic raw);
+
+  @protected
+  PermissionRequestOutcomeDto dco_decode_permission_request_outcome_dto(
+    dynamic raw,
+  );
+
+  @protected
+  PermissionStateDto dco_decode_permission_state_dto(dynamic raw);
+
+  @protected
+  PermissionTargetDto dco_decode_permission_target_dto(dynamic raw);
+
+  @protected
+  PermissionTargetKindDto dco_decode_permission_target_kind_dto(dynamic raw);
+
+  @protected
+  PickedHandleDto dco_decode_picked_handle_dto(dynamic raw);
+
+  @protected
+  PickedHandleOutcomeDto dco_decode_picked_handle_outcome_dto(dynamic raw);
 
   @protected
   PreparedEncryptedRecoveryCardDto
@@ -586,9 +606,6 @@ abstract class GuiBridgeLibApiImplPlatform
   RecoveryCardPreviewDto dco_decode_recovery_card_preview_dto(dynamic raw);
 
   @protected
-  SafeImageBoundsDto dco_decode_safe_image_bounds_dto(dynamic raw);
-
-  @protected
   SafeRasterImageDto dco_decode_safe_raster_image_dto(dynamic raw);
 
   @protected
@@ -596,9 +613,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   SaveBindingSpecDto dco_decode_save_binding_spec_dto(dynamic raw);
-
-  @protected
-  SecurityActionGroupDto dco_decode_security_action_group_dto(dynamic raw);
 
   @protected
   SelfProfileDto dco_decode_self_profile_dto(dynamic raw);
@@ -631,7 +645,7 @@ abstract class GuiBridgeLibApiImplPlatform
   ShellPtyStatusDto dco_decode_shell_pty_status_dto(dynamic raw);
 
   @protected
-  SpaceGrantDto dco_decode_space_grant_dto(dynamic raw);
+  SpacePickerEntryDto dco_decode_space_picker_entry_dto(dynamic raw);
 
   @protected
   SpaceStorageDto dco_decode_space_storage_dto(dynamic raw);
@@ -647,6 +661,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   StorageReclaimResultDto dco_decode_storage_reclaim_result_dto(dynamic raw);
+
+  @protected
+  SubjectGrantItemDto dco_decode_subject_grant_item_dto(dynamic raw);
+
+  @protected
+  SubjectPermissionsDto dco_decode_subject_permissions_dto(dynamic raw);
 
   @protected
   TargetKindDto dco_decode_target_kind_dto(dynamic raw);
@@ -783,11 +803,6 @@ abstract class GuiBridgeLibApiImplPlatform
   AppMountSpecDto sse_decode_app_mount_spec_dto(SseDeserializer deserializer);
 
   @protected
-  ApprovedHttpHostDto sse_decode_approved_http_host_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   ApproverPairingDto sse_decode_approver_pairing_dto(
     SseDeserializer deserializer,
   );
@@ -801,9 +816,6 @@ abstract class GuiBridgeLibApiImplPlatform
   BinaryAttachmentDto sse_decode_binary_attachment_dto(
     SseDeserializer deserializer,
   );
-
-  @protected
-  BindingEntryDto sse_decode_binding_entry_dto(SseDeserializer deserializer);
 
   @protected
   BindingMatchKindDto sse_decode_binding_match_kind_dto(
@@ -847,16 +859,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  GrantAudienceSpecDto sse_decode_box_autoadd_grant_audience_spec_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  HostAssetInfoDto sse_decode_box_autoadd_host_asset_info_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
@@ -885,17 +887,33 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  PendingHostApprovalPromptDto
+  sse_decode_box_autoadd_pending_host_approval_prompt_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionPersistenceDto sse_decode_box_autoadd_permission_persistence_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionTargetDto sse_decode_box_autoadd_permission_target_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PickedHandleDto sse_decode_box_autoadd_picked_handle_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProfileAvatarUpdateDto sse_decode_box_autoadd_profile_avatar_update_dto(
     SseDeserializer deserializer,
   );
 
   @protected
   ProfileTextUpdateDto sse_decode_box_autoadd_profile_text_update_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  SafeImageBoundsDto sse_decode_box_autoadd_safe_image_bounds_dto(
     SseDeserializer deserializer,
   );
 
@@ -911,9 +929,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
-
-  @protected
-  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
@@ -999,19 +1014,6 @@ abstract class GuiBridgeLibApiImplPlatform
   FileVersionDto sse_decode_file_version_dto(SseDeserializer deserializer);
 
   @protected
-  GrantAudienceDto sse_decode_grant_audience_dto(SseDeserializer deserializer);
-
-  @protected
-  GrantAudienceSpecDto sse_decode_grant_audience_spec_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  GrantLifecycleDto sse_decode_grant_lifecycle_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer);
 
   @protected
@@ -1042,11 +1044,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   InvitationClaimedDto sse_decode_invitation_claimed_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  InvitationCreatedDto sse_decode_invitation_created_dto(
     SseDeserializer deserializer,
   );
 
@@ -1090,17 +1087,7 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<ApprovedHttpHostDto> sse_decode_list_approved_http_host_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<ApproverPairingDto> sse_decode_list_approver_pairing_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<BindingEntryDto> sse_decode_list_binding_entry_dto(
     SseDeserializer deserializer,
   );
 
@@ -1148,6 +1135,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<PermissionProcessUpdateDto>
+  sse_decode_list_permission_process_update_dto(SseDeserializer deserializer);
+
+  @protected
   Uint64List sse_decode_list_prim_u_64_strict(SseDeserializer deserializer);
 
   @protected
@@ -1183,7 +1174,7 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<SpaceGrantDto> sse_decode_list_space_grant_dto(
+  List<SpacePickerEntryDto> sse_decode_list_space_picker_entry_dto(
     SseDeserializer deserializer,
   );
 
@@ -1194,6 +1185,16 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<SpaceSummaryDto> sse_decode_list_space_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SubjectGrantItemDto> sse_decode_list_subject_grant_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SubjectPermissionsDto> sse_decode_list_subject_permissions_dto(
     SseDeserializer deserializer,
   );
 
@@ -1306,11 +1307,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  HostAssetInfoDto? sse_decode_opt_box_autoadd_host_asset_info_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
@@ -1339,7 +1335,19 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  SafeImageBoundsDto? sse_decode_opt_box_autoadd_safe_image_bounds_dto(
+  PendingHostApprovalPromptDto?
+  sse_decode_opt_box_autoadd_pending_host_approval_prompt_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionPersistenceDto?
+  sse_decode_opt_box_autoadd_permission_persistence_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PickedHandleDto? sse_decode_opt_box_autoadd_picked_handle_dto(
     SseDeserializer deserializer,
   );
 
@@ -1355,9 +1363,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
-
-  @protected
-  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
@@ -1376,11 +1381,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  PackageInstallOutcomeDto sse_decode_package_install_outcome_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   PackageInstallStatusDto sse_decode_package_install_status_dto(
     SseDeserializer deserializer,
   );
@@ -1394,16 +1394,6 @@ abstract class GuiBridgeLibApiImplPlatform
   PackageTargetDto sse_decode_package_target_dto(SseDeserializer deserializer);
 
   @protected
-  PackageUninstallOutcomeDto sse_decode_package_uninstall_outcome_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  PackageUpdateOutcomeDto sse_decode_package_update_outcome_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   PairingCandidateDto sse_decode_pairing_candidate_dto(
     SseDeserializer deserializer,
   );
@@ -1412,7 +1402,65 @@ abstract class GuiBridgeLibApiImplPlatform
   PairingOfferDto sse_decode_pairing_offer_dto(SseDeserializer deserializer);
 
   @protected
+  PendingHostApprovalPromptDto sse_decode_pending_host_approval_prompt_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PendingInvitationDto sse_decode_pending_invitation_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionCommitDto sse_decode_permission_commit_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionDecisionDto sse_decode_permission_decision_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionPersistenceDto sse_decode_permission_persistence_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionProcessUpdateDto sse_decode_permission_process_update_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionQueryDto sse_decode_permission_query_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionRequestOutcomeDto sse_decode_permission_request_outcome_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionStateDto sse_decode_permission_state_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionTargetDto sse_decode_permission_target_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PermissionTargetKindDto sse_decode_permission_target_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PickedHandleDto sse_decode_picked_handle_dto(SseDeserializer deserializer);
+
+  @protected
+  PickedHandleOutcomeDto sse_decode_picked_handle_outcome_dto(
     SseDeserializer deserializer,
   );
 
@@ -1459,11 +1507,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  SafeImageBoundsDto sse_decode_safe_image_bounds_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   SafeRasterImageDto sse_decode_safe_raster_image_dto(
     SseDeserializer deserializer,
   );
@@ -1475,11 +1518,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   SaveBindingSpecDto sse_decode_save_binding_spec_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  SecurityActionGroupDto sse_decode_security_action_group_dto(
     SseDeserializer deserializer,
   );
 
@@ -1522,7 +1560,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  SpaceGrantDto sse_decode_space_grant_dto(SseDeserializer deserializer);
+  SpacePickerEntryDto sse_decode_space_picker_entry_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SpaceStorageDto sse_decode_space_storage_dto(SseDeserializer deserializer);
@@ -1542,6 +1582,16 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   StorageReclaimResultDto sse_decode_storage_reclaim_result_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SubjectGrantItemDto sse_decode_subject_grant_item_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SubjectPermissionsDto sse_decode_subject_permissions_dto(
     SseDeserializer deserializer,
   );
 
@@ -1716,12 +1766,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_approved_http_host_dto(
-    ApprovedHttpHostDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_approver_pairing_dto(
     ApproverPairingDto self,
     SseSerializer serializer,
@@ -1736,12 +1780,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_binary_attachment_dto(
     BinaryAttachmentDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_binding_entry_dto(
-    BindingEntryDto self,
     SseSerializer serializer,
   );
 
@@ -1797,18 +1835,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_box_autoadd_grant_audience_spec_dto(
-    GrantAudienceSpecDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_host_asset_info_dto(
-    HostAssetInfoDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -1842,6 +1868,30 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_pending_host_approval_prompt_dto(
+    PendingHostApprovalPromptDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_permission_persistence_dto(
+    PermissionPersistenceDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_permission_target_dto(
+    PermissionTargetDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_picked_handle_dto(
+    PickedHandleDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_profile_avatar_update_dto(
     ProfileAvatarUpdateDto self,
     SseSerializer serializer,
@@ -1850,12 +1900,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_box_autoadd_profile_text_update_dto(
     ProfileTextUpdateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_safe_image_bounds_dto(
-    SafeImageBoundsDto self,
     SseSerializer serializer,
   );
 
@@ -1873,9 +1917,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
@@ -1992,24 +2033,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_grant_audience_dto(
-    GrantAudienceDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_grant_audience_spec_dto(
-    GrantAudienceSpecDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_grant_lifecycle_dto(
-    GrantLifecycleDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_grantable_role_dto(
     GrantableRoleDto self,
     SseSerializer serializer,
@@ -2051,12 +2074,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_invitation_claimed_dto(
     InvitationClaimedDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_invitation_created_dto(
-    InvitationCreatedDto self,
     SseSerializer serializer,
   );
 
@@ -2106,20 +2123,8 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_approved_http_host_dto(
-    List<ApprovedHttpHostDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_approver_pairing_dto(
     List<ApproverPairingDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_binding_entry_dto(
-    List<BindingEntryDto> self,
     SseSerializer serializer,
   );
 
@@ -2178,6 +2183,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_permission_process_update_dto(
+    List<PermissionProcessUpdateDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_64_strict(
     Uint64List self,
     SseSerializer serializer,
@@ -2223,8 +2234,8 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_space_grant_dto(
-    List<SpaceGrantDto> self,
+  void sse_encode_list_space_picker_entry_dto(
+    List<SpacePickerEntryDto> self,
     SseSerializer serializer,
   );
 
@@ -2237,6 +2248,18 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_space_summary_dto(
     List<SpaceSummaryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_subject_grant_item_dto(
+    List<SubjectGrantItemDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_subject_permissions_dto(
+    List<SubjectPermissionsDto> self,
     SseSerializer serializer,
   );
 
@@ -2373,12 +2396,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_host_asset_info_dto(
-    HostAssetInfoDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
 
   @protected
@@ -2412,8 +2429,20 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_safe_image_bounds_dto(
-    SafeImageBoundsDto? self,
+  void sse_encode_opt_box_autoadd_pending_host_approval_prompt_dto(
+    PendingHostApprovalPromptDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_permission_persistence_dto(
+    PermissionPersistenceDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_picked_handle_dto(
+    PickedHandleDto? self,
     SseSerializer serializer,
   );
 
@@ -2431,9 +2460,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
@@ -2457,12 +2483,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_package_install_outcome_dto(
-    PackageInstallOutcomeDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_package_install_status_dto(
     PackageInstallStatusDto self,
     SseSerializer serializer,
@@ -2481,18 +2501,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_package_uninstall_outcome_dto(
-    PackageUninstallOutcomeDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_package_update_outcome_dto(
-    PackageUpdateOutcomeDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_pairing_candidate_dto(
     PairingCandidateDto self,
     SseSerializer serializer,
@@ -2505,8 +2513,80 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_pending_host_approval_prompt_dto(
+    PendingHostApprovalPromptDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_pending_invitation_dto(
     PendingInvitationDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_commit_dto(
+    PermissionCommitDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_decision_dto(
+    PermissionDecisionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_persistence_dto(
+    PermissionPersistenceDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_process_update_dto(
+    PermissionProcessUpdateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_query_dto(
+    PermissionQueryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_request_outcome_dto(
+    PermissionRequestOutcomeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_state_dto(
+    PermissionStateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_target_dto(
+    PermissionTargetDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_permission_target_kind_dto(
+    PermissionTargetKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_picked_handle_dto(
+    PickedHandleDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_picked_handle_outcome_dto(
+    PickedHandleOutcomeDto self,
     SseSerializer serializer,
   );
 
@@ -2565,12 +2645,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_safe_image_bounds_dto(
-    SafeImageBoundsDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_safe_raster_image_dto(
     SafeRasterImageDto self,
     SseSerializer serializer,
@@ -2585,12 +2659,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_save_binding_spec_dto(
     SaveBindingSpecDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_security_action_group_dto(
-    SecurityActionGroupDto self,
     SseSerializer serializer,
   );
 
@@ -2652,7 +2720,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_space_grant_dto(SpaceGrantDto self, SseSerializer serializer);
+  void sse_encode_space_picker_entry_dto(
+    SpacePickerEntryDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_space_storage_dto(
@@ -2681,6 +2752,18 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_storage_reclaim_result_dto(
     StorageReclaimResultDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_subject_grant_item_dto(
+    SubjectGrantItemDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_subject_permissions_dto(
+    SubjectPermissionsDto self,
     SseSerializer serializer,
   );
 

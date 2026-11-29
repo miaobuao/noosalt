@@ -140,4 +140,8 @@ test("Portrait Tablet vertical BSP split & Mobile Activity Stack form factors", 
       mobileTitleBox.x + mobileTitleBox.width <= mobileCloseBox.x + 1,
     `Expected mobile window title to be centered without overlapping controls: headerCenter=${mobileHeaderCenterX.toFixed(1)} titleCenter=${mobileTitleCenterX.toFixed(1)} back=${JSON.stringify(mobileBackBox)} title=${JSON.stringify(mobileTitleBox)} close=${JSON.stringify(mobileCloseBox)}`,
   );
+  if (screenshotsDir) {
+    await sleep(200);
+    await page.screenshot({ path: path.join(screenshotsDir, "mobile-files-390x844.png") });
+  }
 });

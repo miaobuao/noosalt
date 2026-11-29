@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use peer_fabric::WireValue;
 use proptest::prelude::*;
 use space_os::runtime_services::manifest::{
-    AppManifest, DomainKind, DomainReadScope, GrantedCapability, VfsMountGrant, VfsMountMode,
-    VfsMountPartition, VfsMountScope, http_host_matches_pattern, topic_pattern_matches,
-    validate_app_mount_point, validate_capability_mutual_exclusion, validate_event_topic,
-    validate_http_host_pattern, validate_package_id, validate_semver,
+    AppManifest, ContractId, ContractPattern, DomainKind, GrantedCapability, HttpHostPattern,
+    IoGrant, KernelContract, SpaceScope, SpaceTreeNode, SrvGrant, VfsGrant, VfsMountMode,
+    http_host_matches_pattern, topic_pattern_matches, validate_app_mount_point,
+    validate_capability_invariants, validate_event_topic, validate_http_host_pattern,
+    validate_package_id, validate_semver,
 };
 use space_os::runtime_services::model::{
     ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, UiScalePct,
@@ -197,49 +198,37 @@ fn projector_and_preferences_wire_malleability_fuzz() {
 
 #[test]
 fn capability_mutual_exclusion_exhaustive_subset_matrix() {
-    let cap_http = GrantedCapability::IoHttp;
-    let cap_domain_all = GrantedCapability::DomainRead(DomainReadScope::AllSpaces);
-    let cap_all_files = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Rw,
-    });
-    let cap_cur_files = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::CurrentSpace,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Ro,
-    });
-    let cap_all_own_data = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::OwnData,
-        mode: VfsMountMode::Rw,
-    });
-    let cap_cur_own_data = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::CurrentSpace,
-        partition: VfsMountPartition::OwnData,
-        mode: VfsMountMode::Rw,
-    });
-    let cap_all_apps = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Apps,
-        mode: VfsMountMode::Rw,
-    });
-    let cap_all_etc_ro = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::EtcMembers,
-        mode: VfsMountMode::Ro,
-    });
-    let cap_all_etc_rw = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::EtcMembers,
-        mode: VfsMountMode::Rw,
-    });
-    let cap_home_aliases = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::HomeSpace,
-        partition: VfsMountPartition::EtcMemberAliases,
-        mode: VfsMountMode::Ro,
-    });
-    let cap_sys_wm = GrantedCapability::SysWm;
+    let cap_http = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
+    let cap_domain_all = GrantedCapability::kernel_srv(KernelContract::DomainsAllRead);
+    let cap_all_files = GrantedCapability::vfs_space(
+        SpaceScope::All,
+        SpaceTreeNode::Files { subpath: None },
+        VfsMountMode::Rw,
+    );
+    let cap_cur_files = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::Files { subpath: None },
+        VfsMountMode::Ro,
+    );
+    let cap_all_own_data =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw);
+    let cap_cur_own_data =
+        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw);
+    let cap_all_apps =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw);
+    let cap_all_members_ro =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro);
+    let cap_cur_root =
+        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro);
+    let cap_all_root =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw);
+    let cap_local_read = GrantedCapability::Vfs(VfsGrant::LocalRead);
+    let cap_wm = GrantedCapability::kernel_srv(KernelContract::Wm);
+    let cap_space_gov = GrantedCapability::kernel_srv(KernelContract::DomainsGovernance);
+    let cap_userland_any = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any));
+    let cap_userland_llm = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(
+        ContractId::parse_userland("org.example.llm@1").unwrap(),
+    )));
 
     let all_caps = [
         cap_http.clone(),
@@ -249,10 +238,14 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
         cap_all_own_data.clone(),
         cap_cur_own_data.clone(),
         cap_all_apps.clone(),
-        cap_all_etc_ro.clone(),
-        cap_all_etc_rw.clone(),
-        cap_home_aliases.clone(),
-        cap_sys_wm.clone(),
+        cap_all_members_ro.clone(),
+        cap_cur_root.clone(),
+        cap_all_root.clone(),
+        cap_local_read.clone(),
+        cap_wm.clone(),
+        cap_space_gov.clone(),
+        cap_userland_any.clone(),
+        cap_userland_llm.clone(),
     ];
 
     for cap in &all_caps {
@@ -264,39 +257,33 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     }
 
     for scope in [DomainKind::Home, DomainKind::Space] {
-        for mask in 0u16..(1u16 << all_caps.len()) {
+        for mask in 0u32..(1u32 << all_caps.len()) {
             let mut set = BTreeSet::new();
             for (bit, cap) in all_caps.iter().enumerate() {
-                if (mask & (1u16 << bit)) != 0 {
+                if (mask & (1u32 << bit)) != 0 {
                     set.insert(cap.clone());
                 }
             }
             let has_http = set.contains(&cap_http);
-            let has_domain_read_all = set.contains(&cap_domain_all);
-            let has_all_files = set.contains(&cap_all_files);
-            let has_any_files = has_all_files || set.contains(&cap_cur_files);
-            let has_all_own_data = set.contains(&cap_all_own_data);
-            let has_all_apps = set.contains(&cap_all_apps);
-            let has_all_etc_ro = set.contains(&cap_all_etc_ro);
-            let has_all_etc_rw = set.contains(&cap_all_etc_rw);
-            let has_all_etc = has_all_etc_ro || has_all_etc_rw;
-            let has_aliases = set.contains(&cap_home_aliases);
+            let has_domain_all = set.contains(&cap_domain_all);
+            let has_all_any = set.contains(&cap_all_files)
+                || set.contains(&cap_all_own_data)
+                || set.contains(&cap_all_apps)
+                || set.contains(&cap_all_members_ro)
+                || set.contains(&cap_all_root);
+            let has_raw_root =
+                set.contains(&cap_cur_root) || set.contains(&cap_all_root) || set.contains(&cap_local_read);
+            let has_ambient_bulk = has_all_any || has_raw_root || has_domain_all;
+            let has_control_plane = set.contains(&cap_wm) || set.contains(&cap_space_gov);
 
-            let scope_ok = scope == DomainKind::Home || !(has_all_etc || has_aliases);
+            let scope_ok = scope == DomainKind::Home
+                || !(has_all_any || set.contains(&cap_local_read) || has_domain_all);
             let expected_ok = scope_ok
-                && !(has_http
-                    && (has_all_files
-                        || has_all_own_data
-                        || has_all_etc
-                        || has_aliases
-                        || has_domain_read_all))
-                && !(has_all_files && has_all_own_data)
-                && !(has_all_etc_rw && (has_any_files || has_all_apps))
-                && !(has_all_apps
-                    && (has_any_files || has_all_own_data || has_all_etc || has_aliases));
+                && !(has_ambient_bulk && has_http)
+                && !(has_raw_root && has_control_plane);
 
             assert_eq!(
-                validate_capability_mutual_exclusion(&set, scope).is_ok(),
+                validate_capability_invariants(&set, scope).is_ok(),
                 expected_ok,
                 "mismatch for scope {scope:?}, cap set {set:?}"
             );
@@ -370,12 +357,15 @@ proptest! {
         let _ = validate_package_id(&raw);
         let _ = validate_semver(&raw);
 
+        if validate_safe_svg(&icon_bytes).is_ok() {
+            let lower = String::from_utf8_lossy(&icon_bytes).to_ascii_lowercase();
+            prop_assert!(!lower.contains("<script"));
+            prop_assert!(!lower.contains("<foreignobject"));
+            prop_assert!(!lower.contains("javascript:"));
+        }
         if let Ok((detected_ext, data_url)) = validate_and_encode_icon(ext, &icon_bytes) {
-            prop_assert!(matches!(detected_ext, "png" | "jpg" | "webp" | "svg"));
+            prop_assert!(matches!(detected_ext, "svg" | "png" | "jpg" | "webp" | "gif"));
             prop_assert!(data_url.starts_with("data:image/"));
-            if detected_ext == "svg" {
-                prop_assert!(validate_safe_svg(&icon_bytes).is_ok());
-            }
         }
         let _ = SpaceManifest::parse_validated(&icon_bytes);
         let _ = AppManifest::parse_validated(&icon_bytes, "org.example.prop");

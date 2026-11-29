@@ -11,7 +11,6 @@ import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/app_modals.dart';
-import 'package:gui/src/ui/screens/file_import.dart';
 
 const String kPkgAgent = 'sys.agent';
 
@@ -38,16 +37,37 @@ class _RecordingTransport implements HostProcessTransportDelegate {
 }
 
 class _NoopUiDelegate implements HostUiDelegate {
-  @override
-  Future<List<ImportedFilePayload>> pickFiles() async => const [];
+  PortalPickResult? portalPickResult;
+  CapabilityGrantResult? capabilityGrantResult;
+  bool confirmHostChangeResult = true;
 
   @override
-  Future<AppMountSpecDto?> showDynamicMountGrant({
+  Future<CapabilityGrantResult?> showCapabilityGrant({
     required String appName,
-    required String mountPoint,
-    required String spaceSubpath,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    String? reason,
+    List<CapabilityProviderCandidate> providerCandidates = const [],
+  }) async => capabilityGrantResult;
+
+  @override
+  Future<bool> confirmHostPermissionChange({
+    required String appName,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    required PermissionDecisionDto decision,
+  }) async => confirmHostChangeResult;
+
+  @override
+  Future<PortalPickResult?> pickPortalHandles({
+    required String appName,
+    required String kind,
     required bool writable,
-  }) async => null;
+    required bool persistent,
+    required bool multiple,
+    String? source,
+    String? initialSpaceHex,
+  }) async => portalPickResult;
 
   @override
   Future<OpenWithChoiceResult?> showOpenWithChooser(
@@ -67,22 +87,14 @@ class _NoopUiDelegate implements HostUiDelegate {
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
     required GrantableRoleDto requestedRole,
-    required GrantAudienceSpecDto audience,
+    required InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
-    required Future<InvitationCreatedDto> Function(
+    required Future<CreatedInvitation> Function(
       GrantableRoleDto role,
-      GrantAudienceSpecDto audience,
+      InviteAudienceSpec audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
-  }) async => null;
-
-  @override
-  Future<HttpHostApprovalResult?> showHttpHostApproval({
-    required String appName,
-    required String scheme,
-    required String host,
-    required int port,
   }) async => null;
 
   final List<String> openedSecurityActions = [];
@@ -179,34 +191,67 @@ class _StandaloneTestGateway implements ClientGateway {
   }
 
   final Map<BigInt, List<String>> processCapsByPid = {};
-
-  @override
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) async => null;
+  final Map<String, String> _srvServiceByConn = {};
+  int _srvSeq = 1;
 
   @override
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
       null;
 
   @override
-  Future<void> procCheckSecurityAction({
+  Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
-    required SecurityActionGroupDto group,
+    required String serviceId,
+    String? versionRange,
   }) async {
-    final caps = processCapsByPid[pid] ?? const <String>[];
-    final needed = group == SecurityActionGroupDto.spaceLifecycle
-        ? capIntentSecuritySpaceLifecycle
-        : capIntentSecurityAccountAndDevice;
-    if (!caps.contains(needed)) {
-      throw const ClientErrorDto(
-        code: ClientErrorCodeDto.permissionDenied,
-        message: 'missing security action capability',
-      );
+    if (serviceId == 'kernel.portal.security.space@1' ||
+        serviceId == 'kernel.portal.security.account@1') {
+      final caps = processCapsByPid[pid] ?? const <String>[];
+      final needed = 'srv:connect:$serviceId';
+      if (!caps.contains(needed)) {
+        throw const ClientErrorDto(
+          code: ClientErrorCodeDto.permissionDenied,
+          message: 'missing security action capability',
+        );
+      }
     }
+    final connId = 'standalone_srv_${_srvSeq++}';
+    _srvServiceByConn[connId] = serviceId;
+    return ServiceConnectionInfoDto(
+      connectionId: connId,
+      serviceId: serviceId,
+    );
+  }
+
+  @override
+  Future<ServiceCallResponseDto> srvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+    String? hostApprovalId,
+  }) async {
+    final serviceId = _srvServiceByConn[connectionId] ?? '';
+    if (serviceId == 'kernel.host.assets.read@1' && method == 'getMeta') {
+      return const ServiceCallResponseDto(resultJson: '{"asset":null}');
+    }
+    if ((serviceId == 'kernel.portal.security.space@1' ||
+            serviceId == 'kernel.portal.security.account@1') &&
+        method == 'check') {
+      final caps = processCapsByPid[pid] ?? const <String>[];
+      final needed = 'srv:connect:$serviceId';
+      if (!caps.contains(needed)) {
+        throw const ClientErrorDto(
+          code: ClientErrorCodeDto.permissionDenied,
+          message: 'missing security action capability',
+        );
+      }
+      return const ServiceCallResponseDto(resultJson: '{"authorized":true}');
+    }
+    return const ServiceCallResponseDto(resultJson: 'null');
   }
 
   @override
@@ -365,41 +410,71 @@ class _StandaloneTestGateway implements ClientGateway {
       entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
       appFiles: const [],
       mounts: initialMounts,
-      capabilities: const [capNetHttp, capShellExec],
+      capabilities: const [capNetHttpAny, capShellExec, capIntentPickFiles],
       httpHosts: const ['*'],
     );
   }
 
+  int _handleSeq = 0;
+
   @override
-  Future<List<VfsMountDto>> procGrantSpaceMount({
+  Future<PickedHandleOutcomeDto> portalGrantPickedSpaceHandle({
     required BigInt nodeId,
     required BigInt pid,
     required String spaceHex,
-    required String mountPoint,
-    required String spaceSubpath,
+    required String subpath,
+    required String kind,
     required bool writable,
+    required bool persistent,
+    String? displayNameOverride,
   }) async {
+    _handleSeq++;
+    final handleId = 'hs_$_handleSeq';
+    final mountPoint = '/open/$handleId';
     final list = mountsByPid.putIfAbsent(pid, () => <VfsMountDto>[]);
     list.removeWhere((m) => m.mountPoint == mountPoint);
     list.add(
       VfsMountDto(
         mountPoint: mountPoint,
         readonly: !writable,
-        source: 'space:$spaceHex:$spaceSubpath',
+        source: 'space:$spaceHex:$subpath',
       ),
     );
-    return List<VfsMountDto>.of(list);
+    return PickedHandleOutcomeDto(
+      handle: PickedHandleDto(
+        handleId: handleId,
+        kind: kind,
+        path: mountPoint,
+        displayName: displayNameOverride ?? 'Alpha',
+        writable: writable,
+        persistent: persistent,
+        spaceHex: spaceHex,
+      ),
+      mounts: List<VfsMountDto>.of(list),
+    );
   }
 
   @override
-  Future<List<VfsMountDto>> procRevokeMount({
+  Future<PermissionCommitDto> permissionsRevokeSelf({
     required BigInt nodeId,
     required BigInt pid,
-    required String mountPoint,
+    required PermissionTargetDto target,
   }) async {
     final list = mountsByPid.putIfAbsent(pid, () => <VfsMountDto>[]);
-    list.removeWhere((m) => m.mountPoint == mountPoint);
-    return List<VfsMountDto>.of(list);
+    if (target.kind == PermissionTargetKindDto.handle &&
+        target.handleId != null) {
+      list.removeWhere((m) => m.mountPoint == '/open/${target.handleId}');
+    }
+    return PermissionCommitDto(
+      state: PermissionStateDto.prompt,
+      updates: [
+        PermissionProcessUpdateDto(
+          pid: pid,
+          mounts: List<VfsMountDto>.of(list),
+          capabilities: const [capNetHttpAny, capShellExec, capIntentPickFiles],
+        ),
+      ],
+    );
   }
 
   @override
@@ -471,7 +546,7 @@ void main() {
             entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
             appFiles: const [],
             mounts: const [],
-            capabilities: const [capNetHttp],
+            capabilities: const [capNetHttpAny],
             httpHosts: const ['*'],
           );
 
@@ -674,7 +749,7 @@ void main() {
             entryHtml: '<!doctype html><html><head></head><body>Agent</body></html>',
             appFiles: const [],
             mounts: const [],
-            capabilities: const [capNetHttp],
+            capabilities: const [capNetHttpAny],
             httpHosts: const ['*'],
           );
 
@@ -923,7 +998,7 @@ void main() {
             entryHtml: '<!doctype html><html><body>Agent</body></html>',
             appFiles: const [],
             mounts: const [],
-            capabilities: const [capNetHttp],
+            capabilities: const [capNetHttpAny],
             httpHosts: const ['*'],
           );
 
@@ -1011,25 +1086,22 @@ void main() {
         final launched = await gateway.makeAgentProcess();
         final transport = _RecordingTransport();
         final mountCallbacks = <List<VfsMountDto>>[];
+        final uiDelegate = _NoopUiDelegate()
+          ..portalPickResult = const PortalPickedSpaceTarget(
+            spaceHex: 'space_alpha',
+            subpath: '/',
+            kind: 'directory',
+            writable: true,
+            persistent: true,
+            displayName: 'Alpha',
+          );
         final dispatcher = HostRpcDispatcher(
           controller: controller,
           nodeId: controller.nodeId!,
           space: null,
-          uiDelegate: _NoopUiDelegate(),
+          uiDelegate: uiDelegate,
           transportDelegate: transport,
           useWebShell: false,
-          onRequestSpaceMount: ({
-            required appName,
-            required spaceHex,
-            required mountPoint,
-            required spaceSubpath,
-            required writable,
-          }) async => (
-            spaceHex: spaceHex,
-            mountPoint: mountPoint,
-            spaceSubpath: spaceSubpath,
-            writable: writable,
-          ),
           onRootMountsChanged: mountCallbacks.add,
         );
         dispatcher.registerDesktop(launched);
@@ -1050,19 +1122,22 @@ void main() {
           'version-body:abc123',
         );
 
-        // 2. sys.requestSpaceMount grants cross-space mount and broadcasts host-update.
-        final mountRes = await dispatcher.dispatch(
+        // 2. portal.pick grants durable /open/<handle> mount and broadcasts host-update.
+        final pickRes = await dispatcher.dispatch(
           launched.pid,
-          'sys.requestSpaceMount',
+          'portal.pick',
           const {
-            'spaceHex': 'space_alpha',
-            'mountPoint': '/ctx/alpha',
-            'spaceSubpath': '/',
+            'kind': 'directory',
             'writable': true,
+            'persistent': true,
           },
         ) as List<Object?>;
-        expect(mountRes.any((m) => (m as Map)['mountPoint'] == '/ctx/alpha'), isTrue);
-        expect(mountCallbacks.last.any((m) => m.mountPoint == '/ctx/alpha'), isTrue);
+        expect(pickRes, hasLength(1));
+        final pickedHandle = pickRes.single as Map<String, Object?>;
+        final handleId = pickedHandle['handleId'] as String;
+        final handlePath = pickedHandle['path'] as String;
+        expect(handlePath, '/open/$handleId');
+        expect(mountCallbacks.last.any((m) => m.mountPoint == handlePath), isTrue);
         expect(
           transport.events.any(
             (e) => e.event == 'host-update' && e.pid == launched.pid,
@@ -1070,14 +1145,14 @@ void main() {
           isTrue,
         );
 
-        // 3. sys.revokeMount removes /ctx/alpha.
+        // 3. permissions.revoke removes /open/<handle>.
         final revokeRes = await dispatcher.dispatch(
           launched.pid,
-          'sys.revokeMount',
-          const {'mountPoint': '/ctx/alpha'},
-        ) as List<Object?>;
-        expect(revokeRes.any((m) => (m as Map)['mountPoint'] == '/ctx/alpha'), isFalse);
-        expect(mountCallbacks.last.any((m) => m.mountPoint == '/ctx/alpha'), isFalse);
+          'permissions.revoke',
+          {'kind': 'handle', 'handleId': handleId},
+        ) as Map<String, Object?>;
+        expect(revokeRes['state'], 'prompt');
+        expect(mountCallbacks.last.any((m) => m.mountPoint == handlePath), isFalse);
 
         // 4. shell.reset forwards to Rust host.
         await dispatcher.dispatch(launched.pid, 'shell.reset', const {});
@@ -1133,7 +1208,7 @@ void main() {
         final unprivileged = makeProc(
           pid: 901,
           appId: kPkgAgent,
-          capabilities: const [capNetHttp],
+          capabilities: const [capNetHttpAny],
         );
         final prefsOnlyApp = makeProc(
           pid: 902,
@@ -1141,13 +1216,13 @@ void main() {
           capabilities: const [
             capHostPreferencesRead,
             capHostPreferencesWrite,
-            capNetHttp,
+            capNetHttpAny,
           ],
         );
         final nodeOnlyApp = makeProc(
           pid: 903,
           appId: 'org.example.node_inspector',
-          capabilities: const [capHostNodeRead, capNetHttp],
+          capabilities: const [capHostNodeRead, capNetHttpAny],
         );
         dispatcher.registerDesktop(unprivileged);
         dispatcher.registerChildProcess(prefsOnlyApp);

@@ -42,12 +42,9 @@ import {
   type UserInputRequestRecord,
   type WorkspaceFolderRef,
 } from "../domain/types";
-import {
-  buildScratchDirPath,
-  normalizeSpaceSubpath,
-} from "../config/workspaceStore";
+import { buildScratchDirPath } from "../config/workspaceStore";
+import { isWorkspaceHandleMount } from "../context/workspaceContext";
 import type {
-  AvailableSpaceOption,
   WorkspaceModalState,
   WorkspaceModalSubmitPayload,
 } from "../components/WorkspaceModal";
@@ -201,15 +198,6 @@ function fileToFallbackName(f: File): string {
   }
   if (f.type === "text/plain") return "pasted-text.txt";
   return "attachment.bin";
-}
-
-function slugify(name: string, fallbackHex: string): string {
-  const s = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return s || `space-${fallbackHex.slice(0, 8)}`;
 }
 
 /**
@@ -456,7 +444,7 @@ export function useAgentState() {
   };
 
   const ctxMounts = createMemo<VfsMountInfo[]>(() =>
-    (meta().mounts ?? []).filter((m) => m.mountPoint.startsWith("/ctx/")),
+    (meta().mounts ?? []).filter(isWorkspaceHandleMount),
   );
   const ctxMountsKey = createMemo(() =>
     ctxMounts()
@@ -472,30 +460,8 @@ export function useAgentState() {
       (m) => (m.mountPoint === "/data" || m.mountPoint === "/var") && m.writable,
     ),
   );
-  const availableSpaces = createMemo<AvailableSpaceOption[]>(() => {
-    const map = new Map<string, AvailableSpaceOption>();
-    for (const s of meta().env?.availableSpaces ?? []) {
-      map.set(s.spaceHex, {
-        spaceHex: s.spaceHex,
-        name: s.name,
-        canWrite: s.canWrite,
-        isPersonal: s.isPersonal,
-      });
-    }
-    const active = meta().env?.activeSpace;
-    if (active && !map.has(active.spaceHex)) {
-      map.set(active.spaceHex, {
-        spaceHex: active.spaceHex,
-        name: active.name,
-        canWrite: active.canWrite,
-        isPersonal: active.isPersonal,
-      });
-    }
-    return Array.from(map.values());
-  });
   const spaceNamesByHex = createMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
-    for (const s of meta().env?.availableSpaces ?? []) map[s.spaceHex] = s.name;
     const active = meta().env?.activeSpace;
     if (active) map[active.spaceHex] = active.name;
     return map;
@@ -525,13 +491,6 @@ export function useAgentState() {
       missingSpaceFolders: [],
       otherNamespaceMounts: [],
     };
-  });
-  const activeSpaceToAttach = createMemo(() => {
-    const active = meta().env?.activeSpace;
-    if (!active || active.isPersonal) return null;
-    return ctxMounts().some((m) => m.source.startsWith(`space:${active.spaceHex}:`))
-      ? null
-      : active;
   });
   const isZhLocale = createMemo(() =>
     (meta().env?.locale ?? "").toLowerCase().startsWith("zh"),
@@ -1218,49 +1177,24 @@ export function useAgentState() {
     setWorkspaceModalState({ open: false });
   };
 
-  const mountSpaceFolderForWorkspace = async (opts: {
-    spaceHex: string;
-    spaceName: string;
-    spaceSubpath: string;
-    writable: boolean;
-    existingMountPoints: string[];
-  }): Promise<WorkspaceFolderRef | null> => {
-    const k = kernel();
-    const cleanSubpath = normalizeSpaceSubpath(opts.spaceSubpath);
-    const subpathTail =
-      cleanSubpath === "/"
-        ? opts.spaceName
-        : cleanSubpath.split("/").filter(Boolean).pop() || opts.spaceName;
-    const wsSvc = k?.optional(TOKENS.workspace);
-    const existingAll = new Set<string>(opts.existingMountPoints);
-    for (const m of ctxMounts()) existingAll.add(m.mountPoint);
-    const mountPoint = wsSvc
-      ? wsSvc.allocateMountPoint(subpathTail, opts.spaceHex.slice(0, 6))
-      : `/ctx/${slugify(subpathTail, opts.spaceHex)}`;
+  const pickSpaceFolderForWorkspace = async (): Promise<WorkspaceFolderRef | null> => {
     try {
-      await api.sys.requestSpaceMount({
-        spaceHex: opts.spaceHex,
-        mountPoint,
-        spaceSubpath: cleanSubpath,
-        writable: opts.writable,
+      const picked = await api.portal.pick({
+        kind: "directory",
+        writable: true,
+        persistent: true,
       });
-      await scanMountedFilesAndInstructions(k);
-      const live = (meta().mounts ?? []).find(
-        (m) =>
-          m.mountPoint === mountPoint ||
-          m.source === `space:${opts.spaceHex}:${cleanSubpath}`,
-      );
+      const handle = picked[0];
+      if (!handle) return null;
+      await scanMountedFilesAndInstructions(kernel());
       return {
         kind: "space",
         id: `fld_${generateUuid()}`,
-        label:
-          cleanSubpath === "/"
-            ? opts.spaceName
-            : `${opts.spaceName} / ${subpathTail}`,
-        spaceHex: opts.spaceHex,
-        spaceSubpath: cleanSubpath,
-        mountPoint: live?.mountPoint ?? mountPoint,
-        writable: live?.writable ?? opts.writable,
+        label: handle.displayName || handle.handleId,
+        handleId: handle.handleId,
+        mountPoint: handle.path,
+        ...(handle.spaceHex ? { spaceHex: handle.spaceHex } : {}),
+        writable: handle.writable,
       };
     } catch {
       return null;
@@ -1271,14 +1205,15 @@ export function useAgentState() {
     folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
   ): Promise<boolean> => {
     try {
-      await api.sys.requestSpaceMount({
-        spaceHex: folder.spaceHex,
-        mountPoint: folder.mountPoint,
-        spaceSubpath: normalizeSpaceSubpath(folder.spaceSubpath),
-        writable: folder.writable,
+      const res = await api.permissions.request({
+        kind: "handle",
+        handleId: folder.handleId,
       });
-      await scanMountedFilesAndInstructions(kernel());
-      return true;
+      if (res.state === "granted") {
+        await scanMountedFilesAndInstructions(kernel());
+        return true;
+      }
+      return false;
     } catch {
       return false;
     }
@@ -2171,14 +2106,21 @@ export function useAgentState() {
 
   const handlePickAttachments = async () => {
     const insertion = composerHandle?.captureInsertionPoint() ?? null;
-    if (typeof api.sys?.pickFiles === "function") {
+    if (typeof api.portal?.pick === "function") {
       try {
-        const picked = await api.sys.pickFiles();
+        const picked = await api.portal.pick({
+          kind: "file",
+          source: "device",
+          multiple: true,
+        });
         if (Array.isArray(picked) && picked.length > 0) {
-          await stageAndInsertFiles(
-            picked.map((p) => ({ name: p.name, bytes: p.bytes })),
-            insertion,
+          const payloads = await Promise.all(
+            picked.map(async (h) => ({
+              name: h.displayName,
+              bytes: await api.vfs.readBytes(h.path),
+            })),
           );
+          await stageAndInsertFiles(payloads, insertion);
         } else {
           insertion?.dispose();
         }
@@ -2205,21 +2147,6 @@ export function useAgentState() {
       // Missing preview falls back cleanly to icon placeholder
     } finally {
       loadingVfsPreviews.delete(vfsPath);
-    }
-  };
-
-  const handleAttachActiveSpace = async () => {
-    const active = activeSpaceToAttach();
-    if (!active) return;
-    try {
-      await api.sys.requestSpaceMount({
-        spaceHex: active.spaceHex,
-        mountPoint: `/ctx/${slugify(active.name, active.spaceHex)}`,
-        spaceSubpath: "/",
-        writable: active.canWrite,
-      });
-    } catch {
-      // User cancelled mount dialog
     }
   };
 
@@ -2984,7 +2911,6 @@ export function useAgentState() {
     contextUsage,
     ctxMounts,
     hasScratchMount,
-    availableSpaces,
     workspaces,
     activeWorkspace,
     workspaceModalState,
@@ -2992,7 +2918,7 @@ export function useAgentState() {
     openEditWorkspaceModal,
     openPromoteThreadModal,
     closeWorkspaceModal,
-    mountSpaceFolderForWorkspace,
+    pickSpaceFolderForWorkspace,
     remountWorkspaceFolder,
     remountMissingWorkspaceFolders,
     submitWorkspaceModal,
@@ -3003,8 +2929,6 @@ export function useAgentState() {
     workspacePopoverOpen,
     setWorkspacePopoverOpen,
     projectInstructions,
-    activeSpaceToAttach,
-    handleAttachActiveSpace,
     liveSpeedBadge,
     extraExtensionStatuses,
     composerText,

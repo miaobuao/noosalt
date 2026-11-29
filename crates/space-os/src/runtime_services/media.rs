@@ -115,6 +115,15 @@ impl SafeRasterMime {
         }
     }
 
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Webp => "webp",
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "image/webp" => Some(Self::Webp),
@@ -143,6 +152,16 @@ pub struct SafeImageBounds {
 }
 
 impl SafeImageBounds {
+    /// Strict icon limits (app & Space raster icons: PNG, JPEG, WebP, GIF):
+    /// <= 256 KiB, 1..=512 px per side, <= 120 frames, <= 32M total pixels.
+    pub const ICON_DEFAULT: Self = Self {
+        max_bytes: 256 * 1024,
+        max_width: 512,
+        max_height: 512,
+        max_frames: 120,
+        max_total_pixels: 33_554_432,
+    };
+
     /// Strict avatar limits: <= 512 KiB, 1..=512 px per side, <= 120 frames, <= 32M total pixels.
     pub const AVATAR_DEFAULT: Self = Self {
         max_bytes: 512 * 1024,

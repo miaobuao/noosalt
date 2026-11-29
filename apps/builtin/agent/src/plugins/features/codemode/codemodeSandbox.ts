@@ -303,7 +303,7 @@ export function createCodemodeDescription(
 ): string {
   const sections: string[] = [
     `Run sandboxed JavaScript that calls other workspace tools. Input is raw JavaScript (not JSON, no markdown code fence), executed as an async function body: top-level \`await\` and \`return\` work. No DOM, network, storage, or timers.
-- \`await tools.<name>({ ...args })\` runs the tool (with the same permission checks and /ctx/* path isolation) and resolves to its text output, or rejects with an Error on failure.
+- \`await tools.<name>({ ...args })\` runs the tool (with the same permission checks and /open/* path isolation) and resolves to its text output, or rejects with an Error on failure.
 - Use \`Promise.allSettled([...])\` to batch independent calls in parallel or filter large outputs before returning.
 - Optional first line: \`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}\``,
     `Globals:

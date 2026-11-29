@@ -43,7 +43,7 @@ mod tests {
             StaticTreeBackend::from_assets(&[
                 (
                     "/apps/sys.demo/package.json",
-                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.webp","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/sys.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])
@@ -314,7 +314,7 @@ cat /space/docs/list.txt /space/docs/out.txt
             StaticTreeBackend::from_assets(&[
                 (
                     "/apps/sys.demo/package.json",
-                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.svg","entry":"index.html"}}"# as &[u8],
+                    br#"{"name":"sys.demo","version":"1.0.0","spaceApp":{"schemaVersion":1,"displayName": { "en": "Demo" },"icon":"assets/icon.webp","entry":"index.html"}}"# as &[u8],
                 ),
                 ("/apps/sys.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
             ])

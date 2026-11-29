@@ -224,7 +224,7 @@ export const permissionPlugin: Plugin = {
           ? `${resolved.primaryRoot.replace(/\/+$/, "")}/${rawPath.split("/").filter(Boolean).join("/")}`
           : `/${rawPath.split("/").filter(Boolean).join("/")}`;
       if (
-        !absPath.startsWith("/ctx/") &&
+        !absPath.startsWith("/open/") &&
         !absPath.startsWith("/data/scratch/") &&
         !absPath.startsWith("/var/scratch/")
       ) {

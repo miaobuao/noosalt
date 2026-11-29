@@ -6,12 +6,13 @@ use peer_fabric::SpaceId;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
+use super::media::{SafeImageBounds, sanitize_raster};
 use crate::vfs::VersionedJson;
 
 pub const SPACE_MANIFEST_PATH: &str = "/etc/space.json";
 pub const SPACE_ICONS_DIR: &str = "/share/icons";
 
-const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp"];
+const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp", "gif"];
 
 /// Space-level declarative manifest stored at `/etc/space.json` on the domain's physical root.
 /// Only stores metadata references (such as `icon` pointing to `/share/icons/...`),
@@ -56,7 +57,7 @@ impl SpaceManifest {
 }
 
 /// Resolve a `space.json` `icon` field into a normalized path relative to the domain physical root.
-/// Accepts `/share/icons/logo.svg` or `share/icons/logo.svg` (strictly anchored inside `/share/`).
+/// Accepts `/share/icons/logo.svg` or `share/icons/logo.webp` (strictly anchored inside `/share/`).
 pub fn resolve_space_icon_path(raw: &str) -> Option<VfsPath> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -192,6 +193,7 @@ fn validate_safe_url(raw: &str, fragment_only: bool) -> Result<(), VfsError> {
     if trimmed.starts_with("data:image/png;")
         || trimmed.starts_with("data:image/jpeg;")
         || trimmed.starts_with("data:image/webp;")
+        || trimmed.starts_with("data:image/gif;")
     {
         return Ok(());
     }
@@ -300,12 +302,18 @@ fn local_xml_name(name: &str) -> &str {
 }
 
 /// Strictly validate an SVG document as a static, self-contained icon:
-/// - rejects NUL bytes, non-UTF-8, XML entities outside the 5 predefined XML entities, and CDATA
+/// - rejects oversized payloads, NUL bytes, non-UTF-8, XML entities outside the 5 predefined XML
+///   entities, and CDATA
 /// - parses XML tags and attribute boundaries properly so quoted attribute adjacency (`"onload=`)
 ///   or slash separators (`<svg/onload=`) cannot bypass event-handler blocking
 /// - blocks `<script>`, `<foreignObject>`, `<animate*>`, `<set>`, external/data `<use>`,
 ///   `<style>@import`, CSS escapes, and unsafe URL schemes including `data:image/svg`.
 pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), VfsError> {
+    if bytes.is_empty() || (bytes.len() as u64) > SafeImageBounds::ICON_DEFAULT.max_bytes {
+        return Err(VfsError::InvalidInput(
+            "SVG icon must be non-empty and within icon byte budget".into(),
+        ));
+    }
     if bytes.contains(&0) {
         return Err(VfsError::InvalidInput(
             "SVG icon cannot contain NUL bytes".into(),
@@ -575,43 +583,52 @@ pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), VfsError> {
     Ok(())
 }
 
-/// Authoritatively detect, validate, and encode an icon file (`svg`, `png`,
-/// `jpg`/`jpeg`, `webp`) into `(canonical_extension, isolated_data_url)`.
-/// Binary formats are verified strictly by magic bytes; SVGs are sanitized against
-/// active scripting, XML entity obfuscation, CSS imports, and external resource fetches.
+/// Authoritatively detect, sanitize, and return `(canonical_extension, mime, sanitized_bytes)`
+/// for an icon (`svg`, `png`, `jpg`, `webp`, or `gif`).
+/// Raster icons delegate directly to the shared privacy-sanitizing raster validator in `media.rs`
+/// (magic bytes win over lying extensions, EXIF/metadata stripped, 4D pixel/frame bounds enforced);
+/// SVG icons are validated against active scripting, XML entity bombs, CSS imports, and external URLs.
+pub fn validate_and_sanitize_icon(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, &'static str, Vec<u8>), VfsError> {
+    if bytes.is_empty() {
+        return Err(VfsError::InvalidInput("icon cannot be empty".into()));
+    }
+    if let Ok(sanitized) = sanitize_raster(bytes, SafeImageBounds::ICON_DEFAULT) {
+        return Ok((
+            sanitized.mime.extension(),
+            sanitized.mime.as_str(),
+            sanitized.bytes,
+        ));
+    }
+    let ext = super::content_type::normalize_extension(file_name);
+    let looks_like_svg = ext == ".svg"
+        || std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(|s| skip_svg_prolog(s).to_ascii_lowercase().starts_with("<svg"));
+    if !looks_like_svg {
+        return Err(VfsError::InvalidInput(
+            "icon must be a valid SVG, PNG, JPEG, WebP, or GIF image".into(),
+        ));
+    }
+    validate_safe_svg(bytes)?;
+    Ok(("svg", "image/svg+xml", bytes.to_vec()))
+}
+
+/// Authoritatively detect, sanitize, and encode an icon (`svg`, `png`, `jpg`, `webp`, or `gif`)
+/// into `(canonical_extension, isolated_data_url)`.
 pub fn validate_and_encode_icon(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<(&'static str, String), VfsError> {
-    if bytes.is_empty() {
-        return Err(VfsError::InvalidInput("icon cannot be empty".into()));
-    }
-    let (ext, mime) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("png", "image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        ("jpg", "image/jpeg")
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        ("webp", "image/webp")
-    } else {
-        let ext = super::content_type::normalize_extension(file_name);
-        let looks_like_svg = ext == ".svg"
-            || std::str::from_utf8(bytes)
-                .ok()
-                .is_some_and(|s| skip_svg_prolog(s).to_ascii_lowercase().starts_with("<svg"));
-        if !looks_like_svg {
-            return Err(VfsError::InvalidInput(
-                "icon must be a valid SVG, PNG, JPEG, or WebP image".into(),
-            ));
-        }
-        validate_safe_svg(bytes)?;
-        ("svg", "image/svg+xml")
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (ext, mime, sanitized) = validate_and_sanitize_icon(file_name, bytes)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&sanitized);
     Ok((ext, format!("data:{mime};base64,{b64}")))
 }
 
-/// Authoritatively detect, validate, and encode a Space icon file (`svg`, `png`,
-/// `jpg`/`jpeg`, `webp`) into `(canonical_extension, isolated_data_url)`.
+/// Authoritatively detect, sanitize, and encode a Space icon (`svg`, `png`, `jpg`, `webp`, or `gif`)
+/// into `(canonical_extension, isolated_data_url)`.
 pub fn validate_and_encode_space_icon(
     file_name: &str,
     bytes: &[u8],
@@ -853,7 +870,11 @@ pub async fn set_space_icon(
     file_name: &str,
     bytes: &[u8],
 ) -> Result<String, VfsError> {
-    let (ext, data_url) = validate_and_encode_space_icon(file_name, bytes)?;
+    let (ext, mime, sanitized_bytes) = validate_and_sanitize_icon(file_name, bytes)?;
+    let data_url = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&sanitized_bytes)
+    );
     let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
     let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/logo.{ext}"))?;
 
@@ -877,7 +898,7 @@ pub async fn set_space_icon(
     ensure_space_dir(backend, &VfsPath::parse("/etc")?).await?;
 
     let _ = backend
-        .write_with_policy(&target_rel, bytes, VfsWritePolicy::ManagersOnly)
+        .write_with_policy(&target_rel, &sanitized_bytes, VfsWritePolicy::ManagersOnly)
         .await?;
 
     manifest.icon = Some(target_rel.as_str().to_owned());
@@ -965,11 +986,50 @@ mod tests {
     use super::*;
 
     const MINIMAL_PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
-        b'R',
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 22, 73, 68, 65, 84, 120, 156, 99, 52, 116, 189, 196,
+        192, 192, 192, 196, 192, 192, 192, 192, 192, 0, 0, 14, 233, 1, 76, 112, 3, 202, 214, 0, 0,
+        0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
-    const MINIMAL_JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
-    const MINIMAL_WEBP: &[u8] = b"RIFF\x18\x00\x00\x00WEBPVP8 ";
+    const MINIMAL_WEBP: &[u8] = &[
+        82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0,
+        7, 208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+    ];
+    const MINIMAL_GIF: &[u8] = &[
+        71, 73, 70, 56, 55, 97, 2, 0, 2, 0, 129, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 0,
+        0, 0, 0, 2, 0, 2, 0, 0, 8, 6, 0, 1, 8, 4, 16, 16, 0, 59,
+    ];
+    const MINIMAL_JPEG: &[u8] = &[
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
+        0, 5, 3, 4, 4, 4, 3, 5, 4, 4, 4, 5, 5, 5, 6, 7, 12, 8, 7, 7, 7, 7, 15, 11, 11, 9, 12, 17,
+        15, 18, 18, 17, 15, 17, 17, 19, 22, 28, 23, 19, 20, 26, 21, 17, 17, 24, 33, 24, 26, 29, 29,
+        31, 31, 31, 19, 23, 34, 36, 34, 30, 36, 28, 30, 31, 30, 255, 219, 0, 67, 1, 5, 5, 5, 7, 6,
+        7, 14, 8, 8, 14, 30, 20, 17, 20, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+        30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+        30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 255, 192, 0, 17, 8, 0, 2, 0, 2, 3, 1,
+        34, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5,
+        5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20,
+        50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22,
+        23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72,
+        73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116,
+        117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149,
+        150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181,
+        182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213,
+        214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243,
+        244, 245, 246, 247, 248, 249, 250, 255, 196, 0, 31, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+        0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 17, 0, 2, 1, 2, 4, 4,
+        3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113,
+        19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10,
+        22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67,
+        68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104,
+        105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137,
+        138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169,
+        170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201,
+        202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233,
+        234, 242, 243, 244, 245, 246, 247, 248, 249, 250, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17,
+        0, 63, 0, 242, 202, 40, 162, 191, 58, 63, 178, 207, 255, 217,
+    ];
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -983,7 +1043,7 @@ mod tests {
         assert_eq!(ext, "svg");
         assert!(svg_url.starts_with("data:image/svg+xml;base64,"));
 
-        // Magic bytes win over lying extension.
+        // Magic bytes win over lying extension across PNG, JPEG, WebP, and GIF.
         let (png_ext, png_url) = validate_and_encode_space_icon("logo.jpg", MINIMAL_PNG).unwrap();
         assert_eq!(png_ext, "png");
         assert!(png_url.starts_with("data:image/png;base64,"));
@@ -997,6 +1057,11 @@ mod tests {
             validate_and_encode_space_icon("badge.webp", MINIMAL_WEBP).unwrap();
         assert_eq!(webp_ext, "webp");
         assert!(webp_url.starts_with("data:image/webp;base64,"));
+
+        let (gif_ext, gif_url) =
+            validate_and_encode_space_icon("anim.gif", MINIMAL_GIF).unwrap();
+        assert_eq!(gif_ext, "gif");
+        assert!(gif_url.starts_with("data:image/gif;base64,"));
 
         assert!(validate_and_encode_space_icon("empty.png", &[]).is_err());
         assert!(validate_and_encode_space_icon("junk.bin", b"not an image").is_err());
@@ -1029,32 +1094,23 @@ mod tests {
             .is_err()
         );
 
-        // Hardened adversarial XSS / exfiltration bypasses must all be rejected.
         let adversarial_svgs: &[&[u8]] = &[
-            // Quoted attribute adjacency without whitespace
             br#"<svg id="x"onload="alert(1)"/>"#,
             br#"<svg id='x'onload='alert(1)'/>"#,
-            // Slash separator before event handler
             br#"<svg/onload="alert(1)"/>"#,
-            // Namespace-prefixed script & animate elements
             br#"<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>"#,
             br#"<svg><animate attributeName="href" to="javascript:alert(1)"/></svg>"#,
             br#"<svg><set attributeName="onbegin" to="alert(1)"/></svg>"#,
-            // Numeric & custom XML entity obfuscation
             br#"<svg><a href="&#106;avascript:alert(1)"><rect/></a></svg>"#,
             br#"<svg><title>&custom;</title></svg>"#,
-            // data:image/svg recursive payload
             br#"<svg><image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"#,
-            // External & data: <use> references
             br#"<svg><use href="https://evil.example/sprite.svg#x"/></svg>"#,
             br#"<svg><use xlink:href="data:image/svg+xml,<svg id='x'/>"/></svg>"#,
             br#"<svg><use href="local.svg#x"/></svg>"#,
-            // CSS @import & CSS escape obfuscation inside <style> and inline style
             br#"<svg><style>@import url("https://evil.example/a.css");</style></svg>"#,
             br#"<svg><style>/*c*/@import "x.css";</style></svg>"#,
             br#"<svg><style>@\69mport "x.css";</style></svg>"#,
             br#"<svg style="background:url(data:image/svg+xml;base64,PHN2Zy8+)"/>"#,
-            // CDATA smuggling
             br#"<svg><style><![CDATA[@import url(https://evil.example);]]></style></svg>"#,
         ];
         for payload in adversarial_svgs {
@@ -1065,7 +1121,6 @@ mod tests {
             );
         }
 
-        // Local #fragment <use> and predefined XML entities (&amp; &lt; &gt; &quot; &apos;) stay valid.
         let safe_with_use = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
   <title>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos;</title>
   <defs><circle id="dot" cx="8" cy="8" r="4"/></defs>
@@ -1106,7 +1161,6 @@ mod tests {
 
         assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
 
-        // Seed existing extra keys in /etc/space.json.
         mem.mkdir_with_policy(
             &VfsPath::parse("/etc").unwrap(),
             VfsWritePolicy::ManagersOnly,
@@ -1141,7 +1195,6 @@ mod tests {
             Some("Arch collab")
         );
 
-        // Switching to PNG removes /share/icons/logo.svg cleanly.
         let png_url = set_space_icon(space, &mem, &cache, "badge.png", MINIMAL_PNG)
             .await
             .unwrap();
@@ -1156,7 +1209,6 @@ mod tests {
             Some(png_url)
         );
 
-        // Clear preserves extra fields while removing `icon` & managed file.
         clear_space_icon(space, &mem, &cache).await.unwrap();
         assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
         assert!(
@@ -1176,7 +1228,6 @@ mod tests {
             Some("cobalt")
         );
 
-        // Removing custom icon when no extra keys remain deletes /etc/space.json too.
         mem.write(
             &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
             br#"{"schema_version":1,"icon":"/share/icons/custom.jpg"}"#,
@@ -1252,7 +1303,6 @@ mod tests {
             }
         );
 
-        // The v2 manifest must remain completely untouched.
         assert_eq!(backend.read(&manifest_path).await.unwrap(), v2_bytes);
     }
 
@@ -1270,6 +1320,7 @@ mod tests {
                 raw in proptest::collection::vec(any::<u8>(), 0..512)
             ) {
                 let _ = validate_safe_svg(&raw);
+                let _ = validate_and_encode_icon("icon.svg", &raw);
                 let _ = SpaceManifest::parse_validated(&raw);
             }
 

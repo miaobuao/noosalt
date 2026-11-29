@@ -31,9 +31,29 @@ impl From<model::BinaryAttachment> for BinaryAttachmentDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingHostApprovalPromptDto {
+    pub approval_id: String,
+    pub contract: String,
+    pub operation: String,
+    pub details_json: String,
+}
+
+impl From<model::PendingHostApprovalPrompt> for PendingHostApprovalPromptDto {
+    fn from(v: model::PendingHostApprovalPrompt) -> Self {
+        Self {
+            approval_id: v.approval_id,
+            contract: v.contract,
+            operation: v.operation,
+            details_json: v.details_json,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCallResponseDto {
     pub result_json: String,
     pub binary: Option<BinaryAttachmentDto>,
+    pub pending_approval: Option<PendingHostApprovalPromptDto>,
 }
 
 impl From<model::ServiceCallResponse> for ServiceCallResponseDto {
@@ -41,6 +61,7 @@ impl From<model::ServiceCallResponse> for ServiceCallResponseDto {
         Self {
             result_json: v.result_json,
             binary: v.binary.map(Into::into),
+            pending_approval: v.pending_approval.map(Into::into),
         }
     }
 }

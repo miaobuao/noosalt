@@ -11,9 +11,9 @@ import 'host_http_proxy.dart';
 import 'host_http_proxy_stub.dart';
 
 const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
-const String _capNetHttp = 'io:http';
-const String _capHostAssetRead = 'sys:host:asset_read';
-const String _capHostAssetWrite = 'sys:host:asset_write';
+const String _capNetHttpPrefix = 'io:http:';
+const String _capHostAssetRead = 'srv:connect:kernel.host.assets.read@1';
+const String _capHostAssetWrite = 'srv:connect:kernel.host.assets.write@1';
 const int _hostAssetHttpChunkBytes = 1024 * 1024;
 const String _hostAssetRoutePrefix = '/_spacekernel/host-asset/';
 const String _bootEntryPrefix = '/_spacekernel_boot_';
@@ -715,7 +715,7 @@ class LocalOriginServer {
   Future<void> _handleSdkBootstrap(HttpRequest req) async {
     final bootConfig = <String, Object?>{
       'rpcUrl': '/_spacekernel/rpc',
-      if (process.capabilities.contains(_capNetHttp))
+      if (process.capabilities.any((c) => c.startsWith(_capNetHttpPrefix)))
         'httpProxyUrl': '/_spacekernel/http/proxy',
       'eventsUrl': 'ws://localhost:$port/_spacekernel/events',
       'rpcToken': rpcToken,
@@ -934,11 +934,11 @@ class LocalOriginServer {
       await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
       return;
     }
-    if (!process.capabilities.contains(_capNetHttp)) {
+    if (!process.capabilities.any((c) => c.startsWith(_capNetHttpPrefix))) {
       await _sendStatus(
         req.response,
         HttpStatus.forbidden,
-        'permission denied: $_capNetHttp required',
+        'permission denied: io:http required',
       );
       return;
     }
@@ -1169,43 +1169,7 @@ class LocalOriginServer {
     String method,
     Object? result,
   ) async {
-    // 1. Multi-file binary response (sys.pickFiles)
-    if (method == 'sys.pickFiles' && result is List) {
-      final fileMetas = <Map<String, Object?>>[];
-      final payloadBuilder = BytesBuilder(copy: false);
-      var offset = 0;
-      for (final item in result) {
-        if (item is Map) {
-          final name = item['name']?.toString() ?? '';
-          final rawBytes = item['bytes'];
-          final bytes = rawBytes is Uint8List
-              ? rawBytes
-              : (rawBytes is List<int>
-                    ? Uint8List.fromList(rawBytes)
-                    : Uint8List(0));
-          fileMetas.add(<String, Object?>{
-            'name': name,
-            'offset': offset,
-            'length': bytes.length,
-          });
-          payloadBuilder.add(bytes);
-          offset += bytes.length;
-        }
-      }
-      final frame = encodeSpaceKernelFrame(<String, Object?>{
-        'ok': true,
-        'binaryMode': 'files',
-        'files': fileMetas,
-      }, payloadBuilder.takeBytes());
-      _applySecurityHeaders(res);
-      res.statusCode = HttpStatus.ok;
-      res.headers.set(HttpHeaders.contentTypeHeader, spaceKernelFrameMime);
-      res.add(frame);
-      await res.close();
-      return;
-    }
-
-    // 2. Single-buffer binary field responses
+    // 1. Single-buffer binary field responses
     // (vfs.read bytes, vfs.readRange data, shell.ptyOpen/ptyWrite output)
     if (result is Map<String, Object?>) {
       String? binaryKey;

@@ -1,22 +1,31 @@
-export 'modals/app_mount_modals.dart' show showDynamicMountGrantModal;
 export 'modals/app_package_modals.dart'
     show
-        HttpHostApprovalResult,
+        CapabilityGrantResult,
+        CapabilityProviderCandidate,
         PackageApprovalResult,
         PackageApproved,
         localizeAppCapability,
         localizePackageInstallStatus,
-        showHttpHostApprovalModal,
+        localizePermissionTarget,
+        showCapabilityGrantSheet,
+        showHostPermissionChangeConfirmModal,
         showPackageApprovalModal;
 export 'modals/app_picker_modals.dart'
     show
         OpenWithChoiceResult,
+        PortalPickResult,
+        PortalPickedDeviceFiles,
+        PortalPickedSpaceTarget,
         SaveAsResult,
         showOpenWithChooserModal,
+        showPortalPickerModal,
         showSaveAsModal,
         showSetHostAssetConfirmModal;
 export 'modals/invite_modals.dart'
     show
+        CreatedInvitation,
+        InviteAudienceKind,
+        InviteAudienceSpec,
         TrustedInviteResult,
         showConfirmRemoveMemberModal,
         showConfirmRevokeGrantModal,

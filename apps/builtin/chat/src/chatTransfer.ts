@@ -3,8 +3,8 @@ import {
   type CallOptions,
   type SpaceKernelApi,
   type OpenTarget,
-  type PickedFilePayload,
 } from "@spacekernel/sdk";
+import type { ChatAttachmentFile } from "./draftStore.ts";
 import {
   getImageMimeType,
   isImageFileName,
@@ -63,7 +63,7 @@ export async function streamUploadAttachment(
   vfs: AttachmentUploadVfs,
   conversationRootPath: string,
   clientMessageId: string,
-  attachment: PickedFilePayload,
+  attachment: ChatAttachmentFile,
   opts?: CallOptions & {
     audioMeta?: ConversationAudioMeta;
     imageMeta?: ImageMeta;

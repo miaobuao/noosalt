@@ -45,9 +45,7 @@ enum FocusGrantKind {
 
 enum SurfaceLifecycleState {
   running,
-  suspending,
   dormant,
-  resuming,
 }
 
 class CompositorRect {
@@ -629,8 +627,7 @@ class CompositorStateMachine {
         }
         final targetState =
             _surfaceStates[targetSurfaceId] ?? SurfaceLifecycleState.running;
-        if (targetState == SurfaceLifecycleState.dormant ||
-            targetState == SurfaceLifecycleState.resuming) {
+        if (targetState == SurfaceLifecycleState.dormant) {
           // Delayed activation: temporarily park Seat on workbench & mark ONLY targetSurfaceId focusEligible!
           authorizedDormantTarget = targetSurfaceId;
           nextSeatTarget = seatWm;
@@ -724,8 +721,7 @@ class CompositorStateMachine {
         hidden.add(p.surfaceId);
       } else {
         final st = _surfaceStates[p.surfaceId];
-        if (st == SurfaceLifecycleState.dormant ||
-            st == SurfaceLifecycleState.resuming) {
+        if (st == SurfaceLifecycleState.dormant) {
           final isAuthorizedTarget = p.surfaceId == authorizedDormantTarget;
           dormantResumes.add((
             surfaceId: p.surfaceId,

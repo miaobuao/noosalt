@@ -222,6 +222,53 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
   await launchApp(page, workbenchFrame, "sys.files");
   await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
 
+  // 4b. Verify unified physical-root exploration from `/` up/down, 5 partitions, `/local`, and in-app AppendLog inspection.
+  if (screenshotsDir) {
+    await sleep(150);
+    await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-workspace.png") });
+  }
+  await filesFrame.locator("#breadcrumbs").getByRole("button", { name: "Desktop Space", exact: true }).click();
+  for (const partName of ["files", "data", "apps", "etc", "share"]) {
+    await filesFrame.locator("#entries").getByRole("button", { name: partName, exact: true }).first().waitFor({ timeout: 15000 });
+  }
+  const dirActionsHidden = await filesFrame.locator("#dirActions").evaluate((el) => getComputedStyle(el).display === "none");
+  assert(dirActionsHidden, "Space partition root must not show write toolbar buttons");
+  if (screenshotsDir) {
+    await sleep(150);
+    await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-partitions.png") });
+  }
+
+  await filesFrame.locator("#entries").getByRole("button", { name: "etc", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().waitFor({ timeout: 15000 });
+  await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().waitFor({ timeout: 15000 });
+  await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().click();
+  await filesFrame.locator('[data-testid="file-inspector-modal"]').waitFor({ state: "visible", timeout: 15000 });
+  if (screenshotsDir) {
+    await sleep(150);
+    await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-inspector.png") });
+  }
+  await filesFrame.locator('[data-testid="file-inspector-modal"]').getByRole("button", { name: "Close", exact: true }).click();
+  await filesFrame.locator('[data-testid="file-inspector-modal"]').waitFor({ state: "detached", timeout: 10000 });
+
+  await filesFrame.locator('[data-testid="system-place-root"]').click();
+  for (const sysEntry of ["local", "spaces", "sys", "var"]) {
+    await filesFrame.locator("#entries").getByRole("button", { name: sysEntry, exact: true }).first().waitFor({ timeout: 15000 });
+  }
+  if (screenshotsDir) {
+    await sleep(150);
+    await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-root.png") });
+  }
+
+  await filesFrame.locator('[data-testid="system-place-local"]').click();
+  await filesFrame.locator('[data-testid="active-volume-trust-pill"]').getByText("Read-only", { exact: true }).waitFor({ timeout: 10000 });
+  if (screenshotsDir) {
+    await sleep(150);
+    await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-local.png") });
+  }
+  await filesFrame.locator('[data-testid="files-places-sidebar"]').getByText("Desktop Space", { exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
+
   // 5. Open Quick Switcher -> fuzzy search -> launch Terminal lazily.
   assert(
     !sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.terminal/")),

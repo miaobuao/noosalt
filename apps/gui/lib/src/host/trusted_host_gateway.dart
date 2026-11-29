@@ -173,11 +173,6 @@ abstract interface class TrustedHostGateway {
     required String instanceId,
   });
 
-  Future<void> setSuspendable({
-    required int pid,
-    required bool suspendable,
-  });
-
   Future<List<int>> reportSurfaceCrashed({
     required int pid,
     required String reason,

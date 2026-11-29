@@ -35,7 +35,6 @@ import {
   spacekernel,
   type DomainsServiceConnection,
   type MemberInfo,
-  type PickedFilePayload,
   type PubsubServiceConnection,
   type PubsubServiceEvent,
   type SpaceStatusSummary,
@@ -1304,7 +1303,7 @@ export function App() {
   }
 
   function openPendingDraftPreview(
-    att: PickedFilePayload,
+    att: { name: string; bytes: Uint8Array },
     loadedHint?: { originalUrl?: string; width?: number; height?: number },
   ) {
     setPreviewState({
@@ -1368,14 +1367,22 @@ export function App() {
     const conv = activeConv();
     if (!conv) return;
     try {
-      const picked = await spacekernel.sys.pickFiles();
+      const picked = await spacekernel.portal.pick({
+        kind: "file",
+        source: "device",
+        multiple: false,
+      });
       const first = Array.isArray(picked) ? picked[0] : undefined;
       if (!first) return;
+      const bytes = await spacekernel.vfs.readBytes(first.path);
       setConversationDraft(
         conv.conversationId,
         (prev) => ({
           ...prev,
-          attachment: { kind: "ready", file: first },
+          attachment: {
+            kind: "ready",
+            file: { name: first.displayName, bytes },
+          },
         }),
         true,
       );
@@ -1542,7 +1549,7 @@ export function App() {
     conv: ConversationSummary,
     clientMessageId: string,
     body: string,
-    attachment: PickedFilePayload | null,
+    attachment: { name: string; bytes: Uint8Array } | null,
   ) {
     setSending(true);
     setInFlightMessageIds((prev) =>

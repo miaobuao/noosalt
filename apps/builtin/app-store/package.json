@@ -25,8 +25,12 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "Display source Space names alongside discoverable applications",
               "zh": "在应用列表中展示来源空间名称"
@@ -34,23 +38,31 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "current_space",
-            "partition": "own_data",
-            "mode": "rw"
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "rw"
+            }
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "apps",
-            "mode": "rw",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "apps",
+              "mode": "rw"
+            },
             "reason": {
               "en": "Scan joined Space apps/ directories to discover and publish applications",
               "zh": "扫描已加入空间的应用目录以发现和发布应用"
             }
           },
           {
-            "id": "sys:pkg",
-            "scope": "manage",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pkg.manage@1"
+              ]
+            },
             "reason": {
               "en": "Install, update, uninstall Space applications, and configure default bindings",
               "zh": "安装、更新、卸载空间应用并配置默认打开方式"

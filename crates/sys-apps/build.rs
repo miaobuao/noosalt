@@ -500,6 +500,20 @@ fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
         }
     }
 
+    if let Some(JsonValue::Array(caps)) = space_app_obj.get("capabilities") {
+        for (cidx, cap) in caps.iter().enumerate() {
+            if let JsonValue::Object(cap_obj) = cap
+                && let Some(reason) = cap_obj.get("reason")
+            {
+                validate_localized_text(
+                    reason,
+                    &format!("spaceApp.capabilities[{cidx}].reason"),
+                    &manifest_path,
+                );
+            }
+        }
+    }
+
     if let Some(units_val) = space_app_obj.get("units") {
         let units = match units_val {
             JsonValue::Array(arr) if !arr.is_empty() => arr,
@@ -862,7 +876,14 @@ fn main() {
     writeln!(out, "#[cfg(feature = \"web-lazy-assets\")]").unwrap();
     writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
     for (vfs_path, _, _, abs_str) in &asset_entries {
-        if vfs_path.ends_with("/package.json") || vfs_path.ends_with("/assets/icon.svg") {
+        if vfs_path.ends_with("/package.json")
+            || vfs_path.ends_with("/assets/icon.svg")
+            || vfs_path.ends_with("/assets/icon.webp")
+            || vfs_path.ends_with("/assets/icon.png")
+            || vfs_path.ends_with("/assets/icon.jpg")
+            || vfs_path.ends_with("/assets/icon.jpeg")
+            || vfs_path.ends_with("/assets/icon.gif")
+        {
             writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
         }
     }

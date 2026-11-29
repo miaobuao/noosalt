@@ -1,6 +1,6 @@
-//! Authoritative runtime stable logical instance (`InstanceId` / `SurfaceId`) four-state machine,
-//! single-flight `ResumeOperation` coordination, monotonic `wmSeq` event ordering, and
-//! `SessionSnapshot` handoff for the global Session Workbench.
+//! Authoritative runtime stable logical instance (`InstanceId` / `SurfaceId`) two-state machine
+//! (`Running { pid } | Dormant`), single-flight `ResumeOperation` coalescing, monotonic `wmSeq`
+//! event ordering, and `SessionSnapshot` handoff for the global Session Workbench.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,34 +9,23 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{DomainKind, LaunchType, PackageRef};
 
-/// Stable logical instance identifier surviving LRU suspension and resume until explicit close.
+/// Stable logical instance identifier surviving suspension and resume until explicit close.
 pub type InstanceId = String;
 
 /// Stable primary view identifier (1:1 bound to an instance's `"main"` view).
 pub type SurfaceId = String;
 
-/// Monotonic single-flight resume operation identifier.
+/// Monotonic single-flight resume operation identifier (internal coalescing token).
 pub type ResumeOpId = u64;
 
-/// Monotonic suspension checkpoint request identifier.
-pub type SuspendReqId = u64;
-
+/// Strictly two public logical instance states: `Running { pid }` or `Dormant`.
+/// Applications persist draft state incrementally into `/var`; suspension directly retires the
+/// process PID without an async L7 checkpoint handshake.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum InstanceState {
-    Running {
-        pid: String,
-    },
-    Suspending {
-        pid: String,
-        #[serde(rename = "suspendReqId")]
-        suspend_req_id: SuspendReqId,
-    },
+    Running { pid: String },
     Dormant,
-    Resuming {
-        #[serde(rename = "opId")]
-        op_id: ResumeOpId,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,7 +87,6 @@ pub struct InstanceMeta {
     pub title: String,
     pub icon_data_url: Option<String>,
     pub launch_type: LaunchType,
-    pub suspendable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -160,22 +148,18 @@ pub struct SessionSnapshot {
     pub instances: Vec<InstanceMeta>,
 }
 
-/// Active single-flight resume operation state tracked by the runtime.
+/// Internal single-flight resume operation state tracked by the runtime while a `Dormant`
+/// instance spawns a replacement PID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResumeOperation {
     pub op_id: ResumeOpId,
     pub instance_id: InstanceId,
     pub focus_eligible: bool,
     pub seat_epoch: Option<u64>,
-    /// True when promoted by an explicit `OpenOperation` / `LaunchOperation` hit on this instance:
-    /// completion emits a single `InstanceReady` (never racing `InstanceStateChanged`) and is
-    /// immune to earlier `visible = false` aborts.
     pub promoted_to_ready: bool,
     pub promoted_source_surface: Option<SurfaceId>,
     pub promoted_origin: Option<LaunchOrigin>,
     pub promoted_focus_grant: Option<String>,
-    /// Tombstoned when `Close` or permission revocation lands mid-resume so any arriving PID is killed.
-    pub tombstoned_reason: Option<InstanceCloseReason>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,22 +179,14 @@ pub enum MatchExistingOutcome {
         pid: u64,
         event: WmEvent,
     },
-    /// Was `Suspending { pid, suspend_req_id }` — cancelled suspension, reverted to `Running { pid }`.
-    CancelledSuspend {
-        instance_id: InstanceId,
-        surface_id: SurfaceId,
-        pid: u64,
-        cancelled_suspend_req_id: SuspendReqId,
-        event: WmEvent,
-    },
-    /// Was `Dormant` — transitioned into single-flight promoted `Resuming { op_id }` (caller must spawn new pid).
+    /// Was `Dormant` with no in-flight resume — started single-flight promoted resume.
     StartedPromotedResume {
         instance_id: InstanceId,
         surface_id: SurfaceId,
         op_id: ResumeOpId,
         specified_target: Option<SpecifiedTargetMeta>,
     },
-    /// Already `Resuming { op_id }` — coalesced & promoted onto existing single-flight `op_id`.
+    /// Was `Dormant` with an active in-flight resume — coalesced & promoted onto existing `op_id`.
     CoalescedIntoResume {
         instance_id: InstanceId,
         surface_id: SurfaceId,
@@ -218,20 +194,19 @@ pub enum MatchExistingOutcome {
     },
 }
 
-/// Result of calling `request_visible_resume` when a `Dormant` or `Resuming` surface becomes visible.
+/// Result of calling `request_visible_resume` when a `Dormant` surface becomes visible.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VisibleResumeOutcome {
-    /// Not dormant/resuming (already running or unknown).
+    /// Already `Running` or unknown.
     NoOp,
-    /// Transitioned `Dormant -> Resuming { op_id }` (caller should spawn new pid asynchronously).
+    /// Started a new single-flight resume for a `Dormant` instance.
     Started {
         op_id: ResumeOpId,
         instance_id: InstanceId,
         surface_id: SurfaceId,
         specified_target: Option<SpecifiedTargetMeta>,
-        event: Box<WmEvent>,
     },
-    /// Already `Resuming { op_id }` — coalesced cleanly; `focus_eligible` upgraded if authorized.
+    /// Coalesced onto an already in-flight resume for this `Dormant` instance.
     Coalesced {
         op_id: ResumeOpId,
         focus_eligible: bool,
@@ -241,38 +216,33 @@ pub enum VisibleResumeOutcome {
 /// Result of completing an async `ResumeOperation` with a newly spawned `pid`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompleteResumeOutcome {
-    /// Completed normally into `Running { pid }`, emitting either a single `InstanceReady` (if promoted)
-    /// or `InstanceStateChanged(Running)` (with optional `focus_grant` iff `focus_eligible` and epoch valid).
+    /// Completed normally into `Running { pid }`.
     Running {
         event: WmEvent,
         should_issue_focus_grant: bool,
         seat_epoch: Option<u64>,
     },
-    /// Operation was tombstoned mid-flight (e.g. `Close` / revoke) or stale — caller MUST kill `new_pid` immediately!
+    /// Operation was tombstoned mid-flight (e.g. `Close` / revoke) or stale — caller MUST kill `new_pid` immediately.
     KillAbortedPid {
         new_pid: u64,
         event: Option<WmEvent>,
     },
 }
 
-/// Result of `on_surface_hidden` while an instance is in `Resuming`.
+/// Result of `on_surface_hidden` while a `Dormant` instance has an in-flight resume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HideDuringResumeOutcome {
-    /// Not resuming or promoted by Open/Launch (immune to hide abort).
+    /// No in-flight resume or promoted by explicit Open/Launch (immune to hide abort).
     NoAbort,
-    /// Unpromoted resume aborted before new pid arrived -> reverted cleanly to `Dormant`.
-    AbortedToDormant {
-        op_id: ResumeOpId,
-        event: Box<WmEvent>,
-    },
+    /// Unpromoted resume aborted before new pid arrived; instance stays `Dormant`.
+    Aborted { op_id: ResumeOpId },
 }
 
-/// Authoritative per-session runtime instance state machine.
+/// Authoritative per-session runtime instance state machine (`Running { pid } | Dormant`).
 #[derive(Debug, Default)]
 pub struct InstanceRegistry {
     wm_seq: u64,
     next_instance_num: u64,
-    next_suspend_req: SuspendReqId,
     next_resume_op: ResumeOpId,
     instances: BTreeMap<InstanceId, InstanceEntry>,
     surface_to_instance: BTreeMap<SurfaceId, InstanceId>,
@@ -281,6 +251,8 @@ pub struct InstanceRegistry {
     retired_pids: BTreeSet<u64>,
     /// Active single-flight resume operations keyed by `op_id`.
     active_resumes: BTreeMap<ResumeOpId, ResumeOperation>,
+    /// Secondary index: at most one in-flight resume per `Dormant` instance.
+    instance_to_resume: BTreeMap<InstanceId, ResumeOpId>,
     /// Tombstoned resume operations awaiting straggler completion so arriving PIDs are killed.
     tombstoned_resumes: BTreeMap<ResumeOpId, InstanceCloseReason>,
 }
@@ -409,7 +381,6 @@ impl InstanceRegistry {
             title,
             icon_data_url,
             launch_type,
-            suspendable: false,
         };
         self.instances.insert(
             instance_id.clone(),
@@ -433,7 +404,7 @@ impl InstanceRegistry {
     }
 
     /// Handles an `OpenOperation` / `LaunchOperation` hitting an existing logical instance
-    /// (`Running`, `Suspending`, `Dormant`, or `Resuming`).
+    /// (`Running` or `Dormant`).
     pub fn activate_existing_on_open_or_launch(
         &mut self,
         instance_id: &str,
@@ -463,42 +434,34 @@ impl InstanceRegistry {
                     event,
                 })
             }
-            InstanceState::Suspending { suspend_req_id, .. } => {
-                let (pid, meta) = {
-                    let entry = self.instances.get_mut(instance_id)?;
-                    let pid = entry.active_pid?;
-                    entry.meta.state = InstanceState::Running {
-                        pid: pid.to_string(),
-                    };
-                    (pid, entry.meta.clone())
-                };
-                let seq = self.next_seq();
-                let event = WmEvent::InstanceReady {
-                    seq,
-                    instance: meta.clone(),
-                    source_surface,
-                    launch_origin,
-                    focus_grant,
-                };
-                Some(MatchExistingOutcome::CancelledSuspend {
-                    instance_id: meta.instance_id,
-                    surface_id: meta.surface_id,
-                    pid,
-                    cancelled_suspend_req_id: suspend_req_id,
-                    event,
-                })
-            }
             InstanceState::Dormant => {
+                if let Some(&op_id) = self.instance_to_resume.get(instance_id) {
+                    let surface_id = self.instances.get(instance_id)?.meta.surface_id.clone();
+                    if let Some(op) = self.active_resumes.get_mut(&op_id) {
+                        op.promoted_to_ready = true;
+                        op.focus_eligible = true;
+                        op.seat_epoch = seat_epoch;
+                        op.promoted_source_surface = source_surface;
+                        op.promoted_origin = Some(launch_origin);
+                        op.promoted_focus_grant = focus_grant;
+                    }
+                    return Some(MatchExistingOutcome::CoalescedIntoResume {
+                        instance_id: instance_id.to_owned(),
+                        surface_id,
+                        op_id,
+                    });
+                }
                 self.next_resume_op = self.next_resume_op.saturating_add(1);
                 let op_id = self.next_resume_op;
                 let (surface_id, specified_target) = {
-                    let entry = self.instances.get_mut(instance_id)?;
-                    entry.meta.state = InstanceState::Resuming { op_id };
+                    let entry = self.instances.get(instance_id)?;
                     (
                         entry.meta.surface_id.clone(),
                         entry.specified_target.clone(),
                     )
                 };
+                self.instance_to_resume
+                    .insert(instance_id.to_owned(), op_id);
                 self.active_resumes.insert(
                     op_id,
                     ResumeOperation {
@@ -510,7 +473,6 @@ impl InstanceRegistry {
                         promoted_source_surface: source_surface,
                         promoted_origin: Some(launch_origin),
                         promoted_focus_grant: focus_grant,
-                        tombstoned_reason: None,
                     },
                 );
                 Some(MatchExistingOutcome::StartedPromotedResume {
@@ -520,37 +482,7 @@ impl InstanceRegistry {
                     specified_target,
                 })
             }
-            InstanceState::Resuming { op_id } => {
-                let surface_id = self.instances.get(instance_id)?.meta.surface_id.clone();
-                if let Some(op) = self.active_resumes.get_mut(&op_id) {
-                    op.promoted_to_ready = true;
-                    op.focus_eligible = true;
-                    op.seat_epoch = seat_epoch;
-                    op.promoted_source_surface = source_surface;
-                    op.promoted_origin = Some(launch_origin);
-                    op.promoted_focus_grant = focus_grant;
-                }
-                Some(MatchExistingOutcome::CoalescedIntoResume {
-                    instance_id: instance_id.to_owned(),
-                    surface_id,
-                    op_id,
-                })
-            }
         }
-    }
-
-    pub fn set_suspendable(&mut self, pid: u64, suspendable: bool) -> bool {
-        let Some(id) = self.pid_to_instance.get(&pid).cloned() else {
-            return false;
-        };
-        let Some(entry) = self.instances.get_mut(&id) else {
-            return false;
-        };
-        if entry.active_pid != Some(pid) {
-            return false;
-        }
-        entry.meta.suspendable = suspendable;
-        true
     }
 
     pub fn set_title(&mut self, pid: u64, title: String) -> Option<WmEvent> {
@@ -575,81 +507,19 @@ impl InstanceRegistry {
         })
     }
 
-    /// Initiates real-time checkpoint suspension for a hidden `suspendable == true` running instance.
-    pub fn begin_suspend(&mut self, instance_id: &str) -> Option<(u64, SuspendReqId, WmEvent)> {
-        let (pid, req_id, surface_id) = {
+    /// Directly suspends a `Running { pid }` instance into `Dormant`, retiring its PID atomically.
+    pub fn suspend_instance(&mut self, instance_id: &str) -> Option<(u64, WmEvent)> {
+        let (retired_pid, surface_id) = {
             let entry = self.instances.get_mut(instance_id)?;
-            if !entry.meta.suspendable {
-                return None;
-            }
             let InstanceState::Running { .. } = entry.meta.state else {
                 return None;
             };
-            let pid = entry.active_pid?;
-            self.next_suspend_req = self.next_suspend_req.saturating_add(1);
-            let req_id = self.next_suspend_req;
-            entry.meta.state = InstanceState::Suspending {
-                pid: pid.to_string(),
-                suspend_req_id: req_id,
-            };
-            (pid, req_id, entry.meta.surface_id.clone())
+            let pid = entry.active_pid.take()?;
+            entry.meta.state = InstanceState::Dormant;
+            (pid, entry.meta.surface_id.clone())
         };
-        let seq = self.next_seq();
-        let event = WmEvent::InstanceStateChanged {
-            seq,
-            instance_id: instance_id.to_owned(),
-            surface_id,
-            state: InstanceState::Suspending {
-                pid: pid.to_string(),
-                suspend_req_id: req_id,
-            },
-            focus_grant: None,
-        };
-        Some((pid, req_id, event))
-    }
-
-    /// Confirms or rejects a `beforeSuspend` handshake. Stale `suspend_req_id` acks (e.g. V1 after V2)
-    /// are strictly ignored so an outdated checkpoint can never suspend fresh state.
-    pub fn acknowledge_suspend(
-        &mut self,
-        instance_id: &str,
-        suspend_req_id: SuspendReqId,
-        confirmed_suspendable: bool,
-    ) -> Option<(Option<u64>, WmEvent)> {
-        let (retired_pid, surface_id, next_state) = {
-            let entry = self.instances.get_mut(instance_id)?;
-            let InstanceState::Suspending {
-                suspend_req_id: active_req,
-                ..
-            } = entry.meta.state
-            else {
-                return None;
-            };
-            if active_req != suspend_req_id {
-                return None;
-            }
-            let pid = entry.active_pid?;
-            if confirmed_suspendable {
-                entry.active_pid = None;
-                entry.meta.state = InstanceState::Dormant;
-                (
-                    Some(pid),
-                    entry.meta.surface_id.clone(),
-                    InstanceState::Dormant,
-                )
-            } else {
-                let running = InstanceState::Running {
-                    pid: pid.to_string(),
-                };
-                entry.meta.state = running.clone();
-                entry.meta.suspendable = false;
-                (None, entry.meta.surface_id.clone(), running)
-            }
-        };
-        if let Some(pid) = retired_pid {
-            self.pid_to_instance.remove(&pid);
-            self.retired_pids.insert(pid);
-        }
+        self.pid_to_instance.remove(&retired_pid);
+        self.retired_pids.insert(retired_pid);
         let seq = self.next_seq();
         Some((
             retired_pid,
@@ -657,39 +527,13 @@ impl InstanceRegistry {
                 seq,
                 instance_id: instance_id.to_owned(),
                 surface_id,
-                state: next_state,
+                state: InstanceState::Dormant,
                 focus_grant: None,
             },
         ))
     }
 
-    /// Cancels an in-flight suspension (e.g. user switched back to the surface) and reverts to `Running`.
-    pub fn cancel_suspend(&mut self, instance_id: &str) -> Option<(u64, SuspendReqId, WmEvent)> {
-        let (pid, req_id, surface_id) = {
-            let entry = self.instances.get_mut(instance_id)?;
-            let InstanceState::Suspending { suspend_req_id, .. } = entry.meta.state else {
-                return None;
-            };
-            let pid = entry.active_pid?;
-            entry.meta.state = InstanceState::Running {
-                pid: pid.to_string(),
-            };
-            (pid, suspend_req_id, entry.meta.surface_id.clone())
-        };
-        let seq = self.next_seq();
-        let event = WmEvent::InstanceStateChanged {
-            seq,
-            instance_id: instance_id.to_owned(),
-            surface_id,
-            state: InstanceState::Running {
-                pid: pid.to_string(),
-            },
-            focus_grant: None,
-        };
-        Some((pid, req_id, event))
-    }
-
-    /// Triggered when a `Dormant` or `Resuming` surface flips to `visible: true` in a committed frame.
+    /// Triggered when a `Dormant` surface flips to `visible: true` in a committed frame.
     /// Enforces single-flight `ResumeOperation` and strict `focus_eligible` scoping.
     pub fn request_visible_resume(
         &mut self,
@@ -706,15 +550,28 @@ impl InstanceRegistry {
         };
         match state {
             InstanceState::Dormant => {
+                if let Some(&op_id) = self.instance_to_resume.get(&instance_id) {
+                    let effective_eligible = if let Some(op) = self.active_resumes.get_mut(&op_id) {
+                        if focus_eligible {
+                            op.focus_eligible = true;
+                            op.seat_epoch = seat_epoch;
+                        }
+                        op.focus_eligible
+                    } else {
+                        false
+                    };
+                    return VisibleResumeOutcome::Coalesced {
+                        op_id,
+                        focus_eligible: effective_eligible,
+                    };
+                }
                 self.next_resume_op = self.next_resume_op.saturating_add(1);
                 let op_id = self.next_resume_op;
-                let specified_target = {
-                    let Some(entry) = self.instances.get_mut(&instance_id) else {
-                        return VisibleResumeOutcome::NoOp;
-                    };
-                    entry.meta.state = InstanceState::Resuming { op_id };
-                    entry.specified_target.clone()
-                };
+                let specified_target = self
+                    .instances
+                    .get(&instance_id)
+                    .and_then(|e| e.specified_target.clone());
+                self.instance_to_resume.insert(instance_id.clone(), op_id);
                 self.active_resumes.insert(
                     op_id,
                     ResumeOperation {
@@ -726,43 +583,16 @@ impl InstanceRegistry {
                         promoted_source_surface: None,
                         promoted_origin: None,
                         promoted_focus_grant: None,
-                        tombstoned_reason: None,
                     },
                 );
-                let seq = self.next_seq();
-                let event = WmEvent::InstanceStateChanged {
-                    seq,
-                    instance_id: instance_id.clone(),
-                    surface_id: surface_id.to_owned(),
-                    state: InstanceState::Resuming { op_id },
-                    focus_grant: None,
-                };
                 VisibleResumeOutcome::Started {
                     op_id,
                     instance_id,
                     surface_id: surface_id.to_owned(),
                     specified_target,
-                    event: Box::new(event),
                 }
             }
-            InstanceState::Resuming { op_id } => {
-                let effective_eligible = if let Some(op) = self.active_resumes.get_mut(&op_id) {
-                    if focus_eligible {
-                        op.focus_eligible = true;
-                        op.seat_epoch = seat_epoch;
-                    }
-                    op.focus_eligible
-                } else {
-                    false
-                };
-                VisibleResumeOutcome::Coalesced {
-                    op_id,
-                    focus_eligible: effective_eligible,
-                }
-            }
-            InstanceState::Running { .. } | InstanceState::Suspending { .. } => {
-                VisibleResumeOutcome::NoOp
-            }
+            InstanceState::Running { .. } => VisibleResumeOutcome::NoOp,
         }
     }
 
@@ -771,39 +601,20 @@ impl InstanceRegistry {
         let Some(instance_id) = self.surface_to_instance.get(surface_id).cloned() else {
             return HideDuringResumeOutcome::NoAbort;
         };
-        let InstanceState::Resuming { op_id } = self
-            .instances
-            .get(&instance_id)
-            .map(|e| e.meta.state.clone())
-            .unwrap_or(InstanceState::Dormant)
-        else {
+        let Some(&op_id) = self.instance_to_resume.get(&instance_id) else {
             return HideDuringResumeOutcome::NoAbort;
         };
-        let Some(op) = self.active_resumes.get_mut(&op_id) else {
+        let Some(op) = self.active_resumes.get(&op_id) else {
+            self.instance_to_resume.remove(&instance_id);
             return HideDuringResumeOutcome::NoAbort;
         };
         if op.promoted_to_ready {
             // Promoted Open/Launch resumes are immune to prior hide cancellation.
             return HideDuringResumeOutcome::NoAbort;
         }
-        op.focus_eligible = false;
-        op.seat_epoch = None;
-        // Abort unpromoted resume before new pid has spawned -> cleanly revert to Dormant.
         self.active_resumes.remove(&op_id);
-        if let Some(entry) = self.instances.get_mut(&instance_id) {
-            entry.meta.state = InstanceState::Dormant;
-        }
-        let seq = self.next_seq();
-        HideDuringResumeOutcome::AbortedToDormant {
-            op_id,
-            event: Box::new(WmEvent::InstanceStateChanged {
-                seq,
-                instance_id,
-                surface_id: surface_id.to_owned(),
-                state: InstanceState::Dormant,
-                focus_grant: None,
-            }),
-        }
+        self.instance_to_resume.remove(&instance_id);
+        HideDuringResumeOutcome::Aborted { op_id }
     }
 
     /// Completes a `ResumeOperation` with a newly allocated `new_pid` (old PIDs are never reused).
@@ -833,6 +644,9 @@ impl InstanceRegistry {
                 event: None,
             };
         };
+        if self.instance_to_resume.get(&op.instance_id) == Some(&op_id) {
+            self.instance_to_resume.remove(&op.instance_id);
+        }
         let Some(entry) = self.instances.get_mut(&op.instance_id) else {
             self.retired_pids.insert(new_pid);
             return CompleteResumeOutcome::KillAbortedPid {
@@ -840,7 +654,7 @@ impl InstanceRegistry {
                 event: None,
             };
         };
-        if entry.meta.state != (InstanceState::Resuming { op_id }) {
+        if entry.meta.state != InstanceState::Dormant {
             self.retired_pids.insert(new_pid);
             return CompleteResumeOutcome::KillAbortedPid {
                 new_pid,
@@ -888,19 +702,21 @@ impl InstanceRegistry {
         }
     }
 
-    /// Fails a `ResumeOperation` (e.g. target deleted, permission revoked, package removed, or
-    /// reapproval required) by atomically closing the logical instance and emitting `InstanceClosed`.
+    /// Fails a `ResumeOperation` by atomically closing the logical instance and emitting `InstanceClosed`.
     pub fn fail_resume(
         &mut self,
         op_id: ResumeOpId,
         reason: InstanceCloseReason,
     ) -> Option<WmEvent> {
         let op = self.active_resumes.remove(&op_id)?;
+        if self.instance_to_resume.get(&op.instance_id) == Some(&op_id) {
+            self.instance_to_resume.remove(&op.instance_id);
+        }
         self.close_instance(&op.instance_id, reason)
             .map(|(_, ev)| ev)
     }
 
-    /// Atomically closes a logical instance in ANY state (`Running`, `Suspending`, `Dormant`, `Resuming`).
+    /// Atomically closes a logical instance in either state (`Running` or `Dormant`).
     /// Returns any active `pid` that must be killed by the caller along with `WmEvent::InstanceClosed`.
     pub fn close_instance(
         &mut self,
@@ -913,7 +729,7 @@ impl InstanceRegistry {
             self.pid_to_instance.remove(&pid);
             self.retired_pids.insert(pid);
         }
-        if let InstanceState::Resuming { op_id } = entry.meta.state {
+        if let Some(op_id) = self.instance_to_resume.remove(instance_id) {
             self.active_resumes.remove(&op_id);
             self.tombstoned_resumes.insert(op_id, reason);
         }
@@ -964,251 +780,170 @@ mod tests {
             "Notes".to_owned(),
             None,
             launch_type,
-            (launch_type == LaunchType::Specified).then(|| SpecifiedTargetMeta {
-                target_key: "dom:obj".to_owned(),
-                resource_domain_hex: "aa".repeat(32),
-                resource_object_hex: "bb".repeat(32),
-                handle_id: "h1".to_owned(),
-                requested_action: "edit".to_owned(),
-                writable: true,
-            }),
             None,
-            LaunchOrigin::DerivedIntent,
-            Some("fg-1".to_owned()),
+            None,
+            LaunchOrigin::Launcher,
+            None,
         );
         match ev {
             WmEvent::InstanceReady { instance, .. } => instance,
-            other => panic!("expected InstanceReady, got {other:?}"),
+            _ => panic!("expected InstanceReady"),
         }
     }
 
     #[test]
-    fn suspending_races_stale_ack_cancel_timeout_and_close() {
+    fn direct_two_state_suspend_retires_pid_atomically() {
         let mut reg = InstanceRegistry::new();
-        let inst = spawn_one(&mut reg, 10, LaunchType::Multiton);
-        assert!(reg.begin_suspend(&inst.instance_id).is_none());
+        let inst = spawn_one(&mut reg, 10, LaunchType::Singleton);
 
-        assert!(reg.set_suspendable(10, true));
-        let (pid, req1, ev_susp) = reg.begin_suspend(&inst.instance_id).expect("suspend 1");
-        assert_eq!(pid, 10);
+        let (retired_pid, ev_dormant) = reg
+            .suspend_instance(&inst.instance_id)
+            .expect("direct suspend");
+        assert_eq!(retired_pid, 10);
+        assert!(reg.is_pid_retired(10));
         assert!(matches!(
-            ev_susp,
+            ev_dormant,
             WmEvent::InstanceStateChanged {
-                state: InstanceState::Suspending { suspend_req_id, .. },
-                ..
-            } if suspend_req_id == req1
-        ));
-
-        // Cancel suspension when user switches back -> reverts to Running(10).
-        let (c_pid, c_req, _) = reg.cancel_suspend(&inst.instance_id).expect("cancel");
-        assert_eq!((c_pid, c_req), (10, req1));
-
-        // Start a fresh suspension V2; stale V1 ack MUST be ignored!
-        let (_, req2, _) = reg.begin_suspend(&inst.instance_id).expect("suspend 2");
-        assert_ne!(req1, req2);
-        assert!(
-            reg.acknowledge_suspend(&inst.instance_id, req1, true)
-                .is_none(),
-            "stale suspendReqId V1 must be ignored after V2 begins"
-        );
-
-        // `suspendable: false` / timeout reverts atomically to Running (never falls into Dormant).
-        let (retired, ev_revert) = reg
-            .acknowledge_suspend(&inst.instance_id, req2, false)
-            .expect("reject suspend");
-        assert!(retired.is_none());
-        assert!(matches!(
-            ev_revert,
-            WmEvent::InstanceStateChanged {
-                state: InstanceState::Running { ref pid },
-                ..
-            } if pid == "10"
-        ));
-
-        // Suspending + Launch/Open cancels suspension and reuses Running(10).
-        assert!(reg.set_suspendable(10, true));
-        let (_, req3, _) = reg.begin_suspend(&inst.instance_id).expect("suspend 3");
-        let outcome = reg
-            .activate_existing_on_open_or_launch(
-                &inst.instance_id,
-                None,
-                LaunchOrigin::Launcher,
-                Some("fg-2".to_owned()),
-                Some(5),
-            )
-            .expect("cancel via open");
-        assert!(matches!(
-            outcome,
-            MatchExistingOutcome::CancelledSuspend {
-                pid: 10,
-                cancelled_suspend_req_id,
-                ..
-            } if cancelled_suspend_req_id == req3
-        ));
-
-        // Suspending + Close kills pid, invalidates req, emits InstanceClosed.
-        assert!(reg.set_suspendable(10, true));
-        let (_, req4, _) = reg.begin_suspend(&inst.instance_id).expect("suspend 4");
-        let (kill_pid, close_ev) = reg
-            .close_instance(&inst.instance_id, InstanceCloseReason::UserClosed)
-            .expect("close while suspending");
-        assert_eq!(kill_pid, Some(10));
-        assert!(matches!(
-            close_ev,
-            WmEvent::InstanceClosed {
-                reason: InstanceCloseReason::UserClosed,
+                state: InstanceState::Dormant,
                 ..
             }
         ));
-        assert!(reg.is_pid_retired(10));
-        assert!(
-            reg.acknowledge_suspend(&inst.instance_id, req4, true)
-                .is_none()
-        );
+        assert!(reg.suspend_instance(&inst.instance_id).is_none());
     }
 
     #[test]
-    fn dormant_single_flight_resume_focus_eligible_promotion_hide_and_tombstone() {
+    fn single_flight_resume_promotion_hide_and_tombstone_close() {
         let mut reg = InstanceRegistry::new();
-        let inst = spawn_one(&mut reg, 20, LaunchType::Specified);
-        assert!(reg.set_suspendable(20, true));
-        let (_, req1, _) = reg.begin_suspend(&inst.instance_id).expect("suspend");
-        let (retired, _) = reg
-            .acknowledge_suspend(&inst.instance_id, req1, true)
-            .expect("confirm dormant");
-        assert_eq!(retired, Some(20));
-        assert!(reg.is_pid_retired(20));
+        let inst = spawn_one(&mut reg, 20, LaunchType::Singleton);
+        let (retired, _) = reg.suspend_instance(&inst.instance_id).expect("suspend");
+        assert_eq!(retired, 20);
 
-        // 1. Secondary pane flips visible with focusEligible=false -> no focus grant issued on complete.
+        // 1. Visible secondary pane starts unpromoted single-flight resume (focus_eligible = false).
         let VisibleResumeOutcome::Started { op_id: op1, .. } =
             reg.request_visible_resume(&inst.surface_id, false, None)
         else {
             panic!("expected Started");
         };
-        // Duplicate visible flip coalesces onto same op_id (single-flight), upgrading focusEligible when authorized.
-        let VisibleResumeOutcome::Coalesced {
-            op_id: op1_dup,
-            focus_eligible,
-        } = reg.request_visible_resume(&inst.surface_id, true, Some(9))
-        else {
-            panic!("expected Coalesced");
-        };
-        assert_eq!(op1, op1_dup);
-        assert!(focus_eligible);
-
-        // Hiding unpromoted Resuming aborts cleanly back to Dormant.
-        assert!(matches!(
-            reg.on_surface_hidden(&inst.surface_id),
-            HideDuringResumeOutcome::AbortedToDormant { op_id, .. } if op_id == op1
-        ));
         assert_eq!(
-            reg.get_by_instance(&inst.instance_id).expect("inst").state,
+            reg.get_by_instance(&inst.instance_id).unwrap().state,
+            InstanceState::Dormant
+        );
+        // Coalesce second visible request cleanly onto op1.
+        assert_eq!(
+            reg.request_visible_resume(&inst.surface_id, false, None),
+            VisibleResumeOutcome::Coalesced {
+                op_id: op1,
+                focus_eligible: false,
+            }
+        );
+        // Hiding unpromoted resume aborts cleanly and instance remains Dormant.
+        assert_eq!(
+            reg.on_surface_hidden(&inst.surface_id),
+            HideDuringResumeOutcome::Aborted { op_id: op1 }
+        );
+        assert_eq!(
+            reg.get_by_instance(&inst.instance_id).unwrap().state,
             InstanceState::Dormant
         );
 
-        // 2. Resuming + Open/Launch promotion coalesces onto single-flight op, is immune to hide,
-        //    and emits a single InstanceReady with new pid (old pid 20 can never resurrect!).
+        // 2. Open/Launch promotion coalesces onto single-flight op, is immune to hide,
+        //    and emits a single InstanceReady upon completion with new pid 21 (never reusing 20).
         let VisibleResumeOutcome::Started { op_id: op2, .. } =
             reg.request_visible_resume(&inst.surface_id, false, None)
         else {
             panic!("expected Started op2");
         };
-        assert!(matches!(
-            reg.activate_existing_on_open_or_launch(
+        let promoted = reg
+            .activate_existing_on_open_or_launch(
                 &inst.instance_id,
                 Some("surf-files".to_owned()),
                 LaunchOrigin::DerivedIntent,
                 Some("fg-99".to_owned()),
-                Some(12),
-            ),
-            Some(MatchExistingOutcome::CoalescedIntoResume { op_id, .. }) if op_id == op2
-        ));
+                Some(7),
+            )
+            .expect("coalesce promote");
+        assert_eq!(
+            promoted,
+            MatchExistingOutcome::CoalescedIntoResume {
+                instance_id: inst.instance_id.clone(),
+                surface_id: inst.surface_id.clone(),
+                op_id: op2,
+            }
+        );
         assert_eq!(
             reg.on_surface_hidden(&inst.surface_id),
             HideDuringResumeOutcome::NoAbort
         );
-        // Attempting to complete with retired old pid 20 MUST fail while leaving op2 active!
+        // Straggler completion for already-aborted op1 MUST kill pid 20.
         assert!(matches!(
-            reg.complete_resume(op2, 20, Some("fg-99".to_owned())),
+            reg.complete_resume(op1, 20, None),
             CompleteResumeOutcome::KillAbortedPid { new_pid: 20, .. }
         ));
-        // Completing op2 with brand-new pid 21 -> single InstanceReady with Running(21)!
+        // Promoted op2 completes cleanly with fresh pid 21 and preserves focus grant + seat epoch.
         let CompleteResumeOutcome::Running {
-            event: ready_ev, ..
+            event,
+            should_issue_focus_grant,
+            seat_epoch,
         } = reg.complete_resume(op2, 21, None)
         else {
             panic!("expected Running");
         };
+        assert!(should_issue_focus_grant);
+        assert_eq!(seat_epoch, Some(7));
         assert!(matches!(
-            ready_ev,
+            event,
             WmEvent::InstanceReady {
-                ref instance,
                 focus_grant: Some(ref g),
                 ..
-            } if instance.state == InstanceState::Running { pid: "21".to_owned() } && g == "fg-99"
+            } if g == "fg-99"
         ));
 
-        // 3. Resuming + Close tombstones op so straggler pid 22 is killed and never emits Running!
-        assert!(reg.set_suspendable(21, true));
-        let (_, req2, _) = reg.begin_suspend(&inst.instance_id).expect("suspend 21");
-        reg.acknowledge_suspend(&inst.instance_id, req2, true)
-            .expect("dormant 21");
+        // 3. Close during in-flight resume tombstones op so straggler pid 22 is killed!
+        reg.suspend_instance(&inst.instance_id).expect("suspend 21");
         let VisibleResumeOutcome::Started { op_id: op4, .. } =
-            reg.request_visible_resume(&inst.surface_id, false, None)
+            reg.request_visible_resume(&inst.surface_id, true, Some(9))
         else {
-            panic!("expected op4");
+            panic!("expected Started op4");
         };
-        let (kill_pid, close_ev) = reg
-            .close_instance(&inst.instance_id, InstanceCloseReason::PermissionRevoked)
-            .expect("close resuming");
-        assert!(kill_pid.is_none());
-        assert!(matches!(
-            close_ev,
-            WmEvent::InstanceClosed {
-                reason: InstanceCloseReason::PermissionRevoked,
-                ..
-            }
-        ));
-        assert!(matches!(
-            reg.complete_resume(op4, 22, None),
+        let (active_pid, close_ev) = reg
+            .close_instance(&inst.instance_id, InstanceCloseReason::UserClosed)
+            .expect("close dormant resuming");
+        assert_eq!(active_pid, None);
+        assert!(matches!(close_ev, WmEvent::InstanceClosed { .. }));
+        assert_eq!(
+            reg.complete_resume(op4, 22, Some("fg-late".to_owned())),
             CompleteResumeOutcome::KillAbortedPid {
                 new_pid: 22,
-                event: None
+                event: None,
             }
-        ));
+        );
         assert!(reg.is_pid_retired(22));
     }
 
     #[test]
-    fn dormant_target_deleted_and_snapshot_wm_seq_monotonicity() {
+    fn fail_resume_and_snapshot_preserve_monotonic_wm_seq() {
         let mut reg = InstanceRegistry::new();
-        let inst = spawn_one(&mut reg, 30, LaunchType::Specified);
-        assert!(reg.set_suspendable(30, true));
-        let (_, req, _) = reg.begin_suspend(&inst.instance_id).expect("susp");
-        reg.acknowledge_suspend(&inst.instance_id, req, true)
-            .expect("dormant");
-
-        let snap = reg.snapshot();
-        assert_eq!(snap.instances.len(), 1);
-        assert_eq!(snap.instances[0].state, InstanceState::Dormant);
-        let snap_seq = snap.wm_seq;
-
+        let inst = spawn_one(&mut reg, 30, LaunchType::Multiton);
+        let seq1 = reg.wm_seq();
+        reg.suspend_instance(&inst.instance_id).expect("suspend");
         let VisibleResumeOutcome::Started { op_id, .. } =
-            reg.request_visible_resume(&inst.surface_id, false, None)
+            reg.request_visible_resume(&inst.surface_id, true, Some(4))
         else {
-            panic!("expected op");
+            panic!("expected started");
         };
-        let close_ev = reg
+        let fail_ev = reg
             .fail_resume(op_id, InstanceCloseReason::TargetDeleted)
-            .expect("closed on target deleted");
-        assert!(close_ev.seq() > snap_seq);
+            .expect("fail resume closes instance");
+        assert!(fail_ev.seq() > seq1);
         assert!(matches!(
-            close_ev,
+            fail_ev,
             WmEvent::InstanceClosed {
                 reason: InstanceCloseReason::TargetDeleted,
                 ..
             }
         ));
-        assert!(reg.snapshot().instances.is_empty());
+        let snap = reg.snapshot();
+        assert_eq!(snap.wm_seq, fail_ev.seq());
+        assert!(snap.instances.is_empty());
     }
 }

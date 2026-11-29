@@ -112,18 +112,16 @@ export function ChatFeed(props: { state: AgentStateContext }) {
           </Show>
 
           <div class="mt-0.5 flex flex-wrap items-center justify-center gap-1.5">
-            <Show when={s().ctxMounts().length === 0 && s().activeSpaceToAttach()}>
-              {(activeSpace) => (
-                <button
-                  type="button"
-                  class="inline-flex cursor-pointer items-center gap-[5px] rounded-ui-pill border border-ui-primary/35 bg-ui-primary/10 px-3 py-[5px] font-[inherit] text-[0.75rem] font-semibold text-ui-primary transition hover:bg-ui-primary/16"
-                  data-testid="welcome-attach-space-btn"
-                  onClick={() => void s().handleAttachActiveSpace()}
-                >
-                  <span>{t().attachActiveSpaceCta(activeSpace().name)}</span>
-                  <ArrowRightIcon size={12} />
-                </button>
-              )}
+            <Show when={s().ctxMounts().length === 0}>
+              <button
+                type="button"
+                class="inline-flex cursor-pointer items-center gap-[5px] rounded-ui-pill border border-ui-primary/35 bg-ui-primary/10 px-3 py-[5px] font-[inherit] text-[0.75rem] font-semibold text-ui-primary transition hover:bg-ui-primary/16"
+                data-testid="welcome-attach-space-btn"
+                onClick={() => void s().pickSpaceFolderForWorkspace()}
+              >
+                <span>{t().workspaceAddMountAction}</span>
+                <ArrowRightIcon size={12} />
+              </button>
             </Show>
             <Show when={s().activeWorkspace().isScratch}>
               <button

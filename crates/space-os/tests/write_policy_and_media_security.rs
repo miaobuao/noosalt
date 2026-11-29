@@ -24,7 +24,7 @@ use space_os::projectors::{
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_SYS_WM, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
+    ApprovedMount, CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, KernelContract,
 };
 const PKG_WORKBENCH: &str = "sys.workbench";
 use space_os::runtime_services::media::{
@@ -38,6 +38,10 @@ use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsLogFlags, VfsPath, VfsWr
 
 const TEST_ICON_SVG: &[u8] =
     b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+const TEST_ICON_WEBP: &[u8] = &[
+    82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0, 7,
+    208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+];
 
 struct Harness {
     user: UserIdentity,
@@ -69,7 +73,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Workbench" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -77,7 +81,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows" } }
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workspace windows" } }
                     ]
                 }
             ]
@@ -90,8 +94,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     .await
     .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-        TEST_ICON_SVG,
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        TEST_ICON_WEBP,
     )
     .await
     .expect("write workbench icon");
@@ -898,16 +902,18 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Media Reader" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
                 {
                     "id": CAP_VFS_MOUNT,
-                    "scope": "current_space",
-                    "partition": "files",
-                    "mode": "rw",
-                    "mountPoint": "/space",
-                    "subpath": "/",
+                    "arguments": {
+                        "scope": "current_space",
+                        "node": "files",
+                        "mode": "rw",
+                        "mountPoint": "/space",
+                        "subpath": "/"
+                    },
                     "reason": { "en": "Read media" }
                 }
             ]
@@ -922,8 +928,8 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .expect("write pkg");
     backend
         .write(
-            &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
-            TEST_ICON_SVG,
+            &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+            TEST_ICON_WEBP,
         )
         .await
         .expect("write icon");
@@ -1083,7 +1089,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         read_safe_image(
             &alice.pm,
             pid,
-            &format!("/apps/{app_id}/assets/icon.svg"),
+            &format!("/apps/{app_id}/assets/icon.webp"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await

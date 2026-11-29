@@ -1,9 +1,10 @@
 import type {
+  KernelContract,
   SpaceKernelApi,
   SpaceKernelErrorCode,
+  SpaceScope,
+  SpaceTreeNodeKind,
   VfsMountMode,
-  VfsMountPartition,
-  VfsMountScope,
 } from "./types.ts";
 
 export type * from "./types.ts";
@@ -27,71 +28,67 @@ export const SRV_PUBSUB = "sys.pubsub@1" as const;
 
 export const SLOT_WORKBENCH_BACKDROP = "workbench.backdrop" as const;
 
-export const CAP_SYS_WM = "sys:wm" as const;
-export const CAP_SYS_PKG_READ = "sys:pkg:read" as const;
-export const CAP_SYS_PKG_MANAGE = "sys:pkg:manage" as const;
-export const CAP_SYS_SPACES_READ = "sys:spaces:read" as const;
-export const CAP_SYS_SERVICE_BACKGROUND = "sys:service:background" as const;
+export function srvConnectCapKey<C extends KernelContract | string>(
+  contract: C,
+): `srv:connect:${C}` {
+  return `srv:connect:${contract}`;
+}
 
-export const CAP_SYS_HOST_PREFS_READ = "sys:host:prefs_read" as const;
-export const CAP_SYS_HOST_PREFS_WRITE = "sys:host:prefs_write" as const;
-export const CAP_SYS_HOST_ASSET_READ = "sys:host:asset_read" as const;
-export const CAP_SYS_HOST_ASSET_WRITE = "sys:host:asset_write" as const;
-export const CAP_SYS_HOST_NODE_READ = "sys:host:node_read" as const;
+export function vfsMountCapKey<
+  S extends SpaceScope,
+  N extends SpaceTreeNodeKind,
+  M extends VfsMountMode,
+>(scope: S, node: N, mode: M): `vfs:mount:${S}:${N}:${M}` {
+  return `vfs:mount:${scope}:${node}:${mode}`;
+}
 
-export const CAP_ACTIONS_INVOKE = "actions:invoke" as const;
+export const CAP_SRV_WM = "srv:connect:kernel.wm@1" as const;
+export const CAP_SRV_PKG_READ = "srv:connect:kernel.pkg.read@1" as const;
+export const CAP_SRV_PKG_MANAGE = "srv:connect:kernel.pkg.manage@1" as const;
+export const CAP_SRV_SPACES_READ = "srv:connect:kernel.spaces.read@1" as const;
+export const CAP_SRV_HOST_PREFS_READ = "srv:connect:kernel.host.prefs.read@1" as const;
+export const CAP_SRV_HOST_PREFS_WRITE = "srv:connect:kernel.host.prefs.write@1" as const;
+export const CAP_SRV_HOST_ASSETS_READ = "srv:connect:kernel.host.assets.read@1" as const;
+export const CAP_SRV_HOST_ASSETS_WRITE = "srv:connect:kernel.host.assets.write@1" as const;
+export const CAP_SRV_HOST_NODE = "srv:connect:kernel.host.node@1" as const;
+export const CAP_SRV_HOST_STORAGE = "srv:connect:kernel.host.storage@1" as const;
+export const CAP_SRV_DOMAINS_CHILDREN_READ =
+  "srv:connect:kernel.domains.children.read@1" as const;
+export const CAP_SRV_DOMAINS_CHILDREN_MANAGE =
+  "srv:connect:kernel.domains.children.manage@1" as const;
+export const CAP_SRV_DOMAINS_READ = "srv:connect:kernel.domains.read@1" as const;
+export const CAP_SRV_DOMAINS_ALL_READ = "srv:connect:kernel.domains.all.read@1" as const;
+export const CAP_SRV_DOMAINS_GOVERNANCE =
+  "srv:connect:kernel.domains.governance@1" as const;
+export const CAP_SRV_PUBSUB_WATCH = "srv:connect:kernel.pubsub.watch@1" as const;
+export const CAP_SRV_PUBSUB_EPHEMERAL = "srv:connect:kernel.pubsub.ephemeral@1" as const;
+export const CAP_SRV_PORTAL_OPEN = "srv:connect:kernel.portal.open@1" as const;
+export const CAP_SRV_PORTAL_PICK = "srv:connect:kernel.portal.pick@1" as const;
+export const CAP_SRV_PORTAL_SAVE_AS = "srv:connect:kernel.portal.save_as@1" as const;
+export const CAP_SRV_PORTAL_HOST_ASSET = "srv:connect:kernel.portal.host_asset@1" as const;
+export const CAP_SRV_PORTAL_SECURITY_SPACE =
+  "srv:connect:kernel.portal.security.space@1" as const;
+export const CAP_SRV_PORTAL_SECURITY_ACCOUNT =
+  "srv:connect:kernel.portal.security.account@1" as const;
 
-export const CAP_DOMAIN_READ_APP_CHILDREN = "domain:read:app_children" as const;
-export const CAP_DOMAIN_READ_CURRENT_SPACE = "domain:read:current_space" as const;
-export const CAP_DOMAIN_READ_ALL_SPACES = "domain:read:all_spaces" as const;
-export const CAP_DOMAIN_MANAGE_APP_CHILDREN = "domain:manage:app_children" as const;
-export const CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE = "domain:manage:space_governance" as const;
-
-export const CAP_PUBSUB_WATCH = "pubsub:watch" as const;
-export const CAP_PUBSUB_EPHEMERAL = "pubsub:ephemeral" as const;
-
-export const CAP_IO_HTTP = "io:http" as const;
+export const CAP_IO_HTTP_PREFIX = "io:http:" as const;
 export const CAP_IO_MEDIA_MICROPHONE = "io:media:microphone" as const;
 export const CAP_IO_SHELL = "io:shell" as const;
 
-export const CAP_INTENT_OPEN = "intent:open" as const;
-export const CAP_INTENT_PICK_FILES = "intent:pick_files" as const;
-export const CAP_INTENT_SAVE_AS = "intent:save_as" as const;
-export const CAP_INTENT_SET_HOST_ASSET_BACKDROP =
-  "intent:set_host_asset:workbench.backdrop" as const;
-export const CAP_INTENT_SECURITY_SPACE_LIFECYCLE =
-  "intent:security:space_lifecycle" as const;
-export const CAP_INTENT_SECURITY_ACCOUNT_AND_DEVICE =
-  "intent:security:account_and_device" as const;
-
-export function vfsMountCapKey<
-  S extends VfsMountScope,
-  P extends VfsMountPartition,
-  M extends VfsMountMode,
->(scope: S, partition: P, mode: M): `vfs:mount:${S}:${P}:${M}` {
-  return `vfs:mount:${scope}:${partition}:${mode}`;
-}
-
+export const CAP_VFS_LOCAL = "vfs:local" as const;
 export const CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW =
   "vfs:mount:current_space:own_data:rw" as const;
-export const CAP_VFS_MOUNT_CURRENT_ETC_MEMBERS_RO =
-  "vfs:mount:current_space:etc_members:ro" as const;
+export const CAP_VFS_MOUNT_CURRENT_MEMBERS_RO =
+  "vfs:mount:current_space:members:ro" as const;
+export const CAP_VFS_MOUNT_CURRENT_ROOT_RW =
+  "vfs:mount:current_space:root:rw" as const;
 export const CAP_VFS_MOUNT_ALL_FILES_RW = "vfs:mount:all_spaces:files:rw" as const;
+export const CAP_VFS_MOUNT_ALL_ROOT_RW = "vfs:mount:all_spaces:root:rw" as const;
 export const CAP_VFS_MOUNT_ALL_OWN_DATA_RW =
   "vfs:mount:all_spaces:own_data:rw" as const;
 export const CAP_VFS_MOUNT_ALL_APPS_RW = "vfs:mount:all_spaces:apps:rw" as const;
-export const CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW =
-  "vfs:mount:all_spaces:etc_members:rw" as const;
-export const CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RO =
-  "vfs:mount:all_spaces:etc_members:ro" as const;
-export const CAP_VFS_MOUNT_HOME_ETC_MEMBERS_RO =
-  "vfs:mount:home_space:etc_members:ro" as const;
-export const CAP_VFS_MOUNT_HOME_ETC_MEMBERS_RW =
-  "vfs:mount:home_space:etc_members:rw" as const;
-export const CAP_VFS_MOUNT_HOME_ALIASES_RO =
-  "vfs:mount:home_space:etc_member_aliases:ro" as const;
-export const CAP_VFS_MOUNT_HOME_ALIASES_RW =
-  "vfs:mount:home_space:etc_member_aliases:rw" as const;
+export const CAP_VFS_MOUNT_ALL_MEMBERS_RW = "vfs:mount:all_spaces:members:rw" as const;
+export const CAP_VFS_MOUNT_ALL_MEMBERS_RO = "vfs:mount:all_spaces:members:ro" as const;
 
 export class SpaceKernelError extends Error {
   readonly code: SpaceKernelErrorCode;

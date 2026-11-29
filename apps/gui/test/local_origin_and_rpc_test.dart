@@ -123,25 +123,48 @@ class _TestLocalOriginTransport implements HostProcessTransportDelegate {
 
 class _StubUiDelegate implements HostUiDelegate {
   List<ImportedFilePayload> pickedFiles = const [];
+  PortalPickResult? portalPickResult;
+  CapabilityGrantResult? capabilityGrantResult = const CapabilityGrantResult(
+    decision: PermissionDecisionDto.grantSession,
+  );
   SaveAsResult? saveAsResult = const SaveAsResult(
     dirSubpath: '/',
     fileName: 'saved.bin',
   );
 
   @override
-  Future<List<ImportedFilePayload>> pickFiles() async => pickedFiles;
+  Future<CapabilityGrantResult?> showCapabilityGrant({
+    required String appName,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    String? reason,
+    List<CapabilityProviderCandidate> providerCandidates = const [],
+  }) async => capabilityGrantResult;
 
   @override
-  Future<AppMountSpecDto?> showDynamicMountGrant({
+  Future<bool> confirmHostPermissionChange({
     required String appName,
-    required String mountPoint,
-    required String spaceSubpath,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    required PermissionDecisionDto decision,
+  }) async => true;
+
+  @override
+  Future<PortalPickResult?> pickPortalHandles({
+    required String appName,
+    required String kind,
     required bool writable,
-  }) async => AppMountSpecDto(
-    mountPoint: mountPoint,
-    spaceSubpath: spaceSubpath,
-    writable: writable,
-  );
+    required bool persistent,
+    required bool multiple,
+    String? source,
+    String? initialSpaceHex,
+  }) async {
+    if (portalPickResult != null) return portalPickResult;
+    if (pickedFiles.isNotEmpty) {
+      return PortalPickedDeviceFiles(files: pickedFiles);
+    }
+    return null;
+  }
 
   @override
   Future<OpenWithChoiceResult?> showOpenWithChooser(
@@ -162,22 +185,14 @@ class _StubUiDelegate implements HostUiDelegate {
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
     required GrantableRoleDto requestedRole,
-    required GrantAudienceSpecDto audience,
+    required InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
-    required Future<InvitationCreatedDto> Function(
+    required Future<CreatedInvitation> Function(
       GrantableRoleDto role,
-      GrantAudienceSpecDto audience,
+      InviteAudienceSpec audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
-  }) async => null;
-
-  @override
-  Future<HttpHostApprovalResult?> showHttpHostApproval({
-    required String appName,
-    required String scheme,
-    required String host,
-    required int port,
   }) async => null;
 
   bool confirmHostAssetResult = true;
@@ -462,7 +477,7 @@ class _RpcTestGateway implements ClientGateway {
         capIntentOpen,
         capIntentSaveAs,
         capIntentPickFiles,
-        '${capIntentSetHostAssetPrefix}workbench.backdrop',
+        capIntentSetHostAsset,
         capShellExec,
       ],
     );
@@ -482,6 +497,39 @@ class _RpcTestGateway implements ClientGateway {
     required List<int> data,
   }) async {
     files[path] = Uint8List.fromList(data);
+  }
+
+  int _hostFileSeq = 0;
+
+  @override
+  Future<PickedHandleOutcomeDto> portalGrantPickedHostFile({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String fileName,
+    required List<int> bytes,
+  }) async {
+    _hostFileSeq++;
+    final handleId = 'hi_$_hostFileSeq';
+    final path = '/open/$handleId/$fileName';
+    files[path] = Uint8List.fromList(bytes);
+    return PickedHandleOutcomeDto(
+      handle: PickedHandleDto(
+        handleId: handleId,
+        kind: 'file',
+        path: path,
+        displayName: fileName,
+        writable: false,
+        persistent: false,
+        size: BigInt.from(bytes.length),
+      ),
+      mounts: [
+        VfsMountDto(
+          mountPoint: '/open/$handleId',
+          readonly: true,
+          source: 'handle-import:$handleId',
+        ),
+      ],
+    );
   }
 
   @override
@@ -711,64 +759,6 @@ class _RpcTestGateway implements ClientGateway {
   }
 
   @override
-  Future<HostAssetInfoDto> hostSetAssetBytes({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String fileName,
-    required List<int> bytes,
-  }) async {
-    _hostAssetRev++;
-    final isVideo = fileName.endsWith('.mp4') || fileName.endsWith('.webm');
-    hostAssetBytes[slot] = Uint8List.fromList(bytes);
-    final info = HostAssetInfoDto(
-      slot: slot,
-      revision: BigInt.from(_hostAssetRev),
-      fileName: fileName,
-      mime: isVideo ? 'video/mp4' : 'image/png',
-      kind: isVideo ? HostAssetMediaKindDto.video : HostAssetMediaKindDto.image,
-      sizeBytes: BigInt.from(bytes.length),
-    );
-    hostAssets[slot] = info;
-    return info;
-  }
-
-  @override
-  Future<void> hostClearAsset({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) async {
-    hostAssets.remove(slot);
-    hostAssetBytes.remove(slot);
-  }
-
-  @override
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) async => hostAssets[slot];
-
-  @override
-  Future<VfsReadChunkDto> hostReadAssetRange({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required BigInt offset,
-    required BigInt len,
-  }) async {
-    final full = hostAssetBytes[slot] ?? Uint8List(0);
-    final start = offset.toInt().clamp(0, full.length);
-    final end = (start + len.toInt()).clamp(start, full.length);
-    return VfsReadChunkDto(
-      data: Uint8List.fromList(full.sublist(start, end)),
-      totalSize: BigInt.from(full.length),
-      eof: end >= full.length,
-    );
-  }
-
-  @override
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
       null;
 
@@ -950,16 +940,22 @@ class _RpcTestGateway implements ClientGateway {
     output: Uint8List.fromList([...input, 0xFF, 0x00]),
   );
 
+  final Map<String, String> _srvServiceByConn = {};
+
   @override
   Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
     required String serviceId,
     String? versionRange,
-  }) async => ServiceConnectionInfoDto(
-    connectionId: 'conn_${_srvSeq++}',
-    serviceId: serviceId,
-  );
+  }) async {
+    final connId = 'conn_${_srvSeq++}';
+    _srvServiceByConn[connId] = serviceId;
+    return ServiceConnectionInfoDto(
+      connectionId: connId,
+      serviceId: serviceId,
+    );
+  }
 
   @override
   Future<ServiceCallResponseDto> srvCall({
@@ -969,6 +965,7 @@ class _RpcTestGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    String? hostApprovalId,
   }) async {
     srvCalls.add((
       pid: pid,
@@ -977,6 +974,86 @@ class _RpcTestGateway implements ClientGateway {
       paramsJson: paramsJson,
       binaryPayload: binaryPayload,
     ));
+    final serviceId = _srvServiceByConn[connectionId] ?? '';
+    if (serviceId == 'kernel.host.assets.read@1' ||
+        serviceId == 'kernel.host.assets.write@1') {
+      final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
+      final slot = decoded['slot']?.toString() ?? '';
+      if (method == 'getMeta') {
+        final info = hostAssets[slot];
+        return ServiceCallResponseDto(
+          resultJson: jsonEncode(<String, Object?>{
+            'asset': info == null
+                ? null
+                : <String, Object?>{
+                    'slot': info.slot,
+                    'revision': info.revision.toInt(),
+                    'fileName': info.fileName,
+                    'mime': info.mime,
+                    'kind': info.kind == HostAssetMediaKindDto.video
+                        ? 'video'
+                        : 'image',
+                    'sizeBytes': info.sizeBytes.toInt(),
+                  },
+          }),
+        );
+      }
+      if (method == 'readRange') {
+        final full = hostAssetBytes[slot] ?? Uint8List(0);
+        final offset = (decoded['offset'] as num?)?.toInt() ?? 0;
+        final len = (decoded['len'] as num?)?.toInt() ?? full.length;
+        final start = offset.clamp(0, full.length);
+        final end = (start + len).clamp(start, full.length);
+        return ServiceCallResponseDto(
+          resultJson: jsonEncode(<String, Object?>{
+            'totalSize': full.length,
+            'eof': end >= full.length,
+          }),
+          binary: BinaryAttachmentDto(
+            key: 'data',
+            payload: Uint8List.fromList(full.sublist(start, end)),
+          ),
+        );
+      }
+      if (method == 'setBytes') {
+        _hostAssetRev++;
+        final fileName = decoded['fileName']?.toString() ?? 'asset.bin';
+        final bytes = binaryPayload ?? Uint8List(0);
+        final isVideo =
+            fileName.endsWith('.mp4') || fileName.endsWith('.webm');
+        hostAssetBytes[slot] = Uint8List.fromList(bytes);
+        final info = HostAssetInfoDto(
+          slot: slot,
+          revision: BigInt.from(_hostAssetRev),
+          fileName: fileName,
+          mime: isVideo ? 'video/mp4' : 'image/png',
+          kind: isVideo
+              ? HostAssetMediaKindDto.video
+              : HostAssetMediaKindDto.image,
+          sizeBytes: BigInt.from(bytes.length),
+        );
+        hostAssets[slot] = info;
+        return ServiceCallResponseDto(
+          resultJson: jsonEncode(<String, Object?>{
+            'asset': <String, Object?>{
+              'slot': info.slot,
+              'revision': info.revision.toInt(),
+              'fileName': info.fileName,
+              'mime': info.mime,
+              'kind': info.kind == HostAssetMediaKindDto.video
+                  ? 'video'
+                  : 'image',
+              'sizeBytes': info.sizeBytes.toInt(),
+            },
+          }),
+        );
+      }
+      if (method == 'clear') {
+        hostAssets.remove(slot);
+        hostAssetBytes.remove(slot);
+        return const ServiceCallResponseDto(resultJson: 'null');
+      }
+    }
     if (method == 'uploadAttachmentBegin') {
       final decoded = jsonDecode(paramsJson) as Map<String, dynamic>;
       final uploadId = 'attup_${_srvSeq++}';
@@ -1755,7 +1832,7 @@ void main() {
         'InvalidInput',
       );
 
-      // 5f. sys.pickFiles (multi-file binary response)
+      // 5f. portal.pick (zero-copy /open/<handle> mount + vfs.read)
       uiDelegate.pickedFiles = [
         ImportedFilePayload(name: 'one.bin', bytes: Uint8List.fromList([1, 2, 3])),
         ImportedFilePayload(name: 'two.bin', bytes: Uint8List.fromList([0, 255])),
@@ -1767,18 +1844,48 @@ void main() {
         body: Uint8List.fromList(
           utf8.encode(
             jsonEncode(<String, Object?>{
-              'method': 'sys.pickFiles',
-              'params': <String, Object?>{},
+              'method': 'portal.pick',
+              'params': <String, Object?>{
+                'kind': 'file',
+                'multiple': true,
+                'source': 'device',
+              },
             }),
           ),
         ),
       );
-      expect(pickResp.contentType, startsWith(spaceKernelFrameMime));
-      final pickFrame = decodeSpaceKernelFrame(pickResp.body);
-      expect(pickFrame.header['binaryMode'], 'files');
-      final pickMetas = pickFrame.header['files'] as List;
-      expect(pickMetas, hasLength(2));
-      expect(pickFrame.payload, Uint8List.fromList([1, 2, 3, 0, 255]));
+      expect(pickResp.status, 200);
+      final pickJson = jsonDecode(utf8.decode(pickResp.body)) as Map;
+      expect(pickJson['ok'], isTrue);
+      final pickedHandles = pickJson['result'] as List;
+      expect(pickedHandles, hasLength(2));
+      final firstHandle = pickedHandles[0] as Map;
+      final secondHandle = pickedHandles[1] as Map;
+      expect(firstHandle['displayName'], 'one.bin');
+      expect(firstHandle['writable'], isFalse);
+      expect(firstHandle['path'], startsWith('/open/hi_'));
+      expect(secondHandle['displayName'], 'two.bin');
+
+      // Reading the picked handle via standard vfs.read returns the exact bytes.
+      final readFirstResp = await _postRpcRaw(
+        client: client,
+        server: filesServer,
+        contentType: 'application/json',
+        body: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'method': 'vfs.read',
+              'params': <String, Object?>{
+                'path': firstHandle['path'],
+                'encoding': 'bytes',
+              },
+            }),
+          ),
+        ),
+      );
+      expect(readFirstResp.contentType, startsWith(spaceKernelFrameMime));
+      final readFirstFrame = decodeSpaceKernelFrame(readFirstResp.body);
+      expect(readFirstFrame.payload, Uint8List.fromList([1, 2, 3]));
 
       // 5g. shell.ptyOpen & shell.ptyWrite (binary request + response)
       final ptyOpenResp = await _postRpcRaw(

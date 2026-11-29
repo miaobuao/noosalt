@@ -44,6 +44,10 @@ import {
   FileConflictModal,
   type FileConflictTarget,
 } from "./components/FileConflictModal";
+import {
+  FileInspectorModal,
+  type FileInspectorTarget,
+} from "./components/FileInspectorModal";
 import { FileRow } from "./components/FileRow";
 import { FileTile } from "./components/FileTile";
 import {
@@ -70,6 +74,10 @@ import {
 } from "./storage/placesStore";
 import {
   TransferError,
+  isFilesPartitionPath,
+  isWritableVfsPath,
+  parseSpaceHexFromMount,
+  parseSpacePath,
   parseVolumePath,
   shouldWarnTrustBoundary,
   transferCrossSpaceEntry,
@@ -123,13 +131,11 @@ function joinPath(base: string, name: string): string {
   return (base === "/" ? "" : base) + "/" + name;
 }
 
-function parentPath(p: string, spaceRoot: string): string {
-  if (!p || p === spaceRoot) return spaceRoot;
+function parentPath(p: string): string {
+  if (!p || p === "/") return "/";
   const idx = p.lastIndexOf("/");
   return idx <= 0 ? "/" : p.slice(0, idx);
 }
-
-const VOLUME_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/files$/;
 
 export function App() {
   const locale = useLocale();
@@ -142,11 +148,12 @@ export function App() {
   const [placesOpen, setPlacesOpen] = createSignal(
     typeof window !== "undefined" ? window.innerWidth > 480 : true,
   );
-  const [spaceRoot, setSpaceRoot] = createSignal("");
   const [cwd, setCwd] = createSignal("");
+  const [cwdReadonly, setCwdReadonly] = createSignal(false);
   const [entries, setEntries] = createSignal<VfsDirEntry[]>([]);
   const [conflictCounts, setConflictCounts] = createSignal<Map<string, number>>(new Map());
   const [fileConflict, setFileConflict] = createSignal<FileConflictTarget | null>(null);
+  const [inspectorTarget, setInspectorTarget] = createSignal<FileInspectorTarget | null>(null);
   const [clipboard, setClipboard] = createSignal<ClipboardItem | null>(null);
   const [transferStatus, setTransferStatus] = createSignal<string | null>(null);
 
@@ -193,15 +200,16 @@ export function App() {
     for (const s of spaces()) {
       spaceByHex.set(s.spaceHex.toLowerCase(), s);
     }
+    const seen = new Set<string>();
     const list: SpaceVolumeEntry[] = [];
     for (const m of mounts()) {
-      const match = VOLUME_MOUNT_RE.exec(m.mountPoint);
-      if (!match) continue;
-      const spaceHex = match[1]!.toLowerCase();
+      const spaceHex = parseSpaceHexFromMount(m.mountPoint);
+      if (!spaceHex || seen.has(spaceHex)) continue;
+      seen.add(spaceHex);
       const summary = spaceByHex.get(spaceHex);
       list.push({
         spaceHex,
-        mountPoint: m.mountPoint,
+        mountPoint: `/spaces/${spaceHex}/files`,
         name: summary?.name || spaceHex.slice(0, 8),
         writable: Boolean(m.writable) && (summary ? summary.canWrite : true),
         isPersonal: Boolean(summary?.isPersonal),
@@ -215,10 +223,14 @@ export function App() {
     return list;
   });
 
+  const hasLocalMount = createMemo(() =>
+    mounts().some((m) => m.mountPoint === "/local"),
+  );
+
   const activeVolume = createMemo<SpaceVolumeEntry | null>(() => {
-    const parsed = parseVolumePath(cwd() || spaceRoot());
-    if (!parsed) return volumes()[0] ?? null;
-    return volumes().find((v) => v.spaceHex === parsed.spaceHex) ?? null;
+    const sp = parseSpacePath(cwd());
+    if (!sp) return null;
+    return volumes().find((v) => v.spaceHex === sp.spaceHex) ?? null;
   });
 
   const activeSpaceSummary = createMemo<SpaceStatusSummary | null>(() => {
@@ -235,9 +247,34 @@ export function App() {
   const pinnedIdSet = createMemo(() => new Set(pinnedPlaces().map((p) => p.id)));
 
   function labelForDir(dirPath: string): string {
-    if (dirPath === spaceRoot()) return activeVolume()?.name || dict().root;
+    if (!dirPath || dirPath === "/") return dict().systemRootLabel;
+    const sp = parseSpacePath(dirPath);
+    if (sp && sp.partition === null) {
+      return activeVolume()?.name || sp.spaceHex.slice(0, 8);
+    }
     const idx = dirPath.lastIndexOf("/");
-    return idx >= 0 ? dirPath.slice(idx + 1) || dict().root : dirPath;
+    return idx >= 0 ? dirPath.slice(idx + 1) || dict().systemRootLabel : dirPath;
+  }
+
+  function sublabelForEntry(item: VfsDirEntry): string | null {
+    if (item.kind !== "Directory") return null;
+    const cur = cwd();
+    if (cur === "/spaces" && /^[0-9a-fA-F]{64}$/.test(item.name)) {
+      const s = spaces().find((x) => x.spaceHex.toLowerCase() === item.name.toLowerCase());
+      if (s) {
+        return s.isPersonal ? `${s.name} · ${dict().personalBadge}` : s.name;
+      }
+      return null;
+    }
+    const sp = parseSpacePath(cur);
+    if (sp && sp.partition === null) {
+      return dict().partitionHint(item.name);
+    }
+    if (cur === "/") {
+      if (item.name === "local") return dict().localDeviceLabel;
+      if (item.name === "spaces") return dict().allSpacesLabel;
+    }
+    return null;
   }
 
   const cwdLabel = createMemo(() => labelForDir(cwd()));
@@ -278,19 +315,17 @@ export function App() {
     return role === "Owner" || role === "Manager";
   });
 
-  const canWrite = createMemo(() => {
-    const cur = cwd();
-    if (!cur) return false;
-    const vol = activeVolume();
-    if (vol && !vol.writable) return false;
-    const liveMounts = mounts().length > 0 ? mounts() : meta().mounts || [];
-    const matching = liveMounts.filter(
-      (mt) => cur === mt.mountPoint || cur.startsWith(mt.mountPoint + "/"),
-    );
-    if (matching.length === 0) return false;
-    matching.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
-    return Boolean(matching[0]?.writable);
-  });
+  function liveMountsList() {
+    return mounts().length > 0 ? mounts() : meta().mounts || [];
+  }
+
+  function canDropToPath(path: string): boolean {
+    return isWritableVfsPath(path, liveMountsList(), spaces());
+  }
+
+  const canWrite = createMemo(() =>
+    isWritableVfsPath(cwd(), liveMountsList(), spaces(), cwdReadonly()),
+  );
 
   const sortedEntries = createMemo(() => {
     const q = filterText().trim();
@@ -522,33 +557,37 @@ export function App() {
       ]);
       if (gen !== refreshDirGen) return;
       setEntries(list);
+      setCwdReadonly(Boolean(st?.readonly));
       setCwdPolicy(
         st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
       );
       scanDirConflicts(target, list);
     } catch {
       if (gen !== refreshDirGen) return;
-      const root = spaceRoot();
-      if (!root) {
+      const fallback = volumes()[0]?.mountPoint ?? "/";
+      if (!fallback || target === fallback) {
         setEntries([]);
+        setCwdReadonly(true);
         setConflictCounts(new Map());
         return;
       }
-      setCwd(root);
+      setCwd(fallback);
       try {
         const [list, st] = await Promise.all([
-          spacekernel.vfs.readdir(root),
-          spacekernel.vfs.stat(root).catch(() => null),
+          spacekernel.vfs.readdir(fallback),
+          spacekernel.vfs.stat(fallback).catch(() => null),
         ]);
         if (gen !== refreshDirGen) return;
         setEntries(list);
+        setCwdReadonly(Boolean(st?.readonly));
         setCwdPolicy(
           st?.kind === "Directory" ? (st.writePolicy || "domain_editors") : "domain_editors",
         );
-        scanDirConflicts(root, list);
+        scanDirConflicts(fallback, list);
       } catch {
         if (gen !== refreshDirGen) return;
         setEntries([]);
+        setCwdReadonly(true);
         setConflictCounts(new Map());
       }
     }
@@ -564,44 +603,39 @@ export function App() {
     setSpaces(liveSpaces);
     setPlacesDoc(reconciledPlaces);
 
-    const volMounts = liveMounts.filter((m) => VOLUME_MOUNT_RE.test(m.mountPoint));
-    const curRoot = spaceRoot();
-    const curStillMounted =
-      curRoot.length > 0 && liveMounts.some((m) => m.mountPoint === curRoot);
+    const mountedHexes: string[] = [];
+    for (const m of liveMounts) {
+      const hex = parseSpaceHexFromMount(m.mountPoint);
+      if (hex && !mountedHexes.includes(hex)) {
+        mountedHexes.push(hex);
+      }
+    }
 
-    if (!curStillMounted) {
-      if (volMounts.length > 0) {
+    const cur = cwd();
+    const curSp = cur ? parseSpacePath(cur) : null;
+    const curValid =
+      cur === "/" ||
+      cur === "/spaces" ||
+      (cur.startsWith("/local") && liveMounts.some((m) => m.mountPoint === "/local")) ||
+      (curSp !== null && mountedHexes.includes(curSp.spaceHex));
+
+    if (!curValid) {
+      if (mountedHexes.length > 0) {
         const envSpaceHex = meta().env?.spaceHex?.toLowerCase();
         const personalHex = liveSpaces.find((s) => s.isPersonal)?.spaceHex.toLowerCase();
-        const preferred =
-          (envSpaceHex
-            ? volMounts.find(
-                (m) => m.mountPoint.toLowerCase() === `/spaces/${envSpaceHex}/files`,
-              )
-            : undefined) ??
-          (personalHex
-            ? volMounts.find(
-                (m) => m.mountPoint.toLowerCase() === `/spaces/${personalHex}/files`,
-              )
-            : undefined) ??
-          volMounts[0]!;
-        setSpaceRoot(preferred.mountPoint);
-        setCwd(preferred.mountPoint);
+        const preferredHex =
+          (envSpaceHex && mountedHexes.includes(envSpaceHex) ? envSpaceHex : undefined) ??
+          (personalHex && mountedHexes.includes(personalHex) ? personalHex : undefined) ??
+          mountedHexes[0]!;
+        setCwd(`/spaces/${preferredHex}/files`);
       } else {
         const legacySpace = liveMounts.find((m) => m.mountPoint.startsWith("/space"));
-        if (legacySpace) {
-          setSpaceRoot(legacySpace.mountPoint);
-          setCwd(legacySpace.mountPoint);
-        }
+        setCwd(legacySpace ? legacySpace.mountPoint : "/");
       }
     }
   }
 
   async function navigateToDir(targetPath: string) {
-    const parsed = parseVolumePath(targetPath);
-    if (parsed && parsed.mountRoot !== spaceRoot()) {
-      setSpaceRoot(parsed.mountRoot);
-    }
     setCwd(targetPath);
     setFilterText("");
     setSelectedPath(null);
@@ -610,14 +644,12 @@ export function App() {
   }
 
   async function selectVolume(vol: SpaceVolumeEntry) {
-    setSpaceRoot(vol.mountPoint);
     await navigateToDir(vol.mountPoint);
   }
 
   async function selectPinnedPlace(pin: PinnedPlaceEntry) {
     const root = `/spaces/${pin.spaceHex}/files`;
     const full = pin.relativePath === "/" ? root : `${root}${pin.relativePath}`;
-    setSpaceRoot(root);
     await navigateToDir(full);
   }
 
@@ -749,6 +781,23 @@ export function App() {
     }
   }
 
+  async function openFileEntry(
+    fullPath: string,
+    forceChooser: boolean,
+    item?: Pick<VfsDirEntry, "name" | "kind" | "size">,
+  ) {
+    if (item?.kind === "AppendLog" || !isFilesPartitionPath(fullPath)) {
+      setInspectorTarget({
+        fullPath,
+        name: item?.name ?? labelForDir(fullPath),
+        kind: item?.kind ?? "File",
+        size: item?.size,
+      });
+      return;
+    }
+    await openWithSystem(fullPath, forceChooser);
+  }
+
   async function openWithSystem(fullPath: string, forceChooser = false) {
     try {
       const res = await spacekernel.sys.open(fullPath, {
@@ -844,7 +893,7 @@ export function App() {
     try {
       await spacekernel.vfs.rename(
         fullPath,
-        joinPath(parentPath(fullPath, spaceRoot()), newName),
+        joinPath(parentPath(fullPath), newName),
       );
       await refreshDir();
     } catch (err) {
@@ -958,17 +1007,22 @@ export function App() {
   async function importViaHost() {
     if (!canWrite()) return;
     try {
-      const picked = await spacekernel.sys.pickFiles();
+      const picked = await spacekernel.portal.pick({
+        kind: "file",
+        source: "device",
+        multiple: true,
+      });
       if (!Array.isArray(picked) || picked.length === 0) return;
       const targetDir = cwd();
       const targetLabel = labelForDir(targetDir);
       const sources: UploadSource[] = [];
       for (const item of picked) {
-        if (!item || !item.name || !isValidVfsSegment(item.name)) continue;
+        if (!item || !item.displayName || !isValidVfsSegment(item.displayName)) continue;
+        const bytes = await spacekernel.vfs.readBytes(item.path);
         sources.push({
           kind: "bytes",
-          relativePath: item.name,
-          bytes: item.bytes,
+          relativePath: item.displayName,
+          bytes,
         });
       }
       if (sources.length === 0) return;
@@ -1278,11 +1332,15 @@ export function App() {
           cwd={cwd()}
           open={placesOpen()}
           dict={dict()}
+          hasLocalMount={hasLocalMount()}
           onSelectVolume={(vol) => {
             void selectVolume(vol);
           }}
           onSelectPinned={(pin) => {
             void selectPinnedPlace(pin);
+          }}
+          onSelectSystemPath={(p) => {
+            void navigateToDir(p);
           }}
           onUnpinPlace={(pin) => {
             void unpinPlace(pin);
@@ -1347,11 +1405,11 @@ export function App() {
                 </Show>
               </NsIconButton>
               <Breadcrumbs
-                spaceRoot={spaceRoot()}
                 cwd={cwd()}
-                rootLabel={activeVolume()?.name || dict().root}
+                spaces={spaces()}
+                systemRootLabel={dict().systemRootLabel}
                 ariaLabel={dict().breadcrumbLabel}
-                canWrite={canWrite()}
+                canDropToPath={canDropToPath}
                 dropTargetPath={dropTargetFolder()?.path ?? null}
                 onNavigate={(p) => {
                   navigateToDir(p).catch((err) => {
@@ -1365,24 +1423,30 @@ export function App() {
               <Show
                 when={(() => {
                   const vol = activeVolume();
-                  return vol && (vol.isPersonal || !vol.writable) ? vol : null;
+                  if (vol && vol.isPersonal) {
+                    return { personal: true as const };
+                  }
+                  if (!canWrite() && cwd()) {
+                    return { personal: false as const };
+                  }
+                  return null;
                 })()}
               >
-                {(vol) => (
+                {(badge) => (
                   <span
                     data-testid="active-volume-trust-pill"
                     class={cn(
                       "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[0.6563rem] font-medium whitespace-nowrap",
-                      vol().isPersonal
+                      badge().personal
                         ? "bg-ui-primary-container/70 text-ui-on-primary-container"
                         : "bg-amber-500/15 text-amber-700 dark:text-amber-300",
                     )}
                   >
-                    <Show when={vol().isPersonal} fallback={<LockIcon size={10} />}>
+                    <Show when={badge().personal} fallback={<LockIcon size={10} />}>
                       <UserIcon size={10} />
                     </Show>
                     <span>
-                      {vol().isPersonal
+                      {badge().personal
                         ? dict().personalBadge
                         : dict().readOnlyBadge}
                     </span>
@@ -1615,6 +1679,8 @@ export function App() {
                                       fullPath={fullPath()}
                                       isAppPkg={false}
                                       canWrite={canWrite()}
+                                      canExternalOpen={isFilesPartitionPath(fullPath())}
+                                      sublabelOverride={sublabelForEntry(entry())}
                                       selected={selectedPath() === fullPath()}
                                       conflictCount={conflictCounts().get(fullPath())}
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
@@ -1625,8 +1691,8 @@ export function App() {
                                           void showError(err);
                                         });
                                       }}
-                                      onOpenFile={(p, force) => {
-                                        void openWithSystem(p, force);
+                                      onOpenFile={(p, force, it) => {
+                                        void openFileEntry(p, force, it);
                                       }}
                                       onResolveConflict={(it, p) => {
                                         setFileConflict({ fullPath: p, name: it.name });
@@ -1682,6 +1748,8 @@ export function App() {
                                       fullPath={fullPath()}
                                       isAppPkg={false}
                                       canWrite={canWrite()}
+                                      canExternalOpen={isFilesPartitionPath(fullPath())}
+                                      sublabelOverride={sublabelForEntry(item)}
                                       selected={selectedPath() === fullPath()}
                                       conflictCount={conflictCounts().get(fullPath())}
                                       isDropTarget={dropTargetFolder()?.path === fullPath()}
@@ -1692,8 +1760,8 @@ export function App() {
                                           void showError(err);
                                         });
                                       }}
-                                      onOpenFile={(p, force) => {
-                                        void openWithSystem(p, force);
+                                      onOpenFile={(p, force, it) => {
+                                        void openFileEntry(p, force, it);
                                       }}
                                       onResolveConflict={(it, p) => {
                                         setFileConflict({ fullPath: p, name: it.name });
@@ -1766,8 +1834,8 @@ export function App() {
             void showError(err);
           });
         }}
-        onOpenFile={(p, force) => {
-          void openWithSystem(p, force);
+        onOpenFile={(p, force, it) => {
+          void openFileEntry(p, force, it);
         }}
         onSetWallpaper={(p) => {
           void setFileAsWallpaper(p);
@@ -1812,6 +1880,12 @@ export function App() {
         onResolved={() => {
           void refreshDir();
         }}
+      />
+
+      <FileInspectorModal
+        target={inspectorTarget()}
+        dict={dict()}
+        onClose={() => setInspectorTarget(null)}
       />
 
       <ConflictModal

@@ -9,14 +9,14 @@ import { formatSize, truncateHead, utf8ByteLength } from "../utils/truncate.ts";
  */
 export const STATIC_SYSTEM_PROMPT = [
   "You are a coding and workspace assistant.",
-  "Your process namespace exposes mounted Space folders under /ctx/*, automatic scratch folders under /data/scratch/* or /var/scratch/*, plus user-staged chat attachments under /data/attachments/* or /var/attachments/*.",
+  "Your process namespace exposes granted Space folders under /open/*, automatic scratch folders under /data/scratch/* or /var/scratch/*, plus user-staged chat attachments under /data/attachments/* or /var/attachments/*.",
   "Named project instruction sections (workspace.instructions, skills.catalog, mcp.servers) update via system sections/context updates; dynamic runtime facts (workspace.mounts, thread.policy, plan.active) arrive in <runtime_context> blocks whenever they change or after compaction.",
   "",
   "Core workspace & planning tools:",
-  "- read: Read UTF-8 text or staged images (PNG/JPEG/WebP/GIF) inside /ctx/*, /data/scratch/*, /var/scratch/*, /data/attachments/*, /var/attachments/*, /data/plans/*, /var/plans/*, or /var/spill/* (relative paths resolve from the active workspace primary folder; truncated to 2000 lines or 50KB)",
+  "- read: Read UTF-8 text or staged images (PNG/JPEG/WebP/GIF) inside /open/*, /data/scratch/*, /var/scratch/*, /data/attachments/*, /var/attachments/*, /data/plans/*, /var/plans/*, or /var/spill/* (relative paths resolve from the active workspace primary folder; truncated to 2000 lines or 50KB)",
   "- edit: Make precise file edits with exact text replacement (requires reading the target file first; relative paths resolve from the active workspace primary folder)",
   "- write: Create or overwrite files (automatically creates parent directories; relative paths resolve from the active workspace primary folder)",
-  "- bash: Execute POSIX shell commands in the process namespace (defaults to the active workspace primary directory; sees mounted /ctx/*, /data/*, and /var/* folders; runs read-only in plan/read-only mode; optional timeout in seconds)",
+  "- bash: Execute POSIX shell commands in the process namespace (defaults to the active workspace primary directory; sees mounted /open/*, /data/*, and /var/* folders; runs read-only in plan/read-only mode; optional timeout in seconds)",
   "- load_tools: Dynamically load deferred tools or cataloged MCP server tools into your active loadout",
   "- codemode: Run sandboxed JavaScript that orchestrates loaded tools in parallel or filters large output",
   "- ask_user: Ask structured clarifying questions when a decision cannot be safely inferred",
@@ -34,7 +34,7 @@ export const STATIC_SYSTEM_PROMPT = [
   "- Use bash (ls, find, grep, etc.) to explore and search workspace folders, and use read for inspecting files/images or staged attachments.",
   "- When large tool output spills to /var/spill/*, inspect only the ranges you need with read(path, offset, limit).",
   "- Respect the active ThreadPolicy in <runtime_context>: in read-only or plan mode, never mutate workspace files or run mutating commands.",
-  "- When a workspace spans multiple folders, respect each folder's scoped <project_instructions> and clearly cite exact paths (/ctx/..., /data/scratch/..., or /var/scratch/...) when reporting findings or changes.",
+  "- When a workspace spans multiple folders, respect each folder's scoped <project_instructions> and clearly cite exact paths (/open/..., /data/scratch/..., or /var/scratch/...) when reporting findings or changes.",
   "- Ordinary single-step lookups do not need delegate_task; do not poll async delegate_task status in a loop.",
   "- User-uploaded or pasted attachments arrive cleanly in attachments metadata; use read(\"<path>\") to inspect referenced files.",
   "- Only modify files inside read-write (RW) workspace mounts or /(data|var)/scratch/*; never attempt to edit read-only (RO) mounts.",
@@ -62,13 +62,17 @@ function isVfsMountInfoArray(
   return roots.length > 0 && "mountPoint" in roots[0]!;
 }
 
+export function isWorkspaceHandleMount(m: VfsMountInfo): boolean {
+  return m.mountPoint.startsWith("/open/") && !m.source.startsWith("handle-import:");
+}
+
 /**
  * Discovers `AGENTS.md` (or `CLAUDE.md` fallback) at the root of each workspace
  * folder in deterministic order.
  *
  * - When given `InstructionDiscoveryRoot[]`, preserves explicit workspace folder
  *   order (primary folder first, then remaining folders in configured order).
- * - When given `VfsMountInfo[]`, filters to `/ctx/*` and sorts by `mountPoint`.
+ * - When given `VfsMountInfo[]`, filters to `/open/*` workspace folder handles and sorts by `mountPoint`.
  */
 export async function discoverWorkspaceProjectInstructions(
   api: { vfs: Pick<SpaceKernelApi["vfs"], "readdir" | "readText"> },
@@ -76,7 +80,7 @@ export async function discoverWorkspaceProjectInstructions(
 ): Promise<ProjectInstructionFile[]> {
   const orderedRoots: InstructionDiscoveryRoot[] = isVfsMountInfoArray(roots)
     ? roots
-        .filter((m) => m.mountPoint.startsWith("/ctx/"))
+        .filter(isWorkspaceHandleMount)
         .slice()
         .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint))
         .map((m, idx) => ({ path: m.mountPoint, primary: idx === 0 }))
@@ -235,7 +239,7 @@ export function formatResolvedWorkspaceSection(
   }
 
   if (resolved.otherNamespaceMounts.length > 0) {
-    lines.push("Other mounted /ctx/* folders in process namespace:");
+    lines.push("Other granted /open/* folders in process namespace:");
     for (const m of resolved.otherNamespaceMounts) {
       const mode = m.writable ? "RW" : "RO";
       lines.push(`- ${m.mountPoint} (${mode}) — ${m.sourceLabel}`);
@@ -246,7 +250,7 @@ export function formatResolvedWorkspaceSection(
 }
 
 /**
- * Formats raw `/ctx/*` mount inventory & active Space metadata (used as fallback
+ * Formats raw `/open/*` mount inventory & active Space metadata (used as fallback
  * when no WorkspaceService thread context is supplied).
  */
 export function formatWorkspaceMountsSection(
@@ -255,7 +259,7 @@ export function formatWorkspaceMountsSection(
   activeSpaceName?: string,
 ): string {
   const ctxMounts = mounts
-    .filter((m) => m.mountPoint.startsWith("/ctx/"))
+    .filter(isWorkspaceHandleMount)
     .slice()
     .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint));
 
@@ -263,7 +267,7 @@ export function formatWorkspaceMountsSection(
   if (activeSpaceName?.trim()) {
     lines.push(`Active Space: ${activeSpaceName.trim()}`);
   }
-  lines.push("Mounted /ctx/* folders:");
+  lines.push("Granted /open/* folders:");
   if (ctxMounts.length === 0) {
     lines.push("(none mounted)");
   } else {

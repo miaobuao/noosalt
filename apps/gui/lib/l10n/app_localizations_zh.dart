@@ -724,6 +724,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capVfsMountFilesAll => '跨空间访问协作文件（禁止联网）';
 
   @override
+  String get capVfsMountDomainRootCurrent => '浏览当前空间的完整底层分区（禁止联网）';
+
+  @override
+  String get capVfsMountDomainRootAll => '跨空间浏览所有底层分区（禁止联网）';
+
+  @override
+  String get capVfsMountLocalRootRo => '只读浏览本机系统元数据与已装应用状态';
+
+  @override
   String get capVfsMountAppsAll => '跨空间访问应用包目录';
 
   @override
@@ -876,4 +885,112 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get saveAsInvalidFileNameError => '请输入有效的文件名，且不能包含 / 或 \\';
+
+  @override
+  String get permissionSheetTitle => '权限请求';
+
+  @override
+  String permissionSheetSubtitle(String appName) {
+    return '$appName 正在请求以下访问权限：';
+  }
+
+  @override
+  String permissionTargetHttpEndpoint(String endpoint) {
+    return '连接到 $endpoint';
+  }
+
+  @override
+  String permissionTargetHandle(String displayName) {
+    return '读取「$displayName」';
+  }
+
+  @override
+  String permissionTargetHandleWritable(String displayName) {
+    return '读写「$displayName」';
+  }
+
+  @override
+  String get permissionSheetProviderLabel => '服务提供方';
+
+  @override
+  String get permissionSheetDeny => '拒绝';
+
+  @override
+  String get permissionSheetAllowSession => '仅本次允许';
+
+  @override
+  String get permissionSheetAllowAlways => '始终允许';
+
+  @override
+  String get permissionHostConfirmTitle => '修改应用权限？';
+
+  @override
+  String permissionHostConfirmBody(
+    String permission,
+    String appName,
+    String decision,
+  ) {
+    return '确定将「$appName」的「$permission」权限调整为「$decision」吗？';
+  }
+
+  @override
+  String get permissionDecisionAllowAlways => '始终允许';
+
+  @override
+  String get permissionDecisionAsk => '每次询问';
+
+  @override
+  String get permissionDecisionDeny => '拒绝';
+
+  @override
+  String get permissionHostConfirmAction => '确认应用';
+
+  @override
+  String portalPickerDirTitle(String appName) {
+    return '为 $appName 选择文件夹';
+  }
+
+  @override
+  String portalPickerFileTitle(String appName) {
+    return '为 $appName 选择文件';
+  }
+
+  @override
+  String get portalPickerSourceSpace => '空间';
+
+  @override
+  String get portalPickerSourceDevice => '本机文件';
+
+  @override
+  String get portalPickerSelectSpaceLabel => '所属空间';
+
+  @override
+  String get portalPickerCurrentFolder => '当前目录';
+
+  @override
+  String get portalPickerRootFolder => '全部文件';
+
+  @override
+  String get portalPickerEmptyFolder => '此文件夹为空';
+
+  @override
+  String get portalPickerAllowWrite => '允许写入与修改';
+
+  @override
+  String get portalPickerRememberAccess => '记住授权（重启后保持可用）';
+
+  @override
+  String get portalPickerChooseDeviceFiles => '浏览本机文件…';
+
+  @override
+  String get portalPickerChooseThisFolder => '选择当前文件夹';
+
+  @override
+  String get portalPickerChooseFile => '选择文件';
+
+  @override
+  String get portalPickerNoSpaces => '当前没有可访问的空间。';
+
+  @override
+  String get portalPickerReadOnlyRoleNote => '你在此空间仅具只读权限';
 }

@@ -16,6 +16,7 @@ import {
   resolveHostAssetMedia,
   type HostAssetInfo,
   type HostNodeStatus,
+  type HostPermissionDecision,
   type HostPreferencesPatch,
   type HostPreferencesState,
   type HostSecurityAction,
@@ -24,9 +25,12 @@ import {
   type HostThemeMode,
   type HostUiScaleMode,
   type HostWallpaperFit,
+  type PermissionTarget,
   type ResolvedHostAssetMedia,
   type SelfProfileInfo,
   type SpaceStatusSummary,
+  type SubjectPermissions,
+  isSpaceKernelError,
 } from "@spacekernel/sdk";
 import { useLocale } from "@spacekernel/sdk-solid";
 import {
@@ -49,9 +53,16 @@ import {
   type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
+import { PermissionsSection } from "./components/PermissionsSection";
 import { StorageSection, type StorageSubView } from "./components/StorageSection";
 
-type SectionId = "appearance" | "account" | "devices" | "spaces" | "storage";
+type SectionId =
+  | "appearance"
+  | "account"
+  | "devices"
+  | "spaces"
+  | "permissions"
+  | "storage";
 
 function groupHex(hex: string): string {
   return hex.replace(/(.{8})(?=.)/g, "$1 ");
@@ -109,6 +120,10 @@ export function App() {
   const [storageOverview, setStorageOverview] = createSignal<HostStorageOverview | null>(null);
   const [storageLoading, setStorageLoading] = createSignal(false);
   const [storageSubView, setStorageSubView] = createSignal<StorageSubView>({ kind: "main" });
+  const [permissionsList, setPermissionsList] = createSignal<SubjectPermissions[]>([]);
+  const [permissionsLoading, setPermissionsLoading] = createSignal(false);
+  const [permissionsBusyKey, setPermissionsBusyKey] = createSignal<string | null>(null);
+  const [permissionsError, setPermissionsError] = createSignal<string | null>(null);
   const [spaces, setSpaces] = createSignal<SpaceStatusSummary[]>([]);
   const [copiedKey, setCopiedKey] = createSignal<string | null>(null);
   const [scaleDraftPct, setScaleDraftPct] = createSignal<number | null>(null);
@@ -364,14 +379,19 @@ export function App() {
     setWallpaperError(null);
     setWallpaperBusy(true);
     try {
-      const picked = await api.sys.pickFiles();
+      const picked = await api.portal.pick({
+        kind: "file",
+        source: "device",
+        multiple: false,
+      });
       if (!Array.isArray(picked) || picked.length === 0) return;
       const first = picked[0];
-      if (!first || !first.name || !(first.bytes instanceof Uint8Array)) return;
+      if (!first || !first.displayName) return;
+      const bytes = await api.vfs.readBytes(first.path);
       const updated = await api.host.setAssetBytes(
         SLOT_WORKBENCH_BACKDROP,
-        first.name,
-        first.bytes,
+        first.displayName,
+        bytes,
       );
       setBackdropAsset(updated.asset);
     } catch (err) {
@@ -536,6 +556,51 @@ export function App() {
     void api.ready().then(() => refreshAll(true));
   });
 
+  async function refreshPermissions(): Promise<void> {
+    setPermissionsLoading(true);
+    setPermissionsError(null);
+    try {
+      const list = await api.permissions.listForActor();
+      setPermissionsList(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setPermissionsError(localizeError(err, locale(), dict().permUpdateError));
+    } finally {
+      setPermissionsLoading(false);
+    }
+  }
+
+  async function updateSubjectPermission(
+    subject: SubjectPermissions,
+    target: PermissionTarget,
+    decision: HostPermissionDecision,
+  ): Promise<void> {
+    const targetKey =
+      target.kind === "capability"
+        ? `cap:${target.key}`
+        : target.kind === "httpEndpoint"
+          ? `http:${target.scheme ?? "https"}://${target.host}:${target.port}`
+          : `handle:${target.handleId}`;
+    const busyId = `${subject.contextDomainHex}|${subject.packageRefKey}|${subject.unitId}|${targetKey}`;
+    setPermissionsBusyKey(busyId);
+    setPermissionsError(null);
+    try {
+      await api.permissions.setByHost({
+        contextDomainHex: subject.contextDomainHex,
+        packageRefKey: subject.packageRefKey,
+        unitId: subject.unitId,
+        target,
+        decision,
+      });
+      await refreshPermissions();
+    } catch (err) {
+      if (!isSpaceKernelError(err, "Cancelled")) {
+        setPermissionsError(localizeError(err, locale(), dict().permUpdateError));
+      }
+    } finally {
+      setPermissionsBusyKey(null);
+    }
+  }
+
   const navItems = createMemo<Array<{ id: SectionId; label: string; badge?: number }>>(() => [
     { id: "appearance", label: dict().navAppearance },
     { id: "account", label: dict().navAccount },
@@ -545,6 +610,7 @@ export function App() {
       badge: nodeStatus()?.pendingPairingsCount ?? 0,
     },
     { id: "spaces", label: dict().navSpaces },
+    { id: "permissions", label: dict().navPermissions },
     { id: "storage", label: dict().navStorage },
   ]);
 
@@ -621,6 +687,8 @@ export function App() {
                     setSection(item.id);
                     if (item.id === "devices") {
                       void refreshNodeStatus(true);
+                    } else if (item.id === "permissions") {
+                      void refreshPermissions();
                     } else if (item.id === "storage") {
                       setStorageSubView({ kind: "main" });
                       void refreshStorageOverview();
@@ -1332,7 +1400,21 @@ export function App() {
                                 hasAvatar={Boolean(selfProfile()?.defaultAvatar)}
                                 size={64}
                                 labels={avatarEditorLabels()}
-                                onPickFiles={() => api.sys.pickFiles()}
+                                onPickFiles={async () => {
+                                  const picked = await api.portal.pick({
+                                    kind: "file",
+                                    source: "device",
+                                    multiple: false,
+                                  });
+                                  const out: Array<{ name: string; bytes: Uint8Array }> = [];
+                                  for (const h of picked) {
+                                    out.push({
+                                      name: h.displayName,
+                                      bytes: await api.vfs.readBytes(h.path),
+                                    });
+                                  }
+                                  return out;
+                                }}
                                 onSanitizeRaster={(bytes, bounds) =>
                                   api.media.sanitizeRaster(bytes, bounds)
                                 }
@@ -1715,7 +1797,23 @@ export function App() {
             </section>
           </Show>
 
-          {/* 5. Storage */}
+          {/* 5. Permissions */}
+          <Show when={section() === "permissions"}>
+            <PermissionsSection
+              dict={dict()}
+              locale={locale()}
+              subjects={permissionsList()}
+              loading={permissionsLoading()}
+              busyKey={permissionsBusyKey()}
+              error={permissionsError()}
+              onRefresh={() => void refreshPermissions()}
+              onUpdateDecision={(subject, target, decision) =>
+                void updateSubjectPermission(subject, target, decision)
+              }
+            />
+          </Show>
+
+          {/* 6. Storage */}
           <Show when={section() === "storage"}>
             <StorageSection
               dict={dict()}

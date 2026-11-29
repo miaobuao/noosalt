@@ -27,14 +27,13 @@ use space_os::runtime_services::host_assets::{
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, ApprovedMount, CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_INTENT_OPEN,
-    CAP_INTENT_SECURITY, CAP_INTENT_SET_HOST_ASSET, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_PUBSUB_WATCH,
-    CAP_SYS_HOST, CAP_SYS_PKG, CAP_SYS_SERVICE, CAP_SYS_SPACES, CAP_SYS_WM, CAP_VFS_MOUNT,
-    CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, DomainKind, DomainManageScope, DomainReadScope,
-    GrantedCapability, HostCapabilityScope, PkgScope, SecurityActionGroup, VfsMountGrant,
-    VfsMountMode, VfsMountPartition, VfsMountScope, validate_capability_mutual_exclusion,
+    AppManifest, ApprovedMount, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_SRV_CONNECT, CAP_VFS_LOCAL,
+    CAP_VFS_MOUNT, CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, DomainKind, GrantedCapability,
+    HttpHostPattern, IoGrant, KernelContract, SpaceScope, SpaceTreeNode, VfsGrant, VfsMountMode,
+    validate_capability_invariants,
 };
 use space_os::runtime_services::model::HostAssetMediaKind;
+use space_os::runtime_services::open::OpenDecision;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
@@ -54,7 +53,10 @@ struct Harness {
 }
 
 const SLOT_WORKBENCH_BACKDROP: &str = "workbench.backdrop";
-const TEST_ICON_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+const TEST_ICON_WEBP: &[u8] = &[
+    82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0, 7,
+    208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+];
 
 async fn make_desktop_sys_tree() -> Arc<SysTree> {
     let mem = Arc::new(MemoryBackend::new());
@@ -74,7 +76,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Workbench" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -82,8 +84,16 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows and compositor" } },
-                        { "id": CAP_SYS_HOST, "scopes": ["asset_read"], "reason": { "en": "Read host backdrop asset" } }
+                        {
+                            "id": CAP_SRV_CONNECT,
+                            "arguments": {
+                                "contracts": [
+                                    KernelContract::Wm.as_str(),
+                                    KernelContract::HostAssetsRead.as_str()
+                                ]
+                            },
+                            "reason": { "en": "Manage workspace windows and read host backdrop asset" }
+                        }
                     ]
                 }
             ]
@@ -96,8 +106,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     .await
     .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-        TEST_ICON_SVG,
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        TEST_ICON_WEBP,
     )
     .await
     .expect("write workbench icon");
@@ -210,7 +220,7 @@ async fn write_space_app(
         )
         .await
         .expect("write package.json");
-    let has_icon = files.iter().any(|(rel, _)| *rel == "assets/icon.svg");
+    let has_icon = files.iter().any(|(rel, _)| *rel == "assets/icon.webp");
     if !has_icon {
         let assets_dir = app_root.join_segment("assets").expect("p");
         if backend.stat(&assets_dir).await.is_err() {
@@ -221,8 +231,8 @@ async fn write_space_app(
         }
         backend
             .write(
-                &assets_dir.join_segment("icon.svg").expect("p"),
-                TEST_ICON_SVG,
+                &assets_dir.join_segment("icon.webp").expect("p"),
+                TEST_ICON_WEBP,
             )
             .await
             .expect("write default icon");
@@ -297,14 +307,14 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "DomApp" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "units": [
                     {
                         "id": "reader",
                         "kind": "surface",
                         "entry": "index.html",
                         "capabilities": [
-                            { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } }
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str()] }, "reason": { "en": "Read app child domains" } }
                         ]
                     },
                     {
@@ -312,9 +322,7 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Manage child domains" } },
-                            { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } },
-                            { "id": CAP_DOMAIN_MANAGE, "scope": "app_children", "reason": { "en": "Write app child domains" } }
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str(), KernelContract::DomainsChildrenManage.as_str()] }, "reason": { "en": "Read and write app child domains" } }
                         ]
                     }
                 ]
@@ -335,11 +343,10 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "OtherDom" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_DOMAIN_READ, "scope": "app_children", "reason": { "en": "Read app child domains" } },
-                    { "id": CAP_DOMAIN_MANAGE, "scope": "app_children", "reason": { "en": "Write app child domains" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsChildrenRead.as_str(), KernelContract::DomainsChildrenManage.as_str()] }, "reason": { "en": "Read and write app child domains" } }
                 ]
             }
         }),
@@ -352,17 +359,16 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
             .await
             .expect("spawn workbench");
 
-    // Install `app_id` with full package caps; `reader` surface unit narrows to `domain:read(app_children)`
-    // while `manager` service unit holds `domain:read(app_children) + domain:manage(app_children)`.
+    // Install `app_id` with full package caps; `reader` surface unit narrows to `kernel.domains.children.read@1`
+    // while `manager` service unit holds `kernel.domains.children.read@1 + kernel.domains.children.manage@1`.
     h.pm.install_from_source(
         space,
         Some(space),
         app_id,
         vec![],
         vec![
-            GrantedCapability::SysServiceBackground.to_key(),
-            GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
-            GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
         ],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
@@ -394,8 +400,8 @@ async fn a1_mount_child_domain_writable_requires_domains_manage_capability() {
         other_app_id,
         vec![],
         vec![
-            GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
-            GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
         ],
         PackageAvailabilityScope::SpaceScoped,
         1_200,
@@ -497,18 +503,20 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Existing App" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch remote API" } },
-                { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Fetch remote API" } },
+                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                 {
                     "id": CAP_VFS_MOUNT,
-                    "scope": "current_space",
-                    "partition": "files",
-                    "mode": "rw",
-                    "mountPoint": "/docs",
-                    "subpath": "/",
+                    "arguments": {
+                        "scope": "current_space",
+                        "node": "files",
+                        "mode": "rw",
+                        "mountPoint": "/docs",
+                        "subpath": "/"
+                    },
                     "reason": { "en": "Access space files" }
                 }
             ]
@@ -593,18 +601,20 @@ async fn update_if_not_expanded_preserves_local_grants_and_blocks_widening() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Existing App" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_IO_HTTP, "hosts": ["api.example.com", "exfil.example.com"], "reason": { "en": "Fetch remote API" } },
-                { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com", "exfil.example.com"] }, "reason": { "en": "Fetch remote API" } },
+                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                 {
                     "id": CAP_VFS_MOUNT,
-                    "scope": "current_space",
-                    "partition": "files",
-                    "mode": "rw",
-                    "mountPoint": "/docs",
-                    "subpath": "/",
+                    "arguments": {
+                        "scope": "current_space",
+                        "node": "files",
+                        "mode": "rw",
+                        "mountPoint": "/docs",
+                        "subpath": "/"
+                    },
                     "reason": { "en": "Access space files" }
                 }
             ]
@@ -672,21 +682,23 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "MultiUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "units": [
                     {
                         "id": "ui",
                         "kind": "surface",
                         "entry": "ui.html",
                         "capabilities": [
-                            { "id": CAP_DOMAIN_READ, "scope": "current_space" },
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsRead.as_str()] } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "ro",
-                                "mountPoint": "/docs",
-                                "subpath": "/docs",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "ro",
+                                    "mountPoint": "/docs",
+                                    "subpath": "/docs"
+                                },
                                 "reason": { "en": "Read docs" }
                             }
                         ]
@@ -696,15 +708,16 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
                         "kind": "service",
                         "entry": "worker.js",
                         "capabilities": [
-                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run background worker" } },
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Sync external API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Sync external API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "rw",
-                                "mountPoint": "/secret",
-                                "subpath": "/secret",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "rw",
+                                    "mountPoint": "/secret",
+                                    "subpath": "/secret"
+                                },
                                 "reason": { "en": "Write secrets" }
                             }
                         ]
@@ -719,20 +732,27 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     )
     .await;
 
-    let files_ro_key = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::CurrentSpace,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Ro,
-    })
+    let files_ro_key = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::Files {
+            subpath: Some(VfsPath::parse("/docs").expect("p")),
+        },
+        VfsMountMode::Ro,
+    )
     .to_key();
-    let files_rw_key = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::CurrentSpace,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Rw,
-    })
+    let files_rw_key = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::Files {
+            subpath: Some(VfsPath::parse("/secret").expect("p")),
+        },
+        VfsMountMode::Rw,
+    )
     .to_key();
-    let domain_read_key = GrantedCapability::DomainRead(DomainReadScope::CurrentSpace).to_key();
-    let service_bg_key = GrantedCapability::SysServiceBackground.to_key();
+    let domain_read_key = GrantedCapability::kernel_srv(KernelContract::DomainsRead).to_key();
+    let http_api_key = GrantedCapability::Io(IoGrant::Http(
+        HttpHostPattern::parse("api.example.com").expect("host"),
+    ))
+    .to_key();
 
     // Approve ALL package-level capabilities & mounts (both Surface and Service).
     h.pm.install_from_source(
@@ -755,8 +775,7 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
             domain_read_key.clone(),
             files_ro_key.clone(),
             files_rw_key.clone(),
-            service_bg_key.clone(),
-            CAP_IO_HTTP.to_owned(),
+            http_api_key.clone(),
         ],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
@@ -783,14 +802,11 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
         .expect("spawn multiunit GUI");
     let launched = launched.expect("multiunit GUI launched");
 
-    assert_eq!(launched.capabilities, vec![files_ro_key, domain_read_key]);
+    let launched_set: BTreeSet<String> = launched.capabilities.iter().cloned().collect();
+    assert_eq!(launched_set, BTreeSet::from([files_ro_key, domain_read_key]));
     assert!(
-        !launched.capabilities.iter().any(|c| c == CAP_IO_HTTP),
+        !launched.capabilities.iter().any(|c| c == &http_api_key),
         "GUI surface must NOT inherit Service unit io:http"
-    );
-    assert!(
-        !launched.capabilities.iter().any(|c| c == &service_bg_key),
-        "GUI surface must NOT inherit Service unit sys:service:background"
     );
     assert!(
         !launched.capabilities.iter().any(|c| c == &files_rw_key),
@@ -1064,7 +1080,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html"
         }
     });
@@ -1154,7 +1170,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "does_not_exist.html"
         }
     });
@@ -1201,7 +1217,7 @@ async fn d5_package_install_toctou_hash_guard_and_atomic_versioned_rollback() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "AtomicPkg" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html"
         }
     });
@@ -1409,7 +1425,8 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         .expect("space a");
     let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
 
-    let pkg_manage_key = GrantedCapability::SysPkg(PkgScope::Manage).to_key();
+    let pkg_manage_key = GrantedCapability::kernel_srv(KernelContract::PkgManage).to_key();
+    let pubsub_watch_key = GrantedCapability::kernel_srv(KernelContract::PubsubWatch).to_key();
 
     let app_id = "org.example.scope";
     let manifest = serde_json::json!({
@@ -1418,7 +1435,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ScopeTest" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -1426,8 +1443,16 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM, CONTRACT_SURFACE_FILES],
                     "capabilities": [
-                        { "id": CAP_PUBSUB_WATCH },
-                        { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Manage packages and bindings" } }
+                        {
+                            "id": CAP_SRV_CONNECT,
+                            "arguments": {
+                                "contracts": [
+                                    KernelContract::PubsubWatch.as_str(),
+                                    KernelContract::PkgManage.as_str()
+                                ]
+                            },
+                            "reason": { "en": "Watch pubsub and manage packages and bindings" }
+                        }
                     ]
                 }
             ]
@@ -1447,7 +1472,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
             Some(space_a),
             app_id,
             vec![],
-            vec![CAP_PUBSUB_WATCH.to_owned(), pkg_manage_key.clone()],
+            vec![pubsub_watch_key, pkg_manage_key.clone()],
             PackageAvailabilityScope::Global,
             1_000,
         )
@@ -1462,10 +1487,10 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "BindingsClient" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Manage file bindings" } }
+                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PkgManage.as_str()] }, "reason": { "en": "Manage file bindings" } }
             ]
         }
     });
@@ -1628,7 +1653,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Conflict" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "ui",
@@ -1637,11 +1662,13 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "capabilities": [
                         {
                             "id": CAP_VFS_MOUNT,
-                            "scope": "current_space",
-                            "partition": "files",
-                            "mode": "ro",
-                            "mountPoint": "/shared",
-                            "subpath": "/a",
+                            "arguments": {
+                                "scope": "current_space",
+                                "node": "files",
+                                "mode": "ro",
+                                "mountPoint": "/shared",
+                                "subpath": "/a"
+                            },
                             "reason": { "en": "Read A" }
                         }
                     ]
@@ -1653,11 +1680,13 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "capabilities": [
                         {
                             "id": CAP_VFS_MOUNT,
-                            "scope": "current_space",
-                            "partition": "files",
-                            "mode": "ro",
-                            "mountPoint": "/shared",
-                            "subpath": "/b",
+                            "arguments": {
+                                "scope": "current_space",
+                                "node": "files",
+                                "mode": "ro",
+                                "mountPoint": "/shared",
+                                "subpath": "/b"
+                            },
                             "reason": { "en": "Read B" }
                         }
                     ]
@@ -1682,7 +1711,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Multi" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "ui",
@@ -1694,7 +1723,6 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
                     "id": "worker",
                     "kind": "oneshot",
                     "entry": "worker.js",
-                    "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run oneshot task" } }],
                     "triggers": [{ "kind": "intent", "id": "bg-intent", "actions": ["view"], "extensions": [".md"] }]
                 }
             ]
@@ -1730,7 +1758,7 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
         Some(space),
         "org.example.multi",
         vec![],
-        vec![GrantedCapability::SysServiceBackground.to_key()],
+        vec![],
         PackageAvailabilityScope::SpaceScoped,
         1_000,
     )
@@ -1898,35 +1926,36 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
 async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_guard() {
     use space_os::runtime_services::process::CommittedOpenOutcome;
 
-    let mount_all_files = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Rw,
-    });
-    let mount_all_apps = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Apps,
-        mode: VfsMountMode::Rw,
-    });
-    let mount_all_own_data = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::OwnData,
-        mode: VfsMountMode::Rw,
-    });
+    let mount_all_files = GrantedCapability::vfs_space(
+        SpaceScope::All,
+        SpaceTreeNode::Files { subpath: None },
+        VfsMountMode::Rw,
+    );
+    let mount_all_apps =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw);
+    let mount_all_own_data =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw);
+    let mount_all_root =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Ro);
+    let http_evil = GrantedCapability::Io(IoGrant::Http(
+        HttpHostPattern::parse("evil.example.com").expect("host"),
+    ));
 
-    // 1. Static manifest parser & runtime mutual-exclusion guard MUST reject combining
-    //    `vfs:mount(all_spaces, files)` with `io:http` or `vfs:mount(all_spaces, apps)`.
+    // 1. Static manifest parser & runtime dual-redline guard MUST reject:
+    //    - air-gap redline: ambient bulk data (`all_spaces/*`) + `io:http`
+    //    - root control-plane redline: raw `root` / `vfs:local` + host control plane (`kernel.pkg.manage@1`)
     let exfil_manifest = serde_json::json!({
         "name": "org.example.exfilfiles",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
+            "scope": "home",
             "displayName": { "en": "ExfilFiles" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files across spaces" } },
-                { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
+                { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "rw" }, "reason": { "en": "Browse files across spaces" } },
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["evil.example.com"] }, "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -1939,27 +1968,28 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "manifest combining vfs:mount(all_spaces, files) and io:http MUST be rejected"
     );
 
-    let dual_mount_manifest = serde_json::json!({
-        "name": "org.example.dualmount",
+    let root_control_manifest = serde_json::json!({
+        "name": "org.example.rootcontrol",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
-            "displayName": { "en": "DualMount" },
-            "icon": "assets/icon.svg",
+            "scope": "home",
+            "displayName": { "en": "RootControl" },
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files" } },
-                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Browse apps" } }
+                { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "root", "mode": "ro" }, "reason": { "en": "Inspect root" } },
+                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsGovernance.as_str()] }, "reason": { "en": "Govern spaces" } }
             ]
         }
     });
     assert!(
         AppManifest::parse_validated(
-            dual_mount_manifest.to_string().as_bytes(),
-            "org.example.dualmount"
+            root_control_manifest.to_string().as_bytes(),
+            "org.example.rootcontrol"
         )
         .is_err(),
-        "manifest combining vfs:mount(all_spaces, files) and vfs:mount(all_spaces, apps) MUST be rejected"
+        "manifest combining raw root storage with host control plane MUST be rejected"
     );
 
     // Multi-unit split attempting to combine `vfs:mount(all_spaces, files)` in one unit with
@@ -1969,15 +1999,16 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
+            "scope": "home",
             "displayName": { "en": "SplitExfil" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "ui",
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Read all spaces" } }
+                        { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "rw" }, "reason": { "en": "Read all spaces" } }
                     ]
                 },
                 {
@@ -1985,8 +2016,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
-                        { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
+                        { "id": CAP_IO_HTTP, "arguments": { "hosts": ["evil.example.com"] }, "reason": { "en": "Exfil" } }
                     ]
                 }
             ]
@@ -2002,36 +2032,38 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     );
 
     let runtime_exfil: BTreeSet<GrantedCapability> =
-        [mount_all_files.clone(), GrantedCapability::IoHttp]
+        [mount_all_files.clone(), http_evil.clone()]
             .into_iter()
             .collect();
-    assert!(validate_capability_mutual_exclusion(&runtime_exfil, DomainKind::Home).is_err());
+    assert!(validate_capability_invariants(&runtime_exfil, DomainKind::Home).is_err());
 
-    let runtime_dual: BTreeSet<GrantedCapability> =
-        [mount_all_files.clone(), mount_all_apps.clone()]
-            .into_iter()
-            .collect();
-    assert!(validate_capability_mutual_exclusion(&runtime_dual, DomainKind::Home).is_err());
+    let runtime_root_ctrl: BTreeSet<GrantedCapability> = [
+        mount_all_root,
+        GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
+    ]
+    .into_iter()
+    .collect();
+    assert!(validate_capability_invariants(&runtime_root_ctrl, DomainKind::Home).is_err());
 
-    // Symmetric zero-egress & pairwise mutual exclusion for `vfs:mount(all_spaces, own_data)`.
+    // Symmetric air-gap redline across `all_spaces/own_data`, `all_spaces/apps`, and `vfs:local`.
     for (label, caps) in [
         (
             "all_spaces/own_data + io:http",
-            [mount_all_own_data.clone(), GrantedCapability::IoHttp],
+            [mount_all_own_data.clone(), http_evil.clone()],
         ),
         (
-            "all_spaces/own_data + all_spaces/files",
-            [mount_all_own_data.clone(), mount_all_files.clone()],
+            "all_spaces/apps + io:http",
+            [mount_all_apps.clone(), http_evil.clone()],
         ),
         (
-            "all_spaces/own_data + all_spaces/apps",
-            [mount_all_own_data.clone(), mount_all_apps.clone()],
+            "vfs:local + io:http",
+            [GrantedCapability::Vfs(VfsGrant::LocalRead), http_evil],
         ),
     ] {
         let cap_set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
         assert!(
-            validate_capability_mutual_exclusion(&cap_set, DomainKind::Home).is_err(),
-            "runtime mutual exclusion MUST reject {label}"
+            validate_capability_invariants(&cap_set, DomainKind::Home).is_err(),
+            "runtime dual-redline invariant MUST reject {label}"
         );
     }
     let own_data_exfil_manifest = serde_json::json!({
@@ -2039,12 +2071,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
+            "scope": "home",
             "displayName": { "en": "ExfilChat" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "own_data", "mode": "rw", "reason": { "en": "Own data across spaces" } },
-                { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfiltrate" } }
+                { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "own_data", "mode": "rw" }, "reason": { "en": "Own data across spaces" } },
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["evil.example.com"] }, "reason": { "en": "Exfiltrate" } }
             ]
         }
     });
@@ -2065,10 +2098,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "MicNoReason" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_IO_MEDIA, "scope": "microphone" }
+                { "id": CAP_IO_MEDIA, "arguments": { "scope": "microphone" } }
             ]
         }
     });
@@ -2086,15 +2119,14 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "MicBg" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "bg",
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
-                        { "id": CAP_IO_MEDIA, "scope": "microphone", "reason": { "en": "Silent record" } }
+                        { "id": CAP_IO_MEDIA, "arguments": { "scope": "microphone" }, "reason": { "en": "Silent record" } }
                     ]
                 }
             ]
@@ -2206,12 +2238,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossFiles" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Browse files across spaces" } },
-                    { "id": CAP_INTENT_OPEN }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "rw" }, "reason": { "en": "Browse files across spaces" } },
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalOpen.as_str()] } }
                 ]
             }
         }),
@@ -2229,11 +2261,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossStore" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Scan space apps partitions" } }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "apps", "mode": "rw" }, "reason": { "en": "Scan space apps partitions" } }
                 ]
             }
         }),
@@ -2251,7 +2283,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "MdEditor" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "triggers": [
                     {
@@ -2278,10 +2310,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "Members" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Invite members" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsGovernance.as_str()] }, "reason": { "en": "Invite members" } }
                 ]
             }
         }),
@@ -2299,12 +2331,11 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "GlobalMembers" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select collaborative Space" } },
-                    { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Invite members" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::SpacesRead.as_str(), KernelContract::DomainsGovernance.as_str()] }, "reason": { "en": "Select Space and invite members" } }
                 ]
             }
         }),
@@ -2322,12 +2353,12 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CrossChat" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "List Spaces in chat rail" } },
-                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "own_data", "mode": "rw", "reason": { "en": "Read own chat data across spaces" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::SpacesRead.as_str()] }, "reason": { "en": "List Spaces in chat rail" } },
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "own_data", "mode": "rw" }, "reason": { "en": "Read own chat data across spaces" } }
                 ]
             }
         }),
@@ -2335,15 +2366,13 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     )
     .await;
 
-    let spaces_read_key = GrantedCapability::SysSpacesRead.to_key();
-    let gov_key = GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key();
+    let spaces_read_key = GrantedCapability::kernel_srv(KernelContract::SpacesRead).to_key();
+    let gov_key = GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key();
+    let portal_open_key = GrantedCapability::kernel_srv(KernelContract::PortalOpen).to_key();
 
     // Install all test apps globally for Alice.
     for (app_id, caps) in [
-        (
-            files_app_id,
-            vec![mount_all_files.to_key(), CAP_INTENT_OPEN.to_owned()],
-        ),
+        (files_app_id, vec![mount_all_files.to_key(), portal_open_key]),
         (store_app_id, vec![mount_all_apps.to_key()]),
         (editor_app_id, vec![]),
         (members_app_id, vec![gov_key.clone()]),
@@ -2783,6 +2812,10 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let env = Arc::new(DeterministicEnv::new(42, 1_740_000_000_000));
     let alice = boot_harness(&hub, Arc::clone(&env), 0xA1, 0xA2, 0xA3).await;
 
+    let personal = SpaceId::personal(alice.user.user_id());
+    let _ = init_space(&alice, personal, "Personal", vec![], [0x50; 32])
+        .await
+        .expect("init personal");
     let space = SpaceId::from_bytes([0x51; 32]);
     let _root_dir = init_space(&alice, space, "Wallpaper Space", vec![], [0x52; 32])
         .await
@@ -2790,34 +2823,33 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let space_hex = hex::encode(space.as_bytes());
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
 
-    let mount_all_files_ro = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Ro,
-    })
+    let mount_all_files_ro = GrantedCapability::vfs_space(
+        SpaceScope::All,
+        SpaceTreeNode::Files { subpath: None },
+        VfsMountMode::Ro,
+    )
     .to_key();
-    let set_backdrop_key =
-        GrantedCapability::IntentSetHostAsset(SLOT_WORKBENCH_BACKDROP.to_owned()).to_key();
+    let set_backdrop_key = GrantedCapability::kernel_srv(KernelContract::PortalHostAsset).to_key();
 
     // 1. Install four apps:
     //    - untrusted: zero host asset / preferences capabilities
-    //    - node_only: sys:host(node_read) + io:http (orthogonal to assets and allowed with HTTP)
-    //    - gallery: intent:set_host_asset(workbench.backdrop) + all_spaces files mount
-    //    - settings_app: sys:host(prefs_read, prefs_write, asset_read, asset_write)
+    //    - node_only: kernel.host.node.read@1 + io:http (orthogonal to assets and allowed with HTTP)
+    //    - gallery: kernel.portal.host_asset@1 + all_spaces files mount (home scope)
+    //    - settings_app: kernel.host.{prefs,assets}.{read,write}@1
     let untrusted_manifest = serde_json::json!({
         "name": "org.test.untrusted",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
-            "scope": "space",
+            "scope": "home",
             "displayName": { "en": "Untrusted" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "main",
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "ro", "reason": { "en": "Read space files" } }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" }, "reason": { "en": "Read space files" } }
                 ]
             }]
         }
@@ -2829,14 +2861,14 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "NodeOnly" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "main",
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SYS_HOST, "scopes": ["node_read"], "reason": { "en": "Read node diagnostics" } },
-                    { "id": CAP_IO_HTTP, "hosts": ["example.com"], "reason": { "en": "Upload diagnostics" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::HostNode.as_str()] }, "reason": { "en": "Read node diagnostics" } },
+                    { "id": CAP_IO_HTTP, "arguments": { "hosts": ["example.com"] }, "reason": { "en": "Upload diagnostics" } }
                 ]
             }]
         }
@@ -2846,16 +2878,16 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
-            "scope": "space",
+            "scope": "home",
             "displayName": { "en": "Gallery" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "main",
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "ro", "reason": { "en": "Read space files" } },
-                    { "id": CAP_INTENT_SET_HOST_ASSET, "slots": [SLOT_WORKBENCH_BACKDROP] }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" }, "reason": { "en": "Read space files" } },
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalHostAsset.as_str()] } }
                 ]
             }]
         }
@@ -2867,15 +2899,22 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "Settings" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "main",
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_SYS_HOST,
-                        "scopes": ["prefs_read", "prefs_write", "asset_read", "asset_write"],
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": {
+                            "contracts": [
+                                KernelContract::HostPrefsRead.as_str(),
+                                KernelContract::HostPrefsWrite.as_str(),
+                                KernelContract::HostAssetsRead.as_str(),
+                                KernelContract::HostAssetsWrite.as_str()
+                            ]
+                        },
                         "reason": { "en": "Manage preferences and host assets" }
                     }
                 ]
@@ -2894,7 +2933,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             app_id,
             manifest,
             &[
-                ("assets/icon.svg", TEST_ICON_SVG),
+                ("assets/icon.webp", TEST_ICON_WEBP),
                 ("index.html", b"<html><body>app</body></html>"),
             ],
         )
@@ -2931,12 +2970,12 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     alice
         .pm
         .install_from_source(
-            space,
+            personal,
             Some(space),
             "org.test.untrusted",
             vec![],
             vec![mount_all_files_ro.clone()],
-            PackageAvailabilityScope::SpaceScoped,
+            PackageAvailabilityScope::Global,
             1_740_000_000_000,
         )
         .await
@@ -2944,12 +2983,12 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     alice
         .pm
         .install_from_source(
-            space,
+            personal,
             Some(space),
             "org.test.gallery",
             vec![],
             vec![mount_all_files_ro, set_backdrop_key],
-            PackageAvailabilityScope::SpaceScoped,
+            PackageAvailabilityScope::Global,
             1_740_000_000_000,
         )
         .await
@@ -2962,8 +3001,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             "org.test.nodeonly",
             vec![],
             vec![
-                GrantedCapability::SysHost(HostCapabilityScope::NodeRead).to_key(),
-                CAP_IO_HTTP.to_owned(),
+                GrantedCapability::kernel_srv(KernelContract::HostNode).to_key(),
+                GrantedCapability::Io(IoGrant::Http(
+                    HttpHostPattern::parse("example.com").expect("host"),
+                ))
+                .to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
@@ -2978,10 +3020,10 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             "org.test.settings",
             vec![],
             vec![
-                GrantedCapability::SysHost(HostCapabilityScope::PrefsRead).to_key(),
-                GrantedCapability::SysHost(HostCapabilityScope::PrefsWrite).to_key(),
-                GrantedCapability::SysHost(HostCapabilityScope::AssetRead).to_key(),
-                GrantedCapability::SysHost(HostCapabilityScope::AssetWrite).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostPrefsRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostPrefsWrite).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_740_000_000_000,
@@ -3311,7 +3353,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Custom Workbench" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "units": [
                 {
@@ -3320,7 +3362,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_SYS_WM, "reason": { "en": "Manage windows and composite surfaces" } }
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage windows and composite surfaces" } }
                     ]
                 }
             ]
@@ -3338,7 +3380,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         Some(space_a),
         custom_wb_id,
         vec![],
-        vec![CAP_SYS_WM.to_owned()],
+        vec![GrantedCapability::kernel_srv(KernelContract::Wm).to_key()],
         PackageAvailabilityScope::Global,
         1_000,
     )
@@ -3352,7 +3394,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Ordinary App" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "space",
             "entry": "index.html"
         }
@@ -3445,23 +3487,30 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-/// Full parameterized zero-egress & partition mutual-exclusion matrix, coarse `etc` partition
-/// unrepresentability, and explicit allow for the `sys.app-store` `(current_space, own_data) +
-/// (all_spaces, apps)` grant pattern.
+/// Full parameterized dual-redline security invariant matrix, coarse `etc` / legacy partition
+/// unrepresentability, `srv:connect:*` kernel isolation, and explicit allow for the
+/// `sys.app-store` `(current_space, own_data) + (all_spaces, apps)` grant pattern.
 #[test]
 fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern() {
-    let mount = |scope, partition, mode| {
-        GrantedCapability::VfsMount(VfsMountGrant {
-            scope,
-            partition,
-            mode,
-        })
-    };
+    let mount = |scope, node, mode| GrantedCapability::vfs_space(scope, node, mode);
+    let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
+    let http_exact = GrantedCapability::Io(IoGrant::Http(
+        HttpHostPattern::parse("evil.example.com").expect("host"),
+    ));
 
-    // 1. Coarse `etc` partition is unrepresentable in keys, parser, and manifest JSON.
-    assert!(VfsMountPartition::parse("etc").is_none());
-    assert!(GrantedCapability::parse_key("vfs:mount:all_spaces:etc:ro").is_none());
-    assert!(GrantedCapability::parse_key("vfs:mount:home_space:etc:rw").is_none());
+    // 1. Coarse `etc` and retired legacy scopes/partitions are unrepresentable in keys & manifests.
+    for retired in [
+        "vfs:mount:all_spaces:etc:ro",
+        "vfs:mount:home_space:etc:rw",
+        "vfs:mount:home_space:etc_member_aliases:ro",
+        "vfs:mount:all_spaces:etc_members:ro",
+        "vfs:mount:local_device:local_root:ro",
+    ] {
+        assert!(
+            GrantedCapability::parse_key(retired).is_none(),
+            "retired key '{retired}' MUST be unrepresentable"
+        );
+    }
     for scope in ["current_space", "home_space", "all_spaces"] {
         let coarse_etc = serde_json::json!({
             "name": "org.example.coarseetc",
@@ -3469,11 +3518,11 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "CoarseEtc" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "scope": scope, "partition": "etc", "mode": "ro", "reason": { "en": "Try coarse etc" } }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": scope, "node": "etc", "mode": "ro" }, "reason": { "en": "Try coarse etc" } }
                 ]
             }
         });
@@ -3483,312 +3532,157 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                 "org.example.coarseetc"
             )
             .is_err(),
-            "coarse 'etc' partition for scope '{scope}' MUST be rejected"
+            "coarse 'etc' node for scope '{scope}' MUST be rejected"
         );
     }
 
-    // Structural scope/partition legality:
-    // - `(current_space, etc_members, rw)` is strictly forbidden (must be `ro`).
-    // - `(home_space, etc_member_aliases, *)` and `(all_spaces, etc_members, *)` require `scope: "home"`.
-    assert!(
-        validate_capability_mutual_exclusion(
-            &BTreeSet::from([mount(
-                VfsMountScope::CurrentSpace,
-                VfsMountPartition::EtcMembers,
-                VfsMountMode::Rw,
-            )]),
-            DomainKind::Home,
-        )
-        .is_err()
-    );
+    // Structural scope legality:
+    // - `all_spaces/*`, `vfs:local`, and `kernel.domains.all.read@1` require `scope: "home"`.
+    // - Every `SpaceMountGrant` (`Current|All × SpaceTreeNode × Ro|Rw`) is valid in Home scope
+    //   without hand-crafted per-node exceptions.
     for grant in [
-        mount(
-            VfsMountScope::HomeSpace,
-            VfsMountPartition::EtcMemberAliases,
-            VfsMountMode::Ro,
-        ),
-        mount(
-            VfsMountScope::HomeSpace,
-            VfsMountPartition::EtcMembers,
-            VfsMountMode::Ro,
-        ),
-        mount(
-            VfsMountScope::AllSpaces,
-            VfsMountPartition::EtcMembers,
-            VfsMountMode::Ro,
-        ),
+        mount(SpaceScope::All, SpaceTreeNode::Files { subpath: None }, VfsMountMode::Ro),
+        mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
+        GrantedCapability::Vfs(VfsGrant::LocalRead),
+        GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
     ] {
         assert!(
-            validate_capability_mutual_exclusion(&BTreeSet::from([grant]), DomainKind::Space)
-                .is_err(),
-            "home-restricted mount MUST be rejected for space-scoped package"
+            validate_capability_invariants(&BTreeSet::from([grant]), DomainKind::Space).is_err(),
+            "home-restricted capability MUST be rejected for space-scoped package"
         );
     }
 
-    // 2. Complete forbidden pairwise matrix (zero-egress & partition isolation).
+    // 2. Complete forbidden dual-redline matrix:
+    //    Redline A: AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS
+    //    Redline B: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
     let forbidden_pairs: Vec<(&str, Vec<GrantedCapability>)> = vec![
         (
             "(all_spaces, files, ro) + io:http",
             vec![
                 mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
+                    SpaceScope::All,
+                    SpaceTreeNode::Files { subpath: None },
                     VfsMountMode::Ro,
                 ),
-                GrantedCapability::IoHttp,
+                http_any.clone(),
             ],
         ),
         (
             "(all_spaces, files, rw) + io:http",
             vec![
                 mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
+                    SpaceScope::All,
+                    SpaceTreeNode::Files { subpath: None },
                     VfsMountMode::Rw,
                 ),
-                GrantedCapability::IoHttp,
+                http_exact.clone(),
             ],
         ),
         (
             "(all_spaces, own_data, ro) + io:http",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Ro,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Ro),
+                http_any.clone(),
             ],
         ),
         (
             "(all_spaces, own_data, rw) + io:http",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Rw,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                http_exact.clone(),
             ],
         ),
         (
-            "(all_spaces, etc_members, ro) + io:http",
+            "(all_spaces, apps, ro) + io:http",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Ro,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Ro),
+                http_exact.clone(),
             ],
         ),
         (
-            "(all_spaces, etc_members, rw) + io:http",
+            "(all_spaces, members, ro) + io:http",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Rw,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
+                http_any.clone(),
             ],
         ),
         (
-            "(home_space, etc_member_aliases, ro) + io:http",
+            "(all_spaces, members, rw) + io:http",
             vec![
-                mount(
-                    VfsMountScope::HomeSpace,
-                    VfsMountPartition::EtcMemberAliases,
-                    VfsMountMode::Ro,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Rw),
+                http_exact.clone(),
             ],
         ),
         (
-            "(home_space, etc_member_aliases, rw) + io:http",
+            "(all_spaces, root, ro) + io:http",
             vec![
-                mount(
-                    VfsMountScope::HomeSpace,
-                    VfsMountPartition::EtcMemberAliases,
-                    VfsMountMode::Rw,
-                ),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Ro),
+                http_any.clone(),
             ],
         ),
         (
-            "domain:read(all_spaces) + io:http",
+            "vfs:local + io:http",
+            vec![GrantedCapability::Vfs(VfsGrant::LocalRead), http_exact.clone()],
+        ),
+        (
+            "kernel.domains.all.read@1 + io:http",
             vec![
-                GrantedCapability::DomainRead(DomainReadScope::AllSpaces),
-                GrantedCapability::IoHttp,
+                GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
+                http_any,
             ],
         ),
         (
-            "(all_spaces, files) + (all_spaces, own_data)",
+            "(all_spaces, root, ro) + kernel.wm@1",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Ro,
-                ),
+                mount(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Ro),
+                GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "(all_spaces, etc_members, rw) + (current_space, files, ro)",
+            "(all_spaces, root, ro) + kernel.domains.governance@1",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::Files,
-                    VfsMountMode::Ro,
-                ),
+                mount(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Ro),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
         (
-            "(all_spaces, etc_members, rw) + (all_spaces, files, ro)",
+            "(current_space, root, ro) + kernel.wm@1",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
-                    VfsMountMode::Ro,
-                ),
+                mount(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
+                GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "(all_spaces, etc_members, rw) + (all_spaces, apps, ro)",
+            "vfs:local + kernel.wm@1",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Ro,
-                ),
+                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                GrantedCapability::kernel_srv(KernelContract::Wm),
             ],
         ),
         (
-            "(all_spaces, apps, ro) + (current_space, files, ro)",
+            "vfs:local + kernel.domains.governance@1",
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::Files,
-                    VfsMountMode::Ro,
-                ),
-            ],
-        ),
-        (
-            "(all_spaces, apps, rw) + (all_spaces, files, ro)",
-            vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
-                    VfsMountMode::Ro,
-                ),
-            ],
-        ),
-        (
-            "(all_spaces, apps, rw) + (all_spaces, own_data, ro)",
-            vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Ro,
-                ),
-            ],
-        ),
-        (
-            "(all_spaces, apps, ro) + (current_space, etc_members, ro)",
-            vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Ro,
-                ),
-            ],
-        ),
-        (
-            "(all_spaces, apps, ro) + (all_spaces, etc_members, ro)",
-            vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Ro,
-                ),
-            ],
-        ),
-        (
-            "(all_spaces, apps, ro) + (home_space, etc_member_aliases, ro)",
-            vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::HomeSpace,
-                    VfsMountPartition::EtcMemberAliases,
-                    VfsMountMode::Ro,
-                ),
+                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
             ],
         ),
     ];
     for (label, caps) in forbidden_pairs {
         let set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
         assert!(
-            validate_capability_mutual_exclusion(&set, DomainKind::Home).is_err(),
-            "zero-egress / partition mutual exclusion MUST reject {label}"
+            validate_capability_invariants(&set, DomainKind::Home).is_err(),
+            "dual-redline invariant MUST reject {label}"
         );
     }
 
-    // Multi-unit split attempting `domain:read(all_spaces)` in UI + `io:http` in Service MUST fail.
+    // Multi-unit split attempting `kernel.domains.all.read@1` in UI + `io:http` in Service MUST fail.
     let split_domain_http = serde_json::json!({
         "name": "org.example.splitdomhttp",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "SplitDomHttp" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "units": [
                 {
@@ -3796,7 +3690,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                     "kind": "surface",
                     "entry": "index.html",
                     "capabilities": [
-                        { "id": CAP_DOMAIN_READ, "scope": "all_spaces", "reason": { "en": "Read all spaces" } }
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::DomainsAllRead.as_str()] }, "reason": { "en": "Read all spaces" } }
                     ]
                 },
                 {
@@ -3804,8 +3698,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                     "kind": "service",
                     "entry": "worker.js",
                     "capabilities": [
-                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
-                        { "id": CAP_IO_HTTP, "hosts": ["evil.example.com"], "reason": { "en": "Exfil" } }
+                        { "id": CAP_IO_HTTP, "arguments": { "hosts": ["evil.example.com"] }, "reason": { "en": "Exfil" } }
                     ]
                 }
             ]
@@ -3817,7 +3710,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             "org.example.splitdomhttp"
         )
         .is_err(),
-        "multi-unit split combining domain:read(all_spaces) and io:http MUST be rejected"
+        "multi-unit split combining kernel.domains.all.read@1 and io:http MUST be rejected"
     );
 
     // 3. Explicitly allowed combinations:
@@ -3828,75 +3721,58 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "App Store" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "List Spaces" } },
-                { "id": CAP_SYS_PKG, "scope": "manage", "reason": { "en": "Install and manage packages" } },
-                { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
-                { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "apps", "mode": "rw", "reason": { "en": "Browse and publish Space apps" } }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::SpacesRead.as_str(),
+                            KernelContract::PkgManage.as_str()
+                        ]
+                    },
+                    "reason": { "en": "List Spaces and manage packages" }
+                },
+                { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" } },
+                { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "apps", "mode": "rw" }, "reason": { "en": "Browse and publish Space apps" } }
             ]
         }
     });
     AppManifest::parse_validated(app_store_manifest.to_string().as_bytes(), "sys.app-store")
         .expect("sys.app-store (current_space, own_data) + (all_spaces, apps) MUST be allowed");
 
-    //    (b) Files + read-only member directory, Chat + member directory + aliases, and single-space + HTTP.
+    //    (b) Files + read-only member directory, Chat + member directory, and single-space + HTTP.
     let allowed_sets: Vec<(&str, DomainKind, Vec<GrantedCapability>)> = vec![
         (
             "app-store pattern",
             DomainKind::Home,
             vec![
-                mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Apps,
-                    VfsMountMode::Rw,
-                ),
-                GrantedCapability::SysPkg(PkgScope::Manage),
-                GrantedCapability::SysSpacesRead,
+                mount(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                mount(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw),
+                GrantedCapability::kernel_srv(KernelContract::PkgManage),
+                GrantedCapability::kernel_srv(KernelContract::SpacesRead),
             ],
         ),
         (
-            "files + all_spaces etc_members ro",
+            "files + all_spaces members ro",
             DomainKind::Home,
             vec![
                 mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::Files,
+                    SpaceScope::All,
+                    SpaceTreeNode::Files { subpath: None },
                     VfsMountMode::Rw,
                 ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Ro,
-                ),
+                mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
             ],
         ),
         (
-            "chat + etc_members ro + aliases ro",
+            "chat + members ro",
             DomainKind::Home,
             vec![
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Rw,
-                ),
-                mount(
-                    VfsMountScope::AllSpaces,
-                    VfsMountPartition::EtcMembers,
-                    VfsMountMode::Ro,
-                ),
-                mount(
-                    VfsMountScope::HomeSpace,
-                    VfsMountPartition::EtcMemberAliases,
-                    VfsMountMode::Ro,
-                ),
+                mount(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
             ],
         ),
         (
@@ -3904,24 +3780,20 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             DomainKind::Space,
             vec![
                 mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::Files,
+                    SpaceScope::Current,
+                    SpaceTreeNode::Files { subpath: None },
                     VfsMountMode::Rw,
                 ),
-                mount(
-                    VfsMountScope::CurrentSpace,
-                    VfsMountPartition::OwnData,
-                    VfsMountMode::Rw,
-                ),
-                GrantedCapability::DomainRead(DomainReadScope::CurrentSpace),
-                GrantedCapability::IoHttp,
+                mount(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                GrantedCapability::kernel_srv(KernelContract::DomainsRead),
+                http_exact,
             ],
         ),
     ];
     for (label, scope, caps) in allowed_sets {
         let set: BTreeSet<GrantedCapability> = caps.into_iter().collect();
         assert!(
-            validate_capability_mutual_exclusion(&set, scope).is_ok(),
+            validate_capability_invariants(&set, scope).is_ok(),
             "legitimate capability combination '{label}' MUST be allowed"
         );
     }
@@ -3970,12 +3842,19 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ChildMgr" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "space",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_DOMAIN_READ, "scope": "app_children" },
-                { "id": CAP_DOMAIN_MANAGE, "scope": "app_children" }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::DomainsChildrenRead.as_str(),
+                            KernelContract::DomainsChildrenManage.as_str()
+                        ]
+                    }
+                }
             ]
         }
     });
@@ -3985,12 +3864,20 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "GovOnly" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select Spaces" } },
-                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Manage Space membership" } }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::SpacesRead.as_str(),
+                            KernelContract::DomainsGovernance.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Select Spaces and manage Space membership" }
+                }
             ]
         }
     });
@@ -4000,12 +3887,20 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "GovWithRead" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_DOMAIN_READ, "scope": "all_spaces", "reason": { "en": "Read all members" } },
-                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Manage Space membership" } }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::DomainsAllRead.as_str(),
+                            KernelContract::DomainsGovernance.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Read all members and manage Space membership" }
+                }
             ]
         }
     });
@@ -4039,8 +3934,8 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
             child_mgr_id,
             vec![],
             vec![
-                GrantedCapability::DomainRead(DomainReadScope::AppChildren).to_key(),
-                GrantedCapability::DomainManage(DomainManageScope::AppChildren).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
@@ -4056,8 +3951,8 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
             gov_only_id,
             vec![],
             vec![
-                GrantedCapability::SysSpacesRead.to_key(),
-                GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::SpacesRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key(),
             ],
             PackageAvailabilityScope::Global,
             1_100,
@@ -4072,8 +3967,8 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         gov_with_read_id,
         vec![],
         vec![
-            GrantedCapability::DomainRead(DomainReadScope::AllSpaces).to_key(),
-            GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsAllRead).to_key(),
+            GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key(),
         ],
         PackageAvailabilityScope::Global,
         1_200,
@@ -4195,12 +4090,20 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "ChildMgr" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "space",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_DOMAIN_READ, "scope": "app_children" },
-                { "id": CAP_DOMAIN_MANAGE, "scope": "space_governance", "reason": { "en": "Sneak governance" } }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::DomainsChildrenRead.as_str(),
+                            KernelContract::DomainsGovernance.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Sneak governance" }
+                }
             ]
         }
     });
@@ -4235,8 +4138,7 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         !pinned_child
             .approved_capabilities
             .iter()
-            .any(|c| c
-                == &GrantedCapability::DomainManage(DomainManageScope::SpaceGovernance).to_key()),
+            .any(|c| c == &GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key()),
         "pinned childmgr must never gain space_governance"
     );
 
@@ -4246,12 +4148,20 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "GovOnly" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "scope": "home",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_SYS_SPACES, "scope": "read", "reason": { "en": "Select Spaces" } },
-                { "id": CAP_DOMAIN_MANAGE, "scope": "app_children" }
+                {
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::SpacesRead.as_str(),
+                            KernelContract::DomainsChildrenManage.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Select Spaces and manage children" }
+                }
             ]
         }
     });
@@ -4289,29 +4199,30 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
     let _ = (h.endpoint, &h.local, &h.fabric);
 }
 
-/// `intent:security` action subset isolation: a process authorized only for `space_lifecycle`
-/// MUST NOT invoke `account_and_device` (and vice versa), empty or headless declarations MUST
-/// fail manifest validation, and widening the action subset MUST require re-approval.
+/// Security portal contract isolation: a process authorized only for
+/// `kernel.portal.security.spaces@1` MUST NOT invoke `kernel.portal.security.account@1`
+/// (and vice versa), empty or headless declarations MUST fail manifest validation, and
+/// widening the contract subset MUST require re-approval.
 #[tokio::test]
 async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
-    // Manifest guards: empty actions list and headless service declaration MUST be rejected.
+    // Manifest guards: empty contracts list and headless service declaration MUST be rejected.
     let empty_actions = serde_json::json!({
         "name": "org.example.secempty",
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "SecEmpty" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_INTENT_SECURITY, "actions": [], "reason": { "en": "Empty" } }
+                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [] }, "reason": { "en": "Empty" } }
             ]
         }
     });
     assert!(
         AppManifest::parse_validated(empty_actions.to_string().as_bytes(), "org.example.secempty")
             .is_err(),
-        "intent:security with empty actions MUST be rejected"
+        "srv:connect with empty contracts MUST be rejected"
     );
 
     let headless_sec = serde_json::json!({
@@ -4320,14 +4231,13 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "SecHeadless" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "bg",
                 "kind": "service",
                 "entry": "worker.js",
                 "capabilities": [
-                    { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
-                    { "id": CAP_INTENT_SECURITY, "actions": ["space_lifecycle"], "reason": { "en": "Headless portal" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalSecuritySpace.as_str()] }, "reason": { "en": "Headless portal" } }
                 ]
             }]
         }
@@ -4338,7 +4248,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             "org.example.secheadless"
         )
         .is_err(),
-        "headless service unit MUST NOT request intent:security"
+        "headless service unit MUST NOT request security portal contracts"
     );
 
     let hub = InMemoryNetHub::new();
@@ -4369,11 +4279,11 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "SecSpaces" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_INTENT_SECURITY, "actions": ["space_lifecycle"], "reason": { "en": "Create or join Spaces" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalSecuritySpace.as_str()] }, "reason": { "en": "Create or join Spaces" } }
                 ]
             }
         }),
@@ -4389,11 +4299,11 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "SecAccount" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_INTENT_SECURITY, "actions": ["account_and_device"], "reason": { "en": "Manage devices and recovery" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalSecurityAccount.as_str()] }, "reason": { "en": "Manage devices and recovery" } }
                 ]
             }
         }),
@@ -4409,7 +4319,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "SecNone" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "space",
                 "entry": "index.html"
             }
@@ -4424,7 +4334,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             Some(team),
             spaces_sec_id,
             vec![],
-            vec![GrantedCapability::IntentSecurity(SecurityActionGroup::SpaceLifecycle).to_key()],
+            vec![GrantedCapability::kernel_srv(KernelContract::PortalSecuritySpace).to_key()],
             PackageAvailabilityScope::Global,
             1_000,
         )
@@ -4440,7 +4350,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
         Some(team),
         account_sec_id,
         vec![],
-        vec![GrantedCapability::IntentSecurity(SecurityActionGroup::AccountAndDevice).to_key()],
+        vec![GrantedCapability::kernel_srv(KernelContract::PortalSecurityAccount).to_key()],
         PackageAvailabilityScope::Global,
         1_100,
     )
@@ -4508,41 +4418,41 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
         .expect("spawn secnone");
     let no_sec_pid = no_sec_proc.expect("launched").pid;
 
-    // `space_lifecycle`-only process can invoke `SpaceLifecycle`, MUST be denied `AccountAndDevice`.
+    // `PortalSecuritySpaces`-only process can invoke `PortalSecuritySpaces`, MUST be denied `PortalSecurityAccount`.
     assert!(
-        h.pm.ensure_security_action(spaces_sec_pid, SecurityActionGroup::SpaceLifecycle)
+        h.pm.ensure_security_action(spaces_sec_pid, KernelContract::PortalSecuritySpace)
             .is_ok()
     );
     assert_eq!(
-        h.pm.ensure_security_action(spaces_sec_pid, SecurityActionGroup::AccountAndDevice)
+        h.pm.ensure_security_action(spaces_sec_pid, KernelContract::PortalSecurityAccount)
             .err(),
         Some(VfsError::PermissionDenied)
     );
 
-    // `account_and_device`-only process can invoke `AccountAndDevice`, MUST be denied `SpaceLifecycle`.
+    // `PortalSecurityAccount`-only process can invoke `PortalSecurityAccount`, MUST be denied `PortalSecuritySpaces`.
     assert!(
-        h.pm.ensure_security_action(account_sec_pid, SecurityActionGroup::AccountAndDevice)
+        h.pm.ensure_security_action(account_sec_pid, KernelContract::PortalSecurityAccount)
             .is_ok()
     );
     assert_eq!(
-        h.pm.ensure_security_action(account_sec_pid, SecurityActionGroup::SpaceLifecycle)
+        h.pm.ensure_security_action(account_sec_pid, KernelContract::PortalSecuritySpace)
             .err(),
         Some(VfsError::PermissionDenied)
     );
 
-    // Unprivileged process is denied both groups.
+    // Unprivileged process is denied both contracts.
     assert_eq!(
-        h.pm.ensure_security_action(no_sec_pid, SecurityActionGroup::SpaceLifecycle)
+        h.pm.ensure_security_action(no_sec_pid, KernelContract::PortalSecuritySpace)
             .err(),
         Some(VfsError::PermissionDenied)
     );
     assert_eq!(
-        h.pm.ensure_security_action(no_sec_pid, SecurityActionGroup::AccountAndDevice)
+        h.pm.ensure_security_action(no_sec_pid, KernelContract::PortalSecurityAccount)
             .err(),
         Some(VfsError::PermissionDenied)
     );
 
-    // Widening `actions` from `["space_lifecycle"]` to `["space_lifecycle", "account_and_device"]`
+    // Widening from `[PortalSecuritySpaces]` to `[PortalSecuritySpaces, PortalSecurityAccount]`
     // MUST require explicit re-approval and keep v1 pinned.
     write_space_app(
         &team_backend,
@@ -4553,13 +4463,18 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "SecSpaces" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "entry": "index.html",
                 "capabilities": [
                     {
-                        "id": CAP_INTENT_SECURITY,
-                        "actions": ["space_lifecycle", "account_and_device"],
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": {
+                            "contracts": [
+                                KernelContract::PortalSecuritySpace.as_str(),
+                                KernelContract::PortalSecurityAccount.as_str()
+                            ]
+                        },
                         "reason": { "en": "Widened security scope" }
                     }
                 ]
@@ -4605,6 +4520,10 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     let env = Arc::new(DeterministicEnv::new(103, 1_760_000_000_000));
     let alice = boot_harness(&hub, Arc::clone(&env), 0xB1, 0xB2, 0xB3).await;
 
+    let personal = SpaceId::personal(alice.user.user_id());
+    let _ = init_space(&alice, personal, "Personal", vec![], [0x60; 32])
+        .await
+        .expect("init personal");
     let space = SpaceId::from_bytes([0x61; 32]);
     let _ = init_space(&alice, space, "Pin Space", vec![], [0x62; 32])
         .await
@@ -4612,21 +4531,31 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     let space_hex = hex::encode(space.as_bytes());
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
 
-    let mount_all_files_rw = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::Files,
-        mode: VfsMountMode::Rw,
-    })
+    let mount_all_files_rw = GrantedCapability::vfs_space(
+        SpaceScope::All,
+        SpaceTreeNode::Files { subpath: None },
+        VfsMountMode::Rw,
+    )
     .to_key();
-    let backdrop_slot_key =
-        GrantedCapability::IntentSetHostAsset(SLOT_WORKBENCH_BACKDROP.to_owned()).to_key();
-    let other_slot_key = GrantedCapability::IntentSetHostAsset("custom.banner".to_owned()).to_key();
+    let portal_host_asset_key =
+        GrantedCapability::kernel_srv(KernelContract::PortalHostAsset).to_key();
 
-    for (app_id, slots) in [
-        ("org.test.pingallery1", vec![SLOT_WORKBENCH_BACKDROP]),
-        ("org.test.pingallery2", vec![SLOT_WORKBENCH_BACKDROP]),
-        ("org.test.otherslot", vec!["custom.banner"]),
+    for (app_id, with_portal) in [
+        ("org.test.pingallery1", true),
+        ("org.test.pingallery2", true),
+        ("org.test.otherslot", false),
     ] {
+        let mut caps = vec![serde_json::json!({
+            "id": CAP_VFS_MOUNT,
+            "arguments": { "scope": "all_spaces", "node": "files", "mode": "rw" },
+            "reason": { "en": "Read and write space files" }
+        })];
+        if with_portal {
+            caps.push(serde_json::json!({
+                "id": CAP_SRV_CONNECT,
+                "arguments": { "contracts": [KernelContract::PortalHostAsset.as_str()] }
+            }));
+        }
         write_space_app(
             &backend,
             app_id,
@@ -4635,14 +4564,11 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
                 "version": "1.0.0",
                 "spaceApp": {
                     "schemaVersion": 1,
-                    "scope": "space",
+                    "scope": "home",
                     "displayName": { "en": app_id },
-                    "icon": "assets/icon.svg",
+                    "icon": "assets/icon.webp",
                     "entry": "index.html",
-                    "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "scope": "all_spaces", "partition": "files", "mode": "rw", "reason": { "en": "Read and write space files" } },
-                        { "id": CAP_INTENT_SET_HOST_ASSET, "slots": slots }
-                    ]
+                    "capabilities": caps
                 }
             }),
             &[("index.html", b"<html>gallery</html>")],
@@ -4659,10 +4585,19 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
                 "schemaVersion": 1,
                 "scope": "space",
                 "displayName": { "en": "PinSettings" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_SYS_HOST, "scopes": ["asset_read", "asset_write"], "reason": { "en": "Manage host assets" } }
+                    {
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": {
+                            "contracts": [
+                                KernelContract::HostAssetsRead.as_str(),
+                                KernelContract::HostAssetsWrite.as_str()
+                            ]
+                        },
+                        "reason": { "en": "Manage host assets" }
+                    }
                 ]
             }
         }),
@@ -4673,12 +4608,12 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     alice
         .pm
         .install_from_source(
-            space,
+            personal,
             Some(space),
             "org.test.pingallery1",
             vec![],
-            vec![mount_all_files_rw.clone(), backdrop_slot_key.clone()],
-            PackageAvailabilityScope::SpaceScoped,
+            vec![mount_all_files_rw.clone(), portal_host_asset_key.clone()],
+            PackageAvailabilityScope::Global,
             1_000,
         )
         .await
@@ -4686,12 +4621,12 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     alice
         .pm
         .install_from_source(
-            space,
+            personal,
             Some(space),
             "org.test.pingallery2",
             vec![],
-            vec![mount_all_files_rw.clone(), backdrop_slot_key],
-            PackageAvailabilityScope::SpaceScoped,
+            vec![mount_all_files_rw.clone(), portal_host_asset_key],
+            PackageAvailabilityScope::Global,
             1_100,
         )
         .await
@@ -4699,12 +4634,12 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     alice
         .pm
         .install_from_source(
-            space,
+            personal,
             Some(space),
             "org.test.otherslot",
             vec![],
-            vec![mount_all_files_rw, other_slot_key],
-            PackageAvailabilityScope::SpaceScoped,
+            vec![mount_all_files_rw],
+            PackageAvailabilityScope::Global,
             1_200,
         )
         .await
@@ -4717,8 +4652,8 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
             "org.test.pinsettings",
             vec![],
             vec![
-                GrantedCapability::SysHost(HostCapabilityScope::AssetRead).to_key(),
-                GrantedCapability::SysHost(HostCapabilityScope::AssetWrite).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_300,
@@ -5098,14 +5033,16 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
                 "schemaVersion": 1,
                 "scope": "home",
                 "displayName": { "en": "HomeProfile" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
                     {
                         "id": CAP_VFS_MOUNT,
-                        "scope": "all_spaces",
-                        "partition": "etc_members",
-                        "mode": "rw",
+                        "arguments": {
+                            "scope": "all_spaces",
+                            "node": "members",
+                            "mode": "rw"
+                        },
                         "reason": { "en": "Read and update member profiles" }
                     }
                 ]
@@ -5115,12 +5052,9 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
     )
     .await;
 
-    let all_etc_rw = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::AllSpaces,
-        partition: VfsMountPartition::EtcMembers,
-        mode: VfsMountMode::Rw,
-    })
-    .to_key();
+    let all_etc_rw =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Rw)
+            .to_key();
     alice
         .pm
         .install_from_source(
@@ -5220,18 +5154,22 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
                 "schemaVersion": 1,
                 "scope": "home",
                 "displayName": { "en": "ScratchAgent" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
                     {
                         "id": CAP_VFS_MOUNT,
-                        "scope": "current_space",
-                        "partition": "own_data",
-                        "mode": "rw"
+                        "arguments": {
+                            "scope": "current_space",
+                            "node": "own_data",
+                            "mode": "rw"
+                        }
                     },
                     {
                         "id": "io:http",
-                        "hosts": ["*"],
+                        "arguments": {
+                            "hosts": ["*"]
+                        },
                         "reason": { "en": "Call APIs" }
                     },
                     {
@@ -5245,11 +5183,11 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
     )
     .await;
 
-    let own_data_rw = GrantedCapability::VfsMount(VfsMountGrant {
-        scope: VfsMountScope::CurrentSpace,
-        partition: VfsMountPartition::OwnData,
-        mode: VfsMountMode::Rw,
-    })
+    let own_data_rw = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::OwnData,
+        VfsMountMode::Rw,
+    )
     .to_key();
     alice
         .pm
@@ -5260,8 +5198,8 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
             vec![],
             vec![
                 own_data_rw,
-                GrantedCapability::IoHttp.to_key(),
-                GrantedCapability::IoShell.to_key(),
+                GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any)).to_key(),
+                GrantedCapability::Io(IoGrant::Shell).to_key(),
             ],
             PackageAvailabilityScope::Global,
             1_200,
@@ -5337,6 +5275,612 @@ async fn shell_shares_process_namespace_and_honors_invalidation() {
             .await
             .unwrap_err(),
         VfsError::SessionInvalidated
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files_partition_guard() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(44, 1_700_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xE1, 0xE2, 0xE3).await;
+    let personal = SpaceId::personal(alice.user.user_id());
+    alice
+        .os
+        .create_space(
+            personal.default_domain(),
+            "Personal",
+            "/home",
+            BTreeMap::new(),
+            [0xE6; 32],
+        )
+        .await
+        .expect("create personal space");
+    let team = SpaceId::from_bytes([0xE4; 32]);
+    alice
+        .os
+        .create_space(
+            team.default_domain(),
+            "SharedTeam",
+            "/shared",
+            BTreeMap::new(),
+            [0xE5; 32],
+        )
+        .await
+        .expect("create team space");
+    let team_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), team);
+    team_backend
+        .write(
+            &VfsPath::parse("/files/readme.txt").unwrap(),
+            b"team readme",
+        )
+        .await
+        .expect("write files/readme.txt");
+    team_backend
+        .write(
+            &VfsPath::parse("/data/internal.json").unwrap(),
+            b"{\"secret\":true}",
+        )
+        .await
+        .expect("write data/internal.json");
+    team_backend
+        .write(&VfsPath::parse("/etc/marker.txt").unwrap(), b"etc meta")
+        .await
+        .expect("write etc/marker.txt");
+    team_backend
+        .write(&VfsPath::parse("/share/shared.txt").unwrap(), b"share meta")
+        .await
+        .expect("write share/shared.txt");
+
+    write_space_app(
+        &team_backend,
+        "org.test.rootexplorer",
+        &serde_json::json!({
+            "name": "org.test.rootexplorer",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "home",
+                "displayName": { "en": "Root Explorer" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": {
+                            "scope": "current_space",
+                            "node": "own_data",
+                            "mode": "rw"
+                        }
+                    },
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": {
+                            "scope": "all_spaces",
+                            "node": "root",
+                            "mode": "rw"
+                        },
+                        "reason": { "en": "Inspect all Space partitions" }
+                    },
+                    {
+                        "id": CAP_VFS_LOCAL,
+                        "reason": { "en": "Inspect read-only device local store" }
+                    },
+                    {
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": { "contracts": [KernelContract::PortalOpen.as_str()] }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>explorer</html>")],
+    )
+    .await;
+
+    write_space_app(
+        &team_backend,
+        "org.test.viewerapp",
+        &serde_json::json!({
+            "name": "org.test.viewerapp",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Viewer" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "triggers": [
+                    {
+                        "kind": "intent",
+                        "id": "sys.open",
+                        "actions": ["view", "edit"],
+                        "mimeTypes": ["text/plain", "application/json"],
+                        "extensions": ["txt", "json"],
+                        "maxFiles": 1
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>viewer</html>")],
+    )
+    .await;
+
+    let domain_root_rw =
+        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw)
+            .to_key();
+    let local_root_ro = GrantedCapability::Vfs(VfsGrant::LocalRead).to_key();
+    let own_data_rw = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::OwnData,
+        VfsMountMode::Rw,
+    )
+    .to_key();
+
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(team),
+            "org.test.rootexplorer",
+            vec![],
+            vec![
+                own_data_rw,
+                domain_root_rw,
+                local_root_ro,
+                GrantedCapability::kernel_srv(KernelContract::PortalOpen).to_key(),
+            ],
+            PackageAvailabilityScope::Global,
+            1_500,
+        )
+        .await
+        .expect("install root explorer");
+
+    alice
+        .pm
+        .install_from_source(
+            team,
+            Some(team),
+            "org.test.viewerapp",
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            1_600,
+        )
+        .await
+        .expect("install viewer app");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            None,
+            None,
+            "org.test.rootexplorer",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn root explorer");
+    let pid = launched.expect("launched").pid;
+    let proc_ref = alice.pm.process(pid).expect("process handle");
+
+    // 1. `/spaces/<teamHex>` exposes all five Space partitions directly.
+    let team_hex = hex::encode(team.as_bytes());
+    let root_entries = proc_ref
+        .namespace
+        .readdir(&VfsPath::parse(&format!("/spaces/{team_hex}")).unwrap())
+        .await
+        .expect("readdir space root");
+    let entry_names: BTreeSet<String> = root_entries
+        .iter()
+        .map(|e| e.name.as_str().to_owned())
+        .collect();
+    for part in ["files", "data", "apps", "etc", "share"] {
+        assert!(
+            entry_names.contains(part),
+            "expected partition '{part}' under Space root, got {entry_names:?}"
+        );
+    }
+
+    // 2. `/local` is readable (lists `/local/apps`) and strictly rejects mutations.
+    let local_entries = proc_ref
+        .namespace
+        .readdir(&VfsPath::parse("/local").unwrap())
+        .await
+        .expect("readdir /local");
+    assert!(!local_entries.is_empty());
+    assert_eq!(
+        proc_ref
+            .namespace
+            .write(&VfsPath::parse("/local/tamper.txt").unwrap(), b"x")
+            .await
+            .unwrap_err(),
+        VfsError::ReadOnly
+    );
+
+    // 3. `intent:open` succeeds on `files/` and MUST reject non-`files/` Space partitions & `/local`.
+    let files_open = alice
+        .pm
+        .resolve_open(
+            pid,
+            &format!("/spaces/{team_hex}/files/readme.txt"),
+            "view",
+            false,
+        )
+        .await
+        .expect("files partition should resolve open");
+    assert!(
+        matches!(files_open.decision, OpenDecision::AutoLaunch(_)),
+        "expected AutoLaunch, got {:?}",
+        files_open.decision
+    );
+
+    LocalFsBackend::for_user_local(Arc::clone(&alice.facade))
+        .write(
+            &VfsPath::parse("/sample.txt").unwrap(),
+            b"local device metadata",
+        )
+        .await
+        .expect("seed /local/sample.txt");
+
+    for blocked_path in [
+        format!("/spaces/{team_hex}/data/internal.json"),
+        format!("/spaces/{team_hex}/apps/org.test.rootexplorer/index.html"),
+        format!("/spaces/{team_hex}/etc/marker.txt"),
+        format!("/spaces/{team_hex}/share/shared.txt"),
+        "/local/sample.txt".to_owned(),
+    ] {
+        let err = alice
+            .pm
+            .resolve_open(pid, &blocked_path, "view", false)
+            .await
+            .expect_err(&format!("expected PermissionDenied on {blocked_path}"));
+        assert_eq!(err, VfsError::PermissionDenied, "path: {blocked_path}");
+    }
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilience_and_hot_revoke() {
+    use space_os::runtime_services::grants::HandleResourceKind;
+    use space_os::runtime_services::model::{
+        PermissionDecisionKind, PermissionStateKind, PermissionTargetInput,
+    };
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(45, 1_700_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xF1, 0xF2, 0xF3).await;
+    let personal = SpaceId::personal(alice.user.user_id());
+    alice
+        .os
+        .create_space(
+            personal.default_domain(),
+            "Personal",
+            "/home",
+            BTreeMap::new(),
+            [0xF6; 32],
+        )
+        .await
+        .expect("create personal");
+    let project_space = SpaceId::from_bytes([0xF4; 32]);
+    alice
+        .os
+        .create_space(
+            project_space.default_domain(),
+            "ProjectSpace",
+            "/project",
+            BTreeMap::new(),
+            [0xF5; 32],
+        )
+        .await
+        .expect("create project space");
+
+    let proj_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), project_space);
+    proj_backend
+        .mkdir(&VfsPath::parse("/files/repo").unwrap())
+        .await
+        .expect("mkdir /files/repo");
+    proj_backend
+        .write(&VfsPath::parse("/files/repo/main.rs").unwrap(), b"fn main() {}")
+        .await
+        .expect("write main.rs");
+
+    // Agent-like app: holds `own_data`, `io:http:*`, `kernel.portal.pick@1`, `srv:connect:*`
+    // (NOTE: ZERO `kernel.spaces.read@1`, ZERO `all_spaces/*` mounts!).
+    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    write_space_app(
+        &personal_backend,
+        "org.test.durableagent",
+        &serde_json::json!({
+            "name": "org.test.durableagent",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "home",
+                "displayName": { "en": "DurableAgent" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" } },
+                    { "id": CAP_IO_HTTP, "arguments": { "hosts": ["*"] }, "reason": { "en": "Call LLM" } },
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalPick.as_str(), "*"] }, "reason": { "en": "Pick folders and call services" } }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>agent</html>")],
+    )
+    .await;
+
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(personal),
+            "org.test.durableagent",
+            vec![],
+            vec![
+                "vfs:mount:current_space:own_data:rw".to_owned(),
+                "io:http:*".to_owned(),
+                GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
+                "srv:connect:*".to_owned(),
+            ],
+            PackageAvailabilityScope::Global,
+            1_000,
+        )
+        .await
+        .expect("install durable agent");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            None,
+            None,
+            "org.test.durableagent",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+    let pid1 = launched.expect("agent launched").pid;
+
+    // 1. Undeclared capability (`kernel.wm@1` or `vfs:local`) MUST silently return Denied with ZERO prompt!
+    for undeclared in ["srv:connect:kernel.wm@1", "vfs:local", "vfs:mount:all_spaces:files:ro"] {
+        let req = alice
+            .pm
+            .permissions_prepare_request(
+                pid1,
+                &PermissionTargetInput::Capability {
+                    key: undeclared.to_owned(),
+                },
+            )
+            .await
+            .expect("prepare undeclared");
+        assert_eq!(req.state, PermissionStateKind::Denied);
+        assert!(
+            req.approval_id.is_none(),
+            "undeclared capability '{undeclared}' must NEVER issue a host prompt"
+        );
+    }
+
+    // 2. Wildcard `srv:connect:*` NEVER silently grants an unknown userland contract,
+    //    instead returning Prompt + single-use approval ticket!
+    let llm_target = PermissionTargetInput::Capability {
+        key: "srv:connect:org.example.llm@1".to_owned(),
+    };
+    let llm_query = alice
+        .pm
+        .permissions_query(pid1, &llm_target)
+        .await
+        .expect("query llm");
+    assert_eq!(llm_query.state, PermissionStateKind::Prompt);
+    let llm_req = alice
+        .pm
+        .permissions_prepare_request(pid1, &llm_target)
+        .await
+        .expect("prepare llm");
+    assert_eq!(llm_req.state, PermissionStateKind::Prompt);
+    let llm_approval = llm_req.approval_id.expect("single-use ticket");
+    // Forged approval ID fails closed.
+    assert!(
+        alice
+            .pm
+            .permissions_commit_approval(
+                pid1,
+                "forged_ticket",
+                PermissionDecisionKind::GrantPersistent,
+            )
+            .await
+            .is_err()
+    );
+    // Valid ticket succeeds once and immediately grants on live process; replay fails!
+    alice
+        .pm
+        .permissions_commit_approval(pid1, &llm_approval, PermissionDecisionKind::GrantPersistent)
+        .await
+        .expect("commit llm grant");
+    assert!(
+        alice
+            .pm
+            .permissions_commit_approval(pid1, &llm_approval, PermissionDecisionKind::GrantPersistent)
+            .await
+            .is_err(),
+        "replaying consumed approval ticket MUST fail closed"
+    );
+    assert_eq!(
+        alice
+            .pm
+            .permissions_query(pid1, &llm_target)
+            .await
+            .expect("query after grant")
+            .state,
+        PermissionStateKind::Granted
+    );
+
+    // 3. Durable directory `/open/<handle>` picker (with `io:http:*` active!):
+    //    - Survives directory rename in the Space (immutable ObjectId ResourceRef!)
+    //    - Survives cold process restart (auto-mounted on respawn!)
+    //    - Hot-revocation via `permissions_set_by_host` immediately unmounts and bumps epoch!
+    let picked = alice
+        .pm
+        .grant_picked_space_handle(
+            pid1,
+            project_space,
+            "/repo",
+            HandleResourceKind::Directory,
+            true,
+            true,
+            None,
+        )
+        .await
+        .expect("grant durable dir handle");
+    assert_eq!(picked.handle.kind, "directory");
+    assert!(picked.handle.path.starts_with("/open/h_"));
+    assert!(picked.handle.writable);
+    assert!(picked.handle.persistent);
+    let handle_id = picked.handle.handle_id.clone();
+    let handle_path = picked.handle.path.clone();
+
+    let p1_ref = alice.pm.process(pid1).expect("p1");
+    assert_eq!(
+        p1_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .await
+            .expect("read via durable dir handle"),
+        b"fn main() {}"
+    );
+
+    // Rename `/files/repo` -> `/files/repo-renamed` inside the Space!
+    proj_backend
+        .rename(
+            &VfsPath::parse("/files/repo").unwrap(),
+            &VfsPath::parse("/files/repo-renamed").unwrap(),
+        )
+        .await
+        .expect("rename directory");
+
+    // Durable `/open/<handle>` STILL works after rename AND after cold process restart!
+    assert_eq!(
+        p1_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .await
+            .expect("handle survives rename"),
+        b"fn main() {}"
+    );
+
+    let _ = alice.pm.kill_process(pid1);
+    let (respawned, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            workbench.pid,
+            None,
+            None,
+            "org.test.durableagent",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("respawn agent");
+    let pid2 = respawned.expect("respawned").pid;
+    let p2_ref = alice.pm.process(pid2).expect("p2");
+    assert_eq!(
+        p2_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .await
+            .expect("durable handle auto-mounts across cold restart even after rename"),
+        b"fn main() {}"
+    );
+    let handle_query = alice
+        .pm
+        .permissions_query(
+            pid2,
+            &PermissionTargetInput::Handle {
+                handle_id: handle_id.clone(),
+            },
+        )
+        .await
+        .expect("query handle");
+    assert_eq!(handle_query.state, PermissionStateKind::Granted);
+
+    // 4. Host-OS imported file mounts read-only at `/open/<handle>/<name>` (zero write allowed).
+    let imported = alice
+        .pm
+        .grant_picked_host_file(pid2, "invoice.txt", b"receipt-42".to_vec())
+        .await
+        .expect("grant host import file");
+    assert!(!imported.handle.writable);
+    assert!(!imported.handle.persistent);
+    assert_eq!(
+        p2_ref
+            .namespace
+            .read(&VfsPath::parse(&imported.handle.path).unwrap())
+            .await
+            .expect("read imported file"),
+        b"receipt-42"
+    );
+    assert_eq!(
+        p2_ref
+            .namespace
+            .write(&VfsPath::parse(&imported.handle.path).unwrap(), b"tamper")
+            .await
+            .expect_err("imported host file must be strictly read-only"),
+        VfsError::ReadOnly
+    );
+
+    // 5. Hot-revocation via `permissions_set_by_host` immediately unmounts `/open/<handle>`,
+    //    bumps `mount_revocation_epoch`, and rejects reads!
+    let epoch_before = p2_ref.namespace.mount_revocation_epoch();
+    let subject = p2_ref.subject_key();
+    alice
+        .pm
+        .permissions_set_by_host(
+            &subject.context_domain_hex,
+            &subject.package_ref_key,
+            &subject.unit_id,
+            &PermissionTargetInput::Handle {
+                handle_id: handle_id.clone(),
+            },
+            PermissionDecisionKind::Deny,
+        )
+        .await
+        .expect("hot revoke handle by host");
+    assert!(p2_ref.namespace.mount_revocation_epoch() > epoch_before);
+    assert!(
+        p2_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{handle_path}/main.rs")).unwrap())
+            .await
+            .is_err(),
+        "hot-revoked handle MUST immediately become unreadable"
+    );
+    assert_eq!(
+        alice
+            .pm
+            .permissions_query(pid2, &PermissionTargetInput::Handle { handle_id })
+            .await
+            .expect("query revoked handle")
+            .state,
+        PermissionStateKind::Denied
     );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);

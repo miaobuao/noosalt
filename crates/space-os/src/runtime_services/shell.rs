@@ -16,7 +16,7 @@ use super::error::{ClientError, ClientErrorCode};
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
 use super::host::{get_node_vfs, run_on_runtime};
-use super::manifest::GrantedCapability;
+use super::manifest::{GrantedCapability, IoGrant};
 #[cfg(not(target_arch = "wasm32"))]
 use super::model::ShellPtyStatusInfo;
 use super::model::{ShellCommandRecordInfo, ShellExecInfo, ShellPtyOpenInfo, ShellPtyPollInfo};
@@ -91,7 +91,7 @@ pub async fn shell_exec(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -178,7 +178,7 @@ pub async fn shell_pty_open(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pty open pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -251,7 +251,7 @@ pub async fn shell_pty_write(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pty write pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -309,7 +309,7 @@ pub async fn shell_pty_resize(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pty resize pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -359,7 +359,7 @@ pub async fn shell_pty_transcript(
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pty transcript pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -411,7 +411,7 @@ pub async fn shell_pty_close(node_id: u64, pid: u64, pty_id: u64) -> Result<(), 
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell pty close pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",
@@ -451,7 +451,7 @@ pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientError> {
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("shell reset pid", &e))?;
-        if !proc_ref.has_capability(&GrantedCapability::IoShell) {
+        if !proc_ref.has_capability(&GrantedCapability::Io(IoGrant::Shell)) {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
                 "process lacks io:shell capability",

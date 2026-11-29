@@ -58,12 +58,11 @@ export function spaceAppBundlePlugin({ appRoot, outDir, rawPkg }) {
         `${JSON.stringify(distPkg, null, 2)}\n`,
       );
 
-      const assetsOutDir = path.join(outDir, "assets");
-      fs.mkdirSync(assetsOutDir, { recursive: true });
-      fs.copyFileSync(
-        path.join(appRoot, "assets/icon.svg"),
-        path.join(assetsOutDir, "icon.svg"),
-      );
+      const iconRel = String(rawPkg.spaceApp.icon || "assets/icon.svg").trim();
+      const iconSrc = path.join(appRoot, iconRel);
+      const iconOut = path.join(outDir, iconRel);
+      fs.mkdirSync(path.dirname(iconOut), { recursive: true });
+      fs.copyFileSync(iconSrc, iconOut);
 
       const builtFiles = collectFilesRecursively(outDir).map((p) =>
         path.relative(outDir, p).split(path.sep).join("/"),
@@ -79,8 +78,8 @@ export function spaceAppBundlePlugin({ appRoot, outDir, rawPkg }) {
       if (!builtFiles.includes("index.html")) {
         throw new Error(`${appId}: missing index.html in dist`);
       }
-      if (!builtFiles.includes("assets/icon.svg")) {
-        throw new Error(`${appId}: missing assets/icon.svg in dist`);
+      if (!builtFiles.includes(iconRel)) {
+        throw new Error(`${appId}: missing ${iconRel} in dist`);
       }
       if (!builtFiles.some((f) => f.endsWith(".js"))) {
         throw new Error(`${appId}: missing compiled .js output in dist`);

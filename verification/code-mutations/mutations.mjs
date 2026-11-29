@@ -1654,70 +1654,105 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'cap-matrix-etc-members-http-exfil-bypass',
+    id: 'cap-dual-redline-airgap-bypass',
     layer: 'space-os',
-    invariant: 'validate_capability_mutual_exclusion MUST forbid combining vfs:mount(all_spaces, etc_members) with io:http',
+    invariant: 'validate_capability_invariants MUST enforce the air-gap redline (AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS)',
     file: 'crates/space-os/src/runtime_services/manifest.rs',
-    before: `    if has_all_etc_members && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, etc_members)' with 'io:http'".into(),
-        ));
-    }`,
-    after: `    if false && has_all_etc_members && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, etc_members)' with 'io:http'".into(),
-        ));
-    }`,
+    before: `    if flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
+        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
+    {`,
+    after: `    if false
+        && flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
+        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
+    {`,
     cargoArgs: [
       'test',
       '-p',
       'space-os',
       '--locked',
       '--test',
-      'abi_security_hardening',
-      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+      'wire_and_policy_fuzz',
+      'capability_mutual_exclusion_exhaustive_subset_matrix',
     ],
   },
   {
-    id: 'cap-matrix-domain-read-all-http-exfil-bypass',
+    id: 'cap-dual-redline-root-control-plane-bypass',
     layer: 'space-os',
-    invariant: 'validate_capability_mutual_exclusion MUST forbid combining domain:read(all_spaces) with io:http',
+    invariant: 'validate_capability_invariants MUST enforce the privilege isolation redline (RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE)',
     file: 'crates/space-os/src/runtime_services/manifest.rs',
-    before: `    if has_domain_read_all && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'domain:read(all_spaces)' with 'io:http'".into(),
-        ));
-    }`,
-    after: `    if false && has_domain_read_all && has_http {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'domain:read(all_spaces)' with 'io:http'".into(),
-        ));
-    }`,
+    before: `    if flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
+        && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
+    {`,
+    after: `    if false
+        && flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
+        && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
+    {`,
     cargoArgs: [
       'test',
       '-p',
       'space-os',
       '--locked',
       '--test',
-      'abi_security_hardening',
-      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+      'wire_and_policy_fuzz',
+      'capability_mutual_exclusion_exhaustive_subset_matrix',
     ],
   },
   {
-    id: 'cap-matrix-all-apps-isolation-bypass',
+    id: 'cap-srv-wildcard-kernel-isolation-bypass',
     layer: 'space-os',
-    invariant: 'validate_capability_mutual_exclusion MUST isolate vfs:mount(all_spaces, apps) from files, all_spaces own_data, etc_members, and aliases',
+    invariant: 'SrvGrant::is_covered_by MUST ensure userland wildcard "*" NEVER covers any KernelContract',
     file: 'crates/space-os/src/runtime_services/manifest.rs',
-    before: `    if has_all_apps && (has_any_files || has_all_own_data || has_any_etc_members || has_aliases) {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, apps)' with files, cross-space own_data, etc_members, or etc_member_aliases mounts".into(),
-        ));
-    }`,
-    after: `    if false && has_all_apps && (has_any_files || has_all_own_data || has_any_etc_members || has_aliases) {
-        return Err(VfsError::InvalidInput(
-            "cannot combine 'vfs:mount(all_spaces, apps)' with files, cross-space own_data, etc_members, or etc_member_aliases mounts".into(),
-        ));
-    }`,
+    before: `            (Self::Kernel(_), Self::Userland(_)) | (Self::Userland(_), Self::Kernel(_)) => false,`,
+    after: `            (Self::Kernel(_), Self::Userland(_)) | (Self::Userland(_), Self::Kernel(_)) => true,`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::manifest::manifest_tests::three_plane_lattice_dual_redlines_and_kernel_contract_isolation',
+    ],
+  },
+  {
+    id: 'cap-provides-kernel-namespace-bypass',
+    layer: 'space-os',
+    invariant: 'ContractId::parse_userland MUST reject reserved kernel.* contracts so userland packages cannot spoof kernel services',
+    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    before: `        if trimmed.starts_with("kernel.") || trimmed == "kernel" {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{raw}' uses reserved 'kernel.' namespace"
+            )));
+        }`,
+    after: `        if false && (trimmed.starts_with("kernel.") || trimmed == "kernel") {
+            return Err(VfsError::InvalidInput(format!(
+                "contract '{raw}' uses reserved 'kernel.' namespace"
+            )));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::manifest::manifest_tests::three_plane_lattice_dual_redlines_and_kernel_contract_isolation',
+    ],
+  },
+  {
+    id: 'open-root-space-partition-guard-bypass',
+    layer: 'space-os',
+    invariant: 'resolve_open_inner MUST reject non-files root Space partitions from delegated intent:open handles',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `                    if (in_spaces_tree || !is_own_data_mount)
+                        && space_path.strip_prefix(&files_partition).is_none()
+                    {
+                        return Err(VfsError::PermissionDenied);
+                    }`,
+    after: `                    if false
+                        && (in_spaces_tree || !is_own_data_mount)
+                        && space_path.strip_prefix(&files_partition).is_none()
+                    {
+                        return Err(VfsError::PermissionDenied);
+                    }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1725,18 +1760,18 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'abi_security_hardening',
-      'parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_pattern',
+      'domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files_partition_guard',
     ],
   },
   {
     id: 'domain-manage-space-governance-scope-bypass',
     layer: 'space-os',
-    invariant: 'ensure_governable_space MUST reject processes lacking domain:manage(space_governance)',
+    invariant: 'ensure_governable_space MUST reject processes lacking kernel.domains.governance@1',
     file: 'crates/space-os/src/runtime_services/process.rs',
-    before: `        if !proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance) {
+    before: `        if !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
             return Err(VfsError::PermissionDenied);
         }`,
-    after: `        if false && !proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance) {
+    after: `        if false && !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
             return Err(VfsError::PermissionDenied);
         }`,
     cargoArgs: [
@@ -1752,16 +1787,16 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'domain-manage-app-children-isolation-bypass',
     layer: 'space-os',
-    invariant: 'ensure_domains_any MUST NOT accept domain:manage(space_governance) for child-domain service access',
+    invariant: 'ensure_domains_any MUST NOT accept kernel.domains.governance@1 for child-domain service access',
     file: 'crates/space-os/src/runtime_services/process.rs',
     before: `        if !(proc_ref.has_any_domain_read()
-            || proc_ref.has_domain_manage_scope(DomainManageScope::AppChildren))
+            || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage))
         {
             return Err(VfsError::PermissionDenied);
         }`,
     after: `        if !(proc_ref.has_any_domain_read()
-            || proc_ref.has_domain_manage_scope(DomainManageScope::AppChildren)
-            || proc_ref.has_domain_manage_scope(DomainManageScope::SpaceGovernance))
+            || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
+            || proc_ref.has_kernel_contract(KernelContract::DomainsGovernance))
         {
             return Err(VfsError::PermissionDenied);
         }`,
@@ -1778,12 +1813,12 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'intent-security-action-subset-bypass',
     layer: 'space-os',
-    invariant: 'ensure_security_action MUST enforce exact SecurityActionGroup grant without cross-group escalation',
+    invariant: 'ensure_security_action MUST enforce exact security portal contract without cross-group escalation',
     file: 'crates/space-os/src/runtime_services/process.rs',
-    before: `        if !proc_ref.has_security_action(group) {
+    before: `        if !proc_ref.has_security_action(contract) {
             return Err(VfsError::PermissionDenied);
         }`,
-    after: `        if false && !proc_ref.has_security_action(group) {
+    after: `        if false && !proc_ref.has_security_action(contract) {
             return Err(VfsError::PermissionDenied);
         }`,
     cargoArgs: [

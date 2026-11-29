@@ -1,10 +1,9 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import type { VfsMountInfo } from "@spacekernel/sdk";
 import {
   Dialog,
   FolderIcon,
   FolderPlusIcon,
-  LockIcon,
   NsButton,
   PlusIcon,
   RefreshCwIcon,
@@ -12,10 +11,7 @@ import {
   TrashIcon,
   XIcon,
 } from "@spacekernel/ui";
-import {
-  buildScratchDirPath,
-  normalizeSpaceSubpath,
-} from "../config/workspaceStore";
+import { buildScratchDirPath } from "../config/workspaceStore";
 import type {
   AgentWorkspace,
   RuntimeMode,
@@ -23,13 +19,6 @@ import type {
 } from "../domain/types";
 import type { AgentMessages } from "../locales";
 import { generateUuid } from "../utils/id";
-
-export interface AvailableSpaceOption {
-  spaceHex: string;
-  name: string;
-  canWrite: boolean;
-  isPersonal?: boolean;
-}
 
 export type WorkspaceModalState =
   | { open: false }
@@ -52,18 +41,11 @@ export interface WorkspaceModalSubmitPayload {
 
 export function WorkspaceModal(props: {
   state: WorkspaceModalState;
-  availableSpaces: AvailableSpaceOption[];
   liveMounts: VfsMountInfo[];
   hasScratchMount: boolean;
   t: () => AgentMessages;
   onClose: () => void;
-  onMountSpaceFolder: (opts: {
-    spaceHex: string;
-    spaceName: string;
-    spaceSubpath: string;
-    writable: boolean;
-    existingMountPoints: string[];
-  }) => Promise<WorkspaceFolderRef | null>;
+  onPickSpaceFolder: () => Promise<WorkspaceFolderRef | null>;
   onRemountSpaceFolder: (
     folder: Extract<WorkspaceFolderRef, { kind: "space" }>,
   ) => Promise<boolean>;
@@ -75,27 +57,14 @@ export function WorkspaceModal(props: {
   const [primaryFolderId, setPrimaryFolderId] = createSignal<string | undefined>(undefined);
   const [defaultRuntimeMode, setDefaultRuntimeMode] = createSignal<RuntimeMode | "">("");
 
-  const [selectedSpaceHex, setSelectedSpaceHex] = createSignal("");
-  const [subpathInput, setSubpathInput] = createSignal("/");
-  const [writableChoice, setWritableChoice] = createSignal(true);
-  const [mounting, setMounting] = createSignal(false);
+  const [picking, setPicking] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [localError, setLocalError] = createSignal<string | null>(null);
-
-  const nonPersonalOrAllSpaces = createMemo(() => {
-    const spaces = props.availableSpaces;
-    const nonPersonal = spaces.filter((s) => !s.isPersonal);
-    return nonPersonal.length > 0 ? nonPersonal : spaces;
-  });
 
   createEffect(() => {
     const st = props.state;
     if (!st.open) return;
     setLocalError(null);
-    setSubpathInput("/");
-    const defaultSpace = nonPersonalOrAllSpaces()[0];
-    setSelectedSpaceHex(defaultSpace?.spaceHex ?? "");
-    setWritableChoice(defaultSpace ? defaultSpace.canWrite : true);
 
     if (st.mode === "edit") {
       setName(st.workspace.name);
@@ -126,36 +95,21 @@ export function WorkspaceModal(props: {
     }
   });
 
-  const selectedSpace = createMemo(
-    () =>
-      nonPersonalOrAllSpaces().find((s) => s.spaceHex === selectedSpaceHex()) ?? null,
-  );
-
   const isFolderMounted = (folder: WorkspaceFolderRef): boolean => {
     if (folder.kind === "scratch") return props.hasScratchMount;
     return props.liveMounts.some(
       (m) =>
         m.mountPoint === folder.mountPoint ||
-        m.source === `space:${folder.spaceHex}:${normalizeSpaceSubpath(folder.spaceSubpath)}`,
+        m.mountPoint === `/open/${folder.handleId}`,
     );
   };
 
   const handleAddSpaceFolder = async () => {
-    const sp = selectedSpace();
-    if (!sp || mounting()) return;
+    if (picking()) return;
     setLocalError(null);
-    setMounting(true);
+    setPicking(true);
     try {
-      const existingMps = folders()
-        .filter((f): f is Extract<WorkspaceFolderRef, { kind: "space" }> => f.kind === "space")
-        .map((f) => f.mountPoint);
-      const created = await props.onMountSpaceFolder({
-        spaceHex: sp.spaceHex,
-        spaceName: sp.name,
-        spaceSubpath: normalizeSpaceSubpath(subpathInput()),
-        writable: sp.canWrite && writableChoice(),
-        existingMountPoints: existingMps,
-      });
+      const created = await props.onPickSpaceFolder();
       if (!created) return;
       setFolders((prev) => {
         const key = created.kind === "space" ? created.mountPoint : created.scratchPath;
@@ -173,11 +127,10 @@ export function WorkspaceModal(props: {
       if (!name().trim()) {
         setName(created.label);
       }
-      setSubpathInput("/");
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMounting(false);
+      setPicking(false);
     }
   };
 
@@ -419,81 +372,21 @@ export function WorkspaceModal(props: {
                   </div>
                 </Show>
 
-                <Show
-                  when={nonPersonalOrAllSpaces().length > 0}
-                  fallback={
-                    <div class="text-[0.7188rem] text-ui-muted">
-                      {props.t().workspaceNoSpacesAvailable}
-                    </div>
-                  }
-                >
-                  <div class="mt-1 flex flex-col gap-2 rounded-lg border border-ag-rim bg-ag-card/70 p-2.5">
-                    <span class="text-[0.6875rem] font-semibold text-ui-muted">
-                      {props.t().workspaceAddFolderLabel}
-                    </span>
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <select
-                        class="h-8 min-w-[140px] flex-1 rounded-md border border-ag-rim-strong bg-ag-floating px-2 font-[inherit] text-[0.75rem] text-ui-ink outline-none focus:border-ui-primary"
-                        data-testid="workspace-space-select"
-                        value={selectedSpaceHex()}
-                        onChange={(ev) => {
-                          const hex = ev.currentTarget.value;
-                          setSelectedSpaceHex(hex);
-                          const sp = nonPersonalOrAllSpaces().find(
-                            (s) => s.spaceHex === hex,
-                          );
-                          if (sp) setWritableChoice(sp.canWrite);
-                        }}
-                      >
-                        <For each={nonPersonalOrAllSpaces()}>
-                          {(sp) => (
-                            <option value={sp.spaceHex}>{sp.name}</option>
-                          )}
-                        </For>
-                      </select>
-                      <input
-                        type="text"
-                        class="h-8 min-w-[120px] flex-1 rounded-md border border-ag-rim-strong bg-ag-floating px-2 font-mono text-[0.75rem] text-ui-ink outline-none focus:border-ui-primary"
-                        data-testid="workspace-subpath-input"
-                        placeholder={props.t().workspaceSubpathPlaceholder}
-                        value={subpathInput()}
-                        onInput={(ev) => setSubpathInput(ev.currentTarget.value)}
-                      />
-                    </div>
-                    <div class="flex items-center justify-between gap-2">
-                      <label class="inline-flex cursor-pointer items-center gap-1.5 text-[0.7188rem] text-ui-muted select-none">
-                        <input
-                          type="checkbox"
-                          checked={
-                            Boolean(selectedSpace()?.canWrite) && writableChoice()
-                          }
-                          disabled={!selectedSpace()?.canWrite}
-                          onChange={(ev) =>
-                            setWritableChoice(ev.currentTarget.checked)
-                          }
-                        />
-                        <span>
-                          {Boolean(selectedSpace()?.canWrite) && writableChoice()
-                            ? props.t().readWriteTag
-                            : props.t().readOnlyTag}
-                        </span>
-                        <Show when={!selectedSpace()?.canWrite}>
-                          <LockIcon size={11} class="opacity-70" />
-                        </Show>
-                      </label>
-                      <button
-                        type="button"
-                        disabled={!selectedSpace() || mounting()}
-                        data-testid="workspace-mount-folder-btn"
-                        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2.5 font-[inherit] text-[0.7188rem] font-semibold text-ui-primary transition hover:bg-ui-primary/18 disabled:cursor-not-allowed disabled:opacity-50"
-                        onClick={() => void handleAddSpaceFolder()}
-                      >
-                        <PlusIcon size={12} />
-                        <span>{props.t().workspaceAddMountAction}</span>
-                      </button>
-                    </div>
-                  </div>
-                </Show>
+                <div class="mt-1 flex items-center justify-between gap-2 rounded-lg border border-ag-rim bg-ag-card/70 px-3 py-2.5">
+                  <span class="text-[0.75rem] font-medium text-ui-muted">
+                    {props.t().workspaceAddFolderLabel}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={picking()}
+                    data-testid="workspace-mount-folder-btn"
+                    class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-ui-primary/35 bg-ui-primary/12 px-2.5 font-[inherit] text-[0.7188rem] font-semibold text-ui-primary transition hover:bg-ui-primary/18 disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => void handleAddSpaceFolder()}
+                  >
+                    <PlusIcon size={12} />
+                    <span>{props.t().workspaceAddMountAction}</span>
+                  </button>
+                </div>
               </div>
 
               <div class="flex flex-col gap-1.5">

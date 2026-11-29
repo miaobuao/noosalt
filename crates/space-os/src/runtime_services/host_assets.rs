@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use super::content_type::{has_known_extension, sniff_content_type};
 use super::error::{ClientError, ClientErrorCode};
-use super::manifest::{GrantedCapability, HostCapabilityScope, validate_host_asset_slot};
+use super::manifest::{GrantedCapability, KernelContract, validate_host_asset_slot};
 use super::model::{HostAssetInfo, HostAssetMediaKind, HostAssetSourceInfo, VfsReadChunkInfo};
 use super::process::ProcessManager;
 use super::streaming::STREAMING_MAX_CHUNK_BYTES;
@@ -186,14 +186,14 @@ fn ensure_can_read_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErro
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("host asset read pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::SysHost(HostCapabilityScope::AssetRead))
-        || proc_ref.has_capability(&GrantedCapability::SysHost(HostCapabilityScope::AssetWrite))
+    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsRead))
+        || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite))
     {
         Ok(())
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: sys:host(asset_read) required",
+            "permission denied: kernel.host.assets.read@1 required",
         ))
     }
 }
@@ -202,12 +202,12 @@ fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErr
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("host asset write pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::SysHost(HostCapabilityScope::AssetWrite)) {
+    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
         Ok(())
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "permission denied: sys:host(asset_write) required",
+            "permission denied: kernel.host.assets.write@1 required",
         ))
     }
 }
@@ -220,16 +220,16 @@ fn ensure_can_submit_asset_intent(
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("host asset intent pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::IntentSetHostAsset(
-        slot.as_str().to_owned(),
-    )) || proc_ref.has_capability(&GrantedCapability::SysHost(HostCapabilityScope::AssetWrite))
+    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::PortalHostAsset))
+        || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite))
     {
+        let _ = slot;
         Ok(())
     } else {
         Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
             format!(
-                "permission denied: intent:set_host_asset({}) required",
+                "permission denied: kernel.portal.host_asset@1 required for '{}'",
                 slot.as_str()
             ),
         ))

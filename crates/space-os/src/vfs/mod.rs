@@ -7,9 +7,9 @@ pub mod local_fs;
 pub mod partitions;
 
 pub use backends::{
-    MultiSpaceBackend, QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef,
-    SpaceResourceBackend, SpaceStreamingWriteTarget, SpaceVfsBackend, base_policy_to_vfs,
-    map_fabric_err, node_kind_to_vfs, vfs_policy_to_base,
+    QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef, SpaceResourceBackend,
+    SpaceStreamingWriteTarget, SpaceVfsBackend, base_policy_to_vfs, map_fabric_err,
+    node_kind_to_vfs, vfs_policy_to_base,
 };
 pub use local_fs::LocalFsBackend;
 pub use partitions::{

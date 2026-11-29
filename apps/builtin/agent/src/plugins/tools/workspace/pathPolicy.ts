@@ -1,5 +1,5 @@
 const READABLE_ROOTS = [
-  "/ctx",
+  "/open",
   "/data/scratch",
   "/var/scratch",
   "/app/skills",
@@ -39,12 +39,12 @@ export function isWithinRoot(cleanPath: string, root: string): boolean {
 export function normalizeCtxPath(rawPath: string, defaultCwd?: string | null): string {
   const clean = sanitizeAbsolutePath(rawPath, defaultCwd);
   if (
-    !isWithinRoot(clean, "/ctx") &&
+    !isWithinRoot(clean, "/open") &&
     !isWithinRoot(clean, "/data/scratch") &&
     !isWithinRoot(clean, "/var/scratch")
   ) {
     throw new Error(
-      `Access denied: tool path "${clean}" is outside mounted workspace context (/ctx/*, /data/scratch/*, or /var/scratch/*).`,
+      `Access denied: tool path "${clean}" is outside mounted workspace context (/open/*, /data/scratch/*, or /var/scratch/*).`,
     );
   }
   return clean;
@@ -57,7 +57,7 @@ export function normalizeCtxFilePath(rawPath: string, defaultCwd?: string | null
     isWithinRoot(clean, "/data/scratch") || isWithinRoot(clean, "/var/scratch") ? 4 : 3;
   if (parts.length < minDepth) {
     throw new Error(
-      `Invalid file path "${clean}": expected a path inside a mounted root (/ctx/<mount>/<file> or /(data|var)/scratch/<dir>/<file>).`,
+      `Invalid file path "${clean}": expected a path inside a mounted root (/open/<handle>/<file> or /(data|var)/scratch/<dir>/<file>).`,
     );
   }
   return clean;
@@ -66,7 +66,7 @@ export function normalizeCtxFilePath(rawPath: string, defaultCwd?: string | null
 /**
  * Allows read-only inspection of app-bundled skills (`/app/skills/*`), user global
  * skills (`/data/skills/*`), user extensions (`/data/extensions/*`), and per-thread
- * scratch folders (`/(data|var)/scratch/*`) in addition to `/ctx/*`, while keeping
+ * scratch folders (`/(data|var)/scratch/*`) in addition to `/open/*`, while keeping
  * `/data/config/*` and `/data/sessions/*` out of fs tool reads.
  */
 export function normalizeReadablePath(rawPath: string, defaultCwd?: string | null): string {
@@ -75,19 +75,19 @@ export function normalizeReadablePath(rawPath: string, defaultCwd?: string | nul
     return clean;
   }
   throw new Error(
-    `Access denied: read path "${clean}" is outside allowed /ctx/*, /(data|var)/scratch/*, /app/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
+    `Access denied: read path "${clean}" is outside allowed /open/*, /(data|var)/scratch/*, /app/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
   );
 }
 
 /**
  * Allows self-bootstrapping writes/edits to `/data/extensions/*.js` and
  * `/data/skills/<name>/SKILL.md` (subject to normal tool approval!), plus
- * `/ctx/*` and `/(data|var)/scratch/*`.
+ * `/open/*` and `/(data|var)/scratch/*`.
  */
 export function normalizeWritablePath(rawPath: string, defaultCwd?: string | null): string {
   const clean = sanitizeAbsolutePath(rawPath, defaultCwd);
   if (
-    clean.startsWith("/ctx/") ||
+    clean.startsWith("/open/") ||
     clean.startsWith("/data/scratch/") ||
     clean.startsWith("/var/scratch/") ||
     (clean.startsWith("/data/extensions/") && clean.endsWith(".js")) ||
@@ -96,6 +96,6 @@ export function normalizeWritablePath(rawPath: string, defaultCwd?: string | nul
     return clean;
   }
   throw new Error(
-    `Access denied: write path "${clean}" must be inside /ctx/*, /(data|var)/scratch/*, /data/extensions/*.js, or /data/skills/<name>/SKILL.md.`,
+    `Access denied: write path "${clean}" must be inside /open/*, /(data|var)/scratch/*, /data/extensions/*.js, or /data/skills/<name>/SKILL.md.`,
   );
 }
