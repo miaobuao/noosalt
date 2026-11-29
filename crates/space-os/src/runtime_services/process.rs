@@ -5928,6 +5928,33 @@ impl ProcessManager {
             }
         }
 
+        // Also collect installed packages from every Space referenced in `stored` so Space-scoped
+        // apps surface their localized display name and icon in Settings Permissions.
+        let mut all_installed = installed.clone();
+        let mut extra_spaces = BTreeSet::new();
+        for subject in stored.keys() {
+            let (_, src_hex) = parse_package_ref_key_display(&subject.package_ref_key);
+            if let Some(hex_str) = src_hex {
+                extra_spaces.insert(hex_str);
+            }
+            extra_spaces.insert(subject.context_domain_hex.clone());
+        }
+        for sp_hex in extra_spaces {
+            if let Ok(sp_id) = parse_space_id_hex(&sp_hex)
+                && sp_id != personal
+                && let Ok(space_pkgs) = self.list_installed_packages(sp_id).await
+            {
+                for p in space_pkgs {
+                    if !all_installed
+                        .iter()
+                        .any(|e| e.app_id == p.app_id && e.source_space_hex == p.source_space_hex)
+                    {
+                        all_installed.push(p);
+                    }
+                }
+            }
+        }
+
         // Also surface any Space-context subject grants stored in GrantStore (e.g. per-Space handles/HTTP).
         for (subject, snap) in stored {
             if by_subject.contains_key(&subject) {
@@ -5965,7 +5992,7 @@ impl ProcessManager {
             }
             let (app_id, source_space_hex) =
                 parse_package_ref_key_display(&subject.package_ref_key);
-            let pkg_meta = installed
+            let pkg_meta = all_installed
                 .iter()
                 .find(|p| p.app_id == app_id && p.source_space_hex == source_space_hex);
             let mut fallback_name = BTreeMap::new();
@@ -6021,7 +6048,12 @@ impl ProcessManager {
                 let (app_id, source_space_hex) =
                     parse_package_ref_key_display(&subject.package_ref_key);
                 let personal = SpaceId::personal(actor);
-                let installed = self.list_installed_packages(personal).await?;
+                let lookup_space = source_space_hex
+                    .as_deref()
+                    .and_then(|h| parse_space_id_hex(h).ok())
+                    .or_else(|| parse_space_id_hex(&subject.context_domain_hex).ok())
+                    .unwrap_or(personal);
+                let installed = self.list_installed_packages(lookup_space).await?;
                 let matched_pkg = installed
                     .iter()
                     .find(|p| p.app_id == app_id && p.source_space_hex == source_space_hex);

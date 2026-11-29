@@ -67,11 +67,13 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
     case "srv:connect:kernel.spaces.read@1":
       return dict.permCapSpacesRead;
     case "srv:connect:kernel.host.prefs.read@1":
+      return dict.permCapHostPrefsRead;
     case "srv:connect:kernel.host.prefs.write@1":
-      return dict.permCapHostPrefs;
+      return dict.permCapHostPrefsWrite;
     case "srv:connect:kernel.host.assets.read@1":
+      return dict.permCapHostAssetsRead;
     case "srv:connect:kernel.host.assets.write@1":
-      return dict.permCapHostAssets;
+      return dict.permCapHostAssetsWrite;
     case "srv:connect:kernel.host.node@1":
       return dict.permCapHostNode;
     case "srv:connect:kernel.host.storage@1":
@@ -81,16 +83,21 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
     case "srv:connect:kernel.domains.governance@1":
       return dict.permCapGovernance;
     case "srv:connect:kernel.domains.read@1":
+      return dict.permCapDomainsRead;
     case "srv:connect:kernel.domains.all.read@1":
+      return dict.permCapDomainsAllRead;
     case "srv:connect:kernel.domains.children.read@1":
+      return dict.permCapDomainsChildrenRead;
     case "srv:connect:kernel.domains.children.manage@1":
-      return dict.permCapDomains;
+      return dict.permCapDomainsChildrenManage;
     case "srv:connect:kernel.pubsub.watch@1":
+      return dict.permCapPubsubWatch;
     case "srv:connect:kernel.pubsub.ephemeral@1":
-      return dict.permCapRealtime;
+      return dict.permCapPubsubEphemeral;
     case "srv:connect:kernel.portal.security.space@1":
+      return dict.permCapSecuritySpace;
     case "srv:connect:kernel.portal.security.account@1":
-      return dict.permCapSecurityDialogs;
+      return dict.permCapSecurityAccount;
     case "srv:connect:*":
       return dict.permCapSrvAny;
     default:
