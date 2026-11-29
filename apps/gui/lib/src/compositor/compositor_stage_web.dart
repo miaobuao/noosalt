@@ -551,6 +551,31 @@ class _CompositorStageWebState extends State<CompositorStage>
     }
     final connectionId = dataJs['connectionId']?.dartify()?.toString();
 
+    if (!method.startsWith('compositor.')) {
+      var callerEntry = _surfacesByPid[callerPid];
+      if (callerEntry != null) {
+        if (!_isHostVerifiedSurfaceInteraction(callerEntry, eventType: 'rpc') &&
+            callerEntry.surfaceId == CompositorStateMachine.seatWm &&
+            method == 'host.openSecurityAction') {
+          for (var attempt = 0; attempt < 5; attempt++) {
+            await Future<void>.delayed(
+              attempt == 0 ? Duration.zero : const Duration(milliseconds: 16),
+            );
+            if (_disposed) return;
+            callerEntry = _surfacesByPid[callerPid];
+            if (callerEntry == null ||
+                _isHostVerifiedSurfaceInteraction(callerEntry, eventType: 'rpc')) {
+              break;
+            }
+          }
+        }
+        if (callerEntry != null &&
+            _isHostVerifiedSurfaceInteraction(callerEntry, eventType: 'rpc')) {
+          _controller.handleSurfaceInteracted(callerEntry.surfaceId);
+        }
+      }
+    }
+
     try {
       final result = await _controller.dispatchRpc(
         callerPid,

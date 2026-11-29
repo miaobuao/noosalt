@@ -1,4 +1,4 @@
-#include "spacekernel_webview_plugin.h"
+#include "space_webview_plugin.h"
 
 #include <algorithm>
 #include <cctype>
