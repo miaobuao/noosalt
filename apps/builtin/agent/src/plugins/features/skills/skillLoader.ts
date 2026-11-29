@@ -148,7 +148,11 @@ export async function discoverAllSkills(
     opts.workspaceRoots !== undefined
       ? opts.workspaceRoots.map((r) => r.replace(/\/+$/, "")).filter(Boolean)
       : opts.ctxMounts
-          .filter((m) => m.mountPoint.startsWith("/ctx/"))
+          .filter(
+            (m) =>
+              m.mountPoint.startsWith("/open/") &&
+              !m.source.startsWith("handle-import:"),
+          )
           .map((m) => m.mountPoint.replace(/\/+$/, ""))
           .sort((a, b) => a.localeCompare(b));
   const seenRoots = new Set<string>();

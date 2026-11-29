@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class ActiveOpenPreferenceDto {
   final BindingScopeDto scope;
@@ -76,84 +76,6 @@ class AppMountSpecDto {
           mountPoint == other.mountPoint &&
           spaceSubpath == other.spaceSubpath &&
           writable == other.writable;
-}
-
-class ApprovedHttpHostDto {
-  final String actorHex;
-  final String contextDomainHex;
-  final String packageRefKey;
-  final String unitId;
-  final String host;
-  final int port;
-
-  const ApprovedHttpHostDto({
-    required this.actorHex,
-    required this.contextDomainHex,
-    required this.packageRefKey,
-    required this.unitId,
-    required this.host,
-    required this.port,
-  });
-
-  @override
-  int get hashCode =>
-      actorHex.hashCode ^
-      contextDomainHex.hashCode ^
-      packageRefKey.hashCode ^
-      unitId.hashCode ^
-      host.hashCode ^
-      port.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ApprovedHttpHostDto &&
-          runtimeType == other.runtimeType &&
-          actorHex == other.actorHex &&
-          contextDomainHex == other.contextDomainHex &&
-          packageRefKey == other.packageRefKey &&
-          unitId == other.unitId &&
-          host == other.host &&
-          port == other.port;
-}
-
-class BindingEntryDto {
-  final BindingScopeDto scope;
-  final BindingMatchKindDto matchKind;
-  final String key;
-  final String targetPackageId;
-  final String? targetSourceSpaceHex;
-  final String? targetUnitId;
-
-  const BindingEntryDto({
-    required this.scope,
-    required this.matchKind,
-    required this.key,
-    required this.targetPackageId,
-    this.targetSourceSpaceHex,
-    this.targetUnitId,
-  });
-
-  @override
-  int get hashCode =>
-      scope.hashCode ^
-      matchKind.hashCode ^
-      key.hashCode ^
-      targetPackageId.hashCode ^
-      targetSourceSpaceHex.hashCode ^
-      targetUnitId.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BindingEntryDto &&
-          runtimeType == other.runtimeType &&
-          scope == other.scope &&
-          matchKind == other.matchKind &&
-          key == other.key &&
-          targetPackageId == other.targetPackageId &&
-          targetSourceSpaceHex == other.targetSourceSpaceHex &&
-          targetUnitId == other.targetUnitId;
 }
 
 enum BindingMatchKindDto { contract, extension_, mimeExact, mimeFamily }
@@ -518,27 +440,6 @@ enum PackageAvailabilityDto {
       .crateApiDtoRuntimePackageAvailabilityDtoDefault();
 }
 
-class PackageInstallOutcomeDto {
-  final PackageSummaryDto summary;
-  final Uint64List killedPids;
-
-  const PackageInstallOutcomeDto({
-    required this.summary,
-    required this.killedPids,
-  });
-
-  @override
-  int get hashCode => summary.hashCode ^ killedPids.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PackageInstallOutcomeDto &&
-          runtimeType == other.runtimeType &&
-          summary == other.summary &&
-          killedPids == other.killedPids;
-}
-
 enum PackageInstallStatusDto { notInstalled, installed, updateAvailable }
 
 class PackageSummaryDto {
@@ -682,50 +583,230 @@ class PackageTargetDto {
           sourceSpaceHex == other.sourceSpaceHex;
 }
 
-class PackageUninstallOutcomeDto {
-  final bool removed;
-  final Uint64List killedPids;
+class PermissionCommitDto {
+  final PermissionStateDto state;
+  final PermissionPersistenceDto? persistence;
+  final PickedHandleDto? handle;
+  final List<PermissionProcessUpdateDto> updates;
 
-  const PackageUninstallOutcomeDto({
-    required this.removed,
-    required this.killedPids,
-  });
-
-  @override
-  int get hashCode => removed.hashCode ^ killedPids.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PackageUninstallOutcomeDto &&
-          runtimeType == other.runtimeType &&
-          removed == other.removed &&
-          killedPids == other.killedPids;
-}
-
-class PackageUpdateOutcomeDto {
-  final bool reapprovalRequired;
-  final PackageSummaryDto summary;
-  final Uint64List killedPids;
-
-  const PackageUpdateOutcomeDto({
-    required this.reapprovalRequired,
-    required this.summary,
-    required this.killedPids,
+  const PermissionCommitDto({
+    required this.state,
+    this.persistence,
+    this.handle,
+    required this.updates,
   });
 
   @override
   int get hashCode =>
-      reapprovalRequired.hashCode ^ summary.hashCode ^ killedPids.hashCode;
+      state.hashCode ^
+      persistence.hashCode ^
+      handle.hashCode ^
+      updates.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is PackageUpdateOutcomeDto &&
+      other is PermissionCommitDto &&
           runtimeType == other.runtimeType &&
-          reapprovalRequired == other.reapprovalRequired &&
-          summary == other.summary &&
-          killedPids == other.killedPids;
+          state == other.state &&
+          persistence == other.persistence &&
+          handle == other.handle &&
+          updates == other.updates;
+}
+
+enum PermissionDecisionDto { grantSession, grantPersistent, prompt, deny }
+
+enum PermissionPersistenceDto { session, persistent }
+
+class PermissionProcessUpdateDto {
+  final BigInt pid;
+  final List<VfsMountDto> mounts;
+  final List<String> capabilities;
+
+  const PermissionProcessUpdateDto({
+    required this.pid,
+    required this.mounts,
+    required this.capabilities,
+  });
+
+  @override
+  int get hashCode => pid.hashCode ^ mounts.hashCode ^ capabilities.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PermissionProcessUpdateDto &&
+          runtimeType == other.runtimeType &&
+          pid == other.pid &&
+          mounts == other.mounts &&
+          capabilities == other.capabilities;
+}
+
+class PermissionQueryDto {
+  final PermissionStateDto state;
+  final PermissionPersistenceDto? persistence;
+  final PickedHandleDto? handle;
+
+  const PermissionQueryDto({
+    required this.state,
+    this.persistence,
+    this.handle,
+  });
+
+  @override
+  int get hashCode => state.hashCode ^ persistence.hashCode ^ handle.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PermissionQueryDto &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          persistence == other.persistence &&
+          handle == other.handle;
+}
+
+class PermissionRequestOutcomeDto {
+  final PermissionStateDto state;
+  final PermissionPersistenceDto? persistence;
+  final String? approvalId;
+  final String? reason;
+  final PickedHandleDto? handle;
+
+  const PermissionRequestOutcomeDto({
+    required this.state,
+    this.persistence,
+    this.approvalId,
+    this.reason,
+    this.handle,
+  });
+
+  @override
+  int get hashCode =>
+      state.hashCode ^
+      persistence.hashCode ^
+      approvalId.hashCode ^
+      reason.hashCode ^
+      handle.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PermissionRequestOutcomeDto &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          persistence == other.persistence &&
+          approvalId == other.approvalId &&
+          reason == other.reason &&
+          handle == other.handle;
+}
+
+enum PermissionStateDto { granted, prompt, denied }
+
+class PermissionTargetDto {
+  final PermissionTargetKindDto kind;
+  final String? key;
+  final String? scheme;
+  final String? host;
+  final int? port;
+  final String? handleId;
+
+  const PermissionTargetDto({
+    required this.kind,
+    this.key,
+    this.scheme,
+    this.host,
+    this.port,
+    this.handleId,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      key.hashCode ^
+      scheme.hashCode ^
+      host.hashCode ^
+      port.hashCode ^
+      handleId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PermissionTargetDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          key == other.key &&
+          scheme == other.scheme &&
+          host == other.host &&
+          port == other.port &&
+          handleId == other.handleId;
+}
+
+enum PermissionTargetKindDto { capability, httpEndpoint, handle }
+
+class PickedHandleDto {
+  final String handleId;
+  final String kind;
+  final String path;
+  final String displayName;
+  final bool writable;
+  final bool persistent;
+  final String? spaceHex;
+  final BigInt? size;
+
+  const PickedHandleDto({
+    required this.handleId,
+    required this.kind,
+    required this.path,
+    required this.displayName,
+    required this.writable,
+    required this.persistent,
+    this.spaceHex,
+    this.size,
+  });
+
+  @override
+  int get hashCode =>
+      handleId.hashCode ^
+      kind.hashCode ^
+      path.hashCode ^
+      displayName.hashCode ^
+      writable.hashCode ^
+      persistent.hashCode ^
+      spaceHex.hashCode ^
+      size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PickedHandleDto &&
+          runtimeType == other.runtimeType &&
+          handleId == other.handleId &&
+          kind == other.kind &&
+          path == other.path &&
+          displayName == other.displayName &&
+          writable == other.writable &&
+          persistent == other.persistent &&
+          spaceHex == other.spaceHex &&
+          size == other.size;
+}
+
+class PickedHandleOutcomeDto {
+  final PickedHandleDto handle;
+  final List<VfsMountDto> mounts;
+
+  const PickedHandleOutcomeDto({required this.handle, required this.mounts});
+
+  @override
+  int get hashCode => handle.hashCode ^ mounts.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PickedHandleOutcomeDto &&
+          runtimeType == other.runtimeType &&
+          handle == other.handle &&
+          mounts == other.mounts;
 }
 
 enum ProcessKindDto { gui, service }
@@ -770,6 +851,117 @@ class ServiceSpecDto {
           id == other.id &&
           entry == other.entry &&
           triggers == other.triggers;
+}
+
+class SpacePickerEntryDto {
+  final String name;
+  final String path;
+  final bool isDir;
+  final BigInt size;
+
+  const SpacePickerEntryDto({
+    required this.name,
+    required this.path,
+    required this.isDir,
+    required this.size,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^ path.hashCode ^ isDir.hashCode ^ size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpacePickerEntryDto &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          path == other.path &&
+          isDir == other.isDir &&
+          size == other.size;
+}
+
+class SubjectGrantItemDto {
+  final PermissionTargetDto target;
+  final PermissionStateDto state;
+  final PermissionPersistenceDto? persistence;
+  final PickedHandleDto? handle;
+
+  const SubjectGrantItemDto({
+    required this.target,
+    required this.state,
+    this.persistence,
+    this.handle,
+  });
+
+  @override
+  int get hashCode =>
+      target.hashCode ^ state.hashCode ^ persistence.hashCode ^ handle.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SubjectGrantItemDto &&
+          runtimeType == other.runtimeType &&
+          target == other.target &&
+          state == other.state &&
+          persistence == other.persistence &&
+          handle == other.handle;
+}
+
+class SubjectPermissionsDto {
+  final String actorHex;
+  final String contextDomainHex;
+  final String packageRefKey;
+  final String appId;
+  final String? sourceSpaceHex;
+  final String unitId;
+  final Map<String, String> appName;
+  final String? iconDataUrl;
+  final DomainKindDto scope;
+  final List<SubjectGrantItemDto> entries;
+
+  const SubjectPermissionsDto({
+    required this.actorHex,
+    required this.contextDomainHex,
+    required this.packageRefKey,
+    required this.appId,
+    this.sourceSpaceHex,
+    required this.unitId,
+    required this.appName,
+    this.iconDataUrl,
+    required this.scope,
+    required this.entries,
+  });
+
+  @override
+  int get hashCode =>
+      actorHex.hashCode ^
+      contextDomainHex.hashCode ^
+      packageRefKey.hashCode ^
+      appId.hashCode ^
+      sourceSpaceHex.hashCode ^
+      unitId.hashCode ^
+      appName.hashCode ^
+      iconDataUrl.hashCode ^
+      scope.hashCode ^
+      entries.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SubjectPermissionsDto &&
+          runtimeType == other.runtimeType &&
+          actorHex == other.actorHex &&
+          contextDomainHex == other.contextDomainHex &&
+          packageRefKey == other.packageRefKey &&
+          appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex &&
+          unitId == other.unitId &&
+          appName == other.appName &&
+          iconDataUrl == other.iconDataUrl &&
+          scope == other.scope &&
+          entries == other.entries;
 }
 
 enum TargetKindDto { sessionGraphical, sessionRescue }

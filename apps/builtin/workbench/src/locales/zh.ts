@@ -27,7 +27,6 @@ export const zh: WorkbenchDict = {
   splitRight: "向右分屏",
   splitDown: "向下分屏",
   dormant: "已挂起",
-  resuming: "恢复中...",
   emptyWorkspaceTitle: "打开应用以开始工作",
   emptyWorkspaceHint: "从左侧 Dock 点击常用应用，或展开应用抽屉按上下文启动。",
   openDrawerAction: "展开应用抽屉",

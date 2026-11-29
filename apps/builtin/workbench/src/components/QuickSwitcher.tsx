@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
+  CAP_SRV_DOMAINS_GOVERNANCE,
   CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
@@ -140,8 +140,8 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
           app.provides.includes(CONTRACT_SURFACE_WM) ||
           app.scope === "home" ||
           (space.isPersonal &&
-            (app.requestedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE) ||
-              app.approvedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE))) ||
+            (app.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||
+              app.approvedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE))) ||
           seen.has(app.appId)
         ) {
           continue;

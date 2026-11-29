@@ -25,9 +25,9 @@ export type WorkspaceFolderRef =
       kind: "space";
       id: string;
       label: string;
-      spaceHex: string;
-      spaceSubpath: string;
+      handleId: string;
       mountPoint: string;
+      spaceHex?: string;
       writable: boolean;
     }
   | {
@@ -61,8 +61,8 @@ export interface ResolvedWorkspaceFolder {
   writable: boolean;
   desiredWritable: boolean;
   sourceLabel: string;
+  handleId?: string;
   spaceHex?: string;
-  spaceSubpath?: string;
 }
 
 export interface ResolvedThreadWorkspace {

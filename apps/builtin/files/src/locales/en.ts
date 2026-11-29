@@ -2,6 +2,10 @@ export const filesEn = {
   root: "Root",
   places: "Places",
   spacesSection: "Spaces",
+  systemSection: "System",
+  systemRootLabel: "System Root",
+  localDeviceLabel: "Local Device",
+  allSpacesLabel: "All Spaces",
   newSpace: "New Space",
   joinSpace: "Join Space",
   removeSpace: "Remove Space",
@@ -20,6 +24,36 @@ export const filesEn = {
   open: "Open",
   openFolder: "Open Folder",
   openWith: "Open with…",
+  inspectItem: "Inspect Content",
+  appendLogBadge: "Append Log",
+  previewBinarySummary: (sizeText: string) =>
+    `Binary file (${sizeText}) — text preview unavailable.`,
+  previewEmptyFile: "Empty file (0 B)",
+  previewEmptyLog: "No log records yet.",
+  previewLoading: "Loading content…",
+  previewRecordsCount: (n: number) =>
+    n === 1 ? "1 log record" : `${n} log records`,
+  previewLoadOlder: "Load older records",
+  previewTruncated: (shownText: string, totalText: string) =>
+    `Showing first ${shownText} of ${totalText}.`,
+  partitionHint: (name: string): string | null => {
+    switch (name) {
+      case "files":
+        return "Workspace files";
+      case "data":
+        return "App private data";
+      case "apps":
+        return "Installed apps";
+      case "etc":
+        return "Members & config";
+      case "share":
+        return "Shared grants";
+      default:
+        return null;
+    }
+  },
+  copyPath: "Copy path",
+  pathCopied: "Path copied",
   setAsWallpaper: "Set as Wallpaper",
   wallpaperUpdated: "Desktop wallpaper updated",
   moreActions: "More actions",

@@ -281,6 +281,9 @@
   "capVfsMountOwnDataAll": "跨空间访问该应用自身的加密数据（禁止联网）",
   "capVfsMountFilesCurrent": "访问当前空间中的文件",
   "capVfsMountFilesAll": "跨空间访问协作文件（禁止联网）",
+  "capVfsMountDomainRootCurrent": "浏览当前空间的完整底层分区（禁止联网）",
+  "capVfsMountDomainRootAll": "跨空间浏览所有底层分区（禁止联网）",
+  "capVfsMountLocalRootRo": "只读浏览本机系统元数据与已装应用状态",
   "capVfsMountAppsAll": "跨空间访问应用包目录",
   "capVfsMountMembersRead": "查看成员资料与头像",
   "capVfsMountMembersWrite": "修改你的成员资料与头像",
@@ -402,5 +405,90 @@
   "hidePasswordTooltip": "隐藏密码",
   "pasteAction": "粘贴",
   "saveAsInvalidDirError": "目录路径必须以 / 开头，且不能包含 .. 或 \\",
-  "saveAsInvalidFileNameError": "请输入有效的文件名，且不能包含 / 或 \\"
+  "saveAsInvalidFileNameError": "请输入有效的文件名，且不能包含 / 或 \\",
+  "permissionSheetTitle": "权限请求",
+  "permissionSheetSubtitle": "{appName} 正在请求以下访问权限：",
+  "@permissionSheetSubtitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHttpEndpoint": "连接到 {endpoint}",
+  "@permissionTargetHttpEndpoint": {
+    "placeholders": {
+      "endpoint": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHandle": "读取「{displayName}」",
+  "@permissionTargetHandle": {
+    "placeholders": {
+      "displayName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHandleWritable": "读写「{displayName}」",
+  "@permissionTargetHandleWritable": {
+    "placeholders": {
+      "displayName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionSheetProviderLabel": "服务提供方",
+  "permissionSheetDeny": "拒绝",
+  "permissionSheetAllowSession": "仅本次允许",
+  "permissionSheetAllowAlways": "始终允许",
+  "permissionHostConfirmTitle": "修改应用权限？",
+  "permissionHostConfirmBody": "确定将「{appName}」的「{permission}」权限调整为「{decision}」吗？",
+  "@permissionHostConfirmBody": {
+    "placeholders": {
+      "permission": {
+        "type": "String"
+      },
+      "appName": {
+        "type": "String"
+      },
+      "decision": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionDecisionAllowAlways": "始终允许",
+  "permissionDecisionAsk": "每次询问",
+  "permissionDecisionDeny": "拒绝",
+  "permissionHostConfirmAction": "确认应用",
+  "portalPickerDirTitle": "为 {appName} 选择文件夹",
+  "@portalPickerDirTitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "portalPickerFileTitle": "为 {appName} 选择文件",
+  "@portalPickerFileTitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "portalPickerSourceSpace": "空间",
+  "portalPickerSourceDevice": "本机文件",
+  "portalPickerSelectSpaceLabel": "所属空间",
+  "portalPickerCurrentFolder": "当前目录",
+  "portalPickerRootFolder": "全部文件",
+  "portalPickerEmptyFolder": "此文件夹为空",
+  "portalPickerAllowWrite": "允许写入与修改",
+  "portalPickerRememberAccess": "记住授权（重启后保持可用）",
+  "portalPickerChooseDeviceFiles": "浏览本机文件…",
+  "portalPickerChooseThisFolder": "选择当前文件夹",
+  "portalPickerChooseFile": "选择文件",
+  "portalPickerNoSpaces": "当前没有可访问的空间。",
+  "portalPickerReadOnlyRoleNote": "你在此空间仅具只读权限"
 }

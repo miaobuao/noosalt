@@ -776,6 +776,18 @@ class AppLocalizationsEn extends AppLocalizations {
       'Access files across your Spaces (offline only)';
 
   @override
+  String get capVfsMountDomainRootCurrent =>
+      'Explore all partitions of the current Space (offline only)';
+
+  @override
+  String get capVfsMountDomainRootAll =>
+      'Explore all partitions across your Spaces (offline only)';
+
+  @override
+  String get capVfsMountLocalRootRo =>
+      'Inspect read-only device local configuration';
+
+  @override
   String get capVfsMountAppsAll => 'Access app packages across your Spaces';
 
   @override
@@ -936,4 +948,113 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get saveAsInvalidFileNameError =>
       'Enter a valid file name without / or \\';
+
+  @override
+  String get permissionSheetTitle => 'Permission request';
+
+  @override
+  String permissionSheetSubtitle(String appName) {
+    return '$appName is requesting access:';
+  }
+
+  @override
+  String permissionTargetHttpEndpoint(String endpoint) {
+    return 'Connect to $endpoint';
+  }
+
+  @override
+  String permissionTargetHandle(String displayName) {
+    return 'Read \"$displayName\"';
+  }
+
+  @override
+  String permissionTargetHandleWritable(String displayName) {
+    return 'Read & write \"$displayName\"';
+  }
+
+  @override
+  String get permissionSheetProviderLabel => 'Service provider';
+
+  @override
+  String get permissionSheetDeny => 'Deny';
+
+  @override
+  String get permissionSheetAllowSession => 'Allow this session';
+
+  @override
+  String get permissionSheetAllowAlways => 'Always allow';
+
+  @override
+  String get permissionHostConfirmTitle => 'Update app permission?';
+
+  @override
+  String permissionHostConfirmBody(
+    String permission,
+    String appName,
+    String decision,
+  ) {
+    return 'Change \"$permission\" for $appName to \"$decision\"?';
+  }
+
+  @override
+  String get permissionDecisionAllowAlways => 'Always allow';
+
+  @override
+  String get permissionDecisionAsk => 'Ask every time';
+
+  @override
+  String get permissionDecisionDeny => 'Deny';
+
+  @override
+  String get permissionHostConfirmAction => 'Apply';
+
+  @override
+  String portalPickerDirTitle(String appName) {
+    return 'Choose folder for $appName';
+  }
+
+  @override
+  String portalPickerFileTitle(String appName) {
+    return 'Choose file for $appName';
+  }
+
+  @override
+  String get portalPickerSourceSpace => 'Space';
+
+  @override
+  String get portalPickerSourceDevice => 'This device';
+
+  @override
+  String get portalPickerSelectSpaceLabel => 'Space';
+
+  @override
+  String get portalPickerCurrentFolder => 'Folder';
+
+  @override
+  String get portalPickerRootFolder => 'All files';
+
+  @override
+  String get portalPickerEmptyFolder => 'This folder is empty';
+
+  @override
+  String get portalPickerAllowWrite => 'Allow editing';
+
+  @override
+  String get portalPickerRememberAccess => 'Remember across restarts';
+
+  @override
+  String get portalPickerChooseDeviceFiles => 'Browse files on this device…';
+
+  @override
+  String get portalPickerChooseThisFolder => 'Select this folder';
+
+  @override
+  String get portalPickerChooseFile => 'Select file';
+
+  @override
+  String get portalPickerNoSpaces => 'No accessible Spaces available.';
+
+  @override
+  String get portalPickerReadOnlyRoleNote =>
+      'You have read-only access in this Space';
 }

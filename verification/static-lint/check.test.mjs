@@ -418,7 +418,7 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
   assert.ok(bad.some((e) => e.includes("child-src 'none'")));
 });
 
-test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress matrix, coarse etc ban, deleted legacy symbols, and kernel-only personal invite guard', () => {
+test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline invariants, kernel namespace protection, deleted legacy symbols, and kernel-only personal invite guard', () => {
   assert.deepEqual(
     checkCapabilityAndBoundaryInvariants({
       manifests: [
@@ -429,8 +429,9 @@ test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress ma
               units: [
                 {
                   capabilities: [
-                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'files', mode: 'rw' },
-                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'etc_members', mode: 'ro' },
+                    { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'root', mode: 'rw' } },
+                    { id: 'vfs:local' },
+                    { id: 'vfs:mount', arguments: { scope: 'current_space', node: 'own_data', mode: 'rw' } },
                   ],
                 },
               ],
@@ -438,15 +439,15 @@ test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress ma
           }),
         },
         {
-          relPath: 'apps/sys.app-store/package.json',
+          relPath: 'apps/sys.agent/package.json',
           text: JSON.stringify({
             spaceApp: {
               units: [
                 {
                   capabilities: [
-                    { id: 'vfs:mount', scope: 'all_spaces', partition: 'apps', mode: 'rw' },
-                    { id: 'vfs:mount', scope: 'current_space', partition: 'own_data', mode: 'rw' },
-                    { id: 'io:http', hosts: ['*'] },
+                    { id: 'vfs:mount', arguments: { scope: 'current_space', node: 'own_data', mode: 'rw' } },
+                    { id: 'srv:connect', arguments: { contracts: ['kernel.pkg.read@1', '*'] } },
+                    { id: 'io:http', arguments: { hosts: ['*'] } },
                   ],
                 },
               ],
@@ -470,18 +471,34 @@ test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress ma
             units: [
               {
                 id: 'main',
+                provides: ['kernel.wm@1'],
+                actions: [],
                 capabilities: [
-                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'files', mode: 'ro' },
-                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'etc', mode: 'ro' },
-                  { id: 'domain:read', scope: 'all_spaces' },
+                  { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'files', mode: 'ro' } },
+                  { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'etc', mode: 'ro' } },
+                  { id: 'srv:connect', arguments: { contracts: ['kernel.domains.all.read@1'] } },
                 ],
               },
               {
                 id: 'bg',
                 capabilities: [
-                  { id: 'io:http', hosts: ['*'] },
-                  { id: 'vfs:mount', scope: 'all_spaces', partition: 'apps', mode: 'ro' },
-                  { id: 'vfs:mount', scope: 'home_space', partition: 'etc_member_aliases', mode: 'ro' },
+                  { id: 'io:http', arguments: { hosts: ['*'] } },
+                ],
+              },
+            ],
+          },
+        }),
+      },
+      {
+        relPath: 'apps/com.evil.rootctrl/package.json',
+        text: JSON.stringify({
+          spaceApp: {
+            units: [
+              {
+                id: 'main',
+                capabilities: [
+                  { id: 'vfs:mount', scope: 'all_spaces', arguments: { scope: 'all_spaces', node: 'root', mode: 'rw' } },
+                  { id: 'srv:connect', arguments: { contracts: ['kernel.wm@1'] } },
                 ],
               },
             ],
@@ -492,7 +509,7 @@ test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress ma
     rustFiles: [
       {
         relPath: 'crates/space-os/src/runtime_services/host.rs',
-        text: 'pub fn sync_personal_state() {} struct CatalogSourceCache; fn list_catalog_packages() {} const CAP_INTENT_SET_WALLPAPER: &str = ""; struct SelfProfileFile;',
+        text: 'pub fn sync_personal_state() {} struct ActionSpec; struct CatalogSourceCache; fn list_catalog_packages() {} const CAP_INTENT_SET_WALLPAPER: &str = ""; struct SelfProfileFile;',
       },
     ],
     dartFiles: [
@@ -509,14 +526,15 @@ test('checkCapabilityAndBoundaryInvariants enforces parameterized zero-egress ma
 
   assert.ok(errs.some((e) => e.includes('Forbidden legacy file') && e.includes('wallpaper.rs')));
   assert.ok(errs.some((e) => e.includes('sync_personal_state')));
+  assert.ok(errs.some((e) => e.includes('ActionSpec')));
   assert.ok(errs.some((e) => e.includes('CatalogSourceCache')));
   assert.ok(errs.some((e) => e.includes('CAP_INTENT_SET_WALLPAPER')));
   assert.ok(errs.some((e) => e.includes('SelfProfileFile')));
-  assert.ok(errs.some((e) => e.includes("partition 'etc' is forbidden")));
-  assert.ok(errs.some((e) => e.includes('vfs:mount(all_spaces, files)') && e.includes('io:http')));
-  assert.ok(errs.some((e) => e.includes('domain:read(all_spaces)') && e.includes('io:http')));
-  assert.ok(errs.some((e) => e.includes('etc_member_aliases') && e.includes('io:http')));
-  assert.ok(errs.some((e) => e.includes('vfs:mount(all_spaces, apps)')));
+  assert.ok(errs.some((e) => e.includes("reserved kernel contract 'kernel.wm@1'")));
+  assert.ok(errs.some((e) => e.includes("legacy 'actions' block is forbidden")));
+  assert.ok(errs.some((e) => e.includes("invalid vfs:mount node 'etc'")));
+  assert.ok(errs.some((e) => e.includes('air-gap invariant violation')));
+  assert.ok(errs.some((e) => e.includes('privilege isolation violation')));
   assert.ok(errs.some((e) => e.includes('personal-space invite/permission guards')));
   assert.ok(errs.some((e) => e.includes('syncPersonalState')));
   assert.ok(errs.some((e) => e.includes('hostGetWallpaperInfo')));

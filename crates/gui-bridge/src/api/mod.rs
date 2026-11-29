@@ -313,128 +313,135 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientErrorDt
     host::proc_kill(node_id, pid).await.map_err(Into::into)
 }
 
-pub async fn proc_grant_mount(
+pub async fn portal_list_space_picker_entries(
     node_id: u64,
-    pid: u64,
-    mount_point: String,
-    space_subpath: String,
-    writable: bool,
-) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
-    host::proc_grant_mount(node_id, pid, mount_point, space_subpath, writable)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn proc_grant_space_mount(
-    node_id: u64,
-    pid: u64,
     space_hex: String,
-    mount_point: String,
-    space_subpath: String,
-    writable: bool,
-) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
-    host::proc_grant_space_mount(
-        node_id,
-        pid,
-        space_hex,
-        mount_point,
-        space_subpath,
-        writable,
-    )
-    .await
-    .map(|items| items.into_iter().map(Into::into).collect())
-    .map_err(Into::into)
-}
-
-pub async fn proc_revoke_mount(
-    node_id: u64,
-    pid: u64,
-    mount_point: String,
-) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
-    host::proc_revoke_mount(node_id, pid, mount_point)
+    subpath: String,
+) -> Result<Vec<SpacePickerEntryDto>, ClientErrorDto> {
+    host::portal_list_space_picker_entries(node_id, space_hex, subpath)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn pkg_list_installed(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
-    host::pkg_list_installed(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn pkg_inspect_source(
-    node_id: u64,
-    pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-) -> Result<PackageSummaryDto, ClientErrorDto> {
-    host::pkg_inspect_source(node_id, pid, source_space_hex, source_path)
-        .await
-        .map(Into::into)
         .map_err(Into::into)
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    reason = "explicit API parameters match bridge portal picker call contract"
 )]
-pub async fn pkg_install_from_source(
+pub async fn portal_grant_picked_space_handle(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-    approved_mounts: Vec<AppMountSpecDto>,
-    approved_capabilities: Vec<String>,
-    availability: PackageAvailabilityDto,
-    installed_at_ms: u64,
-    expected_source_hash_hex: Option<String>,
-) -> Result<PackageInstallOutcomeDto, ClientErrorDto> {
-    let mounts = approved_mounts.into_iter().map(Into::into).collect();
-    host::pkg_install_from_source(
+    space_hex: String,
+    subpath: String,
+    kind: String,
+    writable: bool,
+    persistent: bool,
+    display_name_override: Option<String>,
+) -> Result<PickedHandleOutcomeDto, ClientErrorDto> {
+    host::portal_grant_picked_space_handle(
         node_id,
         pid,
-        source_space_hex,
-        source_path,
-        mounts,
-        approved_capabilities,
-        availability.into(),
-        installed_at_ms,
-        expected_source_hash_hex,
+        space_hex,
+        subpath,
+        kind,
+        writable,
+        persistent,
+        display_name_override,
     )
     .await
     .map(Into::into)
     .map_err(Into::into)
 }
 
-pub async fn pkg_update_if_not_expanded(
+pub async fn portal_grant_picked_host_file(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    source_path: String,
-    installed_at_ms: u64,
-) -> Result<PackageUpdateOutcomeDto, ClientErrorDto> {
-    host::pkg_update_if_not_expanded(node_id, pid, source_space_hex, source_path, installed_at_ms)
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<PickedHandleOutcomeDto, ClientErrorDto> {
+    host::portal_grant_picked_host_file(node_id, pid, file_name, bytes)
         .await
         .map(Into::into)
         .map_err(Into::into)
 }
 
-pub async fn pkg_uninstall(
+pub async fn permissions_query(
     node_id: u64,
     pid: u64,
-    source_space_hex: Option<String>,
-    app_id: String,
-) -> Result<PackageUninstallOutcomeDto, ClientErrorDto> {
-    host::pkg_uninstall(node_id, pid, source_space_hex, app_id)
+    target: PermissionTargetDto,
+) -> Result<PermissionQueryDto, ClientErrorDto> {
+    let parsed = target.try_into().map_err(ClientErrorDto::from)?;
+    host::permissions_query(node_id, pid, parsed)
         .await
         .map(Into::into)
         .map_err(Into::into)
+}
+
+pub async fn permissions_prepare_request(
+    node_id: u64,
+    pid: u64,
+    target: PermissionTargetDto,
+) -> Result<PermissionRequestOutcomeDto, ClientErrorDto> {
+    let parsed = target.try_into().map_err(ClientErrorDto::from)?;
+    host::permissions_prepare_request(node_id, pid, parsed)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn permissions_commit_approval(
+    node_id: u64,
+    pid: u64,
+    approval_id: String,
+    decision: PermissionDecisionDto,
+) -> Result<PermissionCommitDto, ClientErrorDto> {
+    host::permissions_commit_approval(node_id, pid, approval_id, decision.into())
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn permissions_revoke_self(
+    node_id: u64,
+    pid: u64,
+    target: PermissionTargetDto,
+) -> Result<PermissionCommitDto, ClientErrorDto> {
+    let parsed = target.try_into().map_err(ClientErrorDto::from)?;
+    host::permissions_revoke_self(node_id, pid, parsed)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn permissions_list_for_actor(
+    node_id: u64,
+) -> Result<Vec<SubjectPermissionsDto>, ClientErrorDto> {
+    host::permissions_list_for_actor(node_id)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn permissions_set_by_host(
+    node_id: u64,
+    context_domain_hex: String,
+    package_ref_key: String,
+    unit_id: String,
+    target: PermissionTargetDto,
+    decision: PermissionDecisionDto,
+) -> Result<PermissionCommitDto, ClientErrorDto> {
+    let parsed = target.try_into().map_err(ClientErrorDto::from)?;
+    host::permissions_set_by_host(
+        node_id,
+        context_domain_hex,
+        package_ref_key,
+        unit_id,
+        parsed,
+        decision.into(),
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub async fn sys_resolve_open(
@@ -577,122 +584,6 @@ pub async fn sys_commit_host_asset_from_vfs(
     host::sys_commit_host_asset_from_vfs(node_id, caller_pid, slot, path, expected_source_pin)
         .await
         .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn host_set_asset_bytes(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    file_name: String,
-    bytes: Vec<u8>,
-) -> Result<HostAssetInfoDto, ClientErrorDto> {
-    host::host_set_asset_bytes(node_id, caller_pid, slot, file_name, bytes)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn host_clear_asset(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-) -> Result<(), ClientErrorDto> {
-    host::host_clear_asset(node_id, caller_pid, slot)
-        .await
-        .map_err(Into::into)
-}
-
-pub async fn host_get_asset_meta(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-) -> Result<Option<HostAssetInfoDto>, ClientErrorDto> {
-    host::host_get_asset_meta(node_id, caller_pid, slot)
-        .await
-        .map(|opt| opt.map(Into::into))
-        .map_err(Into::into)
-}
-
-pub async fn host_read_asset_range(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    offset: u64,
-    len: u64,
-) -> Result<VfsReadChunkDto, ClientErrorDto> {
-    host::host_read_asset_range(node_id, caller_pid, slot, offset, len)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn media_sanitize_raster(
-    bytes: Vec<u8>,
-    bounds: Option<SafeImageBoundsDto>,
-) -> Result<SafeRasterImageDto, ClientErrorDto> {
-    host::media_sanitize_raster(bytes, bounds.map(Into::into))
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn media_read_safe_image(
-    node_id: u64,
-    caller_pid: u64,
-    path: String,
-    bounds: Option<SafeImageBoundsDto>,
-) -> Result<SafeRasterImageDto, ClientErrorDto> {
-    host::media_read_safe_image(node_id, caller_pid, path, bounds.map(Into::into))
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryDto>, ClientErrorDto> {
-    host::bindings_list(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
-)]
-pub async fn bindings_set(
-    node_id: u64,
-    pid: u64,
-    scope: BindingScopeDto,
-    match_kind: BindingMatchKindDto,
-    key: String,
-    target_package_id: String,
-    target_source_space_hex: Option<String>,
-    target_unit_id: Option<String>,
-) -> Result<(), ClientErrorDto> {
-    host::bindings_set(
-        node_id,
-        pid,
-        scope.into(),
-        match_kind.into(),
-        key,
-        target_package_id,
-        target_source_space_hex,
-        target_unit_id,
-    )
-    .await
-    .map_err(Into::into)
-}
-
-pub async fn bindings_clear(
-    node_id: u64,
-    pid: u64,
-    scope: BindingScopeDto,
-    match_kind: BindingMatchKindDto,
-    key: String,
-) -> Result<(), ClientErrorDto> {
-    host::bindings_clear(node_id, pid, scope.into(), match_kind.into(), key)
-        .await
         .map_err(Into::into)
 }
 
@@ -1176,107 +1067,6 @@ pub async fn members_set_alias(
         .map_err(Into::into)
 }
 
-pub async fn members_create_invitation(
-    node_id: u64,
-    pid: u64,
-    role: GrantableRoleDto,
-    audience: GrantAudienceSpecDto,
-    expires_at_unix_secs: Option<u64>,
-    space_hex: Option<String>,
-) -> Result<InvitationCreatedDto, ClientErrorDto> {
-    let validated_audience = audience.try_into()?;
-    let validated_expiry = match expires_at_unix_secs {
-        Some(raw) => Some(
-            std::num::NonZeroU64::new(raw).ok_or_else(|| ClientErrorDto {
-                code: ClientErrorCodeDto::InvalidInput,
-                message: "expires_at_unix_secs must be greater than 0".to_owned(),
-            })?,
-        ),
-        None => None,
-    };
-    host::members_create_invitation(
-        node_id,
-        pid,
-        role.into(),
-        validated_audience,
-        validated_expiry,
-        space_hex,
-    )
-    .await
-    .map(Into::into)
-    .map_err(Into::into)
-}
-
-pub async fn members_list_grants(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<Vec<SpaceGrantDto>, ClientErrorDto> {
-    host::members_list_grants(node_id, pid, space_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn members_revoke_grant(
-    node_id: u64,
-    pid: u64,
-    grant_id_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::members_revoke_grant(node_id, pid, grant_id_hex, space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_set_role(
-    node_id: u64,
-    pid: u64,
-    user_hex: String,
-    role: GrantableRoleDto,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::members_set_role(node_id, pid, user_hex, role.into(), space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_remove_member(
-    node_id: u64,
-    pid: u64,
-    user_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::members_remove_member(node_id, pid, user_hex, space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_transfer_ownership(
-    node_id: u64,
-    pid: u64,
-    new_owner_hex: String,
-    space_hex: Option<String>,
-) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::members_transfer_ownership(node_id, pid, new_owner_hex, space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn proc_check_security_action(
-    node_id: u64,
-    pid: u64,
-    group: SecurityActionGroupDto,
-) -> Result<(), ClientErrorDto> {
-    host::proc_check_security_action(node_id, pid, group.into())
-        .await
-        .map_err(Into::into)
-}
-
 pub async fn open_accounts_workspace(
     root_dir: String,
     key_file: Option<String>,
@@ -1384,6 +1174,10 @@ pub async fn srv_connect(
         .map_err(Into::into)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "service bus bridge call includes optional binary attachment and out-of-band host approval token"
+)]
 pub async fn srv_call(
     node_id: u64,
     pid: u64,
@@ -1391,6 +1185,7 @@ pub async fn srv_call(
     method: String,
     params_json: String,
     binary_payload: Option<Vec<u8>>,
+    host_approval_id: Option<String>,
 ) -> Result<dto::ServiceCallResponseDto, ClientErrorDto> {
     host::srv_call(
         node_id,
@@ -1399,6 +1194,7 @@ pub async fn srv_call(
         method,
         params_json,
         binary_payload,
+        host_approval_id,
     )
     .await
     .map(Into::into)
@@ -1425,48 +1221,6 @@ pub async fn proc_check_http_target(
     host::proc_check_http_target(node_id, pid, scheme, host, port)
         .await
         .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn proc_approve_http_host(
-    node_id: u64,
-    pid: u64,
-    host: String,
-    port: u16,
-    persist: bool,
-) -> Result<dto::ApprovedHttpHostDto, ClientErrorDto> {
-    host::proc_approve_http_host(node_id, pid, host, port, persist)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn revoke_approved_http_host(
-    node_id: u64,
-    context_domain_hex: String,
-    package_ref_key: String,
-    unit_id: String,
-    host: String,
-    port: u16,
-) -> Result<bool, ClientErrorDto> {
-    host::revoke_approved_http_host(
-        node_id,
-        context_domain_hex,
-        package_ref_key,
-        unit_id,
-        host,
-        port,
-    )
-    .await
-    .map_err(Into::into)
-}
-
-pub async fn list_approved_http_hosts(
-    node_id: u64,
-) -> Result<Vec<dto::ApprovedHttpHostDto>, ClientErrorDto> {
-    host::list_approved_http_hosts(node_id)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 
@@ -1536,16 +1290,6 @@ pub async fn proc_close_instance(
     instance_id: String,
 ) -> Result<Option<String>, ClientErrorDto> {
     host::proc_close_instance(node_id, workbench_pid, instance_id)
-        .await
-        .map_err(Into::into)
-}
-
-pub async fn proc_set_suspendable(
-    node_id: u64,
-    pid: u64,
-    suspendable: bool,
-) -> Result<bool, ClientErrorDto> {
-    host::proc_set_suspendable(node_id, pid, suspendable)
         .await
         .map_err(Into::into)
 }

@@ -20,10 +20,10 @@ export interface WriteToolOptions {
 }
 
 export const WRITE_TOOL_DESCRIPTION =
-  "Create or overwrite a UTF-8 file inside a read-write /ctx/* or /(data|var)/scratch/* workspace folder. Relative paths resolve against the active workspace primary folder. Automatically creates missing parent directories.";
+  "Create or overwrite a UTF-8 file inside a read-write /open/* or /(data|var)/scratch/* workspace folder. Relative paths resolve against the active workspace primary folder. Automatically creates missing parent directories.";
 
 export const WRITE_TOOL_PARAMETERS = obj({
-  path: str({ description: "File path under a writable /ctx/... or /(data|var)/scratch/... folder, or relative to the active workspace primary folder" }),
+  path: str({ description: "File path under a writable /open/... or /(data|var)/scratch/... folder, or relative to the active workspace primary folder" }),
   content: str({ description: "Full UTF-8 file contents to write" }),
 });
 

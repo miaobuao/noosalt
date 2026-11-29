@@ -1,8 +1,10 @@
 import { For, Show } from "solid-js";
 import {
+  CpuIcon,
   EjectIcon,
   FolderIcon,
   HardDriveIcon,
+  LayersIcon,
   LockIcon,
   PinOffIcon,
   PlusIcon,
@@ -32,6 +34,8 @@ export interface PlacesSidebarProps {
   dict: FilesDict;
   onSelectVolume: (volume: SpaceVolumeEntry) => void;
   onSelectPinned: (pin: PinnedPlaceEntry) => void;
+  onSelectSystemPath: (path: string) => void;
+  hasLocalMount?: boolean;
   onUnpinPlace: (pin: PinnedPlaceEntry) => void;
   onCreateSpace?: () => void;
   onJoinSpace?: () => void;
@@ -248,6 +252,91 @@ export function PlacesSidebar(props: PlacesSidebarProps) {
               </For>
             </section>
           </Show>
+
+          <section class="space-y-0.5">
+            <div class="px-2 pb-1 text-[0.6563rem] font-bold tracking-[0.06em] text-ui-muted uppercase">
+              {props.dict.systemSection}
+            </div>
+            <button
+              type="button"
+              data-testid="system-place-root"
+              class={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors",
+                props.cwd === "/"
+                  ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                  : "text-ui-ink hover:bg-ui-surface-high/70",
+              )}
+              onClick={() => {
+                props.onSelectSystemPath("/");
+                props.onCloseMobile?.();
+              }}
+            >
+              <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-ui-surface/70 text-ui-muted">
+                <LayersIcon size={13} strokeWidth={2} />
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="ns-truncate text-[0.7813rem] font-medium leading-tight">
+                  {props.dict.systemRootLabel}
+                </div>
+                <div class="font-mono text-[0.625rem] text-ui-muted">/</div>
+              </div>
+            </button>
+            <Show when={props.hasLocalMount}>
+              <button
+                type="button"
+                data-testid="system-place-local"
+                class={cn(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors",
+                  props.cwd === "/local" || props.cwd.startsWith("/local/")
+                    ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                    : "text-ui-ink hover:bg-ui-surface-high/70",
+                )}
+                onClick={() => {
+                  props.onSelectSystemPath("/local");
+                  props.onCloseMobile?.();
+                }}
+              >
+                <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-ui-surface/70 text-ui-muted">
+                  <CpuIcon size={13} strokeWidth={2} />
+                </span>
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="ns-truncate text-[0.7813rem] font-medium leading-tight">
+                      {props.dict.localDeviceLabel}
+                    </span>
+                    <span class="rounded bg-ui-surface-high px-1 py-px text-[0.5625rem] font-semibold text-ui-muted">
+                      RO
+                    </span>
+                  </div>
+                  <div class="font-mono text-[0.625rem] text-ui-muted">/local</div>
+                </div>
+              </button>
+            </Show>
+            <button
+              type="button"
+              data-testid="system-place-spaces"
+              class={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors",
+                props.cwd === "/spaces"
+                  ? "bg-ui-secondary-container text-ui-on-secondary-container"
+                  : "text-ui-ink hover:bg-ui-surface-high/70",
+              )}
+              onClick={() => {
+                props.onSelectSystemPath("/spaces");
+                props.onCloseMobile?.();
+              }}
+            >
+              <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-ui-surface/70 text-ui-muted">
+                <HardDriveIcon size={13} strokeWidth={2} />
+              </span>
+              <div class="min-w-0 flex-1">
+                <div class="ns-truncate text-[0.7813rem] font-medium leading-tight">
+                  {props.dict.allSpacesLabel}
+                </div>
+                <div class="font-mono text-[0.625rem] text-ui-muted">/spaces</div>
+              </div>
+            </button>
+          </section>
         </div>
 
         <div class="flex h-7 shrink-0 items-center gap-1.5 border-t border-ui-border/60 px-3 text-[0.6875rem] text-ui-muted">

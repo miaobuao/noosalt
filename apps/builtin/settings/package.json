@@ -32,23 +32,29 @@
         "exported": true,
         "capabilities": [
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "Display joined Spaces and trust boundaries",
               "zh": "展示已加入的空间及其信任边界"
             }
           },
           {
-            "id": "sys:host",
-            "scopes": [
-              "prefs_read",
-              "prefs_write",
-              "asset_read",
-              "asset_write",
-              "node_read",
-              "storage_manage"
-            ],
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.host.prefs.read@1",
+                "kernel.host.prefs.write@1",
+                "kernel.host.assets.read@1",
+                "kernel.host.assets.write@1",
+                "kernel.host.node@1",
+                "kernel.host.storage@1"
+              ]
+            },
             "reason": {
               "en": "Read and update appearance preferences, workbench backdrop media, local node status, and local storage settings",
               "zh": "读取和更新外观偏好、工作台背景媒体、本地节点状态与本机存储设置"
@@ -56,23 +62,32 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "etc_members",
-            "mode": "rw",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "members",
+              "mode": "rw"
+            },
             "reason": {
               "en": "Read and update your default personal display name and avatar across Spaces",
               "zh": "跨空间读取并同步你的默认个人显示名称与头像"
             }
           },
           {
-            "id": "intent:pick_files"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.pick@1"
+              ]
+            }
           },
           {
-            "id": "intent:security",
-            "actions": [
-              "space_lifecycle",
-              "account_and_device"
-            ],
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.security.space@1",
+                "kernel.portal.security.account@1"
+              ]
+            },
             "reason": {
               "en": "Open trusted host dialogs for pairing, spaces, and account management",
               "zh": "打开受信任宿主弹窗以管理设备配对、空间与账号"

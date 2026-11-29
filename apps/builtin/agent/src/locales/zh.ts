@@ -53,7 +53,7 @@ export const zh: AgentMessages = {
   approveSession: "本会话允许",
   denyTool: "拒绝",
   approvalBannerTitle: "确认操作",
-  approvalReadOnlyHint: "只读工具在已挂载的 /ctx/* 路径内自动执行。",
+  approvalReadOnlyHint: "只读工具在已授权的工作区目录内自动执行。",
   copyCode: "复制",
   copyMessage: "复制消息",
   copied: "已复制",

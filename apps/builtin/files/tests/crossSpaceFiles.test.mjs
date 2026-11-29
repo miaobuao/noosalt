@@ -10,6 +10,10 @@ import {
   upsertPinnedPlace,
 } from "../src/storage/placesStore.ts";
 import {
+  isFilesPartitionPath,
+  isWritableVfsPath,
+  parseSpaceHexFromMount,
+  parseSpacePath,
   parseVolumePath,
   shouldWarnTrustBoundary,
   transferCrossSpaceEntry,
@@ -392,4 +396,46 @@ test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / 
   assert.equal(afterKeep.length, 1);
   assert.equal(await vfs.readVersionText(path, afterKeep[0].versionHex), "version two");
   assert.ok(m1);
+});
+
+test("physical root helpers classify partitions, external open eligibility, and writability", () => {
+  assert.equal(parseSpaceHexFromMount(`/spaces/${SPACE_A}`), SPACE_A);
+  assert.equal(parseSpaceHexFromMount(`/spaces/${SPACE_A}/files`), SPACE_A);
+  assert.equal(parseSpaceHexFromMount("/local"), null);
+
+  assert.deepEqual(parseSpacePath(`/spaces/${SPACE_A}`), {
+    spaceHex: SPACE_A,
+    partition: null,
+    relativePath: "/",
+    canonicalPath: `/spaces/${SPACE_A}`,
+  });
+  assert.deepEqual(parseSpacePath(`/spaces/${SPACE_A}/etc/members/profiles.log`), {
+    spaceHex: SPACE_A,
+    partition: "etc",
+    relativePath: "/members/profiles.log",
+    canonicalPath: `/spaces/${SPACE_A}/etc/members/profiles.log`,
+  });
+
+  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/files/doc.md`), true);
+  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/etc/members/profiles.log`), false);
+  assert.equal(isFilesPartitionPath("/local/apps/packages.json"), false);
+
+  const mounts = [
+    { mountPoint: "/", writable: false },
+    { mountPoint: "/local", writable: false },
+    { mountPoint: `/spaces/${SPACE_A}`, writable: true },
+    { mountPoint: `/spaces/${SPACE_B}`, writable: false },
+  ];
+  const spaces = [
+    { spaceHex: SPACE_A, canWrite: true },
+    { spaceHex: SPACE_B, canWrite: false },
+  ];
+
+  assert.equal(isWritableVfsPath("/", mounts, spaces), false);
+  assert.equal(isWritableVfsPath("/local", mounts, spaces), false);
+  assert.equal(isWritableVfsPath("/local/apps", mounts, spaces), false);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}`, mounts, spaces), false);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/files`, mounts, spaces, false), true);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/apps`, mounts, spaces, true), false);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_B}/files`, mounts, spaces, false), false);
 });

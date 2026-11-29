@@ -32,16 +32,24 @@
             }
           },
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "List joined Spaces for quick volume navigation",
               "zh": "列出已加入的空间以快速切换目录"
             }
           },
           {
-            "id": "sys:pkg",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pkg.read@1"
+              ]
+            },
             "reason": {
               "en": "Read system application bundles under /sys/apps for app-copy workflows",
               "zh": "读取 /sys/apps 下的系统应用包以便执行 app-copy 二开工作流"
@@ -49,9 +57,11 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "files",
-            "mode": "rw",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "files",
+              "mode": "rw"
+            },
             "reason": {
               "en": "Mount joined Space file volumes under /spaces/<spaceHex>/files",
               "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>/files"

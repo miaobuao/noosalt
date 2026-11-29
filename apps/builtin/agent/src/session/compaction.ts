@@ -291,7 +291,7 @@ Use this exact format:
 ## Critical Context
 - [File paths, symbol names, active plan path, error messages needed to continue]`;
 
-const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW messages after an earlier checkpoint summary in <previous-summary>. Merge new progress, decisions, and context into an updated checkpoint summary in the same structure. Preserve exact /ctx/... file paths, active plan paths, function names, and error messages.
+const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW messages after an earlier checkpoint summary in <previous-summary>. Merge new progress, decisions, and context into an updated checkpoint summary in the same structure. Preserve exact /open/... file paths, active plan paths, function names, and error messages.
 
 ${SUMMARIZATION_PROMPT}`;
 

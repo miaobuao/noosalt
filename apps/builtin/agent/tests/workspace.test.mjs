@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { bootstrapAgentKernel } from "../src/bootstrap.ts";
 import {
-  allocateCtxMountPoint,
   buildScratchDirPath,
   loadWorkspaces,
+  normalizeOpenHandleMountPoint,
   removeWorkspaceRecord,
   upsertWorkspaceRecord,
   WorkspaceStoreVersionError,
@@ -19,7 +19,7 @@ import { normalizeReadablePath, normalizeWritablePath } from "../src/plugins/too
 
 function createMemoryVfs(initialMounts = [], initialFiles = {}) {
   const files = new Map(Object.entries(initialFiles));
-  const dirs = new Set(["/", "/ctx", "/scratch", "/data", "/data/config", "/data/sessions", "/var", "/var/config", "/var/sessions"]);
+  const dirs = new Set(["/", "/open", "/scratch", "/data", "/data/config", "/data/sessions", "/var", "/var/config", "/var/sessions"]);
   for (const p of files.keys()) {
     const parts = p.split("/").filter(Boolean);
     let cur = "";
@@ -93,9 +93,10 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
   const mem = createMemoryVfs([{ mountPoint: "/data", writable: true, source: "home" }]);
 
   assert.equal(
-    allocateCtxMountPoint("Frontend App", ["/ctx/frontend-app"]),
-    "/ctx/frontend-app-2",
+    normalizeOpenHandleMountPoint("/open/hs_frontend/"),
+    "/open/hs_frontend",
   );
+  assert.equal(normalizeOpenHandleMountPoint("/ctx/legacy"), null);
   const scratchPath = buildScratchDirPath("thr_abc12345", Date.UTC(2026, 10, 28));
   assert.equal(scratchPath, "/data/scratch/2026-11-28-abc12345");
   assert.equal(
@@ -111,18 +112,18 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
         kind: "space",
         id: "fld_1",
         label: "Frontend",
+        handleId: "hs_frontend",
         spaceHex: "aaaa",
-        spaceSubpath: "/web",
-        mountPoint: "/ctx/frontend",
+        mountPoint: "/open/hs_frontend",
         writable: true,
       },
       {
         kind: "space",
         id: "fld_2",
         label: "Backend",
+        handleId: "hs_backend",
         spaceHex: "bbbb",
-        spaceSubpath: "/",
-        mountPoint: "/ctx/backend",
+        mountPoint: "/open/hs_backend",
         writable: false,
       },
     ],
@@ -161,43 +162,43 @@ test("multi-folder AGENTS.md: preserves workspace folder order, scopes, and fair
 
   const mem = createMemoryVfs(
     [
-      { mountPoint: "/ctx/backend", writable: true, source: "space:bb:/" },
-      { mountPoint: "/ctx/frontend", writable: true, source: "space:aa:/" },
-      { mountPoint: "/ctx/docs", writable: false, source: "space:cc:/" },
-      { mountPoint: "/ctx/unrelated", writable: true, source: "space:dd:/" },
+      { mountPoint: "/open/hs_backend", writable: true, source: "handle:hs_backend" },
+      { mountPoint: "/open/hs_frontend", writable: true, source: "handle:hs_frontend" },
+      { mountPoint: "/open/hs_docs", writable: false, source: "handle:hs_docs" },
+      { mountPoint: "/open/hs_unrelated", writable: true, source: "handle:hs_unrelated" },
     ],
     {
-      "/ctx/frontend/AGENTS.md": longA,
-      "/ctx/backend/CLAUDE.md": longB,
-      "/ctx/docs/AGENTS.md": longC,
-      "/ctx/unrelated/AGENTS.md": "Unrelated secret repo rules",
+      "/open/hs_frontend/AGENTS.md": longA,
+      "/open/hs_backend/CLAUDE.md": longB,
+      "/open/hs_docs/AGENTS.md": longC,
+      "/open/hs_unrelated/AGENTS.md": "Unrelated secret repo rules",
     },
   );
 
-  // Explicit order: primary = /ctx/frontend, then /ctx/backend, then /ctx/docs
+  // Explicit order: primary = /open/hs_frontend, then /open/hs_backend, then /open/hs_docs
   const discovered = await discoverWorkspaceProjectInstructions(
     { vfs: mem.vfs },
     [
-      { path: "/ctx/backend", primary: false },
-      { path: "/ctx/frontend", primary: true },
-      { path: "/ctx/docs", primary: false },
+      { path: "/open/hs_backend", primary: false },
+      { path: "/open/hs_frontend", primary: true },
+      { path: "/open/hs_docs", primary: false },
     ],
   );
 
   assert.equal(discovered.length, 3);
-  assert.equal(discovered[0].path, "/ctx/frontend/AGENTS.md");
+  assert.equal(discovered[0].path, "/open/hs_frontend/AGENTS.md");
   assert.equal(discovered[0].primary, true);
-  assert.equal(discovered[1].path, "/ctx/backend/CLAUDE.md");
-  assert.equal(discovered[2].path, "/ctx/docs/AGENTS.md");
+  assert.equal(discovered[1].path, "/open/hs_backend/CLAUDE.md");
+  assert.equal(discovered[2].path, "/open/hs_docs/AGENTS.md");
 
   // Under tight 6KB total budget, ALL THREE projects must still appear (no starvation!)
   const formatted = formatWorkspaceInstructionsSection(discovered, 6 * 1024);
   assert.ok(formatted);
-  const idxFront = formatted.indexOf('path="/ctx/frontend/AGENTS.md"');
-  const idxBack = formatted.indexOf('path="/ctx/backend/CLAUDE.md"');
-  const idxDocs = formatted.indexOf('path="/ctx/docs/AGENTS.md"');
+  const idxFront = formatted.indexOf('path="/open/hs_frontend/AGENTS.md"');
+  const idxBack = formatted.indexOf('path="/open/hs_backend/CLAUDE.md"');
+  const idxDocs = formatted.indexOf('path="/open/hs_docs/AGENTS.md"');
   assert.ok(idxFront >= 0 && idxBack > idxFront && idxDocs > idxBack);
-  assert.ok(formatted.includes('scope="/ctx/frontend" primary="true"'));
+  assert.ok(formatted.includes('scope="/open/hs_frontend" primary="true"'));
   assert.ok(formatted.includes("Frontend Rules"));
   assert.ok(formatted.includes("Backend Rules"));
   assert.ok(formatted.includes("Docs Rules"));
@@ -210,15 +211,15 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
     [
       { mountPoint: "/data", writable: true, source: "home" },
       { mountPoint: "/var", writable: true, source: "var:sys.agent:main" },
-      { mountPoint: "/ctx/frontend", writable: true, source: "space:aaaa:/" },
-      { mountPoint: "/ctx/backend", writable: true, source: "space:bbbb:/" },
-      { mountPoint: "/ctx/other", writable: true, source: "space:cccc:/" },
+      { mountPoint: "/open/hs_frontend", writable: true, source: "handle:hs_frontend" },
+      { mountPoint: "/open/hs_backend", writable: true, source: "handle:hs_backend" },
+      { mountPoint: "/open/hs_other", writable: true, source: "handle:hs_other" },
     ],
     {
-      "/ctx/frontend/AGENTS.md": "Use SolidJS in frontend.",
-      "/ctx/backend/AGENTS.md": "Use Rust in backend.",
-      "/ctx/other/AGENTS.md": "Other space instructions.",
-      "/ctx/other/note.txt": "cross-namespace readable",
+      "/open/hs_frontend/AGENTS.md": "Use SolidJS in frontend.",
+      "/open/hs_backend/AGENTS.md": "Use Rust in backend.",
+      "/open/hs_other/AGENTS.md": "Other space instructions.",
+      "/open/hs_other/note.txt": "cross-namespace readable",
     },
   );
 
@@ -285,7 +286,7 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
 
     // Cross-namespace read works effortlessly without changing workspace!
     const crossRead = await toolsSvc.executeToolCall(scratchToolCtx, "read", {
-      path: "/ctx/other/note.txt",
+      path: "/open/hs_other/note.txt",
     });
     assert.ok(!crossRead.isError);
     assert.ok(crossRead.content[0].text.includes("cross-namespace readable"));
@@ -298,18 +299,18 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
           kind: "space",
           id: "f_front",
           label: "Frontend",
+          handleId: "hs_frontend",
           spaceHex: "aaaa",
-          spaceSubpath: "/",
-          mountPoint: "/ctx/frontend",
+          mountPoint: "/open/hs_frontend",
           writable: true,
         },
         {
           kind: "space",
           id: "f_back",
           label: "Backend",
+          handleId: "hs_backend",
           spaceHex: "bbbb",
-          spaceSubpath: "/",
-          mountPoint: "/ctx/backend",
+          mountPoint: "/open/hs_backend",
           writable: true,
         },
       ],
@@ -331,14 +332,14 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
       scratchDir: multiThread.scratchDir,
     });
 
-    // Both workspace folders' AGENTS.md are injected in order; unrelated /ctx/other is NOT!
+    // Both workspace folders' AGENTS.md are injected in order; unrelated /open/hs_other is NOT!
     assert.ok(resolvedCtx.instruction["workspace.instructions"]?.includes("Use SolidJS in frontend."));
     assert.ok(resolvedCtx.instruction["workspace.instructions"]?.includes("Use Rust in backend."));
     assert.ok(!resolvedCtx.instruction["workspace.instructions"]?.includes("Other space instructions."));
     // Runtime facts show primary cwd, workspace folders, AND other mounted namespace folders
-    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("Primary Working Directory (default cwd): /ctx/frontend"));
-    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("Other mounted /ctx/* folders in process namespace:"));
-    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("/ctx/other"));
+    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("Primary Working Directory (default cwd): /open/hs_frontend"));
+    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("Other granted /open/* folders in process namespace:"));
+    assert.ok(resolvedCtx.runtime_fact["workspace.mounts"]?.includes("/open/hs_other"));
 
     // Writing inside workspace runs automatically in `auto` mode
     const multiToolCtx = {
@@ -353,11 +354,11 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
       content: "export const ok = true;",
     });
     assert.ok(!inWsWrite.isError);
-    assert.equal(mem.files.get("/ctx/frontend/src/app.ts"), "export const ok = true;");
+    assert.equal(mem.files.get("/open/hs_frontend/src/app.ts"), "export const ok = true;");
 
-    // Writing OUTSIDE workspace (to /ctx/other) in `auto` mode triggers explicit approval!
+    // Writing OUTSIDE workspace (to /open/hs_other) in `auto` mode triggers explicit approval!
     const pendingWrite = toolsSvc.executeToolCall(multiToolCtx, "write", {
-      path: "/ctx/other/outside.txt",
+      path: "/open/hs_other/outside.txt",
       content: "should require confirmation",
     });
     await new Promise((r) => setTimeout(r, 20));
@@ -371,7 +372,7 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
     });
     const declined = await pendingWrite;
     assert.equal(declined.isError, true);
-    assert.equal(mem.files.has("/ctx/other/outside.txt"), false);
+    assert.equal(mem.files.has("/open/hs_other/outside.txt"), false);
 
     // Path policy still rejects traversal and /data/config secrets
     assert.throws(() => normalizeReadablePath("/data/config/providers.json"));

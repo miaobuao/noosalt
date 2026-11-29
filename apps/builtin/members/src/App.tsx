@@ -1,9 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
-  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
-  CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW,
-  CAP_VFS_MOUNT_HOME_ALIASES_RW,
+  CAP_SRV_DOMAINS_GOVERNANCE,
+  CAP_VFS_MOUNT_ALL_MEMBERS_RW,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
@@ -189,13 +188,13 @@ export function App() {
   );
   const allowedRoles = createMemo(() => invitableRoles(callerRole()));
   const canGovern = createMemo(() =>
-    meta().capabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE),
+    meta().capabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE),
   );
   const canEditSpaceProfile = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_ETC_MEMBERS_RW),
+    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_MEMBERS_RW),
   );
   const canEditAliases = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_HOME_ALIASES_RW),
+    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_MEMBERS_RW),
   );
   const canInvite = createMemo(
     () => activeSpace() !== null && allowedRoles().length > 0 && canGovern(),
@@ -1120,7 +1119,21 @@ export function App() {
                     hasAvatar={modal().hasAvatarOverride}
                     size={56}
                     labels={spaceAvatarEditorLabels()}
-                    onPickFiles={() => spacekernel.sys.pickFiles()}
+                    onPickFiles={async () => {
+                      const picked = await spacekernel.portal.pick({
+                        kind: "file",
+                        source: "device",
+                        multiple: false,
+                      });
+                      const out: Array<{ name: string; bytes: Uint8Array }> = [];
+                      for (const h of picked) {
+                        out.push({
+                          name: h.displayName,
+                          bytes: await spacekernel.vfs.readBytes(h.path),
+                        });
+                      }
+                      return out;
+                    }}
                     onSanitizeRaster={(bytes, bounds) =>
                       spacekernel.media.sanitizeRaster(bytes, bounds)
                     }

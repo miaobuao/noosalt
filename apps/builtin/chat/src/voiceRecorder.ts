@@ -1,12 +1,13 @@
-import { spacekernel, type PickedFilePayload } from "@spacekernel/sdk";
+import { spacekernel } from "@spacekernel/sdk";
 import {
   DEFAULT_WAVEFORM_BARS,
   parseWavMeta,
   type ConversationAudioMeta,
 } from "./audioCodec";
+import type { ChatAttachmentFile } from "./draftStore";
 
 export interface RecordedVoiceResult {
-  file: PickedFilePayload;
+  file: ChatAttachmentFile;
   audioMeta: ConversationAudioMeta;
 }
 

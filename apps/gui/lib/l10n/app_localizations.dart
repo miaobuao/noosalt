@@ -1490,6 +1490,24 @@ abstract class AppLocalizations {
   /// **'Access files across your Spaces (offline only)'**
   String get capVfsMountFilesAll;
 
+  /// No description provided for @capVfsMountDomainRootCurrent.
+  ///
+  /// In en, this message translates to:
+  /// **'Explore all partitions of the current Space (offline only)'**
+  String get capVfsMountDomainRootCurrent;
+
+  /// No description provided for @capVfsMountDomainRootAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Explore all partitions across your Spaces (offline only)'**
+  String get capVfsMountDomainRootAll;
+
+  /// No description provided for @capVfsMountLocalRootRo.
+  ///
+  /// In en, this message translates to:
+  /// **'Inspect read-only device local configuration'**
+  String get capVfsMountLocalRootRo;
+
   /// No description provided for @capVfsMountAppsAll.
   ///
   /// In en, this message translates to:
@@ -1753,6 +1771,190 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Enter a valid file name without / or \\'**
   String get saveAsInvalidFileNameError;
+
+  /// No description provided for @permissionSheetTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Permission request'**
+  String get permissionSheetTitle;
+
+  /// No description provided for @permissionSheetSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'{appName} is requesting access:'**
+  String permissionSheetSubtitle(String appName);
+
+  /// No description provided for @permissionTargetHttpEndpoint.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect to {endpoint}'**
+  String permissionTargetHttpEndpoint(String endpoint);
+
+  /// No description provided for @permissionTargetHandle.
+  ///
+  /// In en, this message translates to:
+  /// **'Read \"{displayName}\"'**
+  String permissionTargetHandle(String displayName);
+
+  /// No description provided for @permissionTargetHandleWritable.
+  ///
+  /// In en, this message translates to:
+  /// **'Read & write \"{displayName}\"'**
+  String permissionTargetHandleWritable(String displayName);
+
+  /// No description provided for @permissionSheetProviderLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Service provider'**
+  String get permissionSheetProviderLabel;
+
+  /// No description provided for @permissionSheetDeny.
+  ///
+  /// In en, this message translates to:
+  /// **'Deny'**
+  String get permissionSheetDeny;
+
+  /// No description provided for @permissionSheetAllowSession.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow this session'**
+  String get permissionSheetAllowSession;
+
+  /// No description provided for @permissionSheetAllowAlways.
+  ///
+  /// In en, this message translates to:
+  /// **'Always allow'**
+  String get permissionSheetAllowAlways;
+
+  /// No description provided for @permissionHostConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update app permission?'**
+  String get permissionHostConfirmTitle;
+
+  /// No description provided for @permissionHostConfirmBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Change \"{permission}\" for {appName} to \"{decision}\"?'**
+  String permissionHostConfirmBody(
+    String permission,
+    String appName,
+    String decision,
+  );
+
+  /// No description provided for @permissionDecisionAllowAlways.
+  ///
+  /// In en, this message translates to:
+  /// **'Always allow'**
+  String get permissionDecisionAllowAlways;
+
+  /// No description provided for @permissionDecisionAsk.
+  ///
+  /// In en, this message translates to:
+  /// **'Ask every time'**
+  String get permissionDecisionAsk;
+
+  /// No description provided for @permissionDecisionDeny.
+  ///
+  /// In en, this message translates to:
+  /// **'Deny'**
+  String get permissionDecisionDeny;
+
+  /// No description provided for @permissionHostConfirmAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Apply'**
+  String get permissionHostConfirmAction;
+
+  /// No description provided for @portalPickerDirTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose folder for {appName}'**
+  String portalPickerDirTitle(String appName);
+
+  /// No description provided for @portalPickerFileTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose file for {appName}'**
+  String portalPickerFileTitle(String appName);
+
+  /// No description provided for @portalPickerSourceSpace.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get portalPickerSourceSpace;
+
+  /// No description provided for @portalPickerSourceDevice.
+  ///
+  /// In en, this message translates to:
+  /// **'This device'**
+  String get portalPickerSourceDevice;
+
+  /// No description provided for @portalPickerSelectSpaceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get portalPickerSelectSpaceLabel;
+
+  /// No description provided for @portalPickerCurrentFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'Folder'**
+  String get portalPickerCurrentFolder;
+
+  /// No description provided for @portalPickerRootFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'All files'**
+  String get portalPickerRootFolder;
+
+  /// No description provided for @portalPickerEmptyFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'This folder is empty'**
+  String get portalPickerEmptyFolder;
+
+  /// No description provided for @portalPickerAllowWrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow editing'**
+  String get portalPickerAllowWrite;
+
+  /// No description provided for @portalPickerRememberAccess.
+  ///
+  /// In en, this message translates to:
+  /// **'Remember across restarts'**
+  String get portalPickerRememberAccess;
+
+  /// No description provided for @portalPickerChooseDeviceFiles.
+  ///
+  /// In en, this message translates to:
+  /// **'Browse files on this device…'**
+  String get portalPickerChooseDeviceFiles;
+
+  /// No description provided for @portalPickerChooseThisFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'Select this folder'**
+  String get portalPickerChooseThisFolder;
+
+  /// No description provided for @portalPickerChooseFile.
+  ///
+  /// In en, this message translates to:
+  /// **'Select file'**
+  String get portalPickerChooseFile;
+
+  /// No description provided for @portalPickerNoSpaces.
+  ///
+  /// In en, this message translates to:
+  /// **'No accessible Spaces available.'**
+  String get portalPickerNoSpaces;
+
+  /// No description provided for @portalPickerReadOnlyRoleNote.
+  ///
+  /// In en, this message translates to:
+  /// **'You have read-only access in this Space'**
+  String get portalPickerReadOnlyRoleNote;
 }
 
 class _AppLocalizationsDelegate

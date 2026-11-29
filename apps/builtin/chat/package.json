@@ -25,8 +25,12 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "List joined Spaces in the unified Chat sidebar",
               "zh": "在统一聊天侧边栏中列出已加入的空间"
@@ -34,9 +38,11 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "own_data",
-            "mode": "rw",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "own_data",
+              "mode": "rw"
+            },
             "reason": {
               "en": "Access encrypted Chat channels and history across your joined Spaces",
               "zh": "访问已加入空间中的加密频道与消息历史"
@@ -44,43 +50,69 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "etc_members",
-            "mode": "ro"
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "members",
+              "mode": "ro"
+            }
           },
           {
-            "id": "vfs:mount",
-            "scope": "home_space",
-            "partition": "etc_member_aliases",
-            "mode": "ro"
-          },
-          {
-            "id": "domain:read",
-            "scope": "all_spaces",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.domains.all.read@1"
+              ]
+            },
             "reason": {
               "en": "Read member lists and private conversation subdomains across joined Spaces",
               "zh": "读取已加入空间的成员列表与私密会话子域"
             }
           },
           {
-            "id": "domain:manage",
-            "scope": "app_children"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.domains.children.manage@1"
+              ]
+            }
           },
           {
-            "id": "pubsub:watch"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pubsub.watch@1"
+              ]
+            }
           },
           {
-            "id": "pubsub:ephemeral"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pubsub.ephemeral@1"
+              ]
+            }
           },
           {
-            "id": "intent:pick_files"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.pick@1"
+              ]
+            }
           },
           {
-            "id": "intent:save_as"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.save_as@1"
+              ]
+            }
           },
           {
             "id": "io:media",
-            "scope": "microphone",
+            "arguments": {
+              "scope": "microphone"
+            },
             "reason": {
               "en": "Record voice messages saved as WAV attachments",
               "zh": "录制并发送 WAV 语音消息"

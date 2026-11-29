@@ -118,9 +118,9 @@ class _FakeHostGateway implements TrustedHostGateway {
   final List<String> listInstalledInDomainCalls = [];
   final List<String> kernelRpcMethods = [];
   List<String> workbenchCapabilities = const [
-    'sys:wm',
-    'sys:spaces:read',
-    'sys:host:asset_read',
+    'srv:connect:kernel.wm@1',
+    'srv:connect:kernel.spaces.read@1',
+    'srv:connect:kernel.host.assets.read@1',
   ];
   List<String> childCapabilities = const [];
   Map<String, Object?> envData = const {
@@ -246,12 +246,6 @@ class _FakeHostGateway implements TrustedHostGateway {
     closedInstances.add(instanceId);
     return const [];
   }
-
-  @override
-  Future<void> setSuspendable({
-    required int pid,
-    required bool suspendable,
-  }) async {}
 
   @override
   Future<List<int>> reportSurfaceCrashed({
@@ -687,8 +681,8 @@ void main() {
         // 1. Active workbench holding sys:wm (without sys:spaces:read or sys:host:asset_read),
         //    and a child holding sys:spaces:read (without sys:host:asset_read).
         final gw1 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['sys:wm']
-          ..childCapabilities = const ['sys:spaces:read'];
+          ..workbenchCapabilities = const ['srv:connect:kernel.wm@1']
+          ..childCapabilities = const ['srv:connect:kernel.spaces.read@1'];
         final backend1 = _FakeStageBackend();
         final ctrl1 = CompositorController(gateway: gw1, backend: backend1);
         try {
@@ -756,7 +750,7 @@ void main() {
 
         // 2. Active workbench lacking sys:wm (holding only sys:host:asset_read)
         final gw2 = _FakeHostGateway()
-          ..workbenchCapabilities = const ['sys:host:asset_read'];
+          ..workbenchCapabilities = const ['srv:connect:kernel.host.assets.read@1'];
         final backend2 = _FakeStageBackend();
         final ctrl2 = CompositorController(gateway: gw2, backend: backend2);
         try {
@@ -889,12 +883,13 @@ void main() {
 
           // Hidden/unfocused s2 MUST be rejected for interactive HostOperations
           for (final method in const [
-            'sys.pickFiles',
+            'portal.pick',
+            'permissions.request',
+            'permissions.setByHost',
             'sys.saveAs',
             'sys.open',
             'sys.setHostAsset',
             'pkg.installFromSource',
-            'sys.requestMount',
             'host.openSecurityAction',
             'members.createInvite',
             'members.revokeGrant',
@@ -918,13 +913,13 @@ void main() {
           }
 
           // Foreground focused s1 MUST be allowed
-          await ctrl.dispatchRpc(p1, 'sys.pickFiles', const <String, dynamic>{});
-          expect(gw.kernelRpcMethods, contains('$p1:sys.pickFiles'));
+          await ctrl.dispatchRpc(p1, 'portal.pick', const <String, dynamic>{});
+          expect(gw.kernelRpcMethods, contains('$p1:portal.pick'));
 
           // While a host modal is active, even focused s1 MUST be rejected
           ctrl.state.enterHostModal();
           await expectLater(
-            ctrl.dispatchRpc(p1, 'sys.pickFiles', const <String, dynamic>{}),
+            ctrl.dispatchRpc(p1, 'portal.pick', const <String, dynamic>{}),
             throwsA(
               isA<CompositorRpcError>().having(
                 (e) => e.code,

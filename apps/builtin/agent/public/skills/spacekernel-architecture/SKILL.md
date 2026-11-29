@@ -22,7 +22,9 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 | --- | --- | --- |
 | `/app` | Read-only (package tree) | The running app's own package bundle (`package.json`, `index.html`, `assets/*`, and bundled read-only assets such as `/app/skills/<name>/SKILL.md`). |
 | `/sys` | Read-only (memory FS) | Embedded client bootstrap bundle: `/sys/sdk/` (`spacekernel.js`, `loader.js`, `ui.css`) and `/sys/apps/<app-id>/`. |
+| `/local` | Read-only (local device) | Device-local metadata mirror (mounted only for Home-scoped processes holding `vfs:local`). |
 | `/space` | Explicit RO or RW | Active collaborative Space files, directories, and append-only logs (and `/domains/<domainHex>` for authorized child `AccessDomain`s). |
+| `/spaces/<hex>` | Explicit RO or RW | Per-Space partition slices (`files`, `data`, `apps`, `etc/members`, or full 5-partition `root`) granted via `vfs:mount` with `scope: "all_spaces"`. |
 | `/data` | Read-Write (App Domain Data) | App-private encrypted domain partition (`data/<packageKey>`). For Home-scoped apps like Agent, synced end-to-end encrypted across the user's devices via Personal Home (`/data/sessions/*.jsonl`, `/data/extensions/*.js`, `/data/skills/*/SKILL.md`). Structurally isolated from `/etc/*` and other packages. |
 | `/ctx/<space-slug>` | Explicit RO or RW | Collaborative Spaces explicitly mounted by the user into Agent context. All workspace reads/writes/edits/bash are strictly jailed inside `/ctx/*`. |
 | `/var` | Read-Write (local device) | Device-local cache and scratch storage (never synced). |
@@ -51,7 +53,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 ## 5. Creating or Packaging a Space Kernel App
 
 Each app directory contains:
-- `package.json` (`name`, `version`, `spaceApp: { schemaVersion: 1, displayName, description, icon, scope, units / entry, uiKit, capabilities }`)
+- `package.json` (`name`, `version`, `spaceApp: { schemaVersion: 1, displayName, description, icon, scope, units / entry, uiKit, capabilities }`, where each capability entry is an adjacently tagged object `{ id, arguments?, reason? }`)
 - `vite.config.mjs` using `defineSpaceAppConfig()` from `@spacekernel/sdk/vite`
 - `index.html` + compiled JS/CSS assets (`assets/main.js`, `assets/style.css`, `assets/icon.svg`)
 - Consume Host design tokens via CSS variables (`--ui-surface`, `--ui-ink`, `--ui-primary`, `--ui-border`, `--ui-font-mono`) so Light/Dark themes stay synchronized automatically.

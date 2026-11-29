@@ -8,6 +8,32 @@ import '../../theme/app_theme.dart';
 import '../../utils/clipboard_helper.dart';
 import '../../widgets/workspace_primitives.dart';
 
+enum InviteAudienceKind { targeted, open }
+
+class InviteAudienceSpec {
+  final InviteAudienceKind kind;
+  final String? targetUserHex;
+  final int? maxUses;
+
+  const InviteAudienceSpec({
+    required this.kind,
+    this.targetUserHex,
+    this.maxUses,
+  });
+}
+
+class CreatedInvitation {
+  final String invitationHex;
+  final String domainHex;
+  final String bundleHex;
+
+  const CreatedInvitation({
+    required this.invitationHex,
+    required this.domainHex,
+    required this.bundleHex,
+  });
+}
+
 class TrustedInviteResult {
   final String invitationHex;
   final String domainHex;
@@ -26,11 +52,11 @@ Future<TrustedInviteResult?> showTrustedInviteModal(
   BuildContext context, {
   required String spaceName,
   required GrantableRoleDto requestedRole,
-  required GrantAudienceSpecDto audience,
+  required InviteAudienceSpec audience,
   BigInt? expiresAtUnixSecs,
-  required Future<InvitationCreatedDto> Function(
+  required Future<CreatedInvitation> Function(
     GrantableRoleDto role,
-    GrantAudienceSpecDto audience,
+    InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
   ) onConfirm,
 }) {
@@ -62,7 +88,7 @@ final class _InviteSubmitting extends _TrustedInviteState {
 }
 
 final class _InviteCreated extends _TrustedInviteState {
-  final InvitationCreatedDto created;
+  final CreatedInvitation created;
   final bool copied;
 
   const _InviteCreated(this.created, {this.copied = false});
@@ -71,11 +97,11 @@ final class _InviteCreated extends _TrustedInviteState {
 class _TrustedInviteDialog extends StatefulWidget {
   final String spaceName;
   final GrantableRoleDto requestedRole;
-  final GrantAudienceSpecDto audience;
+  final InviteAudienceSpec audience;
   final BigInt? expiresAtUnixSecs;
-  final Future<InvitationCreatedDto> Function(
+  final Future<CreatedInvitation> Function(
     GrantableRoleDto role,
-    GrantAudienceSpecDto audience,
+    InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
   ) onConfirm;
 
@@ -95,13 +121,13 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
   _TrustedInviteState _state = const _InviteConfirming();
 
   String? get _targetUserHex => switch (widget.audience.kind) {
-    GrantAudienceDto.targeted => widget.audience.targetUserHex?.trim(),
-    GrantAudienceDto.open => null,
+    InviteAudienceKind.targeted => widget.audience.targetUserHex?.trim(),
+    InviteAudienceKind.open => null,
   };
 
   int? get _openMaxUses => switch (widget.audience.kind) {
-    GrantAudienceDto.open => widget.audience.maxUses,
-    GrantAudienceDto.targeted => null,
+    InviteAudienceKind.open => widget.audience.maxUses,
+    InviteAudienceKind.targeted => null,
   };
 
   String _formatExpiryTimestamp(BigInt unixSecs) {
@@ -147,7 +173,7 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
     }
   }
 
-  Future<void> _copyCode(InvitationCreatedDto created) async {
+  Future<void> _copyCode(CreatedInvitation created) async {
     final ok = await copyTextToClipboard(created.bundleHex);
     if (!mounted) return;
     if (ok && _state is _InviteCreated) {
@@ -302,7 +328,7 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                             ),
                           ),
                         ),
-                        if (widget.audience.kind == GrantAudienceDto.open) ...[
+                        if (widget.audience.kind == InviteAudienceKind.open) ...[
                           const SizedBox(height: 10),
                           _InviteScopeRow(
                             label: l10n.inviteMaxUsesLabel,
@@ -390,7 +416,7 @@ class _TrustedInviteDialogState extends State<_TrustedInviteDialog> {
                               domainHex: created.domainHex,
                               role: widget.requestedRole,
                               restricted: widget.audience.kind ==
-                                  GrantAudienceDto.targeted,
+                                  InviteAudienceKind.targeted,
                             ),
                           ),
                           child: Text(l10n.done),

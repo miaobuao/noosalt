@@ -455,29 +455,6 @@ impl From<BindingMatchKindDto> for model::BindingMatchKindInfo {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BindingEntryDto {
-    pub scope: BindingScopeDto,
-    pub match_kind: BindingMatchKindDto,
-    pub key: String,
-    pub target_package_id: String,
-    pub target_source_space_hex: Option<String>,
-    pub target_unit_id: Option<String>,
-}
-
-impl From<model::BindingEntryInfo> for BindingEntryDto {
-    fn from(v: model::BindingEntryInfo) -> Self {
-        Self {
-            scope: v.scope.into(),
-            match_kind: v.match_kind.into(),
-            key: v.key,
-            target_package_id: v.target_package_id,
-            target_source_space_hex: v.target_source_space_hex,
-            target_unit_id: v.target_unit_id,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenHandlerMatchTierDto {
     Exact,
@@ -571,24 +548,305 @@ impl From<model::HttpHostPolicyDecision> for HttpHostPolicyDecisionDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ApprovedHttpHostDto {
+pub struct PickedHandleDto {
+    pub handle_id: String,
+    pub kind: String,
+    pub path: String,
+    pub display_name: String,
+    pub writable: bool,
+    pub persistent: bool,
+    pub space_hex: Option<String>,
+    pub size: Option<u64>,
+}
+
+impl From<model::PickedHandleInfo> for PickedHandleDto {
+    fn from(v: model::PickedHandleInfo) -> Self {
+        Self {
+            handle_id: v.handle_id,
+            kind: v.kind,
+            path: v.path,
+            display_name: v.display_name,
+            writable: v.writable,
+            persistent: v.persistent,
+            space_hex: v.space_hex,
+            size: v.size,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PickedHandleOutcomeDto {
+    pub handle: PickedHandleDto,
+    pub mounts: Vec<VfsMountDto>,
+}
+
+impl From<model::PickedHandleOutcomeInfo> for PickedHandleOutcomeDto {
+    fn from(v: model::PickedHandleOutcomeInfo) -> Self {
+        Self {
+            handle: v.handle.into(),
+            mounts: v.mounts.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionTargetKindDto {
+    Capability,
+    HttpEndpoint,
+    Handle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionTargetDto {
+    pub kind: PermissionTargetKindDto,
+    pub key: Option<String>,
+    pub scheme: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub handle_id: Option<String>,
+}
+
+impl TryFrom<PermissionTargetDto> for model::PermissionTargetInput {
+    type Error = space_os::runtime_services::ClientError;
+
+    fn try_from(v: PermissionTargetDto) -> Result<Self, Self::Error> {
+        match v.kind {
+            PermissionTargetKindDto::Capability => Ok(Self::Capability {
+                key: v.key.unwrap_or_default(),
+            }),
+            PermissionTargetKindDto::HttpEndpoint => Ok(Self::HttpEndpoint {
+                scheme: v.scheme.unwrap_or_else(|| "https".to_owned()),
+                host: v.host.unwrap_or_default(),
+                port: v.port.unwrap_or(443),
+            }),
+            PermissionTargetKindDto::Handle => Ok(Self::Handle {
+                handle_id: v.handle_id.unwrap_or_default(),
+            }),
+        }
+    }
+}
+
+impl From<model::PermissionTargetInput> for PermissionTargetDto {
+    fn from(v: model::PermissionTargetInput) -> Self {
+        match v {
+            model::PermissionTargetInput::Capability { key } => Self {
+                kind: PermissionTargetKindDto::Capability,
+                key: Some(key),
+                scheme: None,
+                host: None,
+                port: None,
+                handle_id: None,
+            },
+            model::PermissionTargetInput::HttpEndpoint { scheme, host, port } => Self {
+                kind: PermissionTargetKindDto::HttpEndpoint,
+                key: None,
+                scheme: Some(scheme),
+                host: Some(host),
+                port: Some(port),
+                handle_id: None,
+            },
+            model::PermissionTargetInput::Handle { handle_id } => Self {
+                kind: PermissionTargetKindDto::Handle,
+                key: None,
+                scheme: None,
+                host: None,
+                port: None,
+                handle_id: Some(handle_id),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionStateDto {
+    Granted,
+    Prompt,
+    Denied,
+}
+
+impl From<model::PermissionStateKind> for PermissionStateDto {
+    fn from(v: model::PermissionStateKind) -> Self {
+        match v {
+            model::PermissionStateKind::Granted => Self::Granted,
+            model::PermissionStateKind::Prompt => Self::Prompt,
+            model::PermissionStateKind::Denied => Self::Denied,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionPersistenceDto {
+    Session,
+    Persistent,
+}
+
+impl From<model::PermissionPersistenceKind> for PermissionPersistenceDto {
+    fn from(v: model::PermissionPersistenceKind) -> Self {
+        match v {
+            model::PermissionPersistenceKind::Session => Self::Session,
+            model::PermissionPersistenceKind::Persistent => Self::Persistent,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionDecisionDto {
+    GrantSession,
+    GrantPersistent,
+    Prompt,
+    Deny,
+}
+
+impl From<PermissionDecisionDto> for model::PermissionDecisionKind {
+    fn from(v: PermissionDecisionDto) -> Self {
+        match v {
+            PermissionDecisionDto::GrantSession => Self::GrantSession,
+            PermissionDecisionDto::GrantPersistent => Self::GrantPersistent,
+            PermissionDecisionDto::Prompt => Self::Prompt,
+            PermissionDecisionDto::Deny => Self::Deny,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionQueryDto {
+    pub state: PermissionStateDto,
+    pub persistence: Option<PermissionPersistenceDto>,
+    pub handle: Option<PickedHandleDto>,
+}
+
+impl From<model::PermissionQueryInfo> for PermissionQueryDto {
+    fn from(v: model::PermissionQueryInfo) -> Self {
+        Self {
+            state: v.state.into(),
+            persistence: v.persistence.map(Into::into),
+            handle: v.handle.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionRequestOutcomeDto {
+    pub state: PermissionStateDto,
+    pub persistence: Option<PermissionPersistenceDto>,
+    pub approval_id: Option<String>,
+    pub reason: Option<String>,
+    pub handle: Option<PickedHandleDto>,
+}
+
+impl From<model::PermissionRequestOutcomeInfo> for PermissionRequestOutcomeDto {
+    fn from(v: model::PermissionRequestOutcomeInfo) -> Self {
+        Self {
+            state: v.state.into(),
+            persistence: v.persistence.map(Into::into),
+            approval_id: v.approval_id,
+            reason: v.reason,
+            handle: v.handle.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionProcessUpdateDto {
+    pub pid: u64,
+    pub mounts: Vec<VfsMountDto>,
+    pub capabilities: Vec<String>,
+}
+
+impl From<model::PermissionProcessUpdateInfo> for PermissionProcessUpdateDto {
+    fn from(v: model::PermissionProcessUpdateInfo) -> Self {
+        Self {
+            pid: v.pid,
+            mounts: v.mounts.into_iter().map(Into::into).collect(),
+            capabilities: v.capabilities,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermissionCommitDto {
+    pub state: PermissionStateDto,
+    pub persistence: Option<PermissionPersistenceDto>,
+    pub handle: Option<PickedHandleDto>,
+    pub updates: Vec<PermissionProcessUpdateDto>,
+}
+
+impl From<model::PermissionCommitInfo> for PermissionCommitDto {
+    fn from(v: model::PermissionCommitInfo) -> Self {
+        Self {
+            state: v.state.into(),
+            persistence: v.persistence.map(Into::into),
+            handle: v.handle.map(Into::into),
+            updates: v.updates.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubjectGrantItemDto {
+    pub target: PermissionTargetDto,
+    pub state: PermissionStateDto,
+    pub persistence: Option<PermissionPersistenceDto>,
+    pub handle: Option<PickedHandleDto>,
+}
+
+impl From<model::SubjectGrantItemInfo> for SubjectGrantItemDto {
+    fn from(v: model::SubjectGrantItemInfo) -> Self {
+        Self {
+            target: v.target.into(),
+            state: v.state.into(),
+            persistence: v.persistence.map(Into::into),
+            handle: v.handle.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubjectPermissionsDto {
     pub actor_hex: String,
     pub context_domain_hex: String,
     pub package_ref_key: String,
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub unit_id: String,
-    pub host: String,
-    pub port: u16,
+    pub app_name: HashMap<String, String>,
+    pub icon_data_url: Option<String>,
+    pub scope: DomainKindDto,
+    pub entries: Vec<SubjectGrantItemDto>,
 }
 
-impl From<model::ApprovedHttpHostInfo> for ApprovedHttpHostDto {
-    fn from(v: model::ApprovedHttpHostInfo) -> Self {
+impl From<model::SubjectPermissionsInfo> for SubjectPermissionsDto {
+    fn from(v: model::SubjectPermissionsInfo) -> Self {
         Self {
             actor_hex: v.actor_hex,
             context_domain_hex: v.context_domain_hex,
             package_ref_key: v.package_ref_key,
+            app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
             unit_id: v.unit_id,
-            host: v.host,
-            port: v.port,
+            app_name: v.app_name.into_iter().collect(),
+            icon_data_url: v.icon_data_url,
+            scope: v.scope.into(),
+            entries: v.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpacePickerEntryDto {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+impl From<model::SpacePickerEntryInfo> for SpacePickerEntryDto {
+    fn from(v: model::SpacePickerEntryInfo) -> Self {
+        Self {
+            name: v.name,
+            path: v.path,
+            is_dir: v.is_dir,
+            size: v.size,
         }
     }
 }
@@ -705,53 +963,6 @@ impl From<model::CommittedOpenInfo> for CommittedOpenDto {
             launched,
             pid,
             target: v.target.into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageInstallOutcomeDto {
-    pub summary: PackageSummaryDto,
-    pub killed_pids: Vec<u64>,
-}
-
-impl From<model::PackageInstallOutcomeInfo> for PackageInstallOutcomeDto {
-    fn from(v: model::PackageInstallOutcomeInfo) -> Self {
-        Self {
-            summary: v.summary.into(),
-            killed_pids: v.killed_pids,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageUpdateOutcomeDto {
-    pub reapproval_required: bool,
-    pub summary: PackageSummaryDto,
-    pub killed_pids: Vec<u64>,
-}
-
-impl From<model::PackageUpdateOutcomeInfo> for PackageUpdateOutcomeDto {
-    fn from(v: model::PackageUpdateOutcomeInfo) -> Self {
-        Self {
-            reapproval_required: v.reapproval_required,
-            summary: v.summary.into(),
-            killed_pids: v.killed_pids,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PackageUninstallOutcomeDto {
-    pub removed: bool,
-    pub killed_pids: Vec<u64>,
-}
-
-impl From<model::PackageUninstallOutcomeInfo> for PackageUninstallOutcomeDto {
-    fn from(v: model::PackageUninstallOutcomeInfo) -> Self {
-        Self {
-            removed: v.removed,
-            killed_pids: v.killed_pids,
         }
     }
 }

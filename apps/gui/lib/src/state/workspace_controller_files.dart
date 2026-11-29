@@ -413,6 +413,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     String method,
     String paramsJson, {
     Uint8List? binaryPayload,
+    String? hostApprovalId,
     BigInt? nodeId,
   }) =>
       gateway.srvCall(
@@ -422,6 +423,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         method: method,
         paramsJson: paramsJson,
         binaryPayload: binaryPayload,
+        hostApprovalId: hostApprovalId,
       );
 
   Future<void> srvDisconnect(
@@ -465,104 +467,4 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     _safeNotify();
     return info;
   }
-
-  Future<HostAssetInfoDto> hostSetAssetBytes({
-    required BigInt callerPid,
-    required String slot,
-    required String fileName,
-    required List<int> bytes,
-    BigInt? nodeId,
-  }) async {
-    final info = await gateway.hostSetAssetBytes(
-      nodeId: nodeId ?? _requireActiveNodeId(),
-      callerPid: callerPid,
-      slot: slot,
-      fileName: fileName,
-      bytes: bytes,
-    );
-    _hostAssets[info.slot] = info;
-    _safeNotify();
-    return info;
-  }
-
-  Future<void> hostClearAsset({
-    required BigInt callerPid,
-    required String slot,
-    BigInt? nodeId,
-  }) async {
-    await gateway.hostClearAsset(
-      nodeId: nodeId ?? _requireActiveNodeId(),
-      callerPid: callerPid,
-      slot: slot,
-    );
-    if (_hostAssets.remove(slot) != null) {
-      _safeNotify();
-    }
-  }
-
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt callerPid,
-    required String slot,
-    BigInt? nodeId,
-    bool updateCache = true,
-  }) async {
-    final info = await gateway.hostGetAssetMeta(
-      nodeId: nodeId ?? _requireActiveNodeId(),
-      callerPid: callerPid,
-      slot: slot,
-    );
-    if (updateCache) {
-      final prev = _hostAssets[slot];
-      if (info != prev) {
-        if (info == null) {
-          _hostAssets.remove(slot);
-        } else {
-          _hostAssets[info.slot] = info;
-        }
-        _safeNotify();
-      }
-    }
-    return info;
-  }
-
-  Future<VfsReadChunkDto> hostReadAssetRange({
-    required BigInt callerPid,
-    required String slot,
-    required BigInt offset,
-    required BigInt len,
-    BigInt? nodeId,
-  }) => gateway.hostReadAssetRange(
-    nodeId: nodeId ?? _requireActiveNodeId(),
-    callerPid: callerPid,
-    slot: slot,
-    offset: offset,
-    len: len,
-  );
-
-  Future<SafeRasterImageDto> mediaSanitizeRaster({
-    required List<int> bytes,
-    SafeImageBoundsDto? bounds,
-  }) => gateway.mediaSanitizeRaster(bytes: bytes, bounds: bounds);
-
-  Future<SafeRasterImageDto> mediaReadSafeImage({
-    required BigInt callerPid,
-    required String path,
-    SafeImageBoundsDto? bounds,
-    BigInt? nodeId,
-  }) => gateway.mediaReadSafeImage(
-    nodeId: nodeId ?? _requireActiveNodeId(),
-    callerPid: callerPid,
-    path: path,
-    bounds: bounds,
-  );
-
-  Future<void> procCheckSecurityAction({
-    required BigInt pid,
-    required SecurityActionGroupDto group,
-    BigInt? nodeId,
-  }) => gateway.procCheckSecurityAction(
-    nodeId: nodeId ?? _requireActiveNodeId(),
-    pid: pid,
-    group: group,
-  );
 }

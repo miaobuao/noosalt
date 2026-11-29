@@ -25,10 +25,20 @@
         "launchType": "specified",
         "capabilities": [
           {
-            "id": "intent:open"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.open@1"
+              ]
+            }
           },
           {
-            "id": "intent:save_as"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.save_as@1"
+              ]
+            }
           }
         ],
         "triggers": [

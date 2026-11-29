@@ -26,15 +26,19 @@
         "capabilities": [
           {
             "id": "vfs:mount",
-            "scope": "current_space",
-            "partition": "own_data",
-            "mode": "rw"
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "rw"
+            }
           },
           {
             "id": "io:http",
-            "hosts": [
-              "*"
-            ],
+            "arguments": {
+              "hosts": [
+                "*"
+              ]
+            },
             "reason": {
               "en": "Connect to user-configured LLM APIs and remote MCP servers",
               "zh": "连接用户配置的模型接口与远程 MCP 服务"
@@ -48,16 +52,24 @@
             }
           },
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.pick@1"
+              ]
+            },
             "reason": {
-              "en": "List joined Spaces to pick folders for Agent workspaces",
-              "zh": "列出已加入的空间以选择智能体工作区目录"
+              "en": "Pick Space folders and files to grant scoped access for Agent workspaces",
+              "zh": "通过系统选择器为智能体工作区授权空间目录与文件"
             }
           },
           {
-            "id": "sys:pkg",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pkg.read@1"
+              ]
+            },
             "reason": {
               "en": "Read system application bundles under /sys/apps for app creation",
               "zh": "读取 /sys/apps 下的系统应用包以便二开与复用"

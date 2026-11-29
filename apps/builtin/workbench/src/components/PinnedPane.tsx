@@ -248,9 +248,7 @@ export function PinnedPane(props: PinnedPaneProps) {
             >
               <Show when={activeInst() && activeInst()!.lifecycle.state !== "Running"}>
                 <span class="rounded-full bg-[var(--ui-surface-high)] px-3 py-1 text-xs text-[var(--ui-muted)]">
-                  {activeInst()?.lifecycle.state === "Resuming"
-                    ? props.dict.resuming
-                    : props.dict.dormant}
+                  {props.dict.dormant}
                 </span>
               </Show>
             </div>

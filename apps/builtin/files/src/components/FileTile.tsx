@@ -16,13 +16,15 @@ export interface FileTileProps {
   fullPath: string;
   isAppPkg: boolean;
   canWrite: boolean;
+  canExternalOpen?: boolean;
+  sublabelOverride?: string | null;
   selected: boolean;
   conflictCount?: number;
   isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
   onOpenDir: (fullPath: string) => void;
-  onOpenFile: (fullPath: string, forceChooser: boolean) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean, item: VfsDirEntry) => void;
   onResolveConflict?: (item: VfsDirEntry, fullPath: string) => void;
   onContextMenu: (
     e: MouseEvent,
@@ -39,6 +41,7 @@ const TILE_ACTION_CLASS =
 
 export function FileTile(props: FileTileProps) {
   const isDir = () => props.item.kind === "Directory";
+  const isAppendLog = () => props.item.kind === "AppendLog";
   const policyLabel = () => {
     const policy = props.item.writePolicy;
     if (policy === "managers_only") {
@@ -51,6 +54,8 @@ export function FileTile(props: FileTileProps) {
   };
 
   const sublabel = () => {
+    if (props.sublabelOverride) return props.sublabelOverride;
+    if (isAppendLog()) return props.dict.appendLogBadge;
     if (props.isAppPkg) return props.dict.appPackageLabel;
     if (isDir()) return props.dict.folderLabel;
     if (typeof props.item.size === "number") {
@@ -122,7 +127,7 @@ export function FileTile(props: FileTileProps) {
         )}
       </Show>
       <div class="tile-corner-actions absolute top-[5px] right-[5px] flex gap-0.5 opacity-0 transition-opacity duration-140 group-focus-within:opacity-100 group-hover:opacity-100">
-        <Show when={!isDir()}>
+        <Show when={!isDir() && !isAppendLog() && (props.canExternalOpen ?? true)}>
           <button
             type="button"
             class={TILE_ACTION_CLASS}
@@ -131,7 +136,7 @@ export function FileTile(props: FileTileProps) {
             aria-label={props.dict.openWith}
             onClick={(e) => {
               e.stopPropagation();
-              props.onOpenFile(props.fullPath, true);
+              props.onOpenFile(props.fullPath, true, props.item);
             }}
           >
             <ExternalLinkIcon size={13} strokeWidth={2} />
@@ -158,7 +163,7 @@ export function FileTile(props: FileTileProps) {
         onClick={() => {
           props.onSelect(props.fullPath);
           if (isDir()) props.onOpenDir(props.fullPath);
-          else props.onOpenFile(props.fullPath, false);
+          else props.onOpenFile(props.fullPath, false, props.item);
         }}
       >
         <FileThumbnail

@@ -40,30 +40,45 @@
         ],
         "capabilities": [
           {
-            "id": "sys:wm",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.wm@1"
+              ]
+            },
             "reason": {
               "en": "Launch, focus, tile, resume, and close application instances across spaces",
               "zh": "跨空间启动、聚焦、平铺、恢复与关闭应用实例"
             }
           },
           {
-            "id": "sys:pkg",
-            "scope": "read"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pkg.read@1"
+              ]
+            }
           },
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "Display joined spaces, roles, and sync status in the workspace sidebar",
               "zh": "在侧边栏展示已加入空间、角色与同步状态"
             }
           },
           {
-            "id": "sys:host",
-            "scopes": [
-              "prefs_read",
-              "asset_read"
-            ],
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.host.prefs.read@1",
+                "kernel.host.assets.read@1"
+              ]
+            },
             "reason": {
               "en": "Read display preferences and render the device-local workbench backdrop",
               "zh": "读取显示偏好并渲染设备本地工作台背景"
@@ -71,28 +86,44 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "current_space",
-            "partition": "own_data",
-            "mode": "rw"
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "rw"
+            }
           },
           {
             "id": "vfs:mount",
-            "scope": "home_space",
-            "partition": "etc_members",
-            "mode": "ro"
+            "arguments": {
+              "scope": "current_space",
+              "node": "members",
+              "mode": "ro"
+            }
           },
           {
-            "id": "pubsub:watch"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.pubsub.watch@1"
+              ]
+            }
           },
           {
-            "id": "intent:open"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.open@1"
+              ]
+            }
           },
           {
-            "id": "intent:security",
-            "actions": [
-              "space_lifecycle",
-              "account_and_device"
-            ],
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.security.space@1",
+                "kernel.portal.security.account@1"
+              ]
+            },
             "reason": {
               "en": "Trigger trusted host dialogs for accounts and creating or joining spaces",
               "zh": "触发受信任宿主弹窗以管理账号、创建或加入空间"

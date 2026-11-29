@@ -25,24 +25,36 @@
         "launchType": "singleton",
         "capabilities": [
           {
-            "id": "sys:spaces",
-            "scope": "read",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.spaces.read@1"
+              ]
+            },
             "reason": {
               "en": "List joined collaborative Spaces to manage members and invitations",
               "zh": "列出已加入的协作空间以管理成员和邀请"
             }
           },
           {
-            "id": "domain:read",
-            "scope": "all_spaces",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.domains.all.read@1"
+              ]
+            },
             "reason": {
               "en": "Read member rosters and active invitation grants across joined Spaces",
               "zh": "读取已加入空间的成员名册与有效邀请授权"
             }
           },
           {
-            "id": "domain:manage",
-            "scope": "space_governance",
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.domains.governance@1"
+              ]
+            },
             "reason": {
               "en": "Create or revoke invitations, adjust member roles, remove members, and transfer Space ownership",
               "zh": "创建或撤销邀请、调整成员角色、移除成员以及移交空间所有权"
@@ -50,26 +62,23 @@
           },
           {
             "id": "vfs:mount",
-            "scope": "all_spaces",
-            "partition": "etc_members",
-            "mode": "rw",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "members",
+              "mode": "rw"
+            },
             "reason": {
               "en": "Display member profiles and update your Space-specific nickname and avatar",
               "zh": "展示成员资料并更新你在当前空间的昵称与头像"
             }
           },
           {
-            "id": "vfs:mount",
-            "scope": "home_space",
-            "partition": "etc_member_aliases",
-            "mode": "rw",
-            "reason": {
-              "en": "Store and sync private local member remarks in your Personal Home",
-              "zh": "在个人空间中保存并同步你的私密成员备注"
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.portal.pick@1"
+              ]
             }
-          },
-          {
-            "id": "intent:pick_files"
           }
         ]
       }

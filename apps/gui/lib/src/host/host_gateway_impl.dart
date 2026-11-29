@@ -352,18 +352,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   }
 
   @override
-  Future<void> setSuspendable({
-    required int pid,
-    required bool suspendable,
-  }) async {
-    await controller.gateway.procSetSuspendable(
-      nodeId: nodeId,
-      pid: BigInt.from(pid),
-      suspendable: suspendable,
-    );
-  }
-
-  @override
   Future<List<int>> reportSurfaceCrashed({
     required int pid,
     required String reason,

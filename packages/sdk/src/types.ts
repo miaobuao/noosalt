@@ -15,14 +15,76 @@ export type PackageInstallStatus =
   | "UpdateAvailable";
 export type VfsNodeKind = "File" | "Directory" | "AppendLog";
 export type VfsLogReadDirection = "Forward" | "Backward";
-export type VfsMountScope = "current_space" | "home_space" | "all_spaces";
-export type VfsMountPartition =
+export type SpaceScope = "current_space" | "all_spaces";
+export type SpaceTreeNodeKind =
   | "files"
   | "own_data"
   | "apps"
-  | "etc_members"
-  | "etc_member_aliases";
+  | "members"
+  | "root";
 export type VfsMountMode = "ro" | "rw";
+
+export type KernelContract =
+  | "kernel.domains.children.read@1"
+  | "kernel.domains.children.manage@1"
+  | "kernel.domains.read@1"
+  | "kernel.domains.all.read@1"
+  | "kernel.domains.governance@1"
+  | "kernel.pubsub.watch@1"
+  | "kernel.pubsub.ephemeral@1"
+  | "kernel.pkg.read@1"
+  | "kernel.pkg.manage@1"
+  | "kernel.spaces.read@1"
+  | "kernel.host.prefs.read@1"
+  | "kernel.host.prefs.write@1"
+  | "kernel.host.node@1"
+  | "kernel.host.storage@1"
+  | "kernel.host.assets.read@1"
+  | "kernel.host.assets.write@1"
+  | "kernel.wm@1"
+  | "kernel.media@1"
+  | "kernel.portal.open@1"
+  | "kernel.portal.pick@1"
+  | "kernel.portal.save_as@1"
+  | "kernel.portal.host_asset@1"
+  | "kernel.portal.security.space@1"
+  | "kernel.portal.security.account@1";
+
+export type SpaceAppCapabilityGrant =
+  | {
+      id: "vfs:mount";
+      arguments: {
+        scope?: SpaceScope;
+        node: SpaceTreeNodeKind;
+        mode?: VfsMountMode;
+        subpath?: string;
+        mountPoint?: string;
+      };
+      reason?: LocalizedText;
+    }
+  | {
+      id: "vfs:local";
+      reason: LocalizedText;
+    }
+  | {
+      id: "srv:connect";
+      arguments: { contracts: Array<KernelContract | string> };
+      reason?: LocalizedText;
+    }
+  | {
+      id: "io:http";
+      arguments: { hosts: string[] };
+      reason: LocalizedText;
+    }
+  | {
+      id: "io:media";
+      arguments?: { scope?: "microphone" };
+      reason: LocalizedText;
+    }
+  | {
+      id: "io:shell";
+      reason: LocalizedText;
+    };
 
 export interface VfsLogEventBase {
   subkeyOwnerHex: string;
@@ -160,9 +222,7 @@ export type OperationId = string;
 
 export type InstanceLifecycleState =
   | { state: "Running"; pid: number }
-  | { state: "Suspending"; pid: number; suspendReqId: string }
-  | { state: "Dormant" }
-  | { state: "Resuming"; opId: string };
+  | { state: "Dormant" };
 
 export type InstanceCloseReason =
   | "user_closed"
@@ -202,7 +262,6 @@ export interface InstanceRecord {
   launchType: LaunchType;
   role: "window" | "layer";
   lifecycle: InstanceLifecycleState;
-  suspendable: boolean;
   activeTarget: OpenTarget | null;
   launchOrigin?: LaunchOrigin | null;
   windowTitle?: string | null;
@@ -974,9 +1033,67 @@ export interface ProfilePatch {
   avatarBytes?: Uint8Array | null;
 }
 
-export interface PickedFilePayload {
-  name: string;
-  bytes: Uint8Array;
+export interface PickedHandle {
+  handleId: string;
+  kind: "file" | "directory";
+  path: string;
+  displayName: string;
+  writable: boolean;
+  persistent: boolean;
+  spaceHex: string | null;
+  size: number | null;
+}
+
+export interface PortalPickOptions extends CallOptions {
+  kind?: "file" | "directory";
+  writable?: boolean;
+  persistent?: boolean;
+  multiple?: boolean;
+  source?: "device" | "space" | "any";
+  initialSpaceHex?: string | null;
+}
+
+export type PermissionTarget =
+  | { kind: "capability"; key: string }
+  | { kind: "httpEndpoint"; scheme?: "http" | "https"; host: string; port: number }
+  | { kind: "handle"; handleId: string };
+
+export type PermissionState = "granted" | "prompt" | "denied";
+export type PermissionPersistence = "session" | "persistent";
+export type HostPermissionDecision = "grant_persistent" | "prompt" | "deny";
+
+export interface PermissionResult {
+  state: PermissionState;
+  persistence: PermissionPersistence | null;
+  handle?: PickedHandle;
+}
+
+export interface SubjectGrantItem {
+  target: PermissionTarget;
+  state: PermissionState;
+  persistence: PermissionPersistence | null;
+  handle?: PickedHandle;
+}
+
+export interface SubjectPermissions {
+  actorHex: string;
+  contextDomainHex: string;
+  packageRefKey: string;
+  appId: string;
+  sourceSpaceHex: string | null;
+  unitId: string;
+  appName: LocalizedText;
+  iconDataUrl: string | null;
+  scope: "home" | "space";
+  entries: SubjectGrantItem[];
+}
+
+export interface SetPermissionByHostRequest {
+  contextDomainHex: string;
+  packageRefKey: string;
+  unitId: string;
+  target: PermissionTarget;
+  decision: HostPermissionDecision;
 }
 
 export type SysOpenResult =
@@ -1406,36 +1523,34 @@ export interface SpaceKernelApi {
     ) => Promise<VfsWriteChunkAck>;
     commitSaveAsStream: (sessionId: string, opts?: CallOptions) => Promise<OpenTarget>;
     abortSaveAs: (sessionId: string, opts?: CallOptions) => Promise<void>;
-    requestMount: (
-      mountPointOrOpts:
-        | string
-        | {
-            mountPoint: string;
-            spaceSubpath: string;
-            writable: boolean;
-            appName?: string;
-            signal?: AbortSignal;
-          },
-      spaceSubpath?: string,
-      writable?: boolean,
-      appName?: string,
-      opts?: CallOptions,
-    ) => Promise<VfsMountInfo[]>;
-    requestSpaceMount: (opts: {
-      spaceHex: string;
-      mountPoint: string;
-      spaceSubpath?: string;
-      writable?: boolean;
-      signal?: AbortSignal;
-    }) => Promise<VfsMountInfo[]>;
-    revokeMount: (mountPoint: string, opts?: CallOptions) => Promise<VfsMountInfo[]>;
-    pickFiles: (opts?: CallOptions) => Promise<PickedFilePayload[]>;
     setHostAsset: (
       slot: string,
       path: string,
       opts?: CallOptions,
     ) => Promise<SysSetHostAssetResult>;
     launchTarget: () => OpenTarget | null;
+  };
+  portal: {
+    pick: (opts?: PortalPickOptions) => Promise<PickedHandle[]>;
+  };
+  permissions: {
+    query: (
+      target: PermissionTarget,
+      opts?: CallOptions,
+    ) => Promise<PermissionResult>;
+    request: (
+      target: PermissionTarget,
+      opts?: CallOptions & { reason?: string },
+    ) => Promise<PermissionResult>;
+    revoke: (
+      target: PermissionTarget,
+      opts?: CallOptions,
+    ) => Promise<PermissionResult>;
+    listForActor: (opts?: CallOptions) => Promise<SubjectPermissions[]>;
+    setByHost: (
+      req: SetPermissionByHostRequest,
+      opts?: CallOptions,
+    ) => Promise<PermissionResult>;
   };
   pkg: {
     listInstalled: (opts?: ListInstalledOptions) => Promise<PackageSummary[]>;
@@ -1507,11 +1622,6 @@ export interface SpaceKernelApi {
   spaces: {
     list: (opts?: CallOptions) => Promise<SpaceStatusSummary[]>;
     subscribe: (fn: (spaces: SpaceStatusSummary[]) => void) => () => void;
-  };
-  lifecycle: {
-    setSuspendable: (suspendable: boolean, opts?: CallOptions) => Promise<void>;
-    onBeforeSuspend: (fn: () => void | Promise<void>) => () => void;
-    onSuspendCancelled: (fn: () => void) => () => void;
   };
   nav: {
     setCanGoBack: (canGoBack: boolean, opts?: CallOptions) => Promise<void>;

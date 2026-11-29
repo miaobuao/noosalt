@@ -8,7 +8,7 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
 
 class ApproverPairingDto {
   final String ceremonyHex;
@@ -70,34 +70,6 @@ class EnrolleePairingDto {
 
 enum EnrolleePairingPhaseDto { approverVerified, enrolled, rejected }
 
-enum GrantAudienceDto { targeted, open }
-
-class GrantAudienceSpecDto {
-  final GrantAudienceDto kind;
-  final String? targetUserHex;
-  final int? maxUses;
-
-  const GrantAudienceSpecDto({
-    required this.kind,
-    this.targetUserHex,
-    this.maxUses,
-  });
-
-  @override
-  int get hashCode => kind.hashCode ^ targetUserHex.hashCode ^ maxUses.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GrantAudienceSpecDto &&
-          runtimeType == other.runtimeType &&
-          kind == other.kind &&
-          targetUserHex == other.targetUserHex &&
-          maxUses == other.maxUses;
-}
-
-enum GrantLifecycleDto { active, revoked, exhausted, expired }
-
 class InvitationClaimedDto {
   final String invitationHex;
   final String domainHex;
@@ -127,31 +99,6 @@ class InvitationClaimedDto {
           domainHex == other.domainHex &&
           phase == other.phase &&
           hintSpaceName == other.hintSpaceName;
-}
-
-class InvitationCreatedDto {
-  final String invitationHex;
-  final String domainHex;
-  final String bundleHex;
-
-  const InvitationCreatedDto({
-    required this.invitationHex,
-    required this.domainHex,
-    required this.bundleHex,
-  });
-
-  @override
-  int get hashCode =>
-      invitationHex.hashCode ^ domainHex.hashCode ^ bundleHex.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is InvitationCreatedDto &&
-          runtimeType == other.runtimeType &&
-          invitationHex == other.invitationHex &&
-          domainHex == other.domainHex &&
-          bundleHex == other.bundleHex;
 }
 
 enum InvitationPhaseDto { admitted, pendingHost, rejected }
@@ -373,8 +320,6 @@ class ProfileTextUpdateDto {
 
 enum ProfileTextUpdateKindDto { keep, set_, clear }
 
-enum SecurityActionGroupDto { spaceLifecycle, accountAndDevice }
-
 class SelfProfileDto {
   final String? defaultDisplayName;
   final MemberAvatarDto? defaultAvatar;
@@ -412,69 +357,6 @@ class SelfProfileDto {
           spaceAvatar == other.spaceAvatar &&
           hasSpaceNameOverride == other.hasSpaceNameOverride &&
           hasSpaceAvatarOverride == other.hasSpaceAvatarOverride;
-}
-
-class SpaceGrantDto {
-  final String grantIdHex;
-  final String domainHex;
-  final String? spaceHex;
-  final String issuerHex;
-  final GrantableRoleDto role;
-  final bool includeHistory;
-  final GrantAudienceDto audienceKind;
-  final String? targetUserHex;
-  final int? maxUses;
-  final BigInt? expiresAtUnixSecs;
-  final int uses;
-  final GrantLifecycleDto lifecycle;
-
-  const SpaceGrantDto({
-    required this.grantIdHex,
-    required this.domainHex,
-    this.spaceHex,
-    required this.issuerHex,
-    required this.role,
-    required this.includeHistory,
-    required this.audienceKind,
-    this.targetUserHex,
-    this.maxUses,
-    this.expiresAtUnixSecs,
-    required this.uses,
-    required this.lifecycle,
-  });
-
-  @override
-  int get hashCode =>
-      grantIdHex.hashCode ^
-      domainHex.hashCode ^
-      spaceHex.hashCode ^
-      issuerHex.hashCode ^
-      role.hashCode ^
-      includeHistory.hashCode ^
-      audienceKind.hashCode ^
-      targetUserHex.hashCode ^
-      maxUses.hashCode ^
-      expiresAtUnixSecs.hashCode ^
-      uses.hashCode ^
-      lifecycle.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is SpaceGrantDto &&
-          runtimeType == other.runtimeType &&
-          grantIdHex == other.grantIdHex &&
-          domainHex == other.domainHex &&
-          spaceHex == other.spaceHex &&
-          issuerHex == other.issuerHex &&
-          role == other.role &&
-          includeHistory == other.includeHistory &&
-          audienceKind == other.audienceKind &&
-          targetUserHex == other.targetUserHex &&
-          maxUses == other.maxUses &&
-          expiresAtUnixSecs == other.expiresAtUnixSecs &&
-          uses == other.uses &&
-          lifecycle == other.lifecycle;
 }
 
 class SpaceSummaryDto {

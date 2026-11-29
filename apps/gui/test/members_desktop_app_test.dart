@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import 'package:gui/src/bridge/gateway.dart';
 import 'package:gui/src/runtime/app_web_surface_driver.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
+import 'package:gui/src/ui/screens/app_modals.dart';
 
 class _RecordingWebSurfaceDriver implements AppWebSurfaceDriver {
   final List<String> createdViewIds = [];
@@ -103,7 +105,7 @@ class _RecordingClientGateway implements ClientGateway {
     ({
       BigInt pid,
       GrantableRoleDto role,
-      GrantAudienceSpecDto audience,
+      InviteAudienceSpec audience,
       BigInt? expiresAtUnixSecs,
     })
   >
@@ -113,23 +115,35 @@ class _RecordingClientGateway implements ClientGateway {
   final List<String> removedMemberHexes = [];
   final List<String> transferredOwnerHexes = [];
   final List<
-    ({BigInt pid, String mountPoint, String spaceSubpath, bool writable})
+    ({
+      BigInt pid,
+      String spaceHex,
+      String subpath,
+      String kind,
+      bool writable,
+      bool persistent,
+    })
   >
-  grantMountCalls = [];
-  List<SpaceGrantDto> grants = [
-    const SpaceGrantDto(
-      grantIdHex: 'deadbeef11223344deadbeef11223344',
-      domainHex: 'dom_alpha',
-      spaceHex: 'space_alpha',
-      issuerHex: _ownerHex,
-      role: GrantableRoleDto.editor,
-      includeHistory: true,
-      audienceKind: GrantAudienceDto.open,
-      maxUses: 3,
-      uses: 1,
-      lifecycle: GrantLifecycleDto.active,
-    ),
+  portalGrantCalls = [];
+  final List<({BigInt pid, String approvalId, PermissionDecisionDto decision})>
+  permissionCommitCalls = [];
+  List<Map<String, Object?>> grants = [
+    <String, Object?>{
+      'grantIdHex': 'deadbeef11223344deadbeef11223344',
+      'domainHex': 'dom_alpha',
+      'spaceHex': 'space_alpha',
+      'issuerHex': _ownerHex,
+      'role': 'Editor',
+      'includeHistory': true,
+      'audience': <String, Object?>{'kind': 'open', 'maxUses': 3},
+      'expiresAtUnixSecs': null,
+      'uses': 1,
+      'lifecycle': 'active',
+    },
   ];
+  final Map<String, String> _srvServiceByConn = {};
+  final Set<String> _pendingApprovals = {};
+  int _srvSeq = 1;
   BigInt _nextPid = BigInt.from(10);
 
   static const String _ownerHex =
@@ -310,87 +324,138 @@ class _RecordingClientGateway implements ClientGateway {
   }) async => const [];
 
   @override
-  Future<List<SpaceGrantDto>> membersListGrants({
+  Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
-    String? spaceHex,
-  }) async => List<SpaceGrantDto>.of(grants);
-
-  @override
-  Future<ManagementActionResultDto> membersRevokeGrant({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String grantIdHex,
-    String? spaceHex,
+    required String serviceId,
+    String? versionRange,
   }) async {
-    revokedGrantIds.add(grantIdHex);
-    grants = grants
-        .map(
-          (g) => g.grantIdHex == grantIdHex
-              ? SpaceGrantDto(
-                  grantIdHex: g.grantIdHex,
-                  domainHex: g.domainHex,
-                  spaceHex: g.spaceHex,
-                  issuerHex: g.issuerHex,
-                  role: g.role,
-                  includeHistory: g.includeHistory,
-                  audienceKind: g.audienceKind,
-                  targetUserHex: g.targetUserHex,
-                  maxUses: g.maxUses,
-                  expiresAtUnixSecs: g.expiresAtUnixSecs,
-                  uses: g.uses,
-                  lifecycle: GrantLifecycleDto.revoked,
-                )
-              : g,
-        )
-        .toList(growable: false);
-    return const ManagementActionResultDto(controlHex: 'ctrl_revoke_1');
+    final connId = 'members_srv_${_srvSeq++}';
+    _srvServiceByConn[connId] = serviceId;
+    return ServiceConnectionInfoDto(
+      connectionId: connId,
+      serviceId: serviceId,
+    );
   }
 
   @override
-  Future<ManagementActionResultDto> membersSetRole({
+  Future<ServiceCallResponseDto> srvCall({
     required BigInt nodeId,
     required BigInt pid,
-    required String userHex,
-    required GrantableRoleDto role,
-    String? spaceHex,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+    String? hostApprovalId,
   }) async {
-    setRoleCalls.add((userHex: userHex, role: role));
-    return const ManagementActionResultDto(controlHex: 'ctrl_role_1');
-  }
-
-  @override
-  Future<ManagementActionResultDto> membersRemoveMember({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String userHex,
-    String? spaceHex,
-  }) async {
-    removedMemberHexes.add(userHex);
-    return const ManagementActionResultDto(controlHex: 'ctrl_remove_1');
-  }
-
-  @override
-  Future<ManagementActionResultDto> membersTransferOwnership({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String newOwnerHex,
-    String? spaceHex,
-  }) async {
-    transferredOwnerHexes.add(newOwnerHex);
-    return const ManagementActionResultDto(controlHex: 'ctrl_transfer_1');
+    final serviceId = _srvServiceByConn[connectionId] ?? '';
+    final params = Map<String, dynamic>.from(jsonDecode(paramsJson) as Map);
+    if (serviceId == 'kernel.host.assets.read@1' && method == 'getMeta') {
+      return const ServiceCallResponseDto(resultJson: '{"asset":null}');
+    }
+    if (serviceId == 'kernel.pkg.read@1' && method == 'listInstalled') {
+      return const ServiceCallResponseDto(resultJson: '[]');
+    }
+    if (serviceId == 'kernel.domains.governance@1') {
+      if (method == 'listGrants') {
+        return ServiceCallResponseDto(resultJson: jsonEncode(grants));
+      }
+      if (hostApprovalId == null) {
+        final apprId = 'appr_gov_${_srvSeq++}';
+        _pendingApprovals.add(apprId);
+        return ServiceCallResponseDto(
+          resultJson: 'null',
+          pendingApproval: PendingHostApprovalPromptDto(
+            approvalId: apprId,
+            contract: serviceId,
+            operation: method,
+            detailsJson: '{}',
+          ),
+        );
+      }
+      if (!_pendingApprovals.remove(hostApprovalId)) {
+        throw const ClientErrorDto(
+          code: ClientErrorCodeDto.permissionDenied,
+          message: 'invalid or replayed approval token',
+        );
+      }
+      if (method == 'createInvitation') {
+        final roleStr = params['role']?.toString() ?? 'Editor';
+        final role = switch (roleStr) {
+          'Manager' => GrantableRoleDto.manager,
+          'Viewer' => GrantableRoleDto.viewer,
+          _ => GrantableRoleDto.editor,
+        };
+        final audMap = Map<String, dynamic>.from(params['audience'] as Map);
+        final aud = audMap['kind'] == 'targeted'
+            ? InviteAudienceSpec(
+                kind: InviteAudienceKind.targeted,
+                targetUserHex: audMap['targetUserHex']?.toString(),
+              )
+            : InviteAudienceSpec(
+                kind: InviteAudienceKind.open,
+                maxUses: (audMap['maxUses'] as num?)?.toInt(),
+              );
+        final expRaw = params['expiresAtUnixSecs'] as num?;
+        inviteCalls.add((
+          pid: pid,
+          role: role,
+          audience: aud,
+          expiresAtUnixSecs: expRaw == null ? null : BigInt.from(expRaw.toInt()),
+        ));
+        return ServiceCallResponseDto(
+          resultJson: jsonEncode(<String, Object?>{
+            'invitationHex': _invitationHex,
+            'domainHex': 'dom_alpha',
+            'bundleHex': _secretBundleHex,
+          }),
+        );
+      }
+      if (method == 'revokeGrant') {
+        final grantIdHex = params['grantIdHex']?.toString() ?? '';
+        revokedGrantIds.add(grantIdHex);
+        grants = grants
+            .map(
+              (g) => g['grantIdHex'] == grantIdHex
+                  ? <String, Object?>{...g, 'lifecycle': 'revoked'}
+                  : g,
+            )
+            .toList(growable: false);
+        return const ServiceCallResponseDto(
+          resultJson: '{"status":"revoked","controlHex":"ctrl_revoke_1"}',
+        );
+      }
+      if (method == 'setRole') {
+        final userHex = params['userHex']?.toString() ?? '';
+        final role = switch (params['role']?.toString()) {
+          'Manager' => GrantableRoleDto.manager,
+          'Viewer' => GrantableRoleDto.viewer,
+          _ => GrantableRoleDto.editor,
+        };
+        setRoleCalls.add((userHex: userHex, role: role));
+        return const ServiceCallResponseDto(
+          resultJson: '{"status":"updated","controlHex":"ctrl_role_1"}',
+        );
+      }
+      if (method == 'removeMember') {
+        removedMemberHexes.add(params['userHex']?.toString() ?? '');
+        return const ServiceCallResponseDto(
+          resultJson: '{"status":"removed","controlHex":"ctrl_remove_1"}',
+        );
+      }
+      if (method == 'transferOwnership') {
+        transferredOwnerHexes.add(params['newOwnerHex']?.toString() ?? '');
+        return const ServiceCallResponseDto(
+          resultJson: '{"status":"transferred","controlHex":"ctrl_transfer_1"}',
+        );
+      }
+    }
+    return const ServiceCallResponseDto(resultJson: 'null');
   }
 
   @override
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
       null;
-
-  @override
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) async => null;
 
   @override
   Future<List<ApproverPairingDto>> listPairings({
@@ -434,10 +499,10 @@ class _RecordingClientGateway implements ClientGateway {
       appFiles: const [],
       mounts: const [],
       capabilities: const [
-        'sys:wm',
-        'sys:spaces:read',
-        'sys:pkg:read',
-        'intent:open',
+        'srv:connect:kernel.wm@1',
+        'srv:connect:kernel.spaces.read@1',
+        'srv:connect:kernel.pkg.read@1',
+        'srv:connect:kernel.portal.open@1',
       ],
       httpHosts: const [],
     );
@@ -475,46 +540,112 @@ class _RecordingClientGateway implements ClientGateway {
       mounts: const [],
       capabilities: appId == 'sys.members'
           ? const [
-              'domain:read:current_space',
-              'domain:manage:space_governance',
-              'vfs:mount:current_space:etc_members:ro',
+              'srv:connect:kernel.domains.read@1',
+              'srv:connect:kernel.domains.governance@1',
+              'srv:connect:kernel.portal.pick@1',
+              'vfs:mount:current_space:members:ro',
             ]
           : const [
-              'intent:pick_files',
-              'intent:open',
+              'srv:connect:kernel.portal.pick@1',
+              'srv:connect:kernel.portal.open@1',
             ],
       httpHosts: const [],
     );
   }
 
   @override
-  Future<List<VfsMountDto>> procGrantMount({
+  Future<List<SpacePickerEntryDto>> portalListSpacePickerEntries({
     required BigInt nodeId,
-    required BigInt pid,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
+    required String spaceHex,
+    required String subpath,
   }) async {
-    grantMountCalls.add((
-      pid: pid,
-      mountPoint: mountPoint,
-      spaceSubpath: spaceSubpath,
-      writable: writable,
-    ));
-    return [
-      VfsMountDto(
-        mountPoint: mountPoint,
-        readonly: !writable,
-        source: 'space:$spaceSubpath',
-      ),
-    ];
+    if (subpath == '/') {
+      return [
+        SpacePickerEntryDto(
+          name: 'docs',
+          path: '/docs',
+          isDir: true,
+          size: BigInt.zero,
+        ),
+      ];
+    }
+    return const [];
   }
 
   @override
-  Future<List<PackageSummaryDto>> pkgListInstalled({
+  Future<PickedHandleOutcomeDto> portalGrantPickedSpaceHandle({
     required BigInt nodeId,
     required BigInt pid,
-  }) async => const [];
+    required String spaceHex,
+    required String subpath,
+    required String kind,
+    required bool writable,
+    required bool persistent,
+    String? displayNameOverride,
+  }) async {
+    portalGrantCalls.add((
+      pid: pid,
+      spaceHex: spaceHex,
+      subpath: subpath,
+      kind: kind,
+      writable: writable,
+      persistent: persistent,
+    ));
+    return PickedHandleOutcomeDto(
+      handle: PickedHandleDto(
+        handleId: 'hs_docs',
+        kind: kind,
+        path: '/open/hs_docs',
+        displayName: displayNameOverride ?? 'docs',
+        writable: writable,
+        persistent: persistent,
+        spaceHex: spaceHex,
+      ),
+      mounts: [
+        VfsMountDto(
+          mountPoint: '/open/hs_docs',
+          readonly: !writable,
+          source: 'space:$spaceHex:$subpath',
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<PermissionRequestOutcomeDto> permissionsPrepareRequest({
+    required BigInt nodeId,
+    required BigInt pid,
+    required PermissionTargetDto target,
+  }) async => const PermissionRequestOutcomeDto(
+    state: PermissionStateDto.prompt,
+    approvalId: 'appr_1',
+    reason: 'Needs access for test',
+  );
+
+  @override
+  Future<PermissionCommitDto> permissionsCommitApproval({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String approvalId,
+    required PermissionDecisionDto decision,
+  }) async {
+    permissionCommitCalls.add((
+      pid: pid,
+      approvalId: approvalId,
+      decision: decision,
+    ));
+    final granted = decision == PermissionDecisionDto.grantPersistent ||
+        decision == PermissionDecisionDto.grantSession;
+    return PermissionCommitDto(
+      state: granted ? PermissionStateDto.granted : PermissionStateDto.denied,
+      persistence: decision == PermissionDecisionDto.grantPersistent
+          ? PermissionPersistenceDto.persistent
+          : (decision == PermissionDecisionDto.grantSession
+                ? PermissionPersistenceDto.session
+                : null),
+      updates: const [],
+    );
+  }
 
   @override
   Future<List<BigInt>> procKill({
@@ -545,28 +676,6 @@ class _RecordingClientGateway implements ClientGateway {
       hasSpaceAvatarOverride: false,
     ),
   ];
-
-  @override
-  Future<InvitationCreatedDto> membersCreateInvitation({
-    required BigInt nodeId,
-    required BigInt pid,
-    required GrantableRoleDto role,
-    required GrantAudienceSpecDto audience,
-    BigInt? expiresAtUnixSecs,
-    String? spaceHex,
-  }) async {
-    inviteCalls.add((
-      pid: pid,
-      role: role,
-      audience: audience,
-      expiresAtUnixSecs: expiresAtUnixSecs,
-    ));
-    return const InvitationCreatedDto(
-      invitationHex: _invitationHex,
-      domainHex: 'dom_alpha',
-      bundleHex: _secretBundleHex,
-    );
-  }
 
   @override
   Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);
@@ -671,7 +780,7 @@ void main() {
       expect(gateway.inviteCalls, hasLength(1));
       expect(gateway.inviteCalls.single.pid, membersPid);
       expect(gateway.inviteCalls.single.role, GrantableRoleDto.editor);
-      expect(gateway.inviteCalls.single.audience.kind, GrantAudienceDto.open);
+      expect(gateway.inviteCalls.single.audience.kind, InviteAudienceKind.open);
       expect(gateway.inviteCalls.single.audience.maxUses, 1);
       expect(gateway.inviteCalls.single.expiresAtUnixSecs, isNull);
 
@@ -797,7 +906,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('trusted_invite_confirm')));
       await tester.pumpAndSettle();
       expect(gateway.inviteCalls, hasLength(1));
-      expect(gateway.inviteCalls.single.audience.kind, GrantAudienceDto.open);
+      expect(gateway.inviteCalls.single.audience.kind, InviteAudienceKind.open);
       expect(gateway.inviteCalls.single.audience.maxUses, isNull);
       expect(
         gateway.inviteCalls.single.expiresAtUnixSecs,
@@ -919,22 +1028,56 @@ void main() {
       expect(gateway.transferredOwnerHexes, [_RecordingClientGateway._editorHex]);
 
       dispatcher.syncFocusedPid(membersPid);
-      final mountFuture = dispatcher.dispatch(membersPid, 'sys.requestMount', {
-        'mountPoint': '/space/shared',
-        'spaceSubpath': '/docs',
+      final pickFuture = dispatcher.dispatch(membersPid, 'portal.pick', {
+        'kind': 'directory',
         'writable': true,
+        'persistent': true,
       });
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('mount_grant_confirm')), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('mount_grant_confirm')));
+      expect(find.byKey(const ValueKey('portal_picker_dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('portal_entry_/docs')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('portal_picker_confirm')));
       await tester.pumpAndSettle();
 
-      final mounts = (await mountFuture)! as List;
-      expect(mounts, hasLength(1));
-      expect((mounts.single as Map)['mountPoint'], '/space/shared');
-      expect(gateway.grantMountCalls, hasLength(1));
-      expect(gateway.grantMountCalls.single.pid, membersPid);
-      expect(gateway.grantMountCalls.single.spaceSubpath, '/docs');
+      final handles = (await pickFuture)! as List;
+      expect(handles, hasLength(1));
+      expect((handles.single as Map)['path'], '/open/hs_docs');
+      expect(gateway.portalGrantCalls, hasLength(1));
+      expect(gateway.portalGrantCalls.single.pid, membersPid);
+      expect(gateway.portalGrantCalls.single.subpath, '/docs');
+      expect(gateway.portalGrantCalls.single.writable, isTrue);
+      expect(gateway.portalGrantCalls.single.persistent, isTrue);
+
+      // Unified L5 Capability Grant Sheet flow via permissions.request.
+      dispatcher.syncFocusedPid(membersPid);
+      final permFuture = dispatcher.dispatch(
+        membersPid,
+        'permissions.request',
+        {
+          'kind': 'httpEndpoint',
+          'scheme': 'https',
+          'host': 'api.example.com',
+          'port': 443,
+        },
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('capability_grant_dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('capability_grant_persistent')),
+      );
+      await tester.pumpAndSettle();
+      final permResult = (await permFuture)! as Map<String, Object?>;
+      expect(permResult['state'], 'granted');
+      expect(permResult['persistence'], 'persistent');
+      expect(gateway.permissionCommitCalls, hasLength(1));
+      expect(
+        gateway.permissionCommitCalls.single.decision,
+        PermissionDecisionDto.grantPersistent,
+      );
 
       await tester.runAsync(() async {
         controller.dispose();

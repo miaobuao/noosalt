@@ -150,66 +150,66 @@ abstract interface class ClientGateway {
     required BigInt pid,
   });
 
-  Future<List<VfsMountDto>> procGrantMount({
+  Future<List<SpacePickerEntryDto>> portalListSpacePickerEntries({
     required BigInt nodeId,
-    required BigInt pid,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
+    required String spaceHex,
+    required String subpath,
   });
 
-  Future<List<VfsMountDto>> procGrantSpaceMount({
+  Future<PickedHandleOutcomeDto> portalGrantPickedSpaceHandle({
     required BigInt nodeId,
     required BigInt pid,
     required String spaceHex,
-    required String mountPoint,
-    required String spaceSubpath,
+    required String subpath,
+    required String kind,
     required bool writable,
+    required bool persistent,
+    String? displayNameOverride,
   });
 
-  Future<List<VfsMountDto>> procRevokeMount({
+  Future<PickedHandleOutcomeDto> portalGrantPickedHostFile({
     required BigInt nodeId,
     required BigInt pid,
-    required String mountPoint,
+    required String fileName,
+    required List<int> bytes,
   });
 
-  Future<List<PackageSummaryDto>> pkgListInstalled({
+  Future<PermissionQueryDto> permissionsQuery({
     required BigInt nodeId,
     required BigInt pid,
+    required PermissionTargetDto target,
   });
 
-  Future<PackageSummaryDto> pkgInspectSource({
+  Future<PermissionRequestOutcomeDto> permissionsPrepareRequest({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
+    required PermissionTargetDto target,
   });
 
-  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
+  Future<PermissionCommitDto> permissionsCommitApproval({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required List<AppMountSpecDto> approvedMounts,
-    required List<String> approvedCapabilities,
-    required PackageAvailabilityDto availability,
-    required BigInt installedAtMs,
-    String? expectedSourceHashHex,
+    required String approvalId,
+    required PermissionDecisionDto decision,
   });
 
-  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+  Future<PermissionCommitDto> permissionsRevokeSelf({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required BigInt installedAtMs,
+    required PermissionTargetDto target,
   });
 
-  Future<PackageUninstallOutcomeDto> pkgUninstall({
+  Future<List<SubjectPermissionsDto>> permissionsListForActor({
     required BigInt nodeId,
-    required BigInt pid,
-    String? sourceSpaceHex,
-    required String appId,
+  });
+
+  Future<PermissionCommitDto> permissionsSetByHost({
+    required BigInt nodeId,
+    required String contextDomainHex,
+    required String packageRefKey,
+    required String unitId,
+    required PermissionTargetDto target,
+    required PermissionDecisionDto decision,
   });
 
   Future<OpenResolutionDto> sysResolveOpen({
@@ -282,70 +282,6 @@ abstract interface class ClientGateway {
     required String slot,
     required String path,
     required String expectedSourcePin,
-  });
-
-  Future<HostAssetInfoDto> hostSetAssetBytes({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String fileName,
-    required List<int> bytes,
-  });
-
-  Future<void> hostClearAsset({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  });
-
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  });
-
-  Future<VfsReadChunkDto> hostReadAssetRange({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required BigInt offset,
-    required BigInt len,
-  });
-
-  Future<SafeRasterImageDto> mediaSanitizeRaster({
-    required List<int> bytes,
-    SafeImageBoundsDto? bounds,
-  });
-
-  Future<SafeRasterImageDto> mediaReadSafeImage({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String path,
-    SafeImageBoundsDto? bounds,
-  });
-
-  Future<List<BindingEntryDto>> bindingsList({
-    required BigInt nodeId,
-    required BigInt pid,
-  });
-
-  Future<void> bindingsSet({
-    required BigInt nodeId,
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
-    required String targetPackageId,
-    String? targetSourceSpaceHex,
-    String? targetUnitId,
-  });
-
-  Future<void> bindingsClear({
-    required BigInt nodeId,
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
   });
 
   Future<VfsStatDto> vfsStat({
@@ -618,56 +554,6 @@ abstract interface class ClientGateway {
     String? alias,
   });
 
-  Future<InvitationCreatedDto> membersCreateInvitation({
-    required BigInt nodeId,
-    required BigInt pid,
-    required GrantableRoleDto role,
-    required GrantAudienceSpecDto audience,
-    BigInt? expiresAtUnixSecs,
-    String? spaceHex,
-  });
-
-  Future<List<SpaceGrantDto>> membersListGrants({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  });
-
-  Future<ManagementActionResultDto> membersRevokeGrant({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String grantIdHex,
-    String? spaceHex,
-  });
-
-  Future<ManagementActionResultDto> membersSetRole({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String userHex,
-    required GrantableRoleDto role,
-    String? spaceHex,
-  });
-
-  Future<ManagementActionResultDto> membersRemoveMember({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String userHex,
-    String? spaceHex,
-  });
-
-  Future<ManagementActionResultDto> membersTransferOwnership({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String newOwnerHex,
-    String? spaceHex,
-  });
-
-  Future<void> procCheckSecurityAction({
-    required BigInt nodeId,
-    required BigInt pid,
-    required SecurityActionGroupDto group,
-  });
-
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
     String? keyFile,
@@ -731,6 +617,7 @@ abstract interface class ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    String? hostApprovalId,
   });
 
   Future<void> srvDisconnect({
@@ -745,27 +632,6 @@ abstract interface class ClientGateway {
     required String scheme,
     required String host,
     required int port,
-  });
-
-  Future<ApprovedHttpHostDto> procApproveHttpHost({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String host,
-    required int port,
-    required bool persist,
-  });
-
-  Future<bool> revokeApprovedHttpHost({
-    required BigInt nodeId,
-    required String contextDomainHex,
-    required String packageRefKey,
-    required String unitId,
-    required String host,
-    required int port,
-  });
-
-  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({
-    required BigInt nodeId,
   });
 
   Future<BigInt> mergeAppDataConflicts({
@@ -800,12 +666,6 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt workbenchPid,
     required String instanceId,
-  });
-
-  Future<bool> procSetSuspendable({
-    required BigInt nodeId,
-    required BigInt pid,
-    required bool suspendable,
   });
 
   Future<String?> procReportSurfaceCrashed({
@@ -1064,123 +924,117 @@ class FrbClientGateway implements ClientGateway {
       frb.procKill(nodeId: nodeId, pid: pid);
 
   @override
-  Future<List<VfsMountDto>> procGrantMount({
+  Future<List<SpacePickerEntryDto>> portalListSpacePickerEntries({
     required BigInt nodeId,
-    required BigInt pid,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
-  }) =>
-      frb.procGrantMount(
-        nodeId: nodeId,
-        pid: pid,
-        mountPoint: mountPoint,
-        spaceSubpath: spaceSubpath,
-        writable: writable,
-      );
+    required String spaceHex,
+    required String subpath,
+  }) => frb.portalListSpacePickerEntries(
+    nodeId: nodeId,
+    spaceHex: spaceHex,
+    subpath: subpath,
+  );
 
   @override
-  Future<List<VfsMountDto>> procGrantSpaceMount({
+  Future<PickedHandleOutcomeDto> portalGrantPickedSpaceHandle({
     required BigInt nodeId,
     required BigInt pid,
     required String spaceHex,
-    required String mountPoint,
-    required String spaceSubpath,
+    required String subpath,
+    required String kind,
     required bool writable,
-  }) => frb.procGrantSpaceMount(
+    required bool persistent,
+    String? displayNameOverride,
+  }) => frb.portalGrantPickedSpaceHandle(
     nodeId: nodeId,
     pid: pid,
     spaceHex: spaceHex,
-    mountPoint: mountPoint,
-    spaceSubpath: spaceSubpath,
+    subpath: subpath,
+    kind: kind,
     writable: writable,
+    persistent: persistent,
+    displayNameOverride: displayNameOverride,
   );
 
   @override
-  Future<List<VfsMountDto>> procRevokeMount({
+  Future<PickedHandleOutcomeDto> portalGrantPickedHostFile({
     required BigInt nodeId,
     required BigInt pid,
-    required String mountPoint,
-  }) => frb.procRevokeMount(
+    required String fileName,
+    required List<int> bytes,
+  }) => frb.portalGrantPickedHostFile(
     nodeId: nodeId,
     pid: pid,
-    mountPoint: mountPoint,
+    fileName: fileName,
+    bytes: bytes,
   );
 
   @override
-  Future<List<PackageSummaryDto>> pkgListInstalled({
+  Future<PermissionQueryDto> permissionsQuery({
     required BigInt nodeId,
     required BigInt pid,
-  }) =>
-      frb.pkgListInstalled(nodeId: nodeId, pid: pid);
+    required PermissionTargetDto target,
+  }) => frb.permissionsQuery(
+    nodeId: nodeId,
+    pid: pid,
+    target: target,
+  );
 
   @override
-  Future<PackageSummaryDto> pkgInspectSource({
+  Future<PermissionRequestOutcomeDto> permissionsPrepareRequest({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-  }) =>
-      frb.pkgInspectSource(
-        nodeId: nodeId,
-        pid: pid,
-        sourceSpaceHex: sourceSpaceHex,
-        sourcePath: sourcePath,
-      );
+    required PermissionTargetDto target,
+  }) => frb.permissionsPrepareRequest(
+    nodeId: nodeId,
+    pid: pid,
+    target: target,
+  );
 
   @override
-  Future<PackageInstallOutcomeDto> pkgInstallFromSource({
+  Future<PermissionCommitDto> permissionsCommitApproval({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required List<AppMountSpecDto> approvedMounts,
-    required List<String> approvedCapabilities,
-    required PackageAvailabilityDto availability,
-    required BigInt installedAtMs,
-    String? expectedSourceHashHex,
-  }) =>
-      frb.pkgInstallFromSource(
-        nodeId: nodeId,
-        pid: pid,
-        sourceSpaceHex: sourceSpaceHex,
-        sourcePath: sourcePath,
-        approvedMounts: approvedMounts,
-        approvedCapabilities: approvedCapabilities,
-        availability: availability,
-        installedAtMs: installedAtMs,
-        expectedSourceHashHex: expectedSourceHashHex,
-      );
+    required String approvalId,
+    required PermissionDecisionDto decision,
+  }) => frb.permissionsCommitApproval(
+    nodeId: nodeId,
+    pid: pid,
+    approvalId: approvalId,
+    decision: decision,
+  );
 
   @override
-  Future<PackageUpdateOutcomeDto> pkgUpdateIfNotExpanded({
+  Future<PermissionCommitDto> permissionsRevokeSelf({
     required BigInt nodeId,
     required BigInt pid,
-    String? sourceSpaceHex,
-    required String sourcePath,
-    required BigInt installedAtMs,
-  }) =>
-      frb.pkgUpdateIfNotExpanded(
-        nodeId: nodeId,
-        pid: pid,
-        sourceSpaceHex: sourceSpaceHex,
-        sourcePath: sourcePath,
-        installedAtMs: installedAtMs,
-      );
+    required PermissionTargetDto target,
+  }) => frb.permissionsRevokeSelf(
+    nodeId: nodeId,
+    pid: pid,
+    target: target,
+  );
 
   @override
-  Future<PackageUninstallOutcomeDto> pkgUninstall({
+  Future<List<SubjectPermissionsDto>> permissionsListForActor({
     required BigInt nodeId,
-    required BigInt pid,
-    String? sourceSpaceHex,
-    required String appId,
-  }) =>
-      frb.pkgUninstall(
-        nodeId: nodeId,
-        pid: pid,
-        sourceSpaceHex: sourceSpaceHex,
-        appId: appId,
-      );
+  }) => frb.permissionsListForActor(nodeId: nodeId);
+
+  @override
+  Future<PermissionCommitDto> permissionsSetByHost({
+    required BigInt nodeId,
+    required String contextDomainHex,
+    required String packageRefKey,
+    required String unitId,
+    required PermissionTargetDto target,
+    required PermissionDecisionDto decision,
+  }) => frb.permissionsSetByHost(
+    nodeId: nodeId,
+    contextDomainHex: contextDomainHex,
+    packageRefKey: packageRefKey,
+    unitId: unitId,
+    target: target,
+    decision: decision,
+  );
 
   @override
   Future<OpenResolutionDto> sysResolveOpen({
@@ -1324,120 +1178,6 @@ class FrbClientGateway implements ClientGateway {
         slot: slot,
         path: path,
         expectedSourcePin: expectedSourcePin,
-      );
-
-  @override
-  Future<HostAssetInfoDto> hostSetAssetBytes({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String fileName,
-    required List<int> bytes,
-  }) =>
-      frb.hostSetAssetBytes(
-        nodeId: nodeId,
-        callerPid: callerPid,
-        slot: slot,
-        fileName: fileName,
-        bytes: bytes,
-      );
-
-  @override
-  Future<void> hostClearAsset({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) =>
-      frb.hostClearAsset(nodeId: nodeId, callerPid: callerPid, slot: slot);
-
-  @override
-  Future<HostAssetInfoDto?> hostGetAssetMeta({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-  }) =>
-      frb.hostGetAssetMeta(nodeId: nodeId, callerPid: callerPid, slot: slot);
-
-  @override
-  Future<VfsReadChunkDto> hostReadAssetRange({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required BigInt offset,
-    required BigInt len,
-  }) =>
-      frb.hostReadAssetRange(
-        nodeId: nodeId,
-        callerPid: callerPid,
-        slot: slot,
-        offset: offset,
-        len: len,
-      );
-
-  @override
-  Future<SafeRasterImageDto> mediaSanitizeRaster({
-    required List<int> bytes,
-    SafeImageBoundsDto? bounds,
-  }) =>
-      frb.mediaSanitizeRaster(bytes: bytes, bounds: bounds);
-
-  @override
-  Future<SafeRasterImageDto> mediaReadSafeImage({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String path,
-    SafeImageBoundsDto? bounds,
-  }) =>
-      frb.mediaReadSafeImage(
-        nodeId: nodeId,
-        callerPid: callerPid,
-        path: path,
-        bounds: bounds,
-      );
-
-  @override
-  Future<List<BindingEntryDto>> bindingsList({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) =>
-      frb.bindingsList(nodeId: nodeId, pid: pid);
-
-  @override
-  Future<void> bindingsSet({
-    required BigInt nodeId,
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
-    required String targetPackageId,
-    String? targetSourceSpaceHex,
-    String? targetUnitId,
-  }) =>
-      frb.bindingsSet(
-        nodeId: nodeId,
-        pid: pid,
-        scope: scope,
-        matchKind: matchKind,
-        key: key,
-        targetPackageId: targetPackageId,
-        targetSourceSpaceHex: targetSourceSpaceHex,
-        targetUnitId: targetUnitId,
-      );
-
-  @override
-  Future<void> bindingsClear({
-    required BigInt nodeId,
-    required BigInt pid,
-    required BindingScopeDto scope,
-    required BindingMatchKindDto matchKind,
-    required String key,
-  }) =>
-      frb.bindingsClear(
-        nodeId: nodeId,
-        pid: pid,
-        scope: scope,
-        matchKind: matchKind,
-        key: key,
       );
 
   @override
@@ -1893,98 +1633,6 @@ class FrbClientGateway implements ClientGateway {
   );
 
   @override
-  Future<InvitationCreatedDto> membersCreateInvitation({
-    required BigInt nodeId,
-    required BigInt pid,
-    required GrantableRoleDto role,
-    required GrantAudienceSpecDto audience,
-    BigInt? expiresAtUnixSecs,
-    String? spaceHex,
-  }) =>
-      frb.membersCreateInvitation(
-        nodeId: nodeId,
-        pid: pid,
-        role: role,
-        audience: audience,
-        expiresAtUnixSecs: expiresAtUnixSecs,
-        spaceHex: spaceHex,
-      );
-
-  @override
-  Future<List<SpaceGrantDto>> membersListGrants({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  }) =>
-      frb.membersListGrants(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
-
-  @override
-  Future<ManagementActionResultDto> membersRevokeGrant({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String grantIdHex,
-    String? spaceHex,
-  }) =>
-      frb.membersRevokeGrant(
-        nodeId: nodeId,
-        pid: pid,
-        grantIdHex: grantIdHex,
-        spaceHex: spaceHex,
-      );
-
-  @override
-  Future<ManagementActionResultDto> membersSetRole({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String userHex,
-    required GrantableRoleDto role,
-    String? spaceHex,
-  }) =>
-      frb.membersSetRole(
-        nodeId: nodeId,
-        pid: pid,
-        userHex: userHex,
-        role: role,
-        spaceHex: spaceHex,
-      );
-
-  @override
-  Future<ManagementActionResultDto> membersRemoveMember({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String userHex,
-    String? spaceHex,
-  }) =>
-      frb.membersRemoveMember(
-        nodeId: nodeId,
-        pid: pid,
-        userHex: userHex,
-        spaceHex: spaceHex,
-      );
-
-  @override
-  Future<ManagementActionResultDto> membersTransferOwnership({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String newOwnerHex,
-    String? spaceHex,
-  }) =>
-      frb.membersTransferOwnership(
-        nodeId: nodeId,
-        pid: pid,
-        newOwnerHex: newOwnerHex,
-        spaceHex: spaceHex,
-      );
-
-  @override
-  Future<void> procCheckSecurityAction({
-    required BigInt nodeId,
-    required BigInt pid,
-    required SecurityActionGroupDto group,
-  }) =>
-      frb.procCheckSecurityAction(nodeId: nodeId, pid: pid, group: group);
-
-  @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
     String? keyFile,
@@ -2094,6 +1742,7 @@ class FrbClientGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    String? hostApprovalId,
   }) =>
       frb.srvCall(
         nodeId: nodeId,
@@ -2102,6 +1751,7 @@ class FrbClientGateway implements ClientGateway {
         method: method,
         paramsJson: paramsJson,
         binaryPayload: binaryPayload,
+        hostApprovalId: hostApprovalId,
       );
 
   @override
@@ -2131,46 +1781,6 @@ class FrbClientGateway implements ClientGateway {
         host: host,
         port: port,
       );
-
-  @override
-  Future<ApprovedHttpHostDto> procApproveHttpHost({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String host,
-    required int port,
-    required bool persist,
-  }) =>
-      frb.procApproveHttpHost(
-        nodeId: nodeId,
-        pid: pid,
-        host: host,
-        port: port,
-        persist: persist,
-      );
-
-  @override
-  Future<bool> revokeApprovedHttpHost({
-    required BigInt nodeId,
-    required String contextDomainHex,
-    required String packageRefKey,
-    required String unitId,
-    required String host,
-    required int port,
-  }) =>
-      frb.revokeApprovedHttpHost(
-        nodeId: nodeId,
-        contextDomainHex: contextDomainHex,
-        packageRefKey: packageRefKey,
-        unitId: unitId,
-        host: host,
-        port: port,
-      );
-
-  @override
-  Future<List<ApprovedHttpHostDto>> listApprovedHttpHosts({
-    required BigInt nodeId,
-  }) =>
-      frb.listApprovedHttpHosts(nodeId: nodeId);
 
   @override
   Future<BigInt> mergeAppDataConflicts({
@@ -2232,18 +1842,6 @@ class FrbClientGateway implements ClientGateway {
         nodeId: nodeId,
         workbenchPid: workbenchPid,
         instanceId: instanceId,
-      );
-
-  @override
-  Future<bool> procSetSuspendable({
-    required BigInt nodeId,
-    required BigInt pid,
-    required bool suspendable,
-  }) =>
-      frb.procSetSuspendable(
-        nodeId: nodeId,
-        pid: pid,
-        suspendable: suspendable,
       );
 
   @override

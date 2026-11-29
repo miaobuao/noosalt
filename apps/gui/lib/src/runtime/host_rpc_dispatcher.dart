@@ -11,41 +11,39 @@ import '../ui/screens/file_import.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 
-const String capWm = 'sys:wm';
-const String capPkgRead = 'sys:pkg:read';
-const String capPkgManage = 'sys:pkg:manage';
-const String capIntentOpen = 'intent:open';
-const String capIntentSaveAs = 'intent:save_as';
-const String capIntentPickFiles = 'intent:pick_files';
-const String capIntentSetHostAssetPrefix = 'intent:set_host_asset:';
+const String capWm = 'srv:connect:kernel.wm@1';
+const String capPkgRead = 'srv:connect:kernel.pkg.read@1';
+const String capPkgManage = 'srv:connect:kernel.pkg.manage@1';
+const String capIntentOpen = 'srv:connect:kernel.portal.open@1';
+const String capIntentSaveAs = 'srv:connect:kernel.portal.save_as@1';
+const String capIntentPickFiles = 'srv:connect:kernel.portal.pick@1';
+const String capIntentSetHostAsset = 'srv:connect:kernel.portal.host_asset@1';
 const String capIntentSecuritySpaceLifecycle =
-    'intent:security:space_lifecycle';
+    'srv:connect:kernel.portal.security.space@1';
 const String capIntentSecurityAccountAndDevice =
-    'intent:security:account_and_device';
+    'srv:connect:kernel.portal.security.account@1';
 const String capShellExec = 'io:shell';
-const String capNetHttp = 'io:http';
-const String capSpacesRead = 'sys:spaces:read';
-const String capHostPreferencesRead = 'sys:host:prefs_read';
-const String capHostPreferencesWrite = 'sys:host:prefs_write';
-const String capHostAssetRead = 'sys:host:asset_read';
-const String capHostAssetWrite = 'sys:host:asset_write';
-const String capHostNodeRead = 'sys:host:node_read';
-const String capHostStorageManage = 'sys:host:storage_manage';
-const String capDomainReadAppChildren = 'domain:read:app_children';
-const String capDomainReadCurrentSpace = 'domain:read:current_space';
-const String capDomainReadAllSpaces = 'domain:read:all_spaces';
-const String capDomainManageAppChildren = 'domain:manage:app_children';
-const String capDomainManageSpaceGovernance = 'domain:manage:space_governance';
-const String capVfsMountHomeEtcMembersRo = 'vfs:mount:home_space:etc_members:ro';
-const String capVfsMountHomeEtcMembersRw = 'vfs:mount:home_space:etc_members:rw';
-const String capVfsMountCurrentEtcMembersRo =
-    'vfs:mount:current_space:etc_members:ro';
-const String capVfsMountAllEtcMembersRo = 'vfs:mount:all_spaces:etc_members:ro';
-const String capVfsMountAllEtcMembersRw = 'vfs:mount:all_spaces:etc_members:rw';
-const String capVfsMountHomeAliasesRo =
-    'vfs:mount:home_space:etc_member_aliases:ro';
-const String capVfsMountHomeAliasesRw =
-    'vfs:mount:home_space:etc_member_aliases:rw';
+const String capNetHttpPrefix = 'io:http:';
+const String capNetHttpAny = 'io:http:*';
+const String capSpacesRead = 'srv:connect:kernel.spaces.read@1';
+const String capHostPreferencesRead = 'srv:connect:kernel.host.prefs.read@1';
+const String capHostPreferencesWrite = 'srv:connect:kernel.host.prefs.write@1';
+const String capHostAssetRead = 'srv:connect:kernel.host.assets.read@1';
+const String capHostAssetWrite = 'srv:connect:kernel.host.assets.write@1';
+const String capHostNodeRead = 'srv:connect:kernel.host.node@1';
+const String capHostStorageManage = 'srv:connect:kernel.host.storage@1';
+const String capDomainReadAppChildren =
+    'srv:connect:kernel.domains.children.read@1';
+const String capDomainReadCurrentSpace = 'srv:connect:kernel.domains.read@1';
+const String capDomainReadAllSpaces = 'srv:connect:kernel.domains.all.read@1';
+const String capDomainManageAppChildren =
+    'srv:connect:kernel.domains.children.manage@1';
+const String capDomainManageSpaceGovernance =
+    'srv:connect:kernel.domains.governance@1';
+const String capVfsMountCurrentMembersRo = 'vfs:mount:current_space:members:ro';
+const String capVfsMountCurrentMembersRw = 'vfs:mount:current_space:members:rw';
+const String capVfsMountAllMembersRo = 'vfs:mount:all_spaces:members:ro';
+const String capVfsMountAllMembersRw = 'vfs:mount:all_spaces:members:rw';
 
 class HostRpcException implements Exception {
   final ClientErrorCodeDto code;
@@ -156,33 +154,42 @@ abstract interface class HostUiDelegate {
 
   Future<SaveAsResult?> showSaveAs({String? suggestedName});
 
-  Future<AppMountSpecDto?> showDynamicMountGrant({
+  Future<CapabilityGrantResult?> showCapabilityGrant({
     required String appName,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    String? reason,
+    List<CapabilityProviderCandidate> providerCandidates = const [],
   });
 
-  Future<List<ImportedFilePayload>> pickFiles();
+  Future<bool> confirmHostPermissionChange({
+    required String appName,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    required PermissionDecisionDto decision,
+  });
+
+  Future<PortalPickResult?> pickPortalHandles({
+    required String appName,
+    required String kind,
+    required bool writable,
+    required bool persistent,
+    required bool multiple,
+    String? source,
+    String? initialSpaceHex,
+  });
 
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
     required GrantableRoleDto requestedRole,
-    required GrantAudienceSpecDto audience,
+    required InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
-    required Future<InvitationCreatedDto> Function(
+    required Future<CreatedInvitation> Function(
       GrantableRoleDto role,
-      GrantAudienceSpecDto audience,
+      InviteAudienceSpec audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
-  });
-
-  Future<HttpHostApprovalResult?> showHttpHostApproval({
-    required String appName,
-    required String scheme,
-    required String host,
-    required int port,
   });
 
   Future<bool> showSetHostAssetConfirm({
@@ -234,22 +241,6 @@ class HostRpcDispatcher {
   final HostProcessTransportDelegate transportDelegate;
   final bool useWebShell;
   final void Function()? onDesktopKilled;
-  final Future<
-    ({
-      String spaceHex,
-      String mountPoint,
-      String spaceSubpath,
-      bool writable,
-    })?
-  >
-  Function({
-    required String appName,
-    required String spaceHex,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
-  })?
-  onRequestSpaceMount;
   final void Function(List<VfsMountDto> mounts)? onRootMountsChanged;
   final void Function(ActiveWindowInfo? activeWindow)? onActiveWindowChanged;
 
@@ -257,6 +248,7 @@ class HostRpcDispatcher {
   final HostHttpStreamClient _httpStreams = HostHttpStreamClient();
   LaunchedProcessDto? _desktopProc;
   final Map<BigInt, _ChildProcessEntry> _children = {};
+  final Map<(BigInt, String), String> _kernelSrvConns = {};
   _ActiveFocusState _focus = const _NoActiveFocus();
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
@@ -271,7 +263,6 @@ class HostRpcDispatcher {
     required this.transportDelegate,
     required this.useWebShell,
     this.onDesktopKilled,
-    this.onRequestSpaceMount,
     this.onRootMountsChanged,
     this.onActiveWindowChanged,
   }) : _space = space; // ignore: prefer_initializing_formals
@@ -396,6 +387,7 @@ class HostRpcDispatcher {
 
   void unregisterChildProcess(BigInt pid) {
     _children.remove(pid);
+    _kernelSrvConns.removeWhere((k, _) => k.$1 == pid);
     _webShell.invalidatePid(pid);
   }
 
@@ -515,6 +507,7 @@ class HostRpcDispatcher {
     _httpStreams.disposeAll();
     final pidsToTeardown = List<BigInt>.of(allLivePids);
     _children.clear();
+    _kernelSrvConns.clear();
     _focus = const _NoActiveFocus();
     _desktopProc = null;
     for (final pid in pidsToTeardown) {
@@ -648,49 +641,6 @@ class HostRpcDispatcher {
     ProcessKindDto.service => 'Service',
   };
 
-  String _installStatusWire(PackageInstallStatusDto s) => switch (s) {
-    PackageInstallStatusDto.notInstalled => 'NotInstalled',
-    PackageInstallStatusDto.installed => 'Installed',
-    PackageInstallStatusDto.updateAvailable => 'UpdateAvailable',
-  };
-
-  String _bindingScopeWire(BindingScopeDto s) => switch (s) {
-    BindingScopeDto.global => 'Global',
-    BindingScopeDto.space => 'Space',
-  };
-
-  String _bindingMatchKindWire(BindingMatchKindDto k) => switch (k) {
-    BindingMatchKindDto.contract => 'Contract',
-    BindingMatchKindDto.extension_ => 'Extension',
-    BindingMatchKindDto.mimeExact => 'MimeExact',
-    BindingMatchKindDto.mimeFamily => 'MimeFamily',
-  };
-
-  String _unitKindWire(UnitKindDto k) => switch (k) {
-    UnitKindDto.surface => 'Surface',
-    UnitKindDto.service => 'Service',
-    UnitKindDto.oneshot => 'Oneshot',
-  };
-
-  String _unitActivationWire(UnitActivationDto a) => switch (a) {
-    UnitActivationDto.manual => 'Manual',
-    UnitActivationDto.onDemand => 'OnDemand',
-  };
-
-  BindingScopeDto _parseBindingScope(String raw) => switch (raw) {
-    'Global' => BindingScopeDto.global,
-    'Space' => BindingScopeDto.space,
-    _ => throw ArgumentError('invalid binding scope: $raw'),
-  };
-
-  BindingMatchKindDto _parseBindingMatchKind(String raw) => switch (raw) {
-    'Contract' => BindingMatchKindDto.contract,
-    'Extension' => BindingMatchKindDto.extension_,
-    'MimeExact' => BindingMatchKindDto.mimeExact,
-    'MimeFamily' => BindingMatchKindDto.mimeFamily,
-    _ => throw ArgumentError('invalid binding matchKind: $raw'),
-  };
-
   String _vfsKindWire(VfsNodeKindDto k) => switch (k) {
     VfsNodeKindDto.file => 'File',
     VfsNodeKindDto.directory => 'Directory',
@@ -708,13 +658,6 @@ class HostRpcDispatcher {
     GrantableRoleDto.manager => 'Manager',
     GrantableRoleDto.editor => 'Editor',
     GrantableRoleDto.viewer => 'Viewer',
-  };
-
-  String _grantLifecycleWire(GrantLifecycleDto l) => switch (l) {
-    GrantLifecycleDto.active => 'active',
-    GrantLifecycleDto.revoked => 'revoked',
-    GrantLifecycleDto.exhausted => 'exhausted',
-    GrantLifecycleDto.expired => 'expired',
   };
 
   GrantableRoleDto _parseInviteRole(String raw) => switch (raw) {
@@ -745,7 +688,7 @@ class HostRpcDispatcher {
     return parsed;
   }
 
-  GrantAudienceSpecDto _parseGrantAudience(Object? raw) {
+  InviteAudienceSpec _parseGrantAudience(Object? raw) {
     if (raw is! Map) {
       throw ArgumentError('audience is required');
     }
@@ -759,8 +702,8 @@ class HostRpcDispatcher {
         if (raw['maxUses'] != null) {
           throw ArgumentError('targeted audience cannot specify maxUses');
         }
-        return GrantAudienceSpecDto(
-          kind: GrantAudienceDto.targeted,
+        return InviteAudienceSpec(
+          kind: InviteAudienceKind.targeted,
           targetUserHex: targetUserHex,
         );
       case 'open':
@@ -768,13 +711,216 @@ class HostRpcDispatcher {
           throw ArgumentError('open audience cannot specify targetUserHex');
         }
         final maxUses = _parseOptionalPositiveInt(raw['maxUses'], 'maxUses');
-        return GrantAudienceSpecDto(
-          kind: GrantAudienceDto.open,
+        return InviteAudienceSpec(
+          kind: InviteAudienceKind.open,
           maxUses: maxUses,
         );
       default:
         throw ArgumentError('invalid audience kind: $kind');
     }
+  }
+
+  Map<String, Object?> _inviteAudienceToWire(InviteAudienceSpec aud) =>
+      switch (aud.kind) {
+        InviteAudienceKind.targeted => <String, Object?>{
+          'kind': 'targeted',
+          'targetUserHex': aud.targetUserHex ?? '',
+        },
+        InviteAudienceKind.open => <String, Object?>{
+          'kind': 'open',
+          if (aud.maxUses != null) 'maxUses': aud.maxUses,
+        },
+      };
+
+  Future<ServiceCallResponseDto> _callKernelSrv(
+    BigInt pid,
+    String contract,
+    String method,
+    Map<String, Object?> params, {
+    Uint8List? binaryPayload,
+    String? hostApprovalId,
+  }) async {
+    final key = (pid, contract);
+    var connId = _kernelSrvConns[key];
+    if (connId == null) {
+      final conn = await controller.srvConnect(pid, contract, nodeId: nodeId);
+      connId = conn.connectionId;
+      _kernelSrvConns[key] = connId;
+    }
+    try {
+      return await controller.srvCall(
+        pid,
+        connId,
+        method,
+        jsonEncode(params),
+        binaryPayload: binaryPayload,
+        hostApprovalId: hostApprovalId,
+        nodeId: nodeId,
+      );
+    } on ClientErrorDto catch (e) {
+      if (e.code != ClientErrorCodeDto.notFound) rethrow;
+      _kernelSrvConns.remove(key);
+      final conn = await controller.srvConnect(pid, contract, nodeId: nodeId);
+      _kernelSrvConns[key] = conn.connectionId;
+      return controller.srvCall(
+        pid,
+        conn.connectionId,
+        method,
+        jsonEncode(params),
+        binaryPayload: binaryPayload,
+        hostApprovalId: hostApprovalId,
+        nodeId: nodeId,
+      );
+    }
+  }
+
+  List<BigInt> _parseBigIntList(Object? raw) {
+    if (raw is! List) return const <BigInt>[];
+    final out = <BigInt>[];
+    for (final item in raw) {
+      final parsed = _parseOptionalBigInt(item);
+      if (parsed != null) out.add(parsed);
+    }
+    return out;
+  }
+
+  HostAssetInfoDto? _hostAssetFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final slot = raw['slot']?.toString();
+    final fileName = raw['fileName']?.toString();
+    final mime = raw['mime']?.toString();
+    if (slot == null || fileName == null || mime == null) return null;
+    return HostAssetInfoDto(
+      slot: slot,
+      revision: _parseOptionalBigInt(raw['revision']) ?? BigInt.zero,
+      fileName: fileName,
+      mime: mime,
+      kind: raw['kind']?.toString() == 'video'
+          ? HostAssetMediaKindDto.video
+          : HostAssetMediaKindDto.image,
+      sizeBytes: _parseOptionalBigInt(raw['sizeBytes']) ?? BigInt.zero,
+    );
+  }
+
+  PackageSummaryDto _packageSummaryFromJson(Map<String, dynamic> m) {
+    Map<String, String> strMap(Object? raw) {
+      if (raw is! Map) return const <String, String>{};
+      return <String, String>{
+        for (final e in raw.entries) e.key.toString(): e.value?.toString() ?? '',
+      };
+    }
+
+    Map<String, Map<String, String>> nestedStrMap(Object? raw) {
+      if (raw is! Map) return const <String, Map<String, String>>{};
+      return <String, Map<String, String>>{
+        for (final e in raw.entries) e.key.toString(): strMap(e.value),
+      };
+    }
+
+    List<String> strList(Object? raw) => raw is List
+        ? raw.map((e) => e.toString()).toList()
+        : const <String>[];
+
+    List<AppMountSpecDto> mountList(Object? raw) {
+      if (raw is! List) return const <AppMountSpecDto>[];
+      return raw
+          .whereType<Map<Object?, Object?>>()
+          .map(
+            (e) => AppMountSpecDto(
+              mountPoint: e['mountPoint']?.toString() ?? '',
+              spaceSubpath: e['spaceSubpath']?.toString() ?? '/',
+              writable: e['writable'] == true,
+            ),
+          )
+          .toList();
+    }
+
+    LaunchTypeDto parseLaunch(Object? raw) => switch (raw?.toString()) {
+      'specified' => LaunchTypeDto.specified,
+      'multiton' => LaunchTypeDto.multiton,
+      _ => LaunchTypeDto.singleton,
+    };
+
+    return PackageSummaryDto(
+      appId: m['appId']?.toString() ?? '',
+      sourceSpaceHex: _optionalTrimmedString(m['sourceSpaceHex']),
+      name: strMap(m['name']),
+      version: m['version']?.toString() ?? '',
+      entry: m['entry']?.toString() ?? '',
+      description: m['description'] is Map ? strMap(m['description']) : null,
+      iconDataUrl: _optionalTrimmedString(m['iconDataUrl']),
+      scope: m['scope']?.toString() == 'home'
+          ? DomainKindDto.home
+          : DomainKindDto.space,
+      uiKit: m['uiKit'] == true,
+      launchType: parseLaunch(m['launchType']),
+      availability: m['availability']?.toString() == 'Global'
+          ? PackageAvailabilityDto.global
+          : PackageAvailabilityDto.spaceScoped,
+      sourcePath: m['sourcePath']?.toString() ?? '',
+      installStatus: switch (m['installStatus']?.toString()) {
+        'Installed' => PackageInstallStatusDto.installed,
+        'UpdateAvailable' => PackageInstallStatusDto.updateAvailable,
+        _ => PackageInstallStatusDto.notInstalled,
+      },
+      installedHashHex: _optionalTrimmedString(m['installedHashHex']),
+      sourceHashHex: _optionalTrimmedString(m['sourceHashHex']),
+      permissionSetHashHex: _optionalTrimmedString(m['permissionSetHashHex']),
+      httpHosts: strList(m['httpHosts']),
+      requestedMounts: mountList(m['requestedMounts']),
+      approvedMounts: mountList(m['approvedMounts']),
+      mountReasons: nestedStrMap(m['mountReasons']),
+      requestedCapabilities: strList(m['requestedCapabilities']),
+      approvedCapabilities: strList(m['approvedCapabilities']),
+      capabilityReasons: nestedStrMap(m['capabilityReasons']),
+      fileHandlers: m['fileHandlers'] is List
+          ? (m['fileHandlers'] as List)
+              .whereType<Map<Object?, Object?>>()
+              .map(
+                (h) => FileHandlerDto(
+                  id: h['id']?.toString() ?? '',
+                  actions: strList(h['actions']),
+                  mimeTypes: strList(h['mimeTypes']),
+                  extensions: strList(h['extensions']),
+                ),
+              )
+              .toList()
+          : const <FileHandlerDto>[],
+      services: m['services'] is List
+          ? (m['services'] as List)
+              .whereType<Map<Object?, Object?>>()
+              .map(
+                (s) => ServiceSpecDto(
+                  id: s['id']?.toString() ?? '',
+                  entry: s['entry']?.toString() ?? '',
+                  triggers: strList(s['triggers']),
+                ),
+              )
+              .toList()
+          : const <ServiceSpecDto>[],
+      provides: strList(m['provides']),
+      units: m['units'] is List
+          ? (m['units'] as List)
+              .whereType<Map<Object?, Object?>>()
+              .map(
+                (u) => UnitSummaryDto(
+                  id: u['id']?.toString() ?? '',
+                  kind: switch (u['kind']?.toString()) {
+                    'Service' => UnitKindDto.service,
+                    'Oneshot' => UnitKindDto.oneshot,
+                    _ => UnitKindDto.surface,
+                  },
+                  activation: u['activation']?.toString() == 'OnDemand'
+                      ? UnitActivationDto.onDemand
+                      : UnitActivationDto.manual,
+                  launchType: parseLaunch(u['launchType']),
+                  exported: u['exported'] == true,
+                  provides: strList(u['provides']),
+                ),
+              )
+              .toList()
+          : const <UnitSummaryDto>[],
+    );
   }
 
   Map<String, Object?> _webShellPtyStatusMap(
@@ -830,65 +976,6 @@ class HostRpcDispatcher {
       )
       .toList();
 
-  Map<String, Object?> _packageSummaryToMap(PackageSummaryDto p) => {
-    'appId': p.appId,
-    'sourceSpaceHex': p.sourceSpaceHex,
-    'name': p.name,
-    'version': p.version,
-    'entry': p.entry,
-    'description': p.description,
-    'iconDataUrl': p.iconDataUrl,
-    'scope': _domainKindWire(p.scope),
-    'uiKit': p.uiKit,
-    'launchType': _launchTypeWire(p.launchType),
-    'availability':
-        p.availability == PackageAvailabilityDto.global ? 'Global' : 'SpaceScoped',
-    'sourcePath': p.sourcePath,
-    'installStatus': _installStatusWire(p.installStatus),
-    'installedHashHex': p.installedHashHex,
-    'sourceHashHex': p.sourceHashHex,
-    'permissionSetHashHex': p.permissionSetHashHex,
-    'httpHosts': p.httpHosts,
-    'requestedMounts': p.requestedMounts.map(_mountSpecToMap).toList(),
-    'approvedMounts': p.approvedMounts.map(_mountSpecToMap).toList(),
-    'mountReasons': p.mountReasons,
-    'requestedCapabilities': p.requestedCapabilities,
-    'approvedCapabilities': p.approvedCapabilities,
-    'capabilityReasons': p.capabilityReasons,
-    'fileHandlers': p.fileHandlers
-        .map(
-          (h) => <String, Object?>{
-            'id': h.id,
-            'actions': h.actions,
-            'mimeTypes': h.mimeTypes,
-            'extensions': h.extensions,
-          },
-        )
-        .toList(),
-    'services': p.services
-        .map(
-          (s) => <String, Object?>{
-            'id': s.id,
-            'entry': s.entry,
-            'triggers': s.triggers,
-          },
-        )
-        .toList(),
-    'provides': p.provides,
-    'units': p.units
-        .map(
-          (u) => <String, Object?>{
-            'id': u.id,
-            'kind': _unitKindWire(u.kind),
-            'activation': _unitActivationWire(u.activation),
-            'launchType': _launchTypeWire(u.launchType),
-            'exported': u.exported,
-            'provides': u.provides,
-          },
-        )
-        .toList(),
-  };
-
   Map<String, Object?> openTargetToMap(OpenTargetDto t) => {
     'handleId': t.handleId,
     'path': t.path,
@@ -940,46 +1027,29 @@ class HostRpcDispatcher {
         'hasSpaceAvatarOverride': profile.hasSpaceAvatarOverride,
       };
 
-  Map<String, Object?> _safeRasterToMap(SafeRasterImageDto img) =>
-      <String, Object?>{
-        'bytes': img.bytes,
-        'mime': img.mime,
-        'digest': img.digest,
-        'width': img.width,
-        'height': img.height,
-        'sizeBytes': img.sizeBytes.toInt(),
-        'frames': img.frames,
-        'animated': img.animated,
-        'creatorUserHex': img.creatorUserHex,
-      };
-
-  SafeImageBoundsDto? _parseOptionalImageBounds(Object? raw) {
+  Map<String, Object?>? _parseOptionalImageBoundsMap(Object? raw) {
     if (raw == null) return null;
     if (raw is! Map) {
       throw ArgumentError('bounds must be an object');
     }
-    final maxBytes =
-        _parseOptionalNonNegativeBigInt(raw['maxBytes'], 'maxBytes') ??
-        BigInt.from(512 * 1024);
-    final maxWidth = _parseOptionalPositiveInt(raw['maxWidth'], 'maxWidth') ??
-        512;
-    final maxHeight =
-        _parseOptionalPositiveInt(raw['maxHeight'], 'maxHeight') ?? 512;
-    final maxFrames =
-        _parseOptionalPositiveInt(raw['maxFrames'], 'maxFrames') ?? 120;
-    final maxTotalPixels =
-        _parseOptionalNonNegativeBigInt(
-          raw['maxTotalPixels'],
-          'maxTotalPixels',
-        ) ??
-        BigInt.from(32 * 1024 * 1024);
-    return SafeImageBoundsDto(
-      maxBytes: maxBytes,
-      maxWidth: maxWidth,
-      maxHeight: maxHeight,
-      maxFrames: maxFrames,
-      maxTotalPixels: maxTotalPixels,
+    final maxBytes = _parseOptionalNonNegativeBigInt(
+      raw['maxBytes'],
+      'maxBytes',
     );
+    final maxWidth = _parseOptionalPositiveInt(raw['maxWidth'], 'maxWidth');
+    final maxHeight = _parseOptionalPositiveInt(raw['maxHeight'], 'maxHeight');
+    final maxFrames = _parseOptionalPositiveInt(raw['maxFrames'], 'maxFrames');
+    final maxTotalPixels = _parseOptionalNonNegativeBigInt(
+      raw['maxTotalPixels'] ?? raw['maxPixels'],
+      'maxTotalPixels',
+    );
+    return <String, Object?>{
+      if (maxBytes != null) 'maxBytes': maxBytes.toInt(),
+      'maxWidth': ?maxWidth,
+      'maxHeight': ?maxHeight,
+      'maxFrames': ?maxFrames,
+      if (maxTotalPixels != null) 'maxTotalPixels': maxTotalPixels.toInt(),
+    };
   }
 
   ProfileTextUpdateDto _parseProfileTextUpdate(Map<String, dynamic> params) {
@@ -1090,7 +1160,10 @@ class HostRpcDispatcher {
       '/_spacekernel/host-asset/${Uri.encodeComponent(asset.slot)}/${asset.revision.toInt()}';
 
   void _requireCapability(LaunchedProcessDto proc, String capability) {
-    if (!proc.capabilities.contains(capability)) {
+    final granted = capability == capNetHttpPrefix
+        ? proc.capabilities.any((c) => c.startsWith(capNetHttpPrefix))
+        : proc.capabilities.contains(capability);
+    if (!granted) {
       throw HostRpcException(
         ClientErrorCodeDto.permissionDenied,
         'permission denied: $capability required',
@@ -1135,28 +1208,241 @@ class HostRpcDispatcher {
     return raw;
   }
 
-  LaunchedProcessDto _withUpdatedMounts(
-    LaunchedProcessDto cur,
+  LaunchedProcessDto _withUpdatedProcessGrants(
+    LaunchedProcessDto cur, {
+    required List<VfsMountDto> mounts,
+    List<String>? capabilities,
+  }) {
+    final nextCaps = capabilities ?? cur.capabilities;
+    final nextHttpHosts = capabilities == null
+        ? cur.httpHosts
+        : nextCaps
+              .where((c) => c.startsWith(capNetHttpPrefix))
+              .map((c) => c.substring(capNetHttpPrefix.length))
+              .toList();
+    return LaunchedProcessDto(
+      pid: cur.pid,
+      ppid: cur.ppid,
+      kind: cur.kind,
+      appId: cur.appId,
+      sourceSpaceHex: cur.sourceSpaceHex,
+      name: cur.name,
+      iconDataUrl: cur.iconDataUrl,
+      scope: cur.scope,
+      uiKit: cur.uiKit,
+      launchType: cur.launchType,
+      treeHashHex: cur.treeHashHex,
+      entryPath: cur.entryPath,
+      entryHtml: cur.entryHtml,
+      appFiles: cur.appFiles,
+      mounts: mounts,
+      capabilities: nextCaps,
+      httpHosts: nextHttpHosts,
+    );
+  }
+
+  void _applyMountsUpdate(
+    BigInt pid,
     List<VfsMountDto> mounts,
-  ) => LaunchedProcessDto(
-    pid: cur.pid,
-    ppid: cur.ppid,
-    kind: cur.kind,
-    appId: cur.appId,
-    sourceSpaceHex: cur.sourceSpaceHex,
-    name: cur.name,
-    iconDataUrl: cur.iconDataUrl,
-    scope: cur.scope,
-    uiKit: cur.uiKit,
-    launchType: cur.launchType,
-    treeHashHex: cur.treeHashHex,
-    entryPath: cur.entryPath,
-    entryHtml: cur.entryHtml,
-    appFiles: cur.appFiles,
-    mounts: mounts,
-    capabilities: cur.capabilities,
-    httpHosts: cur.httpHosts,
-  );
+    LaunchedProcessDto desk,
+  ) {
+    _webShell.invalidatePid(pid);
+    if (pid == desk.pid) {
+      _desktopProc = _withUpdatedProcessGrants(desk, mounts: mounts);
+      onRootMountsChanged?.call(mounts);
+    } else {
+      final existing = _children[pid];
+      if (existing != null) {
+        _children[pid] = existing.withProcess(
+          _withUpdatedProcessGrants(existing.process, mounts: mounts),
+        );
+      }
+    }
+    final mountsWire = mountsToList(mounts);
+    transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
+      'meta': <String, Object?>{'mounts': mountsWire},
+    });
+    if (pid != desk.pid) {
+      transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+        'payload': <String, Object?>{
+          'kind': 'mounts-updated',
+          'pid': pid.toInt(),
+          'mounts': mountsWire,
+        },
+      });
+    }
+  }
+
+  void _applyPermissionProcessUpdates(
+    List<PermissionProcessUpdateDto> updates,
+    LaunchedProcessDto desk,
+  ) {
+    for (final u in updates) {
+      _webShell.invalidatePid(u.pid);
+      if (u.pid == desk.pid) {
+        _desktopProc = _withUpdatedProcessGrants(
+          _desktopProc ?? desk,
+          mounts: u.mounts,
+          capabilities: u.capabilities,
+        );
+        onRootMountsChanged?.call(u.mounts);
+      } else {
+        final existing = _children[u.pid];
+        if (existing != null) {
+          _children[u.pid] = existing.withProcess(
+            _withUpdatedProcessGrants(
+              existing.process,
+              mounts: u.mounts,
+              capabilities: u.capabilities,
+            ),
+          );
+        }
+      }
+      final mountsWire = mountsToList(u.mounts);
+      transportDelegate.pushEvent(u.pid, 'host-update', <String, Object?>{
+        'meta': <String, Object?>{
+          'mounts': mountsWire,
+          'capabilities': u.capabilities,
+        },
+      });
+      if (u.pid != desk.pid) {
+        transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+          'payload': <String, Object?>{
+            'kind': 'mounts-updated',
+            'pid': u.pid.toInt(),
+            'mounts': mountsWire,
+          },
+        });
+      }
+    }
+  }
+
+  static PermissionTargetDto _parsePermissionTarget(Object? raw) {
+    if (raw is! Map) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        'target must be an object',
+      );
+    }
+    final kindRaw = raw['kind']?.toString().trim() ?? '';
+    switch (kindRaw) {
+      case 'capability':
+        final key = raw['key']?.toString().trim() ?? '';
+        if (key.isEmpty) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'capability key is required',
+          );
+        }
+        return PermissionTargetDto(
+          kind: PermissionTargetKindDto.capability,
+          key: key,
+        );
+      case 'httpEndpoint':
+        final scheme = (raw['scheme']?.toString().trim().isNotEmpty == true)
+            ? raw['scheme']!.toString().trim().toLowerCase()
+            : 'https';
+        final host = raw['host']?.toString().trim() ?? '';
+        final portRaw = raw['port'];
+        final port = portRaw is num
+            ? portRaw.toInt()
+            : int.tryParse(portRaw?.toString() ?? '');
+        if (host.isEmpty || port == null || port <= 0 || port > 65535) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'httpEndpoint requires valid host and port',
+          );
+        }
+        return PermissionTargetDto(
+          kind: PermissionTargetKindDto.httpEndpoint,
+          scheme: scheme,
+          host: host,
+          port: port,
+        );
+      case 'handle':
+        final handleId = raw['handleId']?.toString().trim() ?? '';
+        if (handleId.isEmpty) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'handleId is required',
+          );
+        }
+        return PermissionTargetDto(
+          kind: PermissionTargetKindDto.handle,
+          handleId: handleId,
+        );
+      default:
+        throw HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'unsupported permission target kind: $kindRaw',
+        );
+    }
+  }
+
+  static PermissionDecisionDto _parseHostPermissionDecision(Object? raw) {
+    return switch (raw?.toString().trim()) {
+      'grant_persistent' || 'granted' => PermissionDecisionDto.grantPersistent,
+      'prompt' => PermissionDecisionDto.prompt,
+      'deny' || 'denied' => PermissionDecisionDto.deny,
+      _ => throw const HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        'decision must be grant_persistent, prompt, or deny',
+      ),
+    };
+  }
+
+  static String _permissionStateWire(PermissionStateDto s) => switch (s) {
+    PermissionStateDto.granted => 'granted',
+    PermissionStateDto.prompt => 'prompt',
+    PermissionStateDto.denied => 'denied',
+  };
+
+  static String? _permissionPersistenceWire(PermissionPersistenceDto? p) =>
+      switch (p) {
+        PermissionPersistenceDto.session => 'session',
+        PermissionPersistenceDto.persistent => 'persistent',
+        null => null,
+      };
+
+  static Map<String, Object?> _pickedHandleToWire(PickedHandleDto h) =>
+      <String, Object?>{
+        'handleId': h.handleId,
+        'kind': h.kind,
+        'path': h.path,
+        'displayName': h.displayName,
+        'writable': h.writable,
+        'persistent': h.persistent,
+        'spaceHex': h.spaceHex,
+        'size': h.size?.toInt(),
+      };
+
+  static Map<String, Object?> _permissionTargetToWire(PermissionTargetDto t) =>
+      switch (t.kind) {
+        PermissionTargetKindDto.capability => <String, Object?>{
+          'kind': 'capability',
+          'key': t.key ?? '',
+        },
+        PermissionTargetKindDto.httpEndpoint => <String, Object?>{
+          'kind': 'httpEndpoint',
+          'scheme': t.scheme ?? 'https',
+          'host': t.host ?? '',
+          'port': t.port ?? 443,
+        },
+        PermissionTargetKindDto.handle => <String, Object?>{
+          'kind': 'handle',
+          'handleId': t.handleId ?? '',
+        },
+      };
+
+  static Map<String, Object?> _permissionResultToWire({
+    required PermissionStateDto state,
+    PermissionPersistenceDto? persistence,
+    PickedHandleDto? handle,
+  }) => <String, Object?>{
+    'state': _permissionStateWire(state),
+    'persistence': _permissionPersistenceWire(persistence),
+    if (handle != null) 'handle': _pickedHandleToWire(handle),
+  };
 
   Future<HostHttpTargetDecision> authorizeHttpTarget(
     BigInt pid,
@@ -1237,24 +1523,48 @@ class HostRpcDispatcher {
         final reqHost = decision.host ?? uri.host;
         final reqPort = decision.port ?? port;
         final reqScheme = decision.scheme ?? uri.scheme.toLowerCase();
-        final choice = await uiDelegate.showHttpHostApproval(
-          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
+        final httpTarget = PermissionTargetDto(
+          kind: PermissionTargetKindDto.httpEndpoint,
           scheme: reqScheme,
           host: reqHost,
           port: reqPort,
         );
-        if (choice == null) {
+        final prepared = await controller.permissionsPrepareRequest(
+          pid: pid,
+          target: httpTarget,
+          nodeId: nodeId,
+        );
+        if (prepared.state == PermissionStateDto.granted) {
+          return HostHttpTargetDecision.allow(
+            allowExplicitLoopback: isPrivateOrReservedHostLiteral(reqHost),
+          );
+        }
+        if (prepared.state != PermissionStateDto.prompt ||
+            prepared.approvalId == null) {
+          return HostHttpTargetDecision.deny(
+            prepared.reason ??
+                'HTTP access denied for $reqScheme://$reqHost:$reqPort',
+          );
+        }
+        final choice = await uiDelegate.showCapabilityGrant(
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
+          target: httpTarget,
+          reason: prepared.reason,
+        );
+        final committed = await controller.permissionsCommitApproval(
+          pid: pid,
+          approvalId: prepared.approvalId!,
+          decision: choice?.decision ?? PermissionDecisionDto.prompt,
+          nodeId: nodeId,
+        );
+        if (deskPid != null && _desktopProc != null) {
+          _applyPermissionProcessUpdates(committed.updates, _desktopProc!);
+        }
+        if (committed.state != PermissionStateDto.granted) {
           return HostHttpTargetDecision.deny(
             'User denied HTTP access to $reqScheme://$reqHost:$reqPort',
           );
         }
-        await controller.procApproveHttpHost(
-          pid: pid,
-          host: reqHost,
-          port: reqPort,
-          persist: choice.persist,
-          nodeId: nodeId,
-        );
         return HostHttpTargetDecision.allow(
           allowExplicitLoopback: isPrivateOrReservedHostLiteral(reqHost),
         );
@@ -1265,6 +1575,7 @@ class HostRpcDispatcher {
     var desktopKilled = false;
     for (final k in killedPids) {
       _children.remove(k);
+      _kernelSrvConns.removeWhere((key, _) => key.$1 == k);
       _webShell.invalidatePid(k);
       _httpStreams.abortAllForPid(k);
       if (activeWindowPid == k) {
@@ -1421,8 +1732,15 @@ class HostRpcDispatcher {
         method,
         jsonEncode(forwardedParams),
         binaryPayload: binaryPayload,
+        hostApprovalId: null,
         nodeId: nodeId,
       );
+      if (resp.pendingApproval != null) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.permissionDenied,
+          'native host confirmation required',
+        );
+      }
       final decodedResult =
           resp.resultJson.trim().isEmpty ? null : jsonDecode(resp.resultJson);
       final binary = resp.binary;
@@ -1477,23 +1795,28 @@ class HostRpcDispatcher {
 
       case 'pkg.listInstalled':
         _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
-        final installed = await controller.pkgListInstalled(
+        final installedResp = await _callKernelSrv(
           pid,
-          nodeId: nodeId,
+          'kernel.pkg.read@1',
+          'listInstalled',
+          const <String, Object?>{},
         );
-        return installed.map(_packageSummaryToMap).toList();
+        return jsonDecode(installedResp.resultJson);
 
       case 'pkg.inspectSource':
         _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
         final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final summary = await controller.pkgInspectSource(
+        final inspectResp = await _callKernelSrv(
           pid,
-          sourcePath,
-          sourceSpaceHex: sourceSpaceHex,
-          nodeId: nodeId,
+          'kernel.pkg.read@1',
+          'inspectSource',
+          <String, Object?>{
+            'sourcePath': sourcePath,
+            'sourceSpaceHex': ?sourceSpaceHex,
+          },
         );
-        return _packageSummaryToMap(summary);
+        return jsonDecode(inspectResp.resultJson);
 
       case 'pkg.installFromSource':
         _requireCapability(targetApp, capPkgManage);
@@ -1504,11 +1827,27 @@ class HostRpcDispatcher {
         );
         final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final summary = await controller.pkgInspectSource(
+        final prepResp = await _callKernelSrv(
           pid,
-          sourcePath,
-          sourceSpaceHex: sourceSpaceHex,
-          nodeId: nodeId,
+          'kernel.pkg.manage@1',
+          'installFromSource',
+          <String, Object?>{
+            'sourcePath': sourcePath,
+            'sourceSpaceHex': ?sourceSpaceHex,
+          },
+        );
+        final pendingInstall = prepResp.pendingApproval;
+        if (pendingInstall == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue install approval challenge',
+          );
+        }
+        final prepDetails = Map<String, dynamic>.from(
+          jsonDecode(pendingInstall.detailsJson) as Map,
+        );
+        final summary = _packageSummaryFromJson(
+          Map<String, dynamic>.from(prepDetails['summary'] as Map),
         );
         final approval = await uiDelegate.showPackageApproval(
           summary,
@@ -1523,22 +1862,33 @@ class HostRpcDispatcher {
             :final capabilities,
             :final availability,
           ):
-            final outcome = await controller.pkgInstallFromSource(
-              pid: pid,
-              sourceSpaceHex: sourceSpaceHex,
-              sourcePath: sourcePath,
-              approvedMounts: mounts,
-              approvedCapabilities: capabilities,
-              availability: availability,
-              installedAtMs: DateTime.now().millisecondsSinceEpoch,
-              expectedSourceHashHex: summary.sourceHashHex,
-              nodeId: nodeId,
+            final commitResp = await _callKernelSrv(
+              pid,
+              'kernel.pkg.manage@1',
+              'installFromSource',
+              <String, Object?>{
+                'sourcePath': sourcePath,
+                'sourceSpaceHex': ?sourceSpaceHex,
+                'approvedMounts': mounts.map(_mountSpecToMap).toList(),
+                'approvedCapabilities': capabilities,
+                'availability': availability == PackageAvailabilityDto.global
+                    ? 'Global'
+                    : 'SpaceScoped',
+                'installedAtMs': DateTime.now().millisecondsSinceEpoch,
+                'expectedSourceHashHex': ?summary.sourceHashHex,
+              },
+              hostApprovalId: pendingInstall.approvalId,
             );
-            await _handleKilledPids(outcome.killedPids);
+            controller.notifyPackagesMutated(nodeId: nodeId);
+            final committed = Map<String, dynamic>.from(
+              jsonDecode(commitResp.resultJson) as Map,
+            );
+            final killedPids = _parseBigIntList(committed['killedPids']);
+            await _handleKilledPids(killedPids);
             return <String, Object?>{
               'status': 'installed',
-              'summary': _packageSummaryToMap(outcome.summary),
-              'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+              'summary': committed['summary'],
+              'killedPids': killedPids.map((k) => k.toInt()).toList(),
             };
         }
 
@@ -1546,29 +1896,46 @@ class HostRpcDispatcher {
         _requireCapability(targetApp, capPkgManage);
         final sourcePath = params['sourcePath']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final updateOutcome = await controller.pkgUpdateIfNotExpanded(
-          pid: pid,
-          sourceSpaceHex: sourceSpaceHex,
-          sourcePath: sourcePath,
-          installedAtMs: DateTime.now().millisecondsSinceEpoch,
-          nodeId: nodeId,
+        final updateResp = await _callKernelSrv(
+          pid,
+          'kernel.pkg.manage@1',
+          'updateIfNotExpanded',
+          <String, Object?>{
+            'sourcePath': sourcePath,
+            'sourceSpaceHex': ?sourceSpaceHex,
+            'installedAtMs': DateTime.now().millisecondsSinceEpoch,
+          },
         );
-        if (!updateOutcome.reapprovalRequired) {
-          await _handleKilledPids(updateOutcome.killedPids);
+        final updateBody = Map<String, dynamic>.from(
+          jsonDecode(updateResp.resultJson) as Map,
+        );
+        if (updateBody['reapprovalRequired'] != true) {
+          controller.notifyPackagesMutated(nodeId: nodeId);
+          final killedPids = _parseBigIntList(updateBody['killedPids']);
+          await _handleKilledPids(killedPids);
           return <String, Object?>{
             'status': 'updated',
-            'summary': _packageSummaryToMap(updateOutcome.summary),
-            'killedPids':
-                updateOutcome.killedPids.map((k) => k.toInt()).toList(),
+            'summary': updateBody['summary'],
+            'killedPids': killedPids.map((k) => k.toInt()).toList(),
           };
+        }
+        final pendingUpdate = updateResp.pendingApproval;
+        if (pendingUpdate == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue reapproval challenge',
+          );
         }
         _assertCanOpenHostModal(
           pid,
           desk.pid,
           actionDescription: 'open package reapproval dialog',
         );
+        final updateSummary = _packageSummaryFromJson(
+          Map<String, dynamic>.from(updateBody['summary'] as Map),
+        );
         final approval = await uiDelegate.showPackageApproval(
-          updateOutcome.summary,
+          updateSummary,
           isUpdate: true,
         );
         switch (approval) {
@@ -1579,22 +1946,33 @@ class HostRpcDispatcher {
             :final capabilities,
             :final availability,
           ):
-            final outcome = await controller.pkgInstallFromSource(
-              pid: pid,
-              sourceSpaceHex: sourceSpaceHex,
-              sourcePath: sourcePath,
-              approvedMounts: mounts,
-              approvedCapabilities: capabilities,
-              availability: availability,
-              installedAtMs: DateTime.now().millisecondsSinceEpoch,
-              expectedSourceHashHex: updateOutcome.summary.sourceHashHex,
-              nodeId: nodeId,
+            final commitResp = await _callKernelSrv(
+              pid,
+              'kernel.pkg.manage@1',
+              'installFromSource',
+              <String, Object?>{
+                'sourcePath': sourcePath,
+                'sourceSpaceHex': ?sourceSpaceHex,
+                'approvedMounts': mounts.map(_mountSpecToMap).toList(),
+                'approvedCapabilities': capabilities,
+                'availability': availability == PackageAvailabilityDto.global
+                    ? 'Global'
+                    : 'SpaceScoped',
+                'installedAtMs': DateTime.now().millisecondsSinceEpoch,
+                'expectedSourceHashHex': ?updateSummary.sourceHashHex,
+              },
+              hostApprovalId: pendingUpdate.approvalId,
             );
-            await _handleKilledPids(outcome.killedPids);
+            controller.notifyPackagesMutated(nodeId: nodeId);
+            final committed = Map<String, dynamic>.from(
+              jsonDecode(commitResp.resultJson) as Map,
+            );
+            final killedPids = _parseBigIntList(committed['killedPids']);
+            await _handleKilledPids(killedPids);
             return <String, Object?>{
               'status': 'installed',
-              'summary': _packageSummaryToMap(outcome.summary),
-              'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+              'summary': committed['summary'],
+              'killedPids': killedPids.map((k) => k.toInt()).toList(),
             };
         }
 
@@ -1602,16 +1980,24 @@ class HostRpcDispatcher {
         _requireCapability(targetApp, capPkgManage);
         final appId = params['appId']?.toString() ?? '';
         final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
-        final outcome = await controller.pkgUninstall(
+        final uninstallResp = await _callKernelSrv(
           pid,
-          appId,
-          sourceSpaceHex: sourceSpaceHex,
-          nodeId: nodeId,
+          'kernel.pkg.manage@1',
+          'uninstall',
+          <String, Object?>{
+            'appId': appId,
+            'sourceSpaceHex': ?sourceSpaceHex,
+          },
         );
-        await _handleKilledPids(outcome.killedPids);
+        controller.notifyPackagesMutated(nodeId: nodeId);
+        final uninstallBody = Map<String, dynamic>.from(
+          jsonDecode(uninstallResp.resultJson) as Map,
+        );
+        final killedPids = _parseBigIntList(uninstallBody['killedPids']);
+        await _handleKilledPids(killedPids);
         return <String, Object?>{
-          'removed': outcome.removed,
-          'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+          'removed': uninstallBody['removed'] == true,
+          'killedPids': killedPids.map((k) => k.toInt()).toList(),
         };
 
       case 'bindings.list':
@@ -1620,49 +2006,49 @@ class HostRpcDispatcher {
           capPkgManage,
           capWm,
         ]);
-        final bindings = await controller.bindingsList(pid, nodeId: nodeId);
-        return bindings
-            .map(
-              (b) => <String, Object?>{
-                'scope': _bindingScopeWire(b.scope),
-                'matchKind': _bindingMatchKindWire(b.matchKind),
-                'key': b.key,
-                'targetPackageId': b.targetPackageId,
-                'targetSourceSpaceHex': b.targetSourceSpaceHex,
-                'targetUnitId': b.targetUnitId,
-              },
-            )
-            .toList();
+        final bindingsResp = await _callKernelSrv(
+          pid,
+          'kernel.pkg.read@1',
+          'bindingsList',
+          const <String, Object?>{},
+        );
+        return jsonDecode(bindingsResp.resultJson);
 
       case 'bindings.set':
         _requireCapability(targetApp, capPkgManage);
-        await controller.bindingsSet(
-          pid: pid,
-          scope: _parseBindingScope(params['scope']?.toString() ?? ''),
-          matchKind: _parseBindingMatchKind(
-            params['matchKind']?.toString() ?? '',
-          ),
-          key: params['key']?.toString() ?? '',
-          targetPackageId: params['targetPackageId']?.toString() ?? '',
-          targetSourceSpaceHex: _optionalTrimmedString(
-            params['targetSourceSpaceHex'],
-          ),
-          targetUnitId: params['targetUnitId']?.toString(),
-          nodeId: nodeId,
+        final bindingSourceSpace = _optionalTrimmedString(
+          params['targetSourceSpaceHex'],
         );
+        final bindingUnitId = params['targetUnitId']?.toString();
+        await _callKernelSrv(
+          pid,
+          'kernel.pkg.manage@1',
+          'bindingsSet',
+          <String, Object?>{
+            'scope': params['scope']?.toString() ?? '',
+            'matchKind': params['matchKind']?.toString() ?? '',
+            'key': params['key']?.toString() ?? '',
+            'targetPackageId': params['targetPackageId']?.toString() ?? '',
+            'targetSourceSpaceHex': ?bindingSourceSpace,
+            'targetUnitId': ?bindingUnitId,
+          },
+        );
+        controller.notifyPackagesMutated(nodeId: nodeId);
         return null;
 
       case 'bindings.clear':
         _requireCapability(targetApp, capPkgManage);
-        await controller.bindingsClear(
-          pid: pid,
-          scope: _parseBindingScope(params['scope']?.toString() ?? ''),
-          matchKind: _parseBindingMatchKind(
-            params['matchKind']?.toString() ?? '',
-          ),
-          key: params['key']?.toString() ?? '',
-          nodeId: nodeId,
+        await _callKernelSrv(
+          pid,
+          'kernel.pkg.manage@1',
+          'bindingsClear',
+          <String, Object?>{
+            'scope': params['scope']?.toString() ?? '',
+            'matchKind': params['matchKind']?.toString() ?? '',
+            'key': params['key']?.toString() ?? '',
+          },
         );
+        controller.notifyPackagesMutated(nodeId: nodeId);
         return null;
 
       case 'sys.open':
@@ -1857,12 +2243,11 @@ class HostRpcDispatcher {
 
       case 'sys.setHostAsset':
         final assetSlot = _requireNonEmptyString(params, 'slot');
-        final requiredSlotCap = '$capIntentSetHostAssetPrefix$assetSlot';
-        if (!targetApp.capabilities.contains(requiredSlotCap) &&
+        if (!targetApp.capabilities.contains(capIntentSetHostAsset) &&
             !targetApp.capabilities.contains(capHostAssetWrite)) {
-          throw HostRpcException(
+          throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
-            'permission denied: $requiredSlotCap required',
+            'permission denied: $capIntentSetHostAsset required',
           );
         }
         _assertCanOpenHostModal(
@@ -1898,215 +2283,281 @@ class HostRpcDispatcher {
 
       case 'media.sanitizeRaster':
         final rawImgBytes = _extractBytesParam(params);
-        final bounds = _parseOptionalImageBounds(params['bounds']);
-        final sanitized = await controller.mediaSanitizeRaster(
-          bytes: rawImgBytes,
-          bounds: bounds,
+        final bounds = _parseOptionalImageBoundsMap(params['bounds']);
+        final sanitizedResp = await _callKernelSrv(
+          pid,
+          'kernel.media@1',
+          'sanitizeRaster',
+          <String, Object?>{'bounds': ?bounds},
+          binaryPayload: rawImgBytes,
         );
-        return _safeRasterToMap(sanitized);
+        final sanitizedMeta = Map<String, Object?>.from(
+          jsonDecode(sanitizedResp.resultJson) as Map,
+        );
+        sanitizedMeta['bytes'] = sanitizedResp.binary?.payload ?? Uint8List(0);
+        return sanitizedMeta;
 
       case 'media.readSafeImage':
         final imgPath = _requirePathParam(params);
-        final imgBounds = _parseOptionalImageBounds(params['bounds']);
-        final safeImg = await controller.mediaReadSafeImage(
-          callerPid: pid,
-          path: imgPath,
-          bounds: imgBounds,
-          nodeId: nodeId,
-        );
-        return _safeRasterToMap(safeImg);
-
-      case 'sys.requestMount':
-        _assertCanOpenHostModal(
+        final imgBounds = _parseOptionalImageBoundsMap(params['bounds']);
+        final safeImgResp = await _callKernelSrv(
           pid,
-          desk.pid,
-          actionDescription: 'open mount permission dialog',
+          'kernel.media@1',
+          'readSafeImage',
+          <String, Object?>{
+            'path': imgPath,
+            'bounds': ?imgBounds,
+          },
         );
-        final mp = params['mountPoint']?.toString() ?? '/space/shared';
-        final sub = params['spaceSubpath']?.toString() ?? '/';
-        final writable = params['writable'] == true;
-        final spec = await uiDelegate.showDynamicMountGrant(
-          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
-          mountPoint: mp,
-          spaceSubpath: sub,
-          writable: writable,
+        final safeImgMeta = Map<String, Object?>.from(
+          jsonDecode(safeImgResp.resultJson) as Map,
         );
-        if (spec == null) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.cancelled,
-            'cancelled',
-          );
-        }
-        final updated = await controller.procGrantMount(
-          pid: pid,
-          mountPoint: spec.mountPoint,
-          spaceSubpath: spec.spaceSubpath,
-          writable: spec.writable,
-          nodeId: nodeId,
-        );
-        _webShell.invalidatePid(pid);
-        if (pid == desk.pid) {
-          _desktopProc = _withUpdatedMounts(desk, updated);
-          onRootMountsChanged?.call(updated);
-        } else {
-          final existing = _children[pid];
-          if (existing != null) {
-            _children[pid] = existing.withProcess(
-              _withUpdatedMounts(existing.process, updated),
-            );
-          }
-        }
-        final mountsWire = mountsToList(updated);
-        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
-          'meta': <String, Object?>{'mounts': mountsWire},
-        });
-        if (pid != desk.pid) {
-          transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
-            'payload': <String, Object?>{
-              'kind': 'mounts-updated',
-              'pid': pid.toInt(),
-              'mounts': mountsWire,
-            },
-          });
-        }
-        return mountsWire;
+        safeImgMeta['bytes'] = safeImgResp.binary?.payload ?? Uint8List(0);
+        return safeImgMeta;
 
-      case 'sys.requestSpaceMount':
-        _assertCanOpenHostModal(
-          pid,
-          desk.pid,
-          actionDescription: 'open space mount permission dialog',
-        );
-        final reqSpaceHex =
-            params['spaceHex']?.toString().trim() ??
-            controller.selectedSpace?.spaceHex ??
-            '';
-        if (reqSpaceHex.isEmpty) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.invalidInput,
-            'spaceHex is required',
-          );
-        }
-        final reqMp = params['mountPoint']?.toString().trim() ?? '/ctx/space';
-        final reqSub = params['spaceSubpath']?.toString().trim() ?? '/';
-        final reqWritable = params['writable'] == true;
-        final appLabel = _resolveAppLabel(targetApp.name, targetApp.appId);
-        final requester = onRequestSpaceMount;
-        final ({
-          String spaceHex,
-          String mountPoint,
-          String spaceSubpath,
-          bool writable,
-        })?
-        approved;
-        if (requester != null) {
-          approved = await requester(
-            appName: appLabel,
-            spaceHex: reqSpaceHex,
-            mountPoint: reqMp,
-            spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
-            writable: reqWritable,
-          );
-        } else {
-          String? targetSpaceName;
-          for (final sp in controller.spaces) {
-            if (sp.spaceHex.toLowerCase() == reqSpaceHex.toLowerCase()) {
-              targetSpaceName = sp.name;
-              break;
-            }
-          }
-          final modalAppLabel =
-              (targetSpaceName != null && targetSpaceName.isNotEmpty)
-              ? '$appLabel ($targetSpaceName)'
-              : appLabel;
-          final spec = await uiDelegate.showDynamicMountGrant(
-            appName: modalAppLabel,
-            mountPoint: reqMp,
-            spaceSubpath: reqSub.isEmpty ? '/' : reqSub,
-            writable: reqWritable,
-          );
-          approved = spec == null
-              ? null
-              : (
-                  spaceHex: reqSpaceHex,
-                  mountPoint: spec.mountPoint,
-                  spaceSubpath: spec.spaceSubpath,
-                  writable: spec.writable,
-                );
-        }
-        if (approved == null) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.cancelled,
-            'cancelled',
-          );
-        }
-        final updatedSpaceMounts = await controller.procGrantSpaceMount(
-          pid: pid,
-          spaceHex: approved.spaceHex,
-          mountPoint: approved.mountPoint,
-          spaceSubpath: approved.spaceSubpath,
-          writable: approved.writable,
-          nodeId: nodeId,
-        );
-        _webShell.invalidatePid(pid);
-        if (pid == desk.pid) {
-          _desktopProc = _withUpdatedMounts(desk, updatedSpaceMounts);
-          onRootMountsChanged?.call(updatedSpaceMounts);
-        } else {
-          final existing = _children[pid];
-          if (existing != null) {
-            _children[pid] = existing.withProcess(
-              _withUpdatedMounts(existing.process, updatedSpaceMounts),
-            );
-          }
-        }
-        final spaceMountsWire = mountsToList(updatedSpaceMounts);
-        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
-          'meta': <String, Object?>{'mounts': spaceMountsWire},
-        });
-        return spaceMountsWire;
-
-      case 'sys.revokeMount':
-        final revokeMp = _requirePathParam(params, 'mountPoint');
-        final remainingMounts = await controller.procRevokeMount(
-          pid: pid,
-          mountPoint: revokeMp,
-          nodeId: nodeId,
-        );
-        _webShell.invalidatePid(pid);
-        if (pid == desk.pid) {
-          _desktopProc = _withUpdatedMounts(desk, remainingMounts);
-          onRootMountsChanged?.call(remainingMounts);
-        } else {
-          final existing = _children[pid];
-          if (existing != null) {
-            _children[pid] = existing.withProcess(
-              _withUpdatedMounts(existing.process, remainingMounts),
-            );
-          }
-        }
-        final remainingWire = mountsToList(remainingMounts);
-        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
-          'meta': <String, Object?>{'mounts': remainingWire},
-        });
-        return remainingWire;
-
-      case 'sys.pickFiles':
+      case 'portal.pick':
         _requireCapability(targetApp, capIntentPickFiles);
         _assertCanOpenHostModal(
           pid,
           desk.pid,
-          actionDescription: 'open file picker dialog',
+          actionDescription: 'open file or folder picker',
         );
-        final picked = await uiDelegate.pickFiles();
-        return picked
+        final pickKind = (params['kind']?.toString().trim().isNotEmpty == true)
+            ? params['kind']!.toString().trim()
+            : 'file';
+        if (pickKind != 'file' && pickKind != 'directory') {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'kind must be "file" or "directory"',
+          );
+        }
+        final pickWritable = params['writable'] == true;
+        final pickPersistent = params.containsKey('persistent')
+            ? params['persistent'] == true
+            : pickKind == 'directory';
+        final pickMultiple = params['multiple'] == true;
+        final pickSource = params['source']?.toString().trim();
+        final initialSpaceHex = _optionalTrimmedString(
+          params['initialSpaceHex'],
+        );
+        final pickedResult = await uiDelegate.pickPortalHandles(
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
+          kind: pickKind,
+          writable: pickWritable,
+          persistent: pickPersistent,
+          multiple: pickMultiple,
+          source: pickKind == 'directory' ? 'space' : pickSource,
+          initialSpaceHex: initialSpaceHex,
+        );
+        if (pickedResult == null) {
+          return const <Map<String, Object?>>[];
+        }
+        switch (pickedResult) {
+          case PortalPickedSpaceTarget(
+            :final spaceHex,
+            :final subpath,
+            :final kind,
+            :final writable,
+            :final persistent,
+            :final displayName,
+          ):
+            final outcome = await controller.portalGrantPickedSpaceHandle(
+              pid: pid,
+              spaceHex: spaceHex,
+              subpath: subpath,
+              kind: kind,
+              writable: writable,
+              persistent: persistent,
+              displayNameOverride: displayName,
+              nodeId: nodeId,
+            );
+            _applyMountsUpdate(pid, outcome.mounts, desk);
+            return <Map<String, Object?>>[_pickedHandleToWire(outcome.handle)];
+          case PortalPickedDeviceFiles(:final files):
+            if (files.isEmpty) return const <Map<String, Object?>>[];
+            final chosen = pickMultiple ? files : <ImportedFilePayload>[files.first];
+            final out = <Map<String, Object?>>[];
+            List<VfsMountDto>? latestMounts;
+            for (final f in chosen) {
+              final outcome = await controller.portalGrantPickedHostFile(
+                pid: pid,
+                fileName: f.name,
+                bytes: f.bytes,
+                nodeId: nodeId,
+              );
+              latestMounts = outcome.mounts;
+              out.add(_pickedHandleToWire(outcome.handle));
+            }
+            if (latestMounts != null) {
+              _applyMountsUpdate(pid, latestMounts, desk);
+            }
+            return out;
+        }
+
+      case 'permissions.query':
+        final queryTarget = _parsePermissionTarget(params['target'] ?? params);
+        final q = await controller.permissionsQuery(
+          pid: pid,
+          target: queryTarget,
+          nodeId: nodeId,
+        );
+        return _permissionResultToWire(
+          state: q.state,
+          persistence: q.persistence,
+          handle: q.handle,
+        );
+
+      case 'permissions.request':
+        final reqTarget = _parsePermissionTarget(params['target'] ?? params);
+        final callerReason = _optionalTrimmedString(params['reason']);
+        final prepared = await controller.permissionsPrepareRequest(
+          pid: pid,
+          target: reqTarget,
+          nodeId: nodeId,
+        );
+        if (prepared.state != PermissionStateDto.prompt ||
+            prepared.approvalId == null) {
+          return _permissionResultToWire(
+            state: prepared.state,
+            persistence: prepared.persistence,
+            handle: prepared.handle,
+          );
+        }
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'open permission request sheet',
+        );
+        final sheetChoice = await uiDelegate.showCapabilityGrant(
+          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
+          target: reqTarget,
+          handle: prepared.handle,
+          reason: callerReason ?? prepared.reason,
+        );
+        final committed = await controller.permissionsCommitApproval(
+          pid: pid,
+          approvalId: prepared.approvalId!,
+          decision: sheetChoice?.decision ?? PermissionDecisionDto.prompt,
+          nodeId: nodeId,
+        );
+        _applyPermissionProcessUpdates(committed.updates, desk);
+        return _permissionResultToWire(
+          state: committed.state,
+          persistence: committed.persistence,
+          handle: committed.handle,
+        );
+
+      case 'permissions.revoke':
+        final revTarget = _parsePermissionTarget(params['target'] ?? params);
+        final revCommitted = await controller.permissionsRevokeSelf(
+          pid: pid,
+          target: revTarget,
+          nodeId: nodeId,
+        );
+        _applyPermissionProcessUpdates(revCommitted.updates, desk);
+        return _permissionResultToWire(
+          state: revCommitted.state,
+          persistence: revCommitted.persistence,
+          handle: revCommitted.handle,
+        );
+
+      case 'permissions.listForActor':
+        _requireCapability(targetApp, capHostPreferencesRead);
+        final subjects = await controller.permissionsListForActor(
+          nodeId: nodeId,
+        );
+        return subjects
             .map(
-              (f) => <String, Object?>{
-                'name': f.name,
-                'bytes': Uint8List.fromList(f.bytes),
+              (s) => <String, Object?>{
+                'actorHex': s.actorHex,
+                'contextDomainHex': s.contextDomainHex,
+                'packageRefKey': s.packageRefKey,
+                'appId': s.appId,
+                'sourceSpaceHex': s.sourceSpaceHex,
+                'unitId': s.unitId,
+                'appName': Map<String, String>.of(s.appName),
+                'iconDataUrl': s.iconDataUrl,
+                'scope': s.scope == DomainKindDto.home ? 'home' : 'space',
+                'entries': s.entries
+                    .map(
+                      (e) => <String, Object?>{
+                        'target': _permissionTargetToWire(e.target),
+                        'state': _permissionStateWire(e.state),
+                        'persistence': _permissionPersistenceWire(e.persistence),
+                        if (e.handle != null)
+                          'handle': _pickedHandleToWire(e.handle!),
+                      },
+                    )
+                    .toList(),
               },
             )
             .toList();
+
+      case 'permissions.setByHost':
+        _requireCapability(targetApp, capHostPreferencesWrite);
+        _assertCanOpenHostModal(
+          pid,
+          desk.pid,
+          actionDescription: 'update app permissions',
+        );
+        final ctxHex = _requireNonEmptyString(params, 'contextDomainHex');
+        final pkgRefKey = _requireNonEmptyString(params, 'packageRefKey');
+        final targetUnitId = _requireNonEmptyString(params, 'unitId');
+        final hostTarget = _parsePermissionTarget(params['target']);
+        final hostDecision = _parseHostPermissionDecision(params['decision']);
+        // Resolve subject label and handle metadata from trusted kernel snapshot.
+        final allSubjects = await controller.permissionsListForActor(
+          nodeId: nodeId,
+        );
+        SubjectPermissionsDto? matchedSubject;
+        for (final s in allSubjects) {
+          if (s.contextDomainHex == ctxHex &&
+              s.packageRefKey == pkgRefKey &&
+              s.unitId == targetUnitId) {
+            matchedSubject = s;
+            break;
+          }
+        }
+        final resolvedSubjectName = matchedSubject != null
+            ? _resolveAppLabel(matchedSubject.appName, matchedSubject.appId)
+            : pkgRefKey;
+        PickedHandleDto? resolvedHandle;
+        if (matchedSubject != null &&
+            hostTarget.kind == PermissionTargetKindDto.handle) {
+          for (final entry in matchedSubject.entries) {
+            if (entry.target.kind == PermissionTargetKindDto.handle &&
+                entry.target.handleId == hostTarget.handleId) {
+              resolvedHandle = entry.handle;
+              break;
+            }
+          }
+        }
+        final ok = await uiDelegate.confirmHostPermissionChange(
+          appName: resolvedSubjectName,
+          target: hostTarget,
+          handle: resolvedHandle,
+          decision: hostDecision,
+        );
+        if (!ok) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.cancelled,
+            'cancelled',
+          );
+        }
+        final hostCommitted = await controller.permissionsSetByHost(
+          contextDomainHex: ctxHex,
+          packageRefKey: pkgRefKey,
+          unitId: targetUnitId,
+          target: hostTarget,
+          decision: hostDecision,
+          nodeId: nodeId,
+        );
+        _applyPermissionProcessUpdates(hostCommitted.updates, desk);
+        return _permissionResultToWire(
+          state: hostCommitted.state,
+          persistence: hostCommitted.persistence,
+          handle: hostCommitted.handle,
+        );
 
       case 'sys.connect':
         final serviceId = params['serviceId']?.toString().trim() ?? '';
@@ -2639,7 +3090,7 @@ class HostRpcDispatcher {
         return null;
 
       case 'http.streamStart':
-        _requireCapability(targetApp, capNetHttp);
+        _requireCapability(targetApp, capNetHttpPrefix);
         final streamId = _requirePathParam(params, 'streamId');
         final rawUrl = _requirePathParam(params, 'url');
         final reqMethod = params['method']?.toString() ?? 'GET';
@@ -2705,7 +3156,7 @@ class HostRpcDispatcher {
         return <String, Object?>{'started': true};
 
       case 'http.streamAbort':
-        _requireCapability(targetApp, capNetHttp);
+        _requireCapability(targetApp, capNetHttpPrefix);
         final abortStreamId = params['streamId']?.toString() ?? '';
         if (abortStreamId.isNotEmpty) {
           _httpStreams.abortStream(pid, abortStreamId);
@@ -2776,7 +3227,7 @@ class HostRpcDispatcher {
         return _selfProfileToMap(updatedSpace);
 
       case 'members.setAlias':
-        _requireCapability(targetApp, capVfsMountHomeAliasesRw);
+        _requireCapability(targetApp, capVfsMountAllMembersRw);
         if (targetApp.scope != DomainKindDto.home) {
           throw const HostRpcException(
             ClientErrorCodeDto.permissionDenied,
@@ -2831,20 +3282,48 @@ class HostRpcDispatcher {
         if (expiresAtUnixSecs != null && expiresAtUnixSecs <= BigInt.zero) {
           throw ArgumentError('expiresAtUnixSecs must be a positive integer');
         }
+        final invitePrep = await _callKernelSrv(
+          pid,
+          'kernel.domains.governance@1',
+          'createInvitation',
+          <String, Object?>{
+            'spaceHex': ?requestedSpaceHex,
+          },
+        );
+        final invitePending = invitePrep.pendingApproval;
+        if (invitePending == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue invitation approval challenge',
+          );
+        }
         final res = await uiDelegate.showTrustedInvite(
           spaceName: space.name,
           requestedRole: requestedRole,
           audience: audience,
           expiresAtUnixSecs: expiresAtUnixSecs,
-          onConfirm: (role, aud, expAt) =>
-              controller.membersCreateInvitation(
-                pid: pid,
-                role: role,
-                audience: aud,
-                expiresAtUnixSecs: expAt,
-                spaceHex: requestedSpaceHex,
-                nodeId: nodeId,
-              ),
+          onConfirm: (role, aud, expAt) async {
+            final commitResp = await _callKernelSrv(
+              pid,
+              'kernel.domains.governance@1',
+              'createInvitation',
+              <String, Object?>{
+                'role': _grantableRoleWire(role),
+                'audience': _inviteAudienceToWire(aud),
+                if (expAt != null) 'expiresAtUnixSecs': expAt.toInt(),
+                'spaceHex': ?requestedSpaceHex,
+              },
+              hostApprovalId: invitePending.approvalId,
+            );
+            final body = Map<String, dynamic>.from(
+              jsonDecode(commitResp.resultJson) as Map,
+            );
+            return CreatedInvitation(
+              invitationHex: body['invitationHex']?.toString() ?? '',
+              domainHex: body['domainHex']?.toString() ?? '',
+              bundleHex: body['bundleHex']?.toString() ?? '',
+            );
+          },
         );
         if (res == null) {
           return <String, Object?>{'status': 'cancelled'};
@@ -2864,36 +3343,15 @@ class HostRpcDispatcher {
             (rawGrantsSpaceHex != null && rawGrantsSpaceHex.isNotEmpty)
             ? rawGrantsSpaceHex
             : null;
-        final grants = await controller.membersListGrants(
+        final grantsResp = await _callKernelSrv(
           pid,
-          spaceHex: grantsSpaceHex,
-          nodeId: nodeId,
+          'kernel.domains.governance@1',
+          'listGrants',
+          <String, Object?>{
+            'spaceHex': ?grantsSpaceHex,
+          },
         );
-        return grants
-            .map(
-              (g) => <String, Object?>{
-                'grantIdHex': g.grantIdHex,
-                'domainHex': g.domainHex,
-                'spaceHex': g.spaceHex,
-                'issuerHex': g.issuerHex,
-                'role': _grantableRoleWire(g.role),
-                'includeHistory': g.includeHistory,
-                'audience': switch (g.audienceKind) {
-                  GrantAudienceDto.open => <String, Object?>{
-                    'kind': 'open',
-                    'maxUses': g.maxUses,
-                  },
-                  GrantAudienceDto.targeted => <String, Object?>{
-                    'kind': 'targeted',
-                    'targetUserHex': g.targetUserHex ?? '',
-                  },
-                },
-                'expiresAtUnixSecs': g.expiresAtUnixSecs?.toInt(),
-                'uses': g.uses,
-                'lifecycle': _grantLifecycleWire(g.lifecycle),
-              },
-            )
-            .toList();
+        return jsonDecode(grantsResp.resultJson);
 
       case 'members.revokeGrant':
         _requireCapability(targetApp, capDomainManageSpaceGovernance);
@@ -2916,6 +3374,23 @@ class HostRpcDispatcher {
           targetApp,
           revokeSpaceHex,
         );
+        final revokeParams = <String, Object?>{
+          'grantIdHex': grantIdHex,
+          'spaceHex': ?revokeSpaceHex,
+        };
+        final revokePrep = await _callKernelSrv(
+          pid,
+          'kernel.domains.governance@1',
+          'revokeGrant',
+          revokeParams,
+        );
+        final revokePending = revokePrep.pendingApproval;
+        if (revokePending == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue grant revocation approval challenge',
+          );
+        }
         final revokeConfirmed = await uiDelegate.confirmRevokeGrant(
           spaceName: revokeSpace.name,
           grantIdHex: grantIdHex,
@@ -2923,16 +3398,14 @@ class HostRpcDispatcher {
         if (!revokeConfirmed) {
           return const <String, Object?>{'status': 'cancelled'};
         }
-        final actionRes = await controller.membersRevokeGrant(
+        final revokeCommit = await _callKernelSrv(
           pid,
-          grantIdHex,
-          spaceHex: revokeSpaceHex,
-          nodeId: nodeId,
+          'kernel.domains.governance@1',
+          'revokeGrant',
+          revokeParams,
+          hostApprovalId: revokePending.approvalId,
         );
-        return <String, Object?>{
-          'status': 'revoked',
-          'controlHex': actionRes.controlHex,
-        };
+        return jsonDecode(revokeCommit.resultJson);
 
       case 'members.setRole':
         _requireCapability(targetApp, capDomainManageSpaceGovernance);
@@ -2949,6 +3422,24 @@ class HostRpcDispatcher {
             ? rawRoleSpaceHex
             : null;
         final roleSpace = _resolveGovernableSpace(pid, targetApp, roleSpaceHex);
+        final roleParams = <String, Object?>{
+          'userHex': roleUserHex,
+          'role': _grantableRoleWire(nextRole),
+          'spaceHex': ?roleSpaceHex,
+        };
+        final rolePrep = await _callKernelSrv(
+          pid,
+          'kernel.domains.governance@1',
+          'setRole',
+          roleParams,
+        );
+        final rolePending = rolePrep.pendingApproval;
+        if (rolePending == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue role change approval challenge',
+          );
+        }
         final roleConfirmed = await uiDelegate.confirmSetMemberRole(
           spaceName: roleSpace.name,
           memberLabel: shortHex(roleUserHex),
@@ -2957,17 +3448,15 @@ class HostRpcDispatcher {
         if (!roleConfirmed) {
           return const <String, Object?>{'status': 'cancelled'};
         }
-        final roleRes = await controller.membersSetRole(
+        final roleCommit = await _callKernelSrv(
           pid,
-          userHex: roleUserHex,
-          role: nextRole,
-          spaceHex: roleSpaceHex,
-          nodeId: nodeId,
+          'kernel.domains.governance@1',
+          'setRole',
+          roleParams,
+          hostApprovalId: rolePending.approvalId,
         );
-        return <String, Object?>{
-          'status': 'updated',
-          'controlHex': roleRes.controlHex,
-        };
+        controller.notifySpaceMutated(nodeId: nodeId);
+        return jsonDecode(roleCommit.resultJson);
 
       case 'members.removeMember':
         _requireCapability(targetApp, capDomainManageSpaceGovernance);
@@ -2987,6 +3476,23 @@ class HostRpcDispatcher {
           targetApp,
           removeSpaceHex,
         );
+        final removeParams = <String, Object?>{
+          'userHex': removeUserHex,
+          'spaceHex': ?removeSpaceHex,
+        };
+        final removePrep = await _callKernelSrv(
+          pid,
+          'kernel.domains.governance@1',
+          'removeMember',
+          removeParams,
+        );
+        final removePending = removePrep.pendingApproval;
+        if (removePending == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue member removal approval challenge',
+          );
+        }
         final removeConfirmed = await uiDelegate.confirmRemoveMember(
           spaceName: removeSpace.name,
           memberLabel: shortHex(removeUserHex),
@@ -2994,16 +3500,15 @@ class HostRpcDispatcher {
         if (!removeConfirmed) {
           return const <String, Object?>{'status': 'cancelled'};
         }
-        final removeRes = await controller.membersRemoveMember(
+        final removeCommit = await _callKernelSrv(
           pid,
-          userHex: removeUserHex,
-          spaceHex: removeSpaceHex,
-          nodeId: nodeId,
+          'kernel.domains.governance@1',
+          'removeMember',
+          removeParams,
+          hostApprovalId: removePending.approvalId,
         );
-        return <String, Object?>{
-          'status': 'removed',
-          'controlHex': removeRes.controlHex,
-        };
+        controller.notifySpaceMutated(nodeId: nodeId);
+        return jsonDecode(removeCommit.resultJson);
 
       case 'members.transferOwnership':
         _requireCapability(targetApp, capDomainManageSpaceGovernance);
@@ -3023,6 +3528,23 @@ class HostRpcDispatcher {
           targetApp,
           transferSpaceHex,
         );
+        final transferParams = <String, Object?>{
+          'newOwnerHex': newOwnerHex,
+          'spaceHex': ?transferSpaceHex,
+        };
+        final transferPrep = await _callKernelSrv(
+          pid,
+          'kernel.domains.governance@1',
+          'transferOwnership',
+          transferParams,
+        );
+        final transferPending = transferPrep.pendingApproval;
+        if (transferPending == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'kernel did not issue ownership transfer approval challenge',
+          );
+        }
         final transferConfirmed = await uiDelegate.confirmTransferOwnership(
           spaceName: transferSpace.name,
           memberLabel: shortHex(newOwnerHex),
@@ -3030,16 +3552,15 @@ class HostRpcDispatcher {
         if (!transferConfirmed) {
           return const <String, Object?>{'status': 'cancelled'};
         }
-        final transferRes = await controller.membersTransferOwnership(
+        final transferCommit = await _callKernelSrv(
           pid,
-          newOwnerHex: newOwnerHex,
-          spaceHex: transferSpaceHex,
-          nodeId: nodeId,
+          'kernel.domains.governance@1',
+          'transferOwnership',
+          transferParams,
+          hostApprovalId: transferPending.approvalId,
         );
-        return <String, Object?>{
-          'status': 'transferred',
-          'controlHex': transferRes.controlHex,
-        };
+        controller.notifySpaceMutated(nodeId: nodeId);
+        return jsonDecode(transferCommit.resultJson);
 
       case 'host.getPreferences':
         _requireCapability(targetApp, capHostPreferencesRead);
@@ -3257,13 +3778,19 @@ class HostRpcDispatcher {
           capHostAssetWrite,
         ]);
         final metaSlot = _requireNonEmptyString(params, 'slot');
-        final assetInfo = await controller.hostGetAssetMeta(
-          callerPid: pid,
-          slot: metaSlot,
-          nodeId: nodeId,
+        final metaResp = await _callKernelSrv(
+          pid,
+          'kernel.host.assets.read@1',
+          'getMeta',
+          <String, Object?>{'slot': metaSlot},
         );
+        final metaBody = Map<String, dynamic>.from(
+          jsonDecode(metaResp.resultJson) as Map,
+        );
+        final assetInfo = _hostAssetFromJson(metaBody['asset']);
+        controller.updateCachedHostAsset(metaSlot, assetInfo);
         return <String, Object?>{
-          'asset': hostAssetInfoToWireMap(assetInfo),
+          'asset': metaBody['asset'],
           'mediaUrl': (!useWebShell && assetInfo != null)
               ? _hostAssetMediaUrl(assetInfo)
               : null,
@@ -3281,17 +3808,23 @@ class HostRpcDispatcher {
         final assetLen =
             _parseOptionalNonNegativeBigInt(params['len'], 'len') ??
             BigInt.from(1024 * 1024);
-        final assetChunk = await controller.hostReadAssetRange(
-          callerPid: pid,
-          slot: rangeSlot,
-          offset: assetOffset,
-          len: assetLen,
-          nodeId: nodeId,
+        final rangeResp = await _callKernelSrv(
+          pid,
+          'kernel.host.assets.read@1',
+          'readRange',
+          <String, Object?>{
+            'slot': rangeSlot,
+            'offset': assetOffset.toInt(),
+            'len': assetLen.toInt(),
+          },
+        );
+        final rangeBody = Map<String, dynamic>.from(
+          jsonDecode(rangeResp.resultJson) as Map,
         );
         return <String, Object?>{
-          'data': assetChunk.data,
-          'totalSize': assetChunk.totalSize.toInt(),
-          'eof': assetChunk.eof,
+          'data': rangeResp.binary?.payload ?? Uint8List(0),
+          'totalSize': (rangeBody['totalSize'] as num?)?.toInt() ?? 0,
+          'eof': rangeBody['eof'] == true,
         };
 
       case 'host.setAssetBytes':
@@ -3299,26 +3832,37 @@ class HostRpcDispatcher {
         final setSlot = _requireNonEmptyString(params, 'slot');
         final assetFileName = _requireNonEmptyString(params, 'fileName');
         final assetBytes = _extractBytesParam(params);
-        final savedAsset = await controller.hostSetAssetBytes(
-          callerPid: pid,
-          slot: setSlot,
-          fileName: assetFileName,
-          bytes: assetBytes,
-          nodeId: nodeId,
+        final setResp = await _callKernelSrv(
+          pid,
+          'kernel.host.assets.write@1',
+          'setBytes',
+          <String, Object?>{'slot': setSlot, 'fileName': assetFileName},
+          binaryPayload: assetBytes,
         );
+        final setBody = Map<String, dynamic>.from(
+          jsonDecode(setResp.resultJson) as Map,
+        );
+        final savedAsset = _hostAssetFromJson(setBody['asset']);
+        if (savedAsset != null) {
+          controller.updateCachedHostAsset(setSlot, savedAsset);
+        }
         return <String, Object?>{
-          'asset': hostAssetInfoToWireMap(savedAsset),
-          'mediaUrl': !useWebShell ? _hostAssetMediaUrl(savedAsset) : null,
+          'asset': setBody['asset'],
+          'mediaUrl': (!useWebShell && savedAsset != null)
+              ? _hostAssetMediaUrl(savedAsset)
+              : null,
         };
 
       case 'host.clearAsset':
         _requireCapability(targetApp, capHostAssetWrite);
         final clearSlot = _requireNonEmptyString(params, 'slot');
-        await controller.hostClearAsset(
-          callerPid: pid,
-          slot: clearSlot,
-          nodeId: nodeId,
+        await _callKernelSrv(
+          pid,
+          'kernel.host.assets.write@1',
+          'clear',
+          <String, Object?>{'slot': clearSlot},
         );
+        controller.updateCachedHostAsset(clearSlot, null);
         return null;
 
       case 'host.openSecurityAction':
@@ -3335,22 +3879,23 @@ class HostRpcDispatcher {
           'remove_account',
           'lock',
         };
-        final SecurityActionGroupDto secGroup;
+        final String secContract;
         final String requiredSecCap;
         if (spaceLifecycleActions.contains(secAction)) {
-          secGroup = SecurityActionGroupDto.spaceLifecycle;
+          secContract = 'kernel.portal.security.space@1';
           requiredSecCap = capIntentSecuritySpaceLifecycle;
         } else if (accountAndDeviceActions.contains(secAction)) {
-          secGroup = SecurityActionGroupDto.accountAndDevice;
+          secContract = 'kernel.portal.security.account@1';
           requiredSecCap = capIntentSecurityAccountAndDevice;
         } else {
           throw ArgumentError('unsupported security action: $secAction');
         }
         _requireCapability(targetApp, requiredSecCap);
-        await controller.procCheckSecurityAction(
-          pid: pid,
-          group: secGroup,
-          nodeId: nodeId,
+        await _callKernelSrv(
+          pid,
+          secContract,
+          'check',
+          <String, Object?>{'action': secAction},
         );
         _assertCanOpenHostModal(
           pid,

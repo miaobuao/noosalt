@@ -1,5 +1,3 @@
-use std::num::NonZeroU32;
-
 use space_os::runtime_services::model;
 
 use super::common::{ClientErrorCodeDto, ClientErrorDto, GrantableRoleDto, MemberRoleDto};
@@ -42,83 +40,6 @@ impl From<model::InvitationPhaseKind> for InvitationPhaseDto {
             model::InvitationPhaseKind::Admitted => Self::Admitted,
             model::InvitationPhaseKind::PendingHost => Self::PendingHost,
             model::InvitationPhaseKind::Rejected => Self::Rejected,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrantAudienceDto {
-    Targeted,
-    Open,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrantLifecycleDto {
-    Active,
-    Revoked,
-    Exhausted,
-    Expired,
-}
-
-impl From<model::GrantLifecycleKind> for GrantLifecycleDto {
-    fn from(v: model::GrantLifecycleKind) -> Self {
-        match v {
-            model::GrantLifecycleKind::Active => Self::Active,
-            model::GrantLifecycleKind::Revoked => Self::Revoked,
-            model::GrantLifecycleKind::Exhausted => Self::Exhausted,
-            model::GrantLifecycleKind::Expired => Self::Expired,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GrantAudienceSpecDto {
-    pub kind: GrantAudienceDto,
-    pub target_user_hex: Option<String>,
-    pub max_uses: Option<u32>,
-}
-
-impl TryFrom<GrantAudienceSpecDto> for model::GrantAudienceInfo {
-    type Error = ClientErrorDto;
-
-    fn try_from(v: GrantAudienceSpecDto) -> Result<Self, Self::Error> {
-        let invalid = |message: &str| ClientErrorDto {
-            code: ClientErrorCodeDto::InvalidInput,
-            message: message.to_owned(),
-        };
-        match (v.kind, v.target_user_hex, v.max_uses) {
-            (GrantAudienceDto::Targeted, Some(user_hex), None) => {
-                let trimmed = user_hex.trim();
-                if trimmed.is_empty() {
-                    return Err(invalid(
-                        "target_user_hex is required for Targeted grant audience",
-                    ));
-                }
-                Ok(Self::Targeted {
-                    user_hex: trimmed.to_owned(),
-                })
-            }
-            (GrantAudienceDto::Targeted, None, _) => Err(invalid(
-                "target_user_hex is required for Targeted grant audience",
-            )),
-            (GrantAudienceDto::Targeted, Some(_), Some(_)) => Err(invalid(
-                "max_uses is not allowed for Targeted grant audience",
-            )),
-            (GrantAudienceDto::Open, Some(_), _) => Err(invalid(
-                "target_user_hex is not allowed for Open grant audience",
-            )),
-            (GrantAudienceDto::Open, None, max_uses) => {
-                let validated_max_uses = match max_uses {
-                    Some(raw) => Some(
-                        NonZeroU32::new(raw)
-                            .ok_or_else(|| invalid("max_uses must be at least 1"))?,
-                    ),
-                    None => None,
-                };
-                Ok(Self::Open {
-                    max_uses: validated_max_uses,
-                })
-            }
         }
     }
 }
@@ -245,21 +166,6 @@ impl TryFrom<ProfileAvatarUpdateDto> for model::ProfileAvatarUpdate {
             (ProfileAvatarUpdateKindDto::Keep | ProfileAvatarUpdateKindDto::Clear, Some(_)) => Err(
                 invalid("bytes is not allowed for Keep/Clear profile avatar update"),
             ),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SecurityActionGroupDto {
-    SpaceLifecycle,
-    AccountAndDevice,
-}
-
-impl From<SecurityActionGroupDto> for model::SecurityActionGroupKind {
-    fn from(v: SecurityActionGroupDto) -> Self {
-        match v {
-            SecurityActionGroupDto::SpaceLifecycle => Self::SpaceLifecycle,
-            SecurityActionGroupDto::AccountAndDevice => Self::AccountAndDevice,
         }
     }
 }
@@ -393,23 +299,6 @@ impl From<model::ApproverPairingInfo> for ApproverPairingDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InvitationCreatedDto {
-    pub invitation_hex: String,
-    pub domain_hex: String,
-    pub bundle_hex: String,
-}
-
-impl From<model::InvitationCreated> for InvitationCreatedDto {
-    fn from(v: model::InvitationCreated) -> Self {
-        Self {
-            invitation_hex: v.invitation_hex,
-            domain_hex: v.domain_hex,
-            bundle_hex: v.bundle_hex,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InvitationClaimedDto {
     pub invitation_hex: String,
     pub domain_hex: String,
@@ -453,51 +342,6 @@ impl From<model::PendingInvitationInfo> for PendingInvitationDto {
             phase: v.phase.into(),
             expires_at_unix_secs: v.expires_at_unix_secs.map(std::num::NonZeroU64::get),
             inviter_hex: v.inviter_hex,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SpaceGrantDto {
-    pub grant_id_hex: String,
-    pub domain_hex: String,
-    pub space_hex: Option<String>,
-    pub issuer_hex: String,
-    pub role: GrantableRoleDto,
-    pub include_history: bool,
-    pub audience_kind: GrantAudienceDto,
-    pub target_user_hex: Option<String>,
-    pub max_uses: Option<u32>,
-    pub expires_at_unix_secs: Option<u64>,
-    pub uses: u32,
-    pub lifecycle: GrantLifecycleDto,
-}
-
-impl From<model::SpaceGrantInfo> for SpaceGrantDto {
-    fn from(v: model::SpaceGrantInfo) -> Self {
-        let (audience_kind, target_user_hex, max_uses) = match v.audience {
-            model::GrantAudienceInfo::Targeted { user_hex } => {
-                (GrantAudienceDto::Targeted, Some(user_hex), None)
-            }
-            model::GrantAudienceInfo::Open { max_uses } => (
-                GrantAudienceDto::Open,
-                None,
-                max_uses.map(std::num::NonZeroU32::get),
-            ),
-        };
-        Self {
-            grant_id_hex: v.grant_id_hex,
-            domain_hex: v.domain_hex,
-            space_hex: v.space_hex,
-            issuer_hex: v.issuer_hex,
-            role: v.role.into(),
-            include_history: v.include_history,
-            audience_kind,
-            target_user_hex,
-            max_uses,
-            expires_at_unix_secs: v.expires_at_unix_secs.map(std::num::NonZeroU64::get),
-            uses: v.uses,
-            lifecycle: v.lifecycle.into(),
         }
     }
 }

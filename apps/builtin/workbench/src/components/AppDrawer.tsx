@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
+  CAP_SRV_DOMAINS_GOVERNANCE,
   CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
@@ -77,8 +77,8 @@ function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): b
   if (pkg.scope === "home") return false;
   if (
     space.isPersonal &&
-    (pkg.requestedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE) ||
-      pkg.approvedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE))
+    (pkg.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||
+      pkg.approvedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE))
   ) {
     return false;
   }

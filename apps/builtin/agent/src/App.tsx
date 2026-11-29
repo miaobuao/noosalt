@@ -172,12 +172,11 @@ export function App() {
 
       <WorkspaceModal
         state={s.workspaceModalState()}
-        availableSpaces={s.availableSpaces()}
         liveMounts={s.meta().mounts ?? []}
         hasScratchMount={s.hasScratchMount()}
         t={t}
         onClose={s.closeWorkspaceModal}
-        onMountSpaceFolder={s.mountSpaceFolderForWorkspace}
+        onPickSpaceFolder={s.pickSpaceFolderForWorkspace}
         onRemountSpaceFolder={s.remountWorkspaceFolder}
         onSubmit={s.submitWorkspaceModal}
         onDelete={s.deleteWorkspaceById}

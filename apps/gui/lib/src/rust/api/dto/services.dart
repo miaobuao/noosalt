@@ -7,7 +7,7 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`
 
 class BinaryAttachmentDto {
   final String key;
@@ -27,14 +27,51 @@ class BinaryAttachmentDto {
           payload == other.payload;
 }
 
+class PendingHostApprovalPromptDto {
+  final String approvalId;
+  final String contract;
+  final String operation;
+  final String detailsJson;
+
+  const PendingHostApprovalPromptDto({
+    required this.approvalId,
+    required this.contract,
+    required this.operation,
+    required this.detailsJson,
+  });
+
+  @override
+  int get hashCode =>
+      approvalId.hashCode ^
+      contract.hashCode ^
+      operation.hashCode ^
+      detailsJson.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PendingHostApprovalPromptDto &&
+          runtimeType == other.runtimeType &&
+          approvalId == other.approvalId &&
+          contract == other.contract &&
+          operation == other.operation &&
+          detailsJson == other.detailsJson;
+}
+
 class ServiceCallResponseDto {
   final String resultJson;
   final BinaryAttachmentDto? binary;
+  final PendingHostApprovalPromptDto? pendingApproval;
 
-  const ServiceCallResponseDto({required this.resultJson, this.binary});
+  const ServiceCallResponseDto({
+    required this.resultJson,
+    this.binary,
+    this.pendingApproval,
+  });
 
   @override
-  int get hashCode => resultJson.hashCode ^ binary.hashCode;
+  int get hashCode =>
+      resultJson.hashCode ^ binary.hashCode ^ pendingApproval.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -42,7 +79,8 @@ class ServiceCallResponseDto {
       other is ServiceCallResponseDto &&
           runtimeType == other.runtimeType &&
           resultJson == other.resultJson &&
-          binary == other.binary;
+          binary == other.binary &&
+          pendingApproval == other.pendingApproval;
 }
 
 class ServiceConnectionInfoDto {

@@ -358,27 +358,6 @@ impl From<model::VfsLogReadPageInfo> for VfsLogReadPageDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SafeImageBoundsDto {
-    pub max_bytes: u64,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub max_frames: u32,
-    pub max_total_pixels: u64,
-}
-
-impl From<SafeImageBoundsDto> for model::SafeImageBoundsInfo {
-    fn from(v: SafeImageBoundsDto) -> Self {
-        Self {
-            max_bytes: v.max_bytes,
-            max_width: v.max_width,
-            max_height: v.max_height,
-            max_frames: v.max_frames,
-            max_total_pixels: v.max_total_pixels,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SafeRasterImageDto {
     pub bytes: Vec<u8>,

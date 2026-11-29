@@ -35,107 +35,390 @@ final class PackageApproved extends PackageApprovalResult {
 }
 
 String localizeAppCapability(AppLocalizations l10n, String capability) {
-  if (capability.startsWith('intent:set_host_asset:')) {
-    return l10n.capSysSetHostAsset;
+  if (capability.startsWith('io:http:')) {
+    return l10n.capNetHttp;
+  }
+  if (capability.startsWith('vfs:mount:current_space:files:')) {
+    return l10n.capVfsMountFilesCurrent;
   }
   return switch (capability) {
-    'sys:wm' => l10n.capProcManage,
-    'sys:pkg:read' => l10n.capPkgRead,
-    'sys:pkg:manage' => l10n.capPkgManage,
-    'sys:spaces:read' => l10n.capSpacesRead,
-    'sys:service:background' => l10n.capServiceBackground,
-    'sys:host:prefs_read' => l10n.capHostPreferencesRead,
-    'sys:host:prefs_write' => l10n.capHostPreferencesWrite,
-    'sys:host:asset_read' => l10n.capHostAssetRead,
-    'sys:host:asset_write' => l10n.capHostAssetWrite,
-    'sys:host:node_read' => l10n.capHostNodeRead,
-    'sys:host:storage_manage' => l10n.capHostStorageManage,
-    'actions:invoke' => l10n.capActionsInvoke,
-    'intent:open' => l10n.capSysOpen,
-    'intent:save_as' => l10n.capSysSaveAs,
-    'intent:pick_files' => l10n.capHostPickFiles,
-    'intent:security:space_lifecycle' => l10n.capHostSecuritySpaceLifecycle,
-    'intent:security:account_and_device' =>
+    'srv:connect:kernel.wm@1' => l10n.capProcManage,
+    'srv:connect:kernel.pkg.read@1' => l10n.capPkgRead,
+    'srv:connect:kernel.pkg.manage@1' => l10n.capPkgManage,
+    'srv:connect:kernel.spaces.read@1' => l10n.capSpacesRead,
+    'srv:connect:kernel.host.prefs.read@1' => l10n.capHostPreferencesRead,
+    'srv:connect:kernel.host.prefs.write@1' => l10n.capHostPreferencesWrite,
+    'srv:connect:kernel.host.assets.read@1' => l10n.capHostAssetRead,
+    'srv:connect:kernel.host.assets.write@1' => l10n.capHostAssetWrite,
+    'srv:connect:kernel.host.node@1' => l10n.capHostNodeRead,
+    'srv:connect:kernel.host.storage@1' => l10n.capHostStorageManage,
+    'srv:connect:kernel.portal.open@1' => l10n.capSysOpen,
+    'srv:connect:kernel.portal.save_as@1' => l10n.capSysSaveAs,
+    'srv:connect:kernel.portal.pick@1' => l10n.capHostPickFiles,
+    'srv:connect:kernel.portal.host_asset@1' => l10n.capSysSetHostAsset,
+    'srv:connect:kernel.portal.security.space@1' =>
+      l10n.capHostSecuritySpaceLifecycle,
+    'srv:connect:kernel.portal.security.account@1' =>
       l10n.capHostSecurityAccountAndDevice,
+    'srv:connect:kernel.domains.children.read@1' ||
+    'srv:connect:kernel.domains.read@1' => l10n.capDomainsRead,
+    'srv:connect:kernel.domains.all.read@1' => l10n.capDomainsReadAll,
+    'srv:connect:kernel.domains.children.manage@1' => l10n.capDomainsManage,
+    'srv:connect:kernel.domains.governance@1' =>
+      l10n.capDomainsManageGovernance,
+    'srv:connect:kernel.pubsub.watch@1' => l10n.capPubsubWatch,
+    'srv:connect:kernel.pubsub.ephemeral@1' => l10n.capPubsubEphemeral,
     'io:shell' => l10n.capShellExec,
-    'io:http' => l10n.capNetHttp,
     'io:media:microphone' => l10n.capMediaMicrophone,
-    'domain:read:app_children' || 'domain:read:current_space' =>
-      l10n.capDomainsRead,
-    'domain:read:all_spaces' => l10n.capDomainsReadAll,
-    'domain:manage:app_children' => l10n.capDomainsManage,
-    'domain:manage:space_governance' => l10n.capDomainsManageGovernance,
-    'pubsub:watch' => l10n.capPubsubWatch,
-    'pubsub:ephemeral' => l10n.capPubsubEphemeral,
+    'vfs:local' => l10n.capVfsMountLocalRootRo,
     'vfs:mount:current_space:own_data:ro' ||
     'vfs:mount:current_space:own_data:rw' => l10n.capVfsMountOwnDataCurrent,
     'vfs:mount:all_spaces:own_data:ro' || 'vfs:mount:all_spaces:own_data:rw' =>
       l10n.capVfsMountOwnDataAll,
-    'vfs:mount:current_space:files:ro' || 'vfs:mount:current_space:files:rw' =>
-      l10n.capVfsMountFilesCurrent,
     'vfs:mount:all_spaces:files:ro' || 'vfs:mount:all_spaces:files:rw' =>
       l10n.capVfsMountFilesAll,
+    'vfs:mount:current_space:root:ro' || 'vfs:mount:current_space:root:rw' =>
+      l10n.capVfsMountDomainRootCurrent,
+    'vfs:mount:all_spaces:root:ro' || 'vfs:mount:all_spaces:root:rw' =>
+      l10n.capVfsMountDomainRootAll,
     'vfs:mount:all_spaces:apps:ro' || 'vfs:mount:all_spaces:apps:rw' =>
       l10n.capVfsMountAppsAll,
-    'vfs:mount:current_space:etc_members:ro' ||
-    'vfs:mount:home_space:etc_members:ro' ||
-    'vfs:mount:all_spaces:etc_members:ro' => l10n.capVfsMountMembersRead,
-    'vfs:mount:home_space:etc_members:rw' ||
-    'vfs:mount:all_spaces:etc_members:rw' => l10n.capVfsMountMembersWrite,
-    'vfs:mount:home_space:etc_member_aliases:ro' => l10n.capVfsMountAliasesRead,
-    'vfs:mount:home_space:etc_member_aliases:rw' =>
-      l10n.capVfsMountAliasesWrite,
+    'vfs:mount:current_space:members:ro' ||
+    'vfs:mount:all_spaces:members:ro' => l10n.capVfsMountMembersRead,
+    'vfs:mount:current_space:members:rw' ||
+    'vfs:mount:all_spaces:members:rw' => l10n.capVfsMountMembersWrite,
     _ => capability,
   };
 }
 
-class HttpHostApprovalResult {
-  final bool persist;
-
-  const HttpHostApprovalResult({required this.persist});
+String localizePermissionTarget(
+  AppLocalizations l10n,
+  PermissionTargetDto target, {
+  PickedHandleDto? handle,
+}) {
+  return switch (target.kind) {
+    PermissionTargetKindDto.capability => localizeAppCapability(
+      l10n,
+      target.key ?? '',
+    ),
+    PermissionTargetKindDto.httpEndpoint => l10n.permissionTargetHttpEndpoint(
+      '${target.scheme ?? 'https'}://${target.host ?? ''}:${target.port ?? 443}',
+    ),
+    PermissionTargetKindDto.handle => () {
+      final name = (handle?.displayName.isNotEmpty == true)
+          ? handle!.displayName
+          : (target.handleId ?? '');
+      return (handle?.writable == true)
+          ? l10n.permissionTargetHandleWritable(name)
+          : l10n.permissionTargetHandle(name);
+    }(),
+  };
 }
 
-Future<HttpHostApprovalResult?> showHttpHostApprovalModal(
+class CapabilityProviderCandidate {
+  final String id;
+  final String label;
+
+  const CapabilityProviderCandidate({required this.id, required this.label});
+}
+
+class CapabilityGrantResult {
+  final PermissionDecisionDto decision;
+  final String? selectedProviderId;
+
+  const CapabilityGrantResult({
+    required this.decision,
+    this.selectedProviderId,
+  });
+}
+
+Future<CapabilityGrantResult?> showCapabilityGrantSheet(
   BuildContext context, {
   required String appName,
-  required String scheme,
-  required String host,
-  required int port,
+  required PermissionTargetDto target,
+  PickedHandleDto? handle,
+  String? reason,
+  List<CapabilityProviderCandidate> providerCandidates = const [],
 }) {
-  return showDialog<HttpHostApprovalResult>(
+  return showDialog<CapabilityGrantResult>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => _CapabilityGrantDialog(
+      appName: appName,
+      target: target,
+      handle: handle,
+      reason: reason,
+      providerCandidates: providerCandidates,
+    ),
+  );
+}
+
+class _CapabilityGrantDialog extends StatefulWidget {
+  final String appName;
+  final PermissionTargetDto target;
+  final PickedHandleDto? handle;
+  final String? reason;
+  final List<CapabilityProviderCandidate> providerCandidates;
+
+  const _CapabilityGrantDialog({
+    required this.appName,
+    required this.target,
+    this.handle,
+    this.reason,
+    this.providerCandidates = const [],
+  });
+
+  @override
+  State<_CapabilityGrantDialog> createState() => _CapabilityGrantDialogState();
+}
+
+class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
+  String? _selectedProviderId;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.providerCandidates.isNotEmpty) {
+      _selectedProviderId = widget.providerCandidates.first.id;
+    }
+  }
+
+  IconData _targetIcon() => switch (widget.target.kind) {
+    PermissionTargetKindDto.capability => Icons.verified_user_outlined,
+    PermissionTargetKindDto.httpEndpoint => Icons.public_rounded,
+    PermissionTargetKindDto.handle =>
+      widget.handle?.kind == 'directory'
+          ? Icons.folder_shared_outlined
+          : Icons.insert_drive_file_outlined,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final targetLabel = localizePermissionTarget(
+      l10n,
+      widget.target,
+      handle: widget.handle,
+    );
+    final hasProviders = widget.providerCandidates.length > 1;
+    final trimmedReason = widget.reason?.trim();
+
+    return Dialog(
+      key: const ValueKey('capability_grant_dialog'),
+      insetPadding: const EdgeInsets.all(20),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        _targetIcon(),
+                        size: 20,
+                        color: cs.onPrimaryContainer,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        l10n.permissionSheetTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: cs.onSurface,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  l10n.permissionSheetSubtitle(widget.appName),
+                  style: TextStyle(
+                    color: cs.onSurfaceVariant,
+                    fontSize: 13.5,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainer,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        targetLabel,
+                        style: TextStyle(
+                          color: cs.onSurface,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (trimmedReason != null && trimmedReason.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          trimmedReason,
+                          style: TextStyle(
+                            color: cs.onSurfaceVariant,
+                            fontSize: 12.5,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (hasProviders) ...[
+                  const SizedBox(height: 14),
+                  Text(
+                    l10n.permissionSheetProviderLabel,
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    key: const ValueKey('capability_grant_provider_select'),
+                    initialValue: _selectedProviderId,
+                    items: [
+                      for (final c in widget.providerCandidates)
+                        DropdownMenuItem<String>(
+                          value: c.id,
+                          child: Text(
+                            c.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (next) {
+                      if (next != null) {
+                        setState(() => _selectedProviderId = next);
+                      }
+                    },
+                  ),
+                ],
+                const SizedBox(height: 22),
+                OverflowBar(
+                  alignment: MainAxisAlignment.end,
+                  overflowAlignment: OverflowBarAlignment.end,
+                  spacing: 8,
+                  overflowSpacing: 8,
+                  children: [
+                    TextButton(
+                      key: const ValueKey('capability_grant_deny'),
+                      onPressed: () => Navigator.of(context).pop(
+                        CapabilityGrantResult(
+                          decision: PermissionDecisionDto.deny,
+                          selectedProviderId: _selectedProviderId,
+                        ),
+                      ),
+                      child: Text(l10n.permissionSheetDeny),
+                    ),
+                    OutlinedButton(
+                      key: const ValueKey('capability_grant_session'),
+                      onPressed: () => Navigator.of(context).pop(
+                        CapabilityGrantResult(
+                          decision: PermissionDecisionDto.grantSession,
+                          selectedProviderId: _selectedProviderId,
+                        ),
+                      ),
+                      child: Text(l10n.permissionSheetAllowSession),
+                    ),
+                    FilledButton(
+                      key: const ValueKey('capability_grant_persistent'),
+                      onPressed: () => Navigator.of(context).pop(
+                        CapabilityGrantResult(
+                          decision: PermissionDecisionDto.grantPersistent,
+                          selectedProviderId: _selectedProviderId,
+                        ),
+                      ),
+                      child: Text(l10n.permissionSheetAllowAlways),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<bool> showHostPermissionChangeConfirmModal(
+  BuildContext context, {
+  required String appName,
+  required PermissionTargetDto target,
+  PickedHandleDto? handle,
+  required PermissionDecisionDto decision,
+}) async {
+  final confirmed = await showDialog<bool>(
     context: context,
     barrierDismissible: false,
     builder: (ctx) {
+      final cs = Theme.of(ctx).colorScheme;
       final l10n = AppLocalizations.of(ctx)!;
-      final endpoint = '$scheme://$host:$port';
+      final permLabel = localizePermissionTarget(l10n, target, handle: handle);
+      final decisionLabel = switch (decision) {
+        PermissionDecisionDto.grantPersistent =>
+          l10n.permissionDecisionAllowAlways,
+        PermissionDecisionDto.grantSession =>
+          l10n.permissionSheetAllowSession,
+        PermissionDecisionDto.prompt => l10n.permissionDecisionAsk,
+        PermissionDecisionDto.deny => l10n.permissionDecisionDeny,
+      };
       return AlertDialog(
-        key: const ValueKey('http_host_approval_dialog'),
-        title: Text(l10n.httpHostApprovalTitle),
-        content: Text(l10n.httpHostApprovalSubtitle(appName, endpoint)),
+        key: const ValueKey('host_permission_confirm_dialog'),
+        icon: Icon(Icons.admin_panel_settings_outlined, color: cs.primary),
+        title: Text(l10n.permissionHostConfirmTitle),
+        content: Text(
+          l10n.permissionHostConfirmBody(permLabel, appName, decisionLabel),
+        ),
         actions: [
           TextButton(
-            key: const ValueKey('http_host_approval_deny'),
-            onPressed: () => Navigator.of(ctx).pop(null),
-            child: Text(l10n.httpHostApprovalDeny),
-          ),
-          OutlinedButton(
-            key: const ValueKey('http_host_approval_once'),
-            onPressed: () => Navigator.of(
-              ctx,
-            ).pop(const HttpHostApprovalResult(persist: false)),
-            child: Text(l10n.httpHostApprovalAllowOnce),
+            key: const ValueKey('host_permission_confirm_cancel'),
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.cancel),
           ),
           FilledButton(
-            key: const ValueKey('http_host_approval_always'),
-            onPressed: () => Navigator.of(
-              ctx,
-            ).pop(const HttpHostApprovalResult(persist: true)),
-            child: Text(l10n.httpHostApprovalAlwaysAllow),
+            key: const ValueKey('host_permission_confirm_apply'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.permissionHostConfirmAction),
           ),
         ],
       );
     },
   );
+  return confirmed == true;
 }
 
 Future<PackageApprovalResult?> showPackageApprovalModal(

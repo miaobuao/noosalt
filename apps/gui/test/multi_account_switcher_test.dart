@@ -421,7 +421,10 @@ class _MultiAccountFakeGateway implements ClientGateway {
       entryHtml: '<!doctype html><html><head></head><body>WB</body></html>',
       appFiles: const [],
       mounts: const [],
-      capabilities: const ['sys:wm', 'sys:spaces:read'],
+      capabilities: const [
+        'srv:connect:kernel.wm@1',
+        'srv:connect:kernel.spaces.read@1',
+      ],
       httpHosts: const [],
     );
   }
@@ -446,12 +449,6 @@ class _MultiAccountFakeGateway implements ClientGateway {
     killedProcs.add((nodeId, pid));
     return [pid];
   }
-
-  @override
-  Future<List<PackageSummaryDto>> pkgListInstalled({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async => const [];
 
   @override
   Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);

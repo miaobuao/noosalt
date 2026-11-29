@@ -281,6 +281,9 @@
   "capVfsMountOwnDataAll": "Access this app's own data across your Spaces (offline only)",
   "capVfsMountFilesCurrent": "Access files in the current Space",
   "capVfsMountFilesAll": "Access files across your Spaces (offline only)",
+  "capVfsMountDomainRootCurrent": "Explore all partitions of the current Space (offline only)",
+  "capVfsMountDomainRootAll": "Explore all partitions across your Spaces (offline only)",
+  "capVfsMountLocalRootRo": "Inspect read-only device local configuration",
   "capVfsMountAppsAll": "Access app packages across your Spaces",
   "capVfsMountMembersRead": "View member profiles and avatars",
   "capVfsMountMembersWrite": "Edit your member profile and avatar",
@@ -402,5 +405,90 @@
   "hidePasswordTooltip": "Hide password",
   "pasteAction": "Paste",
   "saveAsInvalidDirError": "Directory must start with / and cannot contain .. or \\",
-  "saveAsInvalidFileNameError": "Enter a valid file name without / or \\"
+  "saveAsInvalidFileNameError": "Enter a valid file name without / or \\",
+  "permissionSheetTitle": "Permission request",
+  "permissionSheetSubtitle": "{appName} is requesting access:",
+  "@permissionSheetSubtitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHttpEndpoint": "Connect to {endpoint}",
+  "@permissionTargetHttpEndpoint": {
+    "placeholders": {
+      "endpoint": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHandle": "Read \"{displayName}\"",
+  "@permissionTargetHandle": {
+    "placeholders": {
+      "displayName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionTargetHandleWritable": "Read & write \"{displayName}\"",
+  "@permissionTargetHandleWritable": {
+    "placeholders": {
+      "displayName": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionSheetProviderLabel": "Service provider",
+  "permissionSheetDeny": "Deny",
+  "permissionSheetAllowSession": "Allow this session",
+  "permissionSheetAllowAlways": "Always allow",
+  "permissionHostConfirmTitle": "Update app permission?",
+  "permissionHostConfirmBody": "Change \"{permission}\" for {appName} to \"{decision}\"?",
+  "@permissionHostConfirmBody": {
+    "placeholders": {
+      "permission": {
+        "type": "String"
+      },
+      "appName": {
+        "type": "String"
+      },
+      "decision": {
+        "type": "String"
+      }
+    }
+  },
+  "permissionDecisionAllowAlways": "Always allow",
+  "permissionDecisionAsk": "Ask every time",
+  "permissionDecisionDeny": "Deny",
+  "permissionHostConfirmAction": "Apply",
+  "portalPickerDirTitle": "Choose folder for {appName}",
+  "@portalPickerDirTitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "portalPickerFileTitle": "Choose file for {appName}",
+  "@portalPickerFileTitle": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "portalPickerSourceSpace": "Space",
+  "portalPickerSourceDevice": "This device",
+  "portalPickerSelectSpaceLabel": "Space",
+  "portalPickerCurrentFolder": "Folder",
+  "portalPickerRootFolder": "All files",
+  "portalPickerEmptyFolder": "This folder is empty",
+  "portalPickerAllowWrite": "Allow editing",
+  "portalPickerRememberAccess": "Remember across restarts",
+  "portalPickerChooseDeviceFiles": "Browse files on this device…",
+  "portalPickerChooseThisFolder": "Select this folder",
+  "portalPickerChooseFile": "Select file",
+  "portalPickerNoSpaces": "No accessible Spaces available.",
+  "portalPickerReadOnlyRoleNote": "You have read-only access in this Space"
 }

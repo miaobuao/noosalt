@@ -210,13 +210,13 @@ function summarizeCodemodeSource(code: string): string {
 
 function compactDisplayPath(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("/ctx/")) return trimmed;
-  const withoutCtx = trimmed.slice("/ctx/".length);
-  if (!withoutCtx) return "/ctx";
-  const slashIdx = withoutCtx.indexOf("/");
-  if (slashIdx < 0) return withoutCtx;
-  const rel = withoutCtx.slice(slashIdx + 1);
-  return rel || withoutCtx.slice(0, slashIdx);
+  if (!trimmed.startsWith("/open/")) return trimmed;
+  const withoutOpen = trimmed.slice("/open/".length);
+  if (!withoutOpen) return "/open";
+  const slashIdx = withoutOpen.indexOf("/");
+  if (slashIdx < 0) return withoutOpen;
+  const rel = withoutOpen.slice(slashIdx + 1);
+  return rel || withoutOpen.slice(0, slashIdx);
 }
 
 function summarizeArgs(
@@ -305,7 +305,7 @@ function summarizeArgs(
     return compact && cmd.length > 56 ? `${cmd.slice(0, 53)}…` : cmd;
   }
   const keys = Object.keys(args);
-  if (keys.length === 0) return toolName === "ls" ? "/ctx" : "";
+  if (keys.length === 0) return toolName === "ls" ? "/open" : "";
   return JSON.stringify(args).slice(0, 64);
 }
 

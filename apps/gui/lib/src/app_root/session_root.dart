@@ -327,30 +327,13 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     );
   }
 
-  @override
-  Future<AppMountSpecDto?> showDynamicMountGrant({
-    required String appName,
-    required String mountPoint,
-    required String spaceSubpath,
-    required bool writable,
-  }) => _runHostModal(
-    () => showDynamicMountGrantModal(
-      context,
-      appName: appName,
-      mountPoint: mountPoint,
-      spaceSubpath: spaceSubpath,
-      writable: writable,
-    ),
-  );
-
-  @override
-  Future<List<ImportedFilePayload>> pickFiles() async {
+  Future<List<ImportedFilePayload>> _pickDeviceFilesRaw() async {
     final custom = widget.onImportFiles;
     if (custom != null) {
       return custom();
     }
-    final files = await _runHostModal(() => FilePicker.pickFiles());
-    if (files == null || files.isEmpty) return const [];
+    final files = await FilePicker.pickFiles();
+    if (files.isEmpty) return const [];
     final out = <ImportedFilePayload>[];
     for (final f in files) {
       out.add(ImportedFilePayload(name: f.name, bytes: await f.readAsBytes()));
@@ -359,14 +342,89 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   }
 
   @override
+  Future<CapabilityGrantResult?> showCapabilityGrant({
+    required String appName,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    String? reason,
+    List<CapabilityProviderCandidate> providerCandidates = const [],
+  }) => _runHostModal(
+    () => showCapabilityGrantSheet(
+      context,
+      appName: appName,
+      target: target,
+      handle: handle,
+      reason: reason,
+      providerCandidates: providerCandidates,
+    ),
+  );
+
+  @override
+  Future<bool> confirmHostPermissionChange({
+    required String appName,
+    required PermissionTargetDto target,
+    PickedHandleDto? handle,
+    required PermissionDecisionDto decision,
+  }) async {
+    final confirmed = await _runHostModal(
+      () => showHostPermissionChangeConfirmModal(
+        context,
+        appName: appName,
+        target: target,
+        handle: handle,
+        decision: decision,
+      ),
+    );
+    return confirmed == true;
+  }
+
+  @override
+  Future<PortalPickResult?> pickPortalHandles({
+    required String appName,
+    required String kind,
+    required bool writable,
+    required bool persistent,
+    required bool multiple,
+    String? source,
+    String? initialSpaceHex,
+  }) async {
+    if (kind == 'file' && source == 'device') {
+      final files = await _runHostModal(_pickDeviceFilesRaw);
+      if (files == null || files.isEmpty) return null;
+      return PortalPickedDeviceFiles(files: files);
+    }
+    final spaces = widget.controller.spaces
+        .where((s) => s.role != null)
+        .toList();
+    return _runHostModal(
+      () => showPortalPickerModal(
+        context,
+        appName: appName,
+        kind: kind,
+        initialWritable: writable,
+        initialPersistent: persistent,
+        allowDeviceSource: kind == 'file' && source != 'space',
+        spaces: spaces,
+        initialSpaceHex:
+            initialSpaceHex ?? widget.controller.selectedSpace?.spaceHex,
+        listSpaceEntries: (spaceHex, subpath) => widget.controller
+            .portalListSpacePickerEntries(spaceHex: spaceHex, subpath: subpath),
+        pickDeviceFiles: kind == 'file' && source != 'space'
+            ? _pickDeviceFilesRaw
+            : null,
+      ),
+    );
+  }
+
+  @override
   Future<TrustedInviteResult?> showTrustedInvite({
     required String spaceName,
     required GrantableRoleDto requestedRole,
-    required GrantAudienceSpecDto audience,
+    required InviteAudienceSpec audience,
     BigInt? expiresAtUnixSecs,
-    required Future<InvitationCreatedDto> Function(
+    required Future<CreatedInvitation> Function(
       GrantableRoleDto role,
-      GrantAudienceSpecDto audience,
+      InviteAudienceSpec audience,
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
@@ -378,22 +436,6 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       audience: audience,
       expiresAtUnixSecs: expiresAtUnixSecs,
       onConfirm: onConfirm,
-    ),
-  );
-
-  @override
-  Future<HttpHostApprovalResult?> showHttpHostApproval({
-    required String appName,
-    required String scheme,
-    required String host,
-    required int port,
-  }) => _runHostModal(
-    () => showHttpHostApprovalModal(
-      context,
-      appName: appName,
-      scheme: scheme,
-      host: host,
-      port: port,
     ),
   );
 

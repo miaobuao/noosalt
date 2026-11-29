@@ -89,29 +89,6 @@ export function isScratchDirPath(raw: string | null | undefined): boolean {
   return normalizeScratchPath(raw) !== null;
 }
 
-/**
- * Allocates a unique single-segment `/ctx/<slug>` mount point for a workspace
- * folder, avoiding collisions with existing process mounts or workspace folders.
- */
-export function allocateCtxMountPoint(
-  label: string,
-  existingMountPoints: Iterable<string>,
-  fallbackSeed = "folder",
-): string {
-  const used = new Set<string>();
-  for (const mp of existingMountPoints) {
-    used.add(mp.replace(/\/+$/, ""));
-  }
-  const baseSlug = sanitizeSlug(label, sanitizeSlug(fallbackSeed, "folder"));
-  const primary = `/ctx/${baseSlug}`;
-  if (!used.has(primary)) return primary;
-  for (let i = 2; i < 1000; i += 1) {
-    const candidate = `/ctx/${baseSlug}-${i}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  return `/ctx/${baseSlug}-${generateUuid().slice(0, 6)}`;
-}
-
 export function normalizeScratchPath(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, "");
   for (const prefix of ["/data/scratch/", "/var/scratch/"]) {
@@ -124,12 +101,12 @@ export function normalizeScratchPath(raw: string): string | null {
   return null;
 }
 
-function normalizeCtxMountPoint(raw: string): string | null {
+export function normalizeOpenHandleMountPoint(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!trimmed.startsWith("/ctx/")) return null;
-  const rest = trimmed.slice("/ctx/".length);
+  if (!trimmed.startsWith("/open/")) return null;
+  const rest = trimmed.slice("/open/".length);
   if (!rest || rest.includes("/") || rest === "." || rest === "..") return null;
-  return `/ctx/${rest}`;
+  return `/open/${rest}`;
 }
 
 function sanitizeFolderRef(raw: unknown): WorkspaceFolderRef | null {
@@ -151,19 +128,26 @@ function sanitizeFolderRef(raw: unknown): WorkspaceFolderRef | null {
   }
 
   if (raw.kind === "space") {
-    const spaceHex = typeof raw.spaceHex === "string" ? raw.spaceHex.trim().toLowerCase() : "";
+    const rawHandleId = typeof raw.handleId === "string" ? raw.handleId.trim() : "";
     const mountPoint =
-      typeof raw.mountPoint === "string" ? normalizeCtxMountPoint(raw.mountPoint) : null;
-    if (!spaceHex || !mountPoint) return null;
-    const spaceSubpath =
-      typeof raw.spaceSubpath === "string" ? normalizeSpaceSubpath(raw.spaceSubpath) : "/";
+      typeof raw.mountPoint === "string"
+        ? normalizeOpenHandleMountPoint(raw.mountPoint)
+        : rawHandleId
+          ? normalizeOpenHandleMountPoint(`/open/${rawHandleId}`)
+          : null;
+    if (!mountPoint) return null;
+    const handleId = rawHandleId || mountPoint.slice("/open/".length);
+    const spaceHex =
+      typeof raw.spaceHex === "string" && raw.spaceHex.trim()
+        ? raw.spaceHex.trim().toLowerCase()
+        : undefined;
     return {
       kind: "space",
       id,
-      label: label || mountPoint.slice("/ctx/".length),
-      spaceHex,
-      spaceSubpath,
+      label: label || handleId,
+      handleId,
       mountPoint,
+      ...(spaceHex ? { spaceHex } : {}),
       writable: raw.writable === true,
     };
   }

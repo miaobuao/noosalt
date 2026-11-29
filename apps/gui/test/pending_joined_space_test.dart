@@ -238,21 +238,6 @@ class _FakeClientGateway implements ClientGateway {
   }) async => List<DomainSyncProgressDto>.of(currentProgress);
 
   @override
-  Future<List<SpaceGrantDto>> membersListGrants({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  }) async => const [];
-
-  @override
-  Future<ManagementActionResultDto> membersRevokeGrant({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String grantIdHex,
-    String? spaceHex,
-  }) async => const ManagementActionResultDto(controlHex: 'ctrl_1');
-
-  @override
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
   }) async => const [];
@@ -313,7 +298,10 @@ class _FakeClientGateway implements ClientGateway {
     entryHtml: '<!doctype html><html><head></head><body>Workbench</body></html>',
     appFiles: const [],
     mounts: const [],
-    capabilities: const ['sys:wm', 'sys:spaces:read'],
+    capabilities: const [
+      'srv:connect:kernel.wm@1',
+      'srv:connect:kernel.spaces.read@1',
+    ],
     httpHosts: const [],
   );
 
@@ -328,12 +316,6 @@ class _FakeClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt pid,
   }) async => List<SpaceSummaryDto>.of(currentSpaces);
-
-  @override
-  Future<List<PackageSummaryDto>> pkgListInstalled({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async => const [];
 
   @override
   Future<List<BigInt>> procKill({

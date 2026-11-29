@@ -16,8 +16,9 @@ use tokio::sync::broadcast;
 use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
+use super::kernel_services;
 use super::manifest::{
-    DomainReadScope, GrantedCapability, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
+    GrantedCapability, KernelContract, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
     validate_event_topic,
 };
 use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
@@ -32,23 +33,42 @@ const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 512;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ServiceKind {
     Domains,
+    DomainsGovernance,
     Pubsub,
+    Pkg,
+    Spaces,
+    HostAssets,
+    Media,
+    Wm,
+    PortalSecuritySpace,
+    PortalSecurityAccount,
 }
 
 impl ServiceKind {
     fn from_id(service_id: &str) -> Option<Self> {
         match service_id {
-            SRV_DOMAINS => Some(Self::Domains),
-            SRV_PUBSUB => Some(Self::Pubsub),
+            SRV_DOMAINS
+            | "kernel.domains.children.read@1"
+            | "kernel.domains.children.manage@1"
+            | "kernel.domains.read@1"
+            | "kernel.domains.all.read@1" => Some(Self::Domains),
+            "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
+            SRV_PUBSUB | "kernel.pubsub.watch@1" | "kernel.pubsub.ephemeral@1" => {
+                Some(Self::Pubsub)
+            }
+            "kernel.pkg.read@1" | "kernel.pkg.manage@1" => Some(Self::Pkg),
+            "kernel.spaces.read@1" => Some(Self::Spaces),
+            "kernel.host.assets.read@1" | "kernel.host.assets.write@1" => Some(Self::HostAssets),
+            "kernel.media@1" => Some(Self::Media),
+            "kernel.wm@1" => Some(Self::Wm),
+            "kernel.portal.security.space@1" => Some(Self::PortalSecuritySpace),
+            "kernel.portal.security.account@1" => Some(Self::PortalSecurityAccount),
             _ => None,
         }
     }
 
-    pub(crate) const fn service_id(self) -> &'static str {
-        match self {
-            Self::Domains => SRV_DOMAINS,
-            Self::Pubsub => SRV_PUBSUB,
-        }
+    pub(crate) const fn requires_process_space(self) -> bool {
+        matches!(self, Self::Domains | Self::Pubsub)
     }
 }
 
@@ -87,7 +107,7 @@ struct EphemeralSubscription {
 
 #[derive(Clone, Debug)]
 enum ServiceConnectionState {
-    Domains,
+    Stateless(ServiceKind),
     Pubsub {
         watch: Option<WatchSubscription>,
         ephemeral: Vec<EphemeralSubscription>,
@@ -97,7 +117,7 @@ enum ServiceConnectionState {
 impl ServiceConnectionState {
     const fn kind(&self) -> ServiceKind {
         match self {
-            Self::Domains => ServiceKind::Domains,
+            Self::Stateless(k) => *k,
             Self::Pubsub { .. } => ServiceKind::Pubsub,
         }
     }
@@ -144,6 +164,56 @@ impl ServiceBusState {
         self.local_events_tx.subscribe()
     }
 
+    /// Immediately tears down any active `/srv` connections on `pids` whose process no longer
+    /// holds the required service capability (hot-revocation enforcement).
+    pub(crate) fn disconnect_revoked_for_pids(&self, pids: &[u64], pm: &ProcessManager) {
+        if pids.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.connections.lock() else {
+            return;
+        };
+        guard.retain(|_, entry| {
+            if !pids.contains(&entry.pid) {
+                return true;
+            }
+            let Ok(proc_ref) = pm.process(entry.pid) else {
+                return false;
+            };
+            match entry.state.kind() {
+                ServiceKind::Domains => {
+                    proc_ref.has_any_domain_read()
+                        || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
+                }
+                ServiceKind::DomainsGovernance => {
+                    proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
+                }
+                ServiceKind::Pubsub => {
+                    proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
+                        || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
+                }
+                ServiceKind::Pkg => {
+                    proc_ref.has_kernel_contract(KernelContract::PkgRead)
+                        || proc_ref.has_kernel_contract(KernelContract::PkgManage)
+                        || proc_ref.has_kernel_contract(KernelContract::Wm)
+                }
+                ServiceKind::Spaces => proc_ref.has_kernel_contract(KernelContract::SpacesRead),
+                ServiceKind::HostAssets => {
+                    proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
+                        || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)
+                }
+                ServiceKind::Media => true,
+                ServiceKind::Wm => proc_ref.has_kernel_contract(KernelContract::Wm),
+                ServiceKind::PortalSecuritySpace => {
+                    proc_ref.has_kernel_contract(KernelContract::PortalSecuritySpace)
+                }
+                ServiceKind::PortalSecurityAccount => {
+                    proc_ref.has_kernel_contract(KernelContract::PortalSecurityAccount)
+                }
+            }
+        });
+    }
+
     pub(crate) fn emit_local_event(&self, event: ServiceEvent) {
         #[expect(
             clippy::let_underscore_must_use,
@@ -165,11 +235,11 @@ impl ServiceBusState {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
         let state = match kind {
-            ServiceKind::Domains => ServiceConnectionState::Domains,
             ServiceKind::Pubsub => ServiceConnectionState::Pubsub {
                 watch: None,
                 ephemeral: Vec::new(),
             },
+            other => ServiceConnectionState::Stateless(other),
         };
         let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
@@ -689,6 +759,7 @@ fn ok_json(val: Value) -> ServiceCallResponse {
     ServiceCallResponse {
         result_json: val.to_string(),
         binary: None,
+        pending_approval: None,
     }
 }
 
@@ -714,12 +785,26 @@ pub async fn srv_connect(
             ServiceKind::Domains => pm
                 .ensure_domains_any(pid)
                 .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
+            ServiceKind::DomainsGovernance => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect governance", &e))?;
+                if !p.has_kernel_contract(KernelContract::DomainsGovernance) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "process lacks kernel.domains.governance@1 capability",
+                    ));
+                }
+                p
+            }
             ServiceKind::Pubsub => {
                 let p = pm
                     .process(pid)
                     .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
-                if !(p.has_capability(&GrantedCapability::PubsubWatch)
-                    || p.has_capability(&GrantedCapability::PubsubEphemeral))
+                if !(p.has_capability(&GrantedCapability::kernel_srv(KernelContract::PubsubWatch))
+                    || p.has_capability(&GrantedCapability::kernel_srv(
+                        KernelContract::PubsubEphemeral,
+                    )))
                 {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -728,14 +813,92 @@ pub async fn srv_connect(
                 }
                 p
             }
+            ServiceKind::Pkg => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect pkg", &e))?;
+                let needs_manage = service_id == KernelContract::PkgManage.as_str();
+                let allowed = if needs_manage {
+                    p.has_kernel_contract(KernelContract::PkgManage)
+                } else {
+                    p.has_kernel_contract(KernelContract::PkgRead)
+                        || p.has_kernel_contract(KernelContract::PkgManage)
+                        || p.has_kernel_contract(KernelContract::Wm)
+                };
+                if !allowed {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        format!("process lacks {service_id} capability"),
+                    ));
+                }
+                p
+            }
+            ServiceKind::Spaces => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect spaces", &e))?;
+                if !p.has_kernel_contract(KernelContract::SpacesRead) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "process lacks kernel.spaces.read@1 capability",
+                    ));
+                }
+                p
+            }
+            ServiceKind::HostAssets => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect host.assets", &e))?;
+                let needs_write = service_id == KernelContract::HostAssetsWrite.as_str();
+                let allowed = if needs_write {
+                    p.has_kernel_contract(KernelContract::HostAssetsWrite)
+                } else {
+                    p.has_kernel_contract(KernelContract::HostAssetsRead)
+                        || p.has_kernel_contract(KernelContract::HostAssetsWrite)
+                };
+                if !allowed {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        format!("process lacks {service_id} capability"),
+                    ));
+                }
+                p
+            }
+            ServiceKind::Media => pm
+                .process(pid)
+                .map_err(|e| ClientError::from_vfs("srv.connect media", &e))?,
+            ServiceKind::Wm => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect wm", &e))?;
+                if !p.has_kernel_contract(KernelContract::Wm) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "process lacks kernel.wm@1 capability",
+                    ));
+                }
+                p
+            }
+            ServiceKind::PortalSecuritySpace => pm
+                .ensure_security_action(pid, KernelContract::PortalSecuritySpace)
+                .map_err(|e| ClientError::from_vfs("srv.connect portal.security.space", &e))?,
+            ServiceKind::PortalSecurityAccount => pm
+                .ensure_security_action(pid, KernelContract::PortalSecurityAccount)
+                .map_err(|e| ClientError::from_vfs("srv.connect portal.security.account", &e))?,
         };
-        let space = proc_ref
-            .require_space()
-            .map_err(|e| ClientError::from_vfs("srv.connect space", &e))?;
+        let space = if kind.requires_process_space() {
+            proc_ref
+                .require_space()
+                .map_err(|e| ClientError::from_vfs("srv.connect space", &e))?
+        } else {
+            proc_ref
+                .space
+                .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]))
+        };
         let rec = service_bus.insert(&fabric, pid, space, proc_ref.app_id.clone(), kind)?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
-            service_id: rec.kind.service_id().to_owned(),
+            service_id,
         })
     })
     .await
@@ -754,6 +917,10 @@ pub async fn srv_disconnect(
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "service bus call carries caller identity, method payload, optional binary frame, and host-verified approval token"
+)]
 pub async fn srv_call(
     node_id: u64,
     pid: u64,
@@ -761,12 +928,17 @@ pub async fn srv_call(
     method: String,
     params_json: String,
     binary_payload: Option<Vec<u8>>,
+    host_approval_id: Option<String>,
 ) -> Result<ServiceCallResponse, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         let conn = service_bus.get_for_pid(pid, &connection_id)?;
         let params = parse_params_object(&params_json)?;
+        let approval_ref = host_approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         match conn.kind {
             ServiceKind::Domains => {
@@ -781,6 +953,17 @@ pub async fn srv_call(
                 )
                 .await
             }
+            ServiceKind::DomainsGovernance => {
+                kernel_services::handle_domains_governance_call(
+                    &fabric,
+                    &pm,
+                    &conn,
+                    &method,
+                    &params,
+                    approval_ref,
+                )
+                .await
+            }
             ServiceKind::Pubsub => {
                 handle_pubsub_call(
                     &fabric,
@@ -790,6 +973,63 @@ pub async fn srv_call(
                     &method,
                     &params,
                     binary_payload,
+                )
+                .await
+            }
+            ServiceKind::Pkg => {
+                kernel_services::handle_pkg_call(
+                    node_id,
+                    &fabric,
+                    &pm,
+                    &streaming,
+                    &conn,
+                    &method,
+                    &params,
+                    approval_ref,
+                )
+                .await
+            }
+            ServiceKind::Spaces => {
+                kernel_services::handle_spaces_read_call(&fabric, &pm, &conn, &method).await
+            }
+            ServiceKind::HostAssets => {
+                kernel_services::handle_host_assets_call(
+                    &fabric,
+                    &pm,
+                    &conn,
+                    &method,
+                    &params,
+                    binary_payload,
+                )
+                .await
+            }
+            ServiceKind::Media => {
+                kernel_services::handle_media_call(&pm, &conn, &method, &params, binary_payload)
+                    .await
+            }
+            ServiceKind::Wm => {
+                kernel_services::handle_wm_call(
+                    node_id, &fabric, &pm, &streaming, &conn, &method, &params,
+                )
+                .await
+            }
+            ServiceKind::PortalSecuritySpace => {
+                kernel_services::handle_portal_security_call(
+                    &pm,
+                    &conn,
+                    KernelContract::PortalSecuritySpace,
+                    &method,
+                    &params,
+                )
+                .await
+            }
+            ServiceKind::PortalSecurityAccount => {
+                kernel_services::handle_portal_security_call(
+                    &pm,
+                    &conn,
+                    KernelContract::PortalSecurityAccount,
+                    &method,
+                    &params,
                 )
                 .await
             }
@@ -815,7 +1055,9 @@ fn resolve_domains_parent(
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
-    if !proc_ref.has_domain_read_scope(DomainReadScope::AllSpaces) {
+    if !proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::DomainsAllRead,
+    )) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
             "spaceHex is outside process domain scope",
@@ -1620,8 +1862,7 @@ mod tests {
     use super::*;
     use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
-        ApprovedMount, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SYS_WM, CAP_VFS_MOUNT,
-        CONTRACT_SURFACE_WM,
+        ApprovedMount, CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
     };
     const PKG_WORKBENCH: &str = "sys.workbench";
     use crate::runtime_services::package::PackageAvailabilityScope;
@@ -1643,6 +1884,11 @@ mod tests {
     /// with `CAP_PUBSUB_EPHEMERAL` MUST receive domain-wide `Presence` (`object: None`) ONLY and
     /// NEVER `EditDelta` or object-bound payloads; object-bound subscriptions MUST stop receiving
     /// immediately once the mount is revoked (epoch bumps).
+const TEST_ICON_WEBP: &[u8] = &[
+        82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0,
+        7, 208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+    ];
+
     #[tokio::test]
     async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_binding() {
         let hub = InMemoryNetHub::new();
@@ -1715,11 +1961,11 @@ mod tests {
                         "schemaVersion": 1,
                         "scope": "home",
                         "displayName": { "en": "Workbench" },
-                        "icon": "assets/icon.svg",
+                        "icon": "assets/icon.webp",
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workbench surfaces" } }
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workbench surfaces" } }
                         ]
                     }
                 })
@@ -1734,8 +1980,8 @@ mod tests {
             .expect("mkdir assets");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+                TEST_ICON_WEBP,
             )
             .await
             .expect("workbench icon");
@@ -1765,9 +2011,9 @@ mod tests {
             .await
             .expect("resolve note");
 
-        for (app_id, caps) in [
-            ("org.example.watchonly", vec![CAP_PUBSUB_WATCH]),
-            ("org.example.ephemeral", vec![CAP_PUBSUB_EPHEMERAL]),
+        for (app_id, contracts) in [
+            ("org.example.watchonly", vec![KernelContract::PubsubWatch]),
+            ("org.example.ephemeral", vec![KernelContract::PubsubEphemeral]),
         ] {
             let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
             space_backend
@@ -1783,22 +2029,24 @@ mod tests {
                 .expect("mkdir assets");
             space_backend
                 .write(
-                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
-                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+                    TEST_ICON_WEBP,
                 )
                 .await
                 .expect("write icon");
-            let mut cap_specs: Vec<serde_json::Value> = caps
+            let mut cap_specs: Vec<serde_json::Value> = contracts
                 .iter()
-                .map(|c| serde_json::json!({ "id": c }))
+                .map(|c| serde_json::json!({ "id": CAP_SRV_CONNECT, "arguments": { "contracts": [c.as_str()] } }))
                 .collect();
             cap_specs.push(serde_json::json!({
                 "id": CAP_VFS_MOUNT,
-                "scope": "current_space",
-                "partition": "files",
-                "mode": "ro",
-                "mountPoint": "/docs",
-                "subpath": "/docs",
+                "arguments": {
+                    "scope": "current_space",
+                    "node": "files",
+                    "mode": "ro",
+                    "mountPoint": "/docs",
+                    "subpath": "/docs"
+                },
                 "reason": { "en": "Read docs" }
             }));
             space_backend
@@ -1810,7 +2058,7 @@ mod tests {
                         "spaceApp": {
                             "schemaVersion": 1,
                             "displayName": { "en": app_id },
-                            "icon": "assets/icon.svg",
+                            "icon": "assets/icon.webp",
                             "entry": "index.html",
                             "capabilities": cap_specs
                         }
@@ -1827,8 +2075,11 @@ mod tests {
                 )
                 .await
                 .expect("write html");
-            let mut approved_caps: Vec<String> = caps.into_iter().map(str::to_owned).collect();
-            approved_caps.push("vfs:mount:current_space:files:ro".to_owned());
+            let mut approved_caps: Vec<String> = contracts
+                .into_iter()
+                .map(|c| GrantedCapability::kernel_srv(c).to_key())
+                .collect();
+            approved_caps.push("vfs:mount:current_space:files:ro:/docs".to_owned());
             pm.install_from_source(
                 space,
                 Some(space),
@@ -1998,9 +2249,15 @@ mod tests {
             Some(b"secret-delta".as_slice())
         );
 
-        // 4. Revoke `/docs` mount -> mount revocation epoch bumps -> EditDelta immediately stops!
-        pm.revoke_process_mount(eph_proc.pid, "/docs")
-            .expect("revoke mount");
+        // 4. Revoke `/docs` mount capability -> mount revocation epoch bumps -> EditDelta immediately stops!
+        pm.permissions_revoke_self(
+            eph_proc.pid,
+            &crate::runtime_services::model::PermissionTargetInput::Capability {
+                key: "vfs:mount:current_space:files:ro:/docs".to_owned(),
+            },
+        )
+        .await
+        .expect("revoke mount capability");
         assert!(
             bus.dispatch_fabric_event(&edit_delta_object, &pm)
                 .is_empty(),
@@ -2080,11 +2337,11 @@ mod tests {
                         "schemaVersion": 1,
                         "scope": "home",
                         "displayName": { "en": "Workbench" },
-                        "icon": "assets/icon.svg",
+                        "icon": "assets/icon.webp",
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workbench surfaces" } }
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workbench surfaces" } }
                         ]
                     }
                 })
@@ -2099,8 +2356,8 @@ mod tests {
             .expect("mkdir assets");
         sys_mem
             .write(
-                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+                TEST_ICON_WEBP,
             )
             .await
             .expect("workbench icon");
@@ -2141,12 +2398,12 @@ mod tests {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "EphemPolicy" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_PUBSUB_EPHEMERAL },
-                    { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "files", "mode": "rw", "mountPoint": "/docs", "subpath": "/docs", "reason": { "en": "Edit docs" } },
-                    { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "files", "mode": "rw", "mountPoint": "/extra", "subpath": "/extra", "reason": { "en": "Edit extra" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PubsubEphemeral.as_str()] } },
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "files", "mode": "rw", "mountPoint": "/docs", "subpath": "/docs" }, "reason": { "en": "Edit docs" } },
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "files", "mode": "rw", "mountPoint": "/extra", "subpath": "/extra" }, "reason": { "en": "Edit extra" } }
                 ]
             }
         });
@@ -2164,8 +2421,8 @@ mod tests {
             .expect("mkdir assets");
         space_backend
             .write(
-                &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+                TEST_ICON_WEBP,
             )
             .await
             .expect("write icon");
@@ -2205,8 +2462,9 @@ mod tests {
                 },
             ],
             vec![
-                CAP_PUBSUB_EPHEMERAL.to_owned(),
-                "vfs:mount:current_space:files:rw".to_owned(),
+                GrantedCapability::kernel_srv(KernelContract::PubsubEphemeral).to_key(),
+                "vfs:mount:current_space:files:rw:/docs".to_owned(),
+                "vfs:mount:current_space:files:rw:/extra".to_owned(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
@@ -2282,8 +2540,14 @@ mod tests {
             .await
             .expect("subscribe /docs/note.md");
 
-        pm.revoke_process_mount(proc_launched.pid, "/extra")
-            .expect("revoke unrelated /extra mount");
+        pm.permissions_revoke_self(
+            proc_launched.pid,
+            &crate::runtime_services::model::PermissionTargetInput::Capability {
+                key: "vfs:mount:current_space:files:rw:/extra".to_owned(),
+            },
+        )
+        .await
+        .expect("revoke unrelated /extra mount");
         bus.prune_for_pid(proc_launched.pid, &pm);
 
         let edit_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
@@ -2312,8 +2576,14 @@ mod tests {
         // 4. Revoke `/docs` too (now ZERO parent mounts remain) ->
         //    explicit `pubsub.watch({ includeParent: true })` MUST be rejected with PermissionDenied,
         //    default `watch({})` sets `includeParent: false`, and parent RecordAccepted is NOT delivered!
-        pm.revoke_process_mount(proc_launched.pid, "/docs")
-            .expect("revoke /docs mount");
+        pm.permissions_revoke_self(
+            proc_launched.pid,
+            &crate::runtime_services::model::PermissionTargetInput::Capability {
+                key: "vfs:mount:current_space:files:rw:/docs".to_owned(),
+            },
+        )
+        .await
+        .expect("revoke /docs mount");
 
         let app_watch_id = "org.example.watchnomount";
         let watch_root = VfsPath::parse(&format!("/apps/{app_watch_id}")).expect("p");
@@ -2330,8 +2600,8 @@ mod tests {
             .expect("mkdir watch assets");
         space_backend
             .write(
-                &VfsPath::parse(&format!("/apps/{app_watch_id}/assets/icon.svg")).expect("p"),
-                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                &VfsPath::parse(&format!("/apps/{app_watch_id}/assets/icon.webp")).expect("p"),
+                TEST_ICON_WEBP,
             )
             .await
             .expect("write icon");
@@ -2344,9 +2614,9 @@ mod tests {
                     "spaceApp": {
                         "schemaVersion": 1,
                         "displayName": { "en": "WatchNoMount" },
-                        "icon": "assets/icon.svg",
+                        "icon": "assets/icon.webp",
                         "entry": "index.html",
-                        "capabilities": [{ "id": CAP_PUBSUB_WATCH }]
+                        "capabilities": [{ "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PubsubWatch.as_str()] } }]
                     }
                 })
                 .to_string()
@@ -2366,7 +2636,7 @@ mod tests {
             Some(space),
             app_watch_id,
             vec![],
-            vec![CAP_PUBSUB_WATCH.to_owned()],
+            vec![GrantedCapability::kernel_srv(KernelContract::PubsubWatch).to_key()],
             PackageAvailabilityScope::SpaceScoped,
             2_000,
         )
@@ -2444,7 +2714,7 @@ mod tests {
 
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
-            CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_SYS_WM, CONTRACT_SURFACE_WM,
+            CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, GrantedCapability, KernelContract,
         };
         const PKG_WORKBENCH: &str = "sys.workbench";
         use crate::runtime_services::package::PackageAvailabilityScope;
@@ -2512,8 +2782,8 @@ mod tests {
             .await
             .expect("mkdir");
         mem.write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+            TEST_ICON_WEBP,
         )
         .await
         .expect("icon");
@@ -2526,14 +2796,14 @@ mod tests {
                     "schemaVersion": 1,
                     "scope": "home",
                     "displayName": { "en": "Workbench" },
-                    "icon": "assets/icon.svg",
+                    "icon": "assets/icon.webp",
                     "units": [{
                         "id": "main",
                         "kind": "surface",
                         "entry": "index.html",
                         "provides": [CONTRACT_SURFACE_WM],
                         "capabilities": [
-                            { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows" } }
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workspace windows" } }
                         ]
                     }]
                 }
@@ -2561,7 +2831,7 @@ mod tests {
             pm: &ProcessManager,
             space: SpaceId,
             app_id: &str,
-            caps: &[(&str, &str)],
+            contracts: &[KernelContract],
         ) {
             let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
             backend
@@ -2577,17 +2847,17 @@ mod tests {
                 .expect("mkdir assets");
             backend
                 .write(
-                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.svg")).expect("p"),
-                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+                    &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+                    TEST_ICON_WEBP,
                 )
                 .await
                 .expect("icon");
-            let cap_objs: Vec<Value> = caps
+            let cap_objs: Vec<Value> = contracts
                 .iter()
-                .map(|(id, scope)| {
+                .map(|c| {
                     serde_json::json!({
-                        "id": id,
-                        "scope": scope,
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": { "contracts": [c.as_str()] },
                         "reason": { "en": "Child domain access" }
                     })
                 })
@@ -2601,7 +2871,7 @@ mod tests {
                         "spaceApp": {
                             "schemaVersion": 1,
                             "displayName": { "en": app_id },
-                            "icon": "assets/icon.svg",
+                            "icon": "assets/icon.webp",
                             "entry": "index.html",
                             "capabilities": cap_objs
                         }
@@ -2623,8 +2893,9 @@ mod tests {
                 Some(space),
                 app_id,
                 vec![],
-                caps.iter()
-                    .map(|(id, scope)| format!("{id}:{scope}"))
+                contracts
+                    .iter()
+                    .map(|c| GrantedCapability::kernel_srv(*c).to_key())
                     .collect(),
                 PackageAvailabilityScope::SpaceScoped,
                 1_000,
@@ -2638,7 +2909,7 @@ mod tests {
             &pm,
             space,
             "org.example.manageonly",
-            &[(CAP_DOMAIN_MANAGE, "app_children")],
+            &[KernelContract::DomainsChildrenManage],
         )
         .await;
         install_domain_app(
@@ -2647,8 +2918,8 @@ mod tests {
             space,
             "org.example.appalpha",
             &[
-                (CAP_DOMAIN_READ, "app_children"),
-                (CAP_DOMAIN_MANAGE, "app_children"),
+                KernelContract::DomainsChildrenRead,
+                KernelContract::DomainsChildrenManage,
             ],
         )
         .await;
@@ -2658,8 +2929,8 @@ mod tests {
             space,
             "org.example.appbeta",
             &[
-                (CAP_DOMAIN_READ, "app_children"),
-                (CAP_DOMAIN_MANAGE, "app_children"),
+                KernelContract::DomainsChildrenRead,
+                KernelContract::DomainsChildrenManage,
             ],
         )
         .await;

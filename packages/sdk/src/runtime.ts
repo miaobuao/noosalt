@@ -26,7 +26,10 @@ import type {
   OpenTarget,
   PackagesChangeEvent,
   PartialSessionMeta,
-  PickedFilePayload,
+  PermissionResult,
+  PermissionTarget,
+  PickedHandle,
+  PortalPickOptions,
   ProfilePatch,
   PubsubServiceConnection,
   PubsubWatchEvent,
@@ -35,10 +38,12 @@ import type {
   ServiceEvent,
   SessionMeta,
   SessionSnapshot,
+  SetPermissionByHostRequest,
   ShellPtyOpenResult,
   ShellPtyPollResult,
   SpaceChangeEvent,
   SpaceStatusSummary,
+  SubjectPermissions,
   VfsBeginWriteOptions,
   VfsLogEvent,
   VfsLogMutationOp,
@@ -560,8 +565,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
   const wmInstanceListeners = new Set<(ev: InstanceWmEvent) => void>();
   const compositorListeners = new Set<(ev: CompositorEvent) => void>();
   const spacesListeners = new Set<(spaces: SpaceStatusSummary[]) => void>();
-  const beforeSuspendListeners = new Set<() => void | Promise<void>>();
-  const suspendCancelledListeners = new Set<() => void>();
   const navBackListeners = new Set<() => void>();
   const mediaCaptureLevelListeners = new Set<(ev: MediaCaptureLevelEvent) => void>();
   let nextStreamSeq = 1;
@@ -734,6 +737,9 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       if (Array.isArray(nextMeta.mounts)) {
         sessionMeta.mounts = nextMeta.mounts;
       }
+      if (Array.isArray(nextMeta.capabilities)) {
+        sessionMeta.capabilities = nextMeta.capabilities;
+      }
       applyDesignTokens(sessionMeta.tokens, sessionMeta.env);
       notifyEnvListeners();
       return true;
@@ -786,34 +792,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         ? (msg.spaces as SpaceStatusSummary[])
         : [];
       notifySet(spacesListeners, list);
-      return true;
-    }
-    if (msg.event === "lifecycle-before-suspend") {
-      const suspendReqId =
-        typeof msg.suspendReqId === "string" ? msg.suspendReqId : "";
-      const tasks: Promise<void>[] = [];
-      for (const fn of beforeSuspendListeners) {
-        try {
-          tasks.push(Promise.resolve(fn()).catch(() => {}));
-        } catch {
-          // Isolate listener errors.
-        }
-      }
-      void Promise.all(tasks).finally(() => {
-        if (suspendReqId) {
-          call("lifecycle.ackSuspend", { suspendReqId }).catch(() => {});
-        }
-      });
-      return true;
-    }
-    if (msg.event === "lifecycle-suspend-cancelled") {
-      for (const fn of suspendCancelledListeners) {
-        try {
-          fn();
-        } catch {
-          // Isolate listener errors.
-        }
-      }
       return true;
     }
     if (msg.event === "nav-back") {
@@ -1075,15 +1053,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         const rawCode = normalizeErrorCode(header.errorCode, "Internal");
         const errMsg = String(header.errorMessage ?? header.error ?? "rpc error");
         throw new RuntimeSpaceKernelError(rawCode, errMsg);
-      }
-      if (header.binaryMode === "files") {
-        const metaFiles = Array.isArray(header.files)
-          ? (header.files as Array<{ name: string; offset: number; length: number }>)
-          : [];
-        return metaFiles.map((f) => ({
-          name: f.name,
-          bytes: payload.slice(f.offset, f.offset + f.length),
-        })) as unknown as T;
       }
       const binaryKey =
         typeof header.binaryKey === "string" ? header.binaryKey : "bytes";
@@ -1853,53 +1822,62 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         call<OpenTarget>("sys.commitSaveAsStream", { sessionId }, undefined, opts),
       abortSaveAs: (sessionId: string, opts?: CallOptions) =>
         call<void>("sys.abortSaveAs", { sessionId }, undefined, opts),
-      requestMount: (mountPointOrOpts, spaceSubpath, writable, appName, opts) => {
-        if (mountPointOrOpts && typeof mountPointOrOpts === "object") {
-          const { rest, callOpts } = stripCallOptions(
-            mountPointOrOpts as Record<string, unknown>,
-          );
-          return call(
-            "sys.requestMount",
-            rest,
-            undefined,
-            callOpts ?? (opts?.signal ? { signal: opts.signal } : undefined),
-          );
-        }
-        return call(
-          "sys.requestMount",
-          {
-            mountPoint: mountPointOrOpts,
-            spaceSubpath,
-            writable: !!writable,
-            appName,
-          },
-          undefined,
-          opts?.signal ? { signal: opts.signal } : undefined,
-        );
-      },
-      requestSpaceMount: (opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          opts as unknown as Record<string, unknown>,
-        );
-        return call("sys.requestSpaceMount", rest, undefined, callOpts);
-      },
-      revokeMount: (mountPoint, opts) =>
-        call("sys.revokeMount", { mountPoint }, undefined, opts),
-      pickFiles: async (opts) => {
-        const list = await call<PickedFilePayload[]>(
-          "sys.pickFiles",
-          {},
-          undefined,
-          opts,
-        );
-        return (list || []).map((f) => ({
-          name: f.name,
-          bytes: toUint8Array((f as unknown as { bytes?: unknown }).bytes),
-        }));
-      },
       setHostAsset: (slot, path, opts) =>
         call("sys.setHostAsset", { slot, path }, undefined, opts),
       launchTarget: () => sessionMeta.launchTarget,
+    },
+    portal: {
+      pick: async (opts?: PortalPickOptions) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        const list = await call<PickedHandle[]>(
+          "portal.pick",
+          rest,
+          undefined,
+          callOpts,
+        );
+        return Array.isArray(list) ? list : [];
+      },
+    },
+    permissions: {
+      query: (target: PermissionTarget, opts?: CallOptions) =>
+        call<PermissionResult>("permissions.query", { target }, undefined, opts),
+      request: (
+        target: PermissionTarget,
+        opts?: CallOptions & { reason?: string },
+      ) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        return call<PermissionResult>(
+          "permissions.request",
+          Object.assign({ target }, rest),
+          undefined,
+          callOpts,
+        );
+      },
+      revoke: (target: PermissionTarget, opts?: CallOptions) =>
+        call<PermissionResult>(
+          "permissions.revoke",
+          { target },
+          undefined,
+          opts,
+        ),
+      listForActor: (opts?: CallOptions) =>
+        call<SubjectPermissions[]>(
+          "permissions.listForActor",
+          {},
+          undefined,
+          opts,
+        ),
+      setByHost: (req: SetPermissionByHostRequest, opts?: CallOptions) =>
+        call<PermissionResult>(
+          "permissions.setByHost",
+          req as unknown as Record<string, unknown>,
+          undefined,
+          opts,
+        ),
     },
     pkg: {
       listInstalled: (opts?: ListInstalledOptions) => {
@@ -2017,20 +1995,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         if (typeof fn !== "function") return () => {};
         spacesListeners.add(fn);
         return () => spacesListeners.delete(fn);
-      },
-    },
-    lifecycle: {
-      setSuspendable: (suspendable: boolean, opts) =>
-        call<void>("lifecycle.setSuspendable", { suspendable }, undefined, opts),
-      onBeforeSuspend: (fn) => {
-        if (typeof fn !== "function") return () => {};
-        beforeSuspendListeners.add(fn);
-        return () => beforeSuspendListeners.delete(fn);
-      },
-      onSuspendCancelled: (fn) => {
-        if (typeof fn !== "function") return () => {};
-        suspendCancelledListeners.add(fn);
-        return () => suspendCancelledListeners.delete(fn);
       },
     },
     nav: {

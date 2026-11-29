@@ -17,8 +17,8 @@ use peer_fabric::{
 use space_os::projectors::project_dir;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, ApprovedMount, CAP_IO_HTTP, CAP_SYS_SERVICE, CAP_SYS_WM, CAP_VFS_MOUNT,
-    CONTRACT_SURFACE_WM, PackageRef,
+    AppManifest, ApprovedMount, CAP_IO_HTTP, CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
+    GrantedCapability, HttpHostPattern, IoGrant, KernelContract, PackageRef,
 };
 const PKG_WORKBENCH: &str = "sys.workbench";
 use space_os::runtime_services::model::HttpHostPolicyDecision;
@@ -34,8 +34,10 @@ use space_os::vfs::partitions::{
 use space_os::{SpaceOs, SpaceOsError};
 use space_vfs::{MemoryBackend, VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
-const TEST_ICON_SVG: &[u8] =
-    b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\"/></svg>";
+const TEST_ICON_WEBP: &[u8] = &[
+    82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0, 7,
+    208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
+];
 
 struct Harness {
     user: UserIdentity,
@@ -67,7 +69,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Workbench" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -75,7 +77,7 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_SYS_WM, "reason": { "en": "Manage workspace windows" } }
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workspace windows" } }
                     ]
                 }
             ]
@@ -88,8 +90,8 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
     .await
     .expect("write workbench package.json");
     mem.write(
-        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.svg")).expect("p"),
-        TEST_ICON_SVG,
+        &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+        TEST_ICON_WEBP,
     )
     .await
     .expect("write workbench icon");
@@ -269,8 +271,8 @@ async fn write_space_app(
     }
     backend
         .write(
-            &assets_dir.join_segment("icon.svg").expect("p"),
-            TEST_ICON_SVG,
+            &assets_dir.join_segment("icon.webp").expect("p"),
+            TEST_ICON_WEBP,
         )
         .await
         .expect("write icon");
@@ -314,15 +316,15 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Alice Tool" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "ui",
                     "kind": "surface",
                     "entry": "ui.html",
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
-                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" } },
+                        { "id": CAP_IO_HTTP, "arguments": { "hosts": ["*"] }, "reason": { "en": "Connect to model endpoints" } }
                     ]
                 },
                 {
@@ -331,8 +333,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
                     "entry": "helper.js",
                     "exported": true,
                     "capabilities": [
-                        { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Handle exported helper tasks" } },
-                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_IO_HTTP, "arguments": { "hosts": ["*"] }, "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -375,8 +376,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
 
     let caps = vec![
         "vfs:mount:current_space:own_data:rw".to_owned(),
-        CAP_IO_HTTP.to_owned(),
-        "sys:service:background".to_owned(),
+        GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any)).to_key(),
     ];
     alice
         .pm
@@ -528,12 +528,27 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         );
     }
 
-    // Approve 127.0.0.1:11434 ONLY for (Alice, Space A, u.alice.tool, ui).
+    // Approve http://127.0.0.1:11434 ONLY for (Alice, Space A, u.alice.tool, ui) via GrantStore.
+    let loopback_target = space_os::runtime_services::model::PermissionTargetInput::HttpEndpoint {
+        scheme: "http".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 11434,
+    };
+    let prepared = alice
+        .pm
+        .permissions_prepare_request(alice_a_ui.pid, &loopback_target)
+        .await
+        .expect("prepare loopback approval");
+    let approval_id = prepared.approval_id.expect("requires host approval ticket");
     alice
         .pm
-        .approve_process_http_host(alice_a_ui.pid, "127.0.0.1", 11434, true)
+        .permissions_commit_approval(
+            alice_a_ui.pid,
+            &approval_id,
+            space_os::runtime_services::model::PermissionDecisionKind::GrantPersistent,
+        )
         .await
-        .expect("approve loopback");
+        .expect("commit loopback approval");
     assert_eq!(
         alice
             .pm
@@ -633,15 +648,15 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Alice Tool" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "ui",
                     "kind": "surface",
                     "entry": "ui.html",
                     "capabilities": [
-                        { "id": CAP_VFS_MOUNT, "scope": "current_space", "partition": "own_data", "mode": "rw" },
-                        { "id": CAP_IO_HTTP, "hosts": ["*"], "reason": { "en": "Connect to model endpoints" } }
+                        { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" } },
+                        { "id": CAP_IO_HTTP, "arguments": { "hosts": ["*"] }, "reason": { "en": "Connect to model endpoints" } }
                     ]
                 }
             ]
@@ -663,7 +678,7 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
             vec![],
             vec![
                 "vfs:mount:current_space:own_data:rw".to_owned(),
-                CAP_IO_HTTP.to_owned(),
+                GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any)).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
             2_000,
@@ -753,16 +768,18 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "FilesViewer" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "entry": "index.html",
                 "capabilities": [
                     {
                         "id": CAP_VFS_MOUNT,
-                        "scope": "current_space",
-                        "partition": "files",
-                        "mode": "rw",
-                        "mountPoint": "/space",
-                        "subpath": "/",
+                        "arguments": {
+                            "scope": "current_space",
+                            "node": "files",
+                            "mode": "rw",
+                            "mountPoint": "/space",
+                            "subpath": "/"
+                        },
                         "reason": { "en": "Browse space files" }
                     }
                 ]
@@ -1065,7 +1082,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Bad" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "bogusField": true
         }
@@ -1082,7 +1099,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "Accent" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "accent": "#ff0000",
             "entry": "index.html"
         }
@@ -1095,7 +1112,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     // 3. Missing or unsafe icon rejected.
     for bad_icon in [
         "../escape.svg",
-        "https://cdn.example/icon.svg",
+        "https://cdn.example/icon.webp",
         "icon.html",
         "",
     ] {
@@ -1123,9 +1140,9 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "NoReason" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
-            "capabilities": [{ "id": CAP_IO_HTTP, "hosts": ["api.example.com"] }]
+            "capabilities": [{ "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] } }]
         }
     });
     assert!(
@@ -1143,14 +1160,13 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "HeadlessWm" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "svc",
                 "kind": "service",
                 "entry": "svc.js",
                 "capabilities": [
-                    { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run service" } },
-                    { "id": CAP_SYS_WM, "reason": { "en": "Try hijack WM" } }
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Try hijack WM" } }
                 ]
             }]
         }
@@ -1166,12 +1182,11 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "FastTimer" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "tick",
                 "kind": "oneshot",
                 "entry": "tick.js",
-                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run timer" } }],
                 "triggers": [{ "kind": "timer", "intervalSecs": 60 }]
             }]
         }
@@ -1187,13 +1202,12 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "LongOneshot" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "job",
                 "kind": "oneshot",
                 "entry": "job.js",
-                "maxDurationSecs": 300,
-                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run job" } }]
+                "maxDurationSecs": 300
             }]
         }
     });
@@ -1211,13 +1225,12 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "LongIdle" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [{
                 "id": "svc",
                 "kind": "service",
                 "entry": "svc.js",
-                "idleTimeoutSecs": 600,
-                "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Run svc" } }]
+                "idleTimeoutSecs": 600
             }]
         }
     });
@@ -1247,10 +1260,10 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "PermGuard" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "Fetch API" } }
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1267,7 +1280,10 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             Some(team),
             app_id,
             vec![],
-            vec![CAP_IO_HTTP.to_owned()],
+            vec![GrantedCapability::Io(IoGrant::Http(
+                HttpHostPattern::parse("api.example.com").expect("host"),
+            ))
+            .to_key()],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
         )
@@ -1282,10 +1298,10 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         "spaceApp": {
             "schemaVersion": 1,
             "displayName": { "en": "PermGuard" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "entry": "index.html",
             "capabilities": [
-                { "id": CAP_IO_HTTP, "hosts": ["api.example.com", "evil.example.com"], "reason": { "en": "Fetch API" } }
+                { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com", "evil.example.com"] }, "reason": { "en": "Fetch API" } }
             ]
         }
     });
@@ -1336,7 +1352,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "units": [
                     {
@@ -1345,14 +1361,16 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "ui.html",
                         "exported": false,
                         "capabilities": [
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "ro",
-                                "mountPoint": "/space",
-                                "subpath": "/docs",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "ro",
+                                    "mountPoint": "/space",
+                                    "subpath": "/docs"
+                                },
                                 "reason": { "en": "Read docs" }
                             }
                         ]
@@ -1361,8 +1379,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
-                        "exported": true,
-                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
+                        "exported": true
                     }
                 ]
             }
@@ -1380,7 +1397,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "units": [
                     {
@@ -1389,14 +1406,16 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "ui.html",
                         "exported": true,
                         "capabilities": [
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "ro",
-                                "mountPoint": "/space",
-                                "subpath": "/docs",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "ro",
+                                    "mountPoint": "/space",
+                                    "subpath": "/docs"
+                                },
                                 "reason": { "en": "Read docs" }
                             }
                         ]
@@ -1405,8 +1424,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
-                        "exported": true,
-                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
+                        "exported": true
                     }
                 ]
             }
@@ -1425,7 +1443,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "units": [
                     {
@@ -1434,14 +1452,16 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "ui.html",
                         "exported": false,
                         "capabilities": [
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "ro",
-                                "mountPoint": "/space",
-                                "subpath": "/docs",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "ro",
+                                    "mountPoint": "/space",
+                                    "subpath": "/docs"
+                                },
                                 "reason": { "en": "Read docs" }
                             }
                         ]
@@ -1452,8 +1472,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "helper.js",
                         "exported": true,
                         "capabilities": [
-                            { "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } },
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } }
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } }
                         ]
                     }
                 ]
@@ -1473,7 +1492,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "units": [
                     {
@@ -1482,14 +1501,16 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "ui.html",
                         "exported": false,
                         "capabilities": [
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "rw",
-                                "mountPoint": "/space",
-                                "subpath": "/docs",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "rw",
+                                    "mountPoint": "/space",
+                                    "subpath": "/docs"
+                                },
                                 "reason": { "en": "Write docs" }
                             }
                         ]
@@ -1498,8 +1519,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
-                        "exported": true,
-                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
+                        "exported": true
                     }
                 ]
             }
@@ -1518,7 +1538,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             "spaceApp": {
                 "schemaVersion": 1,
                 "displayName": { "en": "PerUnit" },
-                "icon": "assets/icon.svg",
+                "icon": "assets/icon.webp",
                 "scope": "home",
                 "units": [
                     {
@@ -1527,14 +1547,16 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "entry": "ui.html",
                         "exported": false,
                         "capabilities": [
-                            { "id": CAP_IO_HTTP, "hosts": ["api.example.com"], "reason": { "en": "API" } },
+                            { "id": CAP_IO_HTTP, "arguments": { "hosts": ["api.example.com"] }, "reason": { "en": "API" } },
                             {
                                 "id": CAP_VFS_MOUNT,
-                                "scope": "current_space",
-                                "partition": "files",
-                                "mode": "ro",
-                                "mountPoint": "/space",
-                                "subpath": "/",
+                                "arguments": {
+                                    "scope": "current_space",
+                                    "node": "files",
+                                    "mode": "ro",
+                                    "mountPoint": "/space",
+                                    "subpath": "/"
+                                },
                                 "reason": { "en": "Read all files" }
                             }
                         ]
@@ -1543,8 +1565,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
                         "id": "helper",
                         "kind": "service",
                         "entry": "helper.js",
-                        "exported": true,
-                        "capabilities": [{ "id": CAP_SYS_SERVICE, "scope": "background", "reason": { "en": "Bg" } }]
+                        "exported": true
                     }
                 ]
             }
@@ -1592,7 +1613,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
             "schemaVersion": 1,
             "scope": "home",
             "displayName": { "en": "Custom WM" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -1600,7 +1621,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
                     "entry": "index.html",
                     "provides": [CONTRACT_SURFACE_WM],
                     "capabilities": [
-                        { "id": CAP_SYS_WM, "reason": { "en": "Manage windows" } }
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage windows" } }
                     ]
                 }
             ]
@@ -1621,7 +1642,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
             Some(personal),
             custom_wm_id,
             vec![],
-            vec![CAP_SYS_WM.to_owned()],
+            vec![GrantedCapability::kernel_srv(KernelContract::Wm).to_key()],
             PackageAvailabilityScope::Global,
             1_000,
         )
@@ -1662,7 +1683,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
             None,
             &format!("/sys/apps/{PKG_WORKBENCH}"),
             vec![],
-            vec![CAP_SYS_WM.to_owned()],
+            vec![GrantedCapability::kernel_srv(KernelContract::Wm).to_key()],
             PackageAvailabilityScope::Global,
             2_000,
         )
@@ -1683,7 +1704,7 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
             "schemaVersion": 1,
             "scope": "space",
             "displayName": { "en": "Global Reader" },
-            "icon": "assets/icon.svg",
+            "icon": "assets/icon.webp",
             "units": [
                 {
                     "id": "main",
@@ -1692,11 +1713,13 @@ async fn application_parity_uniform_lifecycle_and_global_mounts() {
                     "capabilities": [
                         {
                             "id": CAP_VFS_MOUNT,
-                            "scope": "current_space",
-                            "partition": "files",
-                            "mode": "ro",
-                            "mountPoint": "/space",
-                            "subpath": "/",
+                            "arguments": {
+                                "scope": "current_space",
+                                "node": "files",
+                                "mode": "ro",
+                                "mountPoint": "/space",
+                                "subpath": "/"
+                            },
                             "reason": { "en": "Read files in active Space" }
                         }
                     ]

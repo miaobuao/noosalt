@@ -13,7 +13,7 @@ use super::manifest::{
     LocalizedText, MAX_PACKAGE_FILES, MAX_PACKAGE_TOTAL_BYTES, PACKAGE_MANIFEST_FILE, PackageRef,
     RequestedMount, ServiceSpec, UnitActivation, UnitKind, build_app_sandboxed,
     collect_tree_entries, load_safe_icon_data_url, require_valid_package_icon,
-    validate_app_mount_point, validate_capability_mutual_exclusion, validate_package_id,
+    validate_app_mount_point, validate_capability_invariants, validate_package_id,
 };
 use super::sys_tree::SysTree;
 use crate::vfs::{LocalFsBackend, SchemaVersionV1, SpaceVfsBackend, ensure_app_data_dir};
@@ -160,6 +160,7 @@ pub struct UnitSummary {
     pub launch_type: LaunchType,
     pub exported: bool,
     pub provides: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 /// Every locally installed package — whether sourced from a Space `/apps` directory or from the
@@ -297,7 +298,6 @@ pub(crate) struct InstalledUnitSource {
     pub source_space_hex: Option<String>,
     pub manifest: AppManifest,
     pub approved_mounts: Vec<ApprovedMount>,
-    pub approved_capabilities: Vec<String>,
 }
 
 fn registry_path() -> Result<VfsPath, VfsError> {
@@ -345,6 +345,7 @@ fn unit_summaries(manifest: &AppManifest) -> Vec<UnitSummary> {
             launch_type: u.launch_type,
             exported: u.exported,
             provides: u.provides.clone(),
+            capabilities: u.capability_keys(),
         })
         .collect()
 }
@@ -698,7 +699,6 @@ pub(crate) async fn list_installed_unit_sources(
                 source_space_hex: rec.source_space_hex,
                 manifest: rec.manifest,
                 approved_mounts,
-                approved_capabilities: rec.approved_capabilities,
             });
         }
     }
@@ -1124,7 +1124,7 @@ pub(crate) async fn install_from_source(
                     .filter(|c| declared_caps.contains(c)),
             )
             .map_err(|_| VfsError::PermissionDenied)?;
-            validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
+            validate_capability_invariants(&granted_cap_set, manifest.scope)
                 .map_err(|_| VfsError::PermissionDenied)?;
             let granted_caps: Vec<String> =
                 granted_cap_set.into_iter().map(|c| c.to_key()).collect();
@@ -1251,7 +1251,7 @@ pub(crate) async fn install_from_source(
                     .filter(|c| declared_caps.contains(c)),
             )
             .map_err(|_| VfsError::PermissionDenied)?;
-            validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
+            validate_capability_invariants(&granted_cap_set, manifest.scope)
                 .map_err(|_| VfsError::PermissionDenied)?;
             let granted_caps: Vec<String> =
                 granted_cap_set.into_iter().map(|c| c.to_key()).collect();
@@ -1417,7 +1417,7 @@ pub(crate) async fn update_if_not_expanded(
                             .any(|old| inc.is_covered_by(old))
                     })
                     .collect();
-            validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
+            validate_capability_invariants(&granted_cap_set, manifest.scope)
                 .map_err(|_| VfsError::PermissionDenied)?;
             let granted_caps: Vec<String> =
                 granted_cap_set.into_iter().map(|c| c.to_key()).collect();
@@ -1525,7 +1525,7 @@ pub(crate) async fn update_if_not_expanded(
                             .any(|old| inc.is_covered_by(old))
                     })
                     .collect();
-            validate_capability_mutual_exclusion(&granted_cap_set, manifest.scope)
+            validate_capability_invariants(&granted_cap_set, manifest.scope)
                 .map_err(|_| VfsError::PermissionDenied)?;
             let granted_caps: Vec<String> =
                 granted_cap_set.into_iter().map(|c| c.to_key()).collect();
