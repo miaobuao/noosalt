@@ -1,0 +1,443 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Toolchain Metadata & Sys-Apps
+    runs-on: ubuntu-24.04
+    outputs:
+      rust_version: ${{ steps.tools.outputs.rust }}
+      node_version: ${{ steps.tools.outputs.node }}
+      pnpm_version: ${{ steps.tools.outputs.pnpm }}
+      flutter_version: ${{ steps.tools.outputs.flutter }}
+      resvg_version: ${{ steps.tools.outputs.resvg }}
+      cargo_nextest_version: ${{ steps.tools.outputs.cargo_nextest }}
+      cargo_deny_version: ${{ steps.tools.outputs.cargo_deny }}
+      ast_grep_version: ${{ steps.tools.outputs.ast_grep }}
+      wasm_bindgen_version: ${{ steps.tools.outputs.wasm_bindgen }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Parse pinned toolchain versions from mise.toml
+        id: tools
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+
+          with open("mise.toml", "rb") as f:
+              tools = tomllib.load(f)["tools"]
+
+          mapping = {
+              "rust": tools["rust"],
+              "node": tools["node"],
+              "pnpm": tools["pnpm"],
+              "flutter": tools["flutter"],
+              "resvg": tools["cargo:resvg"],
+              "cargo_nextest": tools["cargo:cargo-nextest"],
+              "cargo_deny": tools["aqua:EmbarkStudios/cargo-deny"],
+              "ast_grep": tools["aqua:ast-grep/ast-grep"],
+              "wasm_bindgen": tools["cargo:wasm-bindgen-cli"],
+          }
+          for key, value in mapping.items():
+              print(f"{key}={value}")
+          PY
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install resvg
+        shell: bash
+        run: cargo binstall --no-confirm --locked "resvg@${{ steps.tools.outputs.resvg }}"
+
+      - name: Build embedded system apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Generate platform brand icons
+        shell: bash
+        run: node apps/gui/tool/generate_icons.mjs
+
+      - name: Archive prepared assets for CI jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf prepared-assets.tar \
+            crates/sys-apps/dist \
+            apps/gui/.dart_tool/brand_icons.stamp \
+            apps/gui/android/app/src/main/res/mipmap-mdpi \
+            apps/gui/android/app/src/main/res/mipmap-hdpi \
+            apps/gui/android/app/src/main/res/mipmap-xhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxxhdpi \
+            apps/gui/ios/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/ios/Runner/Assets.xcassets/LaunchImage.imageset \
+            apps/gui/macos/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/linux/runner/resources/app_icon.png \
+            apps/gui/windows/runner/resources/app_icon.ico \
+            apps/gui/web/favicon.png \
+            apps/gui/web/favicon.svg \
+            apps/gui/web/icons
+
+      - name: Upload prepared assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-prepared-assets
+          path: prepared-assets.tar
+          retention-days: 1
+
+  check:
+    name: Workspace Check (Rust, Static Lint, Frontend, Flutter)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ needs.prepare.outputs.pnpm_version }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-check-linux
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-nextest, cargo-deny, and ast-grep
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm --locked \
+            "cargo-nextest@${{ needs.prepare.outputs.cargo_nextest_version }}" \
+            "cargo-deny@${{ needs.prepare.outputs.cargo_deny_version }}" \
+            "ast-grep@${{ needs.prepare.outputs.ast_grep_version }}"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Install workspace JS & Flutter dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          (cd apps/gui && flutter pub get)
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Run formatting & static lint gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo deny --offline --locked check bans licenses sources
+          ast-grep scan
+          node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs
+          node verification/static-lint/check.mjs
+
+      - name: Run Rust clippy & workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --workspace --locked
+          cargo test --workspace --doc --locked
+
+      - name: Run frontend lint, typecheck, and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm run lint
+          pnpm run typecheck
+          pnpm run test
+
+      - name: Run Flutter analyze and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/gui
+          flutter analyze --no-pub --fatal-infos --fatal-warnings
+          flutter test
+          node --test test/gui_bridge_worker_test.mjs
+
+  check-wasm:
+    name: Check WASM32 Build, Purity & Tests
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (wasm32)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-check-wasm32
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install wasm-bindgen-cli
+        shell: bash
+        run: cargo binstall --no-confirm --locked "wasm-bindgen-cli@${{ needs.prepare.outputs.wasm_bindgen_version }}"
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Run WASM clippy, dependency purity check, and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings
+          ! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq '\b(bashkit|space-shell|loro)\b'
+          cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked
+
+  build-linux:
+    name: Compile Linux Desktop (x86_64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libwebkit2gtk-4.1-dev
+          pkg-config --exists webkit2gtk-4.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Linux release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build linux --release
+
+  build-macos:
+    name: Compile macOS Desktop (Universal)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-universal
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build macOS release app
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build macos --release
+
+  build-windows:
+    name: Compile Windows Desktop (x86_64)
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Preserve LF line endings for icon stamp parity
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Windows release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build windows --release

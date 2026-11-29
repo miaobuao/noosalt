@@ -1,25 +1,26 @@
 //! Web (`wasm32`) strict-durability IndexedDB implementation of [`RawStorePort`].
 //!
-//! Durability, concurrency, and WASM lifecycle guarantees:
+//! Durability, memory-boundedness, concurrency, and WASM lifecycle guarantees:
 //! - RAII `Drop` guards unconditionally clear JS event handlers and abort unfinished transactions
 //!   (zero WASM Closure UAF on error or cancellation) and close `IdbDatabase` on drop.
 //! - Verifies `tx.durability === "strict"` on every write transaction (fail closed if unsupported).
-//! - `onversionchange` closes the handle AND transitions the mirror to `MirrorState::Closed` so
-//!   subsequent reads/writes/flushes fail closed with `HalError::Closed`.
-//! - `hydrate_mirror` queues readonly KV + blob-key-index requests synchronously on one transaction
-//!   BEFORE awaiting any of them, awaits `tx.oncomplete`, and fails closed on corrupt rows or length
-//!   mismatch. Blob chunk payloads are NEVER hydrated into WASM linear memory at boot; `get_blob_chunk`
-//!   reads individual chunks on-demand from IndexedDB `blob_chunks`.
-//! - Serializes all IDB writes + mirror updates under an async `write_gate` (strict Persist-Before-Commit).
-//! - Uses `BTreeMap::range` for `O(log N + K)` `scan_range`.
+//! - `onversionchange` closes the handle AND flips `closed` so subsequent reads/writes/flushes
+//!   fail closed with `HalError::Closed`.
+//! - Zero cold-boot hydration: `open` acquires the exclusive Web Lock and opens IndexedDB without
+//!   loading KV values or blob payloads into WASM linear memory. All KV reads/scans/deletes and
+//!   blob reads/existence checks run directly against IndexedDB on demand.
+//! - Physical blob chunk byte lengths are maintained atomically in a compact `blob_meta` store
+//!   (8 bytes per chunk) inside the same strict transaction as `blob_chunks`, so
+//!   `list_blob_chunk_sizes` never reads blob payloads on boot.
+//! - Serializes all IDB writes under an async `write_gate` (strict Persist-Before-Commit).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::num::NonZeroU32;
-use std::ops::Bound;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
 
 use bytes::Bytes;
@@ -32,7 +33,7 @@ use send_wrapper::SendWrapper;
 use tokio::sync::Mutex as AsyncMutex;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
-    Event, IdbDatabase, IdbFactory, IdbOpenDbRequest, IdbRequest, IdbTransaction,
+    Event, IdbDatabase, IdbFactory, IdbKeyRange, IdbOpenDbRequest, IdbRequest, IdbTransaction,
     IdbTransactionMode,
 };
 
@@ -43,6 +44,7 @@ const REGISTRY_LOCK_PREFIX: &str = "spacekernel-registry-lock-v1:";
 const IDB_SCHEMA_VERSION: u32 = 1;
 const STORE_KV: &str = "kv_store";
 const STORE_BLOBS: &str = "blob_chunks";
+const STORE_BLOB_META: &str = "blob_meta";
 const STORE_REGISTRY: &str = "registry";
 const REGISTRY_KEY: &str = "accounts_v1";
 
@@ -201,52 +203,28 @@ async fn acquire_web_lock(
     })
 }
 
-#[derive(Default)]
-struct MemoryMirror {
-    kv: BTreeMap<(KvNamespace, Vec<u8>), Bytes>,
-    /// Key-only index of persisted blob chunk IDs (32 bytes each; payloads stay in IndexedDB).
-    blob_ids: BTreeSet<BlobChunkId>,
-}
-
-/// Lifecycle state of the in-memory IDB mirror: transitions to `Closed` on `versionchange` or drop,
-/// making stale reads or silent no-op flushes after database close unrepresentable.
-enum MirrorState {
-    Active(MemoryMirror),
-    Closed,
-}
-
-impl MirrorState {
-    fn active(&self) -> Result<&MemoryMirror, HalError> {
-        match self {
-            Self::Active(m) => Ok(m),
-            Self::Closed => Err(HalError::Closed),
-        }
+fn ensure_open(closed: &AtomicBool) -> Result<(), HalError> {
+    if closed.load(Ordering::Acquire) {
+        return Err(HalError::Closed);
     }
-
-    fn active_mut(&mut self) -> Result<&mut MemoryMirror, HalError> {
-        match self {
-            Self::Active(m) => Ok(m),
-            Self::Closed => Err(HalError::Closed),
-        }
-    }
+    Ok(())
 }
 
 /// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
 /// Acquires an exclusive Web Lock per namespace, closes cleanly on `versionchange`,
-/// hydrates on `open(namespace)`, and serializes every batch/blob through strict IDB transactions.
+/// serves all KV & blob operations lazily on demand (zero cold-boot memory hydration),
+/// and serializes every batch/blob write through strict IDB transactions.
 pub struct WasmIdbRawStore {
     db: SendWrapper<IdbDatabase>,
     _on_versionchange: SendWrapper<Closure<dyn FnMut(Event)>>,
     _lock: SendWrapper<WebExclusiveLock>,
     write_gate: AsyncMutex<()>,
-    mirror: Arc<Mutex<MirrorState>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Drop for WasmIdbRawStore {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.mirror.lock() {
-            *guard = MirrorState::Closed;
-        }
+        self.closed.store(true, Ordering::Release);
         self.db.set_onversionchange(None);
         self.db.close();
     }
@@ -274,44 +252,59 @@ async fn acquire_web_lock_with_microtask_retry(
     }
 }
 
+async fn request_persistent_storage_best_effort() {
+    let global = js_sys::global();
+    let Ok(navigator) = Reflect::get(&global, &JsValue::from_str("navigator")) else {
+        return;
+    };
+    let Ok(storage) = Reflect::get(&navigator, &JsValue::from_str("storage")) else {
+        return;
+    };
+    if storage.is_null() || storage.is_undefined() {
+        return;
+    }
+    let Ok(persist_val) = Reflect::get(&storage, &JsValue::from_str("persist")) else {
+        return;
+    };
+    let Ok(persist_fn) = persist_val.dyn_into::<Function>() else {
+        return;
+    };
+    let Ok(call_val) = persist_fn.call0(&storage) else {
+        return;
+    };
+    let Ok(promise) = call_val.dyn_into::<Promise>() else {
+        return;
+    };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "navigator.storage.persist() is best-effort and may be declined by browser policy"
+    )]
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
 impl WasmIdbRawStore {
     /// Opens or creates the IndexedDB store for `namespace` under an exclusive Web Lock
-    /// and hydrates its ordered read mirror.
+    /// without loading KV values or blob payloads into WASM linear memory.
     pub async fn open(namespace: &str) -> Result<Self, HalError> {
         let lock_name = format!("{LOCK_PREFIX}{namespace}");
         let lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
-        let mirror_arc = Arc::new(Mutex::new(MirrorState::Closed));
+        let closed = Arc::new(AtomicBool::new(false));
         let db_for_vc = db.clone();
-        let mirror_for_vc = Arc::clone(&mirror_arc);
+        let closed_for_vc = Arc::clone(&closed);
         let on_versionchange = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
-            if let Ok(mut m) = mirror_for_vc.lock() {
-                *m = MirrorState::Closed;
-            }
+            closed_for_vc.store(true, Ordering::Release);
             db_for_vc.close();
         });
         db.set_onversionchange(Some(on_versionchange.as_ref().unchecked_ref()));
-        let hydrated = match hydrate_mirror(&db).await {
-            Ok(m) => m,
-            Err(e) => {
-                db.set_onversionchange(None);
-                db.close();
-                return Err(e);
-            }
-        };
-        {
-            let mut m = mirror_arc
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            *m = MirrorState::Active(hydrated);
-        }
+        request_persistent_storage_best_effort().await;
         Ok(Self {
             db: SendWrapper::new(db),
             _on_versionchange: SendWrapper::new(on_versionchange),
             _lock: SendWrapper::new(lock),
             write_gate: AsyncMutex::new(()),
-            mirror: mirror_arc,
+            closed,
         })
     }
 }
@@ -462,7 +455,7 @@ pub async fn write_web_registry(root_key: &str, bytes: &[u8]) -> Result<(), HalE
     let _lock = acquire_web_lock(&lock_name, false).await?;
     let db_guard = open_registry_idb(root_key).await?;
     let owned = bytes.to_vec();
-    run_strict_write_tx(&db_guard.0, STORE_REGISTRY, move |tx| {
+    run_strict_write_tx_stores(&db_guard.0, &[STORE_REGISTRY], move |tx| {
         let store = tx.object_store(STORE_REGISTRY)?;
         let k = JsValue::from_str(REGISTRY_KEY);
         let v = Uint8Array::from(owned.as_slice());
@@ -478,6 +471,13 @@ fn encode_kv_idb_key(ns: KvNamespace, key: &[u8]) -> String {
         KvNamespace::Fabric(b) => format!("f:{b:02x}:{}", hex::encode(key)),
         KvNamespace::TransportSecret => format!("t:00:{}", hex::encode(key)),
     }
+}
+
+/// Exclusive upper bound covering every lowercase-hex encoded key starting with `prefix_str`.
+/// Since `'g'` strictly exceeds `'f'` (highest lowercase hex digit), no sibling prefix or
+/// namespace can fall below `format!("{prefix_str}g")`.
+fn kv_prefix_exclusive_upper_bound(prefix_str: &str) -> String {
+    format!("{prefix_str}g")
 }
 
 fn decode_kv_idb_key(raw: &str) -> Result<(KvNamespace, Vec<u8>), HalError> {
@@ -501,6 +501,37 @@ fn decode_kv_idb_key(raw: &str) -> Result<(KvNamespace, Vec<u8>), HalError> {
     };
     let key = hex::decode(key_hex).map_err(|_| HalError::Corrupt("invalid kv key hex".into()))?;
     Ok((ns, key))
+}
+
+fn decode_blob_id_hex(raw: &str) -> Result<BlobChunkId, HalError> {
+    let bytes = hex::decode(raw).map_err(|_| HalError::Corrupt("invalid blob id hex".into()))?;
+    let arr32: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| HalError::Corrupt("invalid blob id len".into()))?;
+    Ok(BlobChunkId::from_bytes(arr32))
+}
+
+fn decode_blob_size_bytes(val: JsValue) -> Result<u64, HalError> {
+    let arr = val
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| HalError::Corrupt("corrupt non-Uint8Array value in IDB blob_meta".into()))?;
+    let raw = arr.to_vec();
+    let fixed: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| HalError::Corrupt("corrupt blob_meta length".into()))?;
+    Ok(u64::from_le_bytes(fixed))
+}
+
+fn js_count_to_u64(val: &JsValue) -> Result<u64, HalError> {
+    let n = val
+        .as_f64()
+        .ok_or_else(|| HalError::Corrupt("expected numeric IDB count".into()))?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+        return Err(HalError::Corrupt("invalid numeric IDB count".into()));
+    }
+    format!("{n:.0}")
+        .parse::<u64>()
+        .map_err(|_| HalError::Corrupt("out-of-range IDB count".into()))
 }
 
 struct OpenReqGuard {
@@ -705,7 +736,7 @@ async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
             && let Ok(db) = res.dyn_into::<IdbDatabase>()
         {
             let existing = db.object_store_names();
-            for s in [STORE_KV, STORE_BLOBS] {
+            for s in [STORE_KV, STORE_BLOBS, STORE_BLOB_META] {
                 if !existing.contains(s) {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -748,18 +779,11 @@ async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
     fut.await
 }
 
-enum StrictSubmitOutcome {
-    NotStrict,
-    SubmitFailed,
-    Submitted,
-}
-
-async fn run_strict_write_tx(
-    db: &IdbDatabase,
-    store_name: &str,
-    submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
-) -> Result<(), HalError> {
-    let stores = Array::of1(&JsValue::from_str(store_name));
+fn open_strict_write_tx(db: &IdbDatabase, store_names: &[&str]) -> Result<ObservedTx, HalError> {
+    let stores = Array::new();
+    for name in store_names {
+        stores.push(&JsValue::from_str(name));
+    }
     let tx_fn = Reflect::get(db, &JsValue::from_str("transaction"))
         .and_then(|v| v.dyn_into::<Function>())
         .map_err(|_| HalError::Store("idb transaction method unavailable".into()))?;
@@ -779,113 +803,69 @@ async fn run_strict_write_tx(
         .and_then(|v| v.as_string())
         .as_deref()
         == Some("strict");
+    if !is_strict {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "idb abort may throw if transaction already terminated"
+        )]
+        let _ = tx.abort();
+        return Err(HalError::Store(
+            "browser IndexedDB does not support strict durability".into(),
+        ));
+    }
+    Ok(ObservedTx::new(tx))
+}
 
-    let observed = ObservedTx::new(tx);
-    let outcome = if !is_strict {
-        StrictSubmitOutcome::NotStrict
-    } else if submit(observed.tx()).is_err() {
-        StrictSubmitOutcome::SubmitFailed
-    } else {
-        StrictSubmitOutcome::Submitted
-    };
-    if !matches!(outcome, StrictSubmitOutcome::Submitted) {
+async fn run_strict_write_tx_stores(
+    db: &IdbDatabase,
+    store_names: &[&str],
+    submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
+) -> Result<(), HalError> {
+    let observed = open_strict_write_tx(db, store_names)?;
+    if submit(observed.tx()).is_err() {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "idb abort may throw if transaction already terminated"
         )]
         let _ = observed.tx().abort();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "aborted transaction finish result is intentionally discarded to return submission error"
+        )]
+        let _ = observed.finish().await;
+        return Err(HalError::Store("idb tx request submission failed".into()));
     }
-    let res = observed.finish().await;
-    match outcome {
-        StrictSubmitOutcome::NotStrict => Err(HalError::Store(
-            "browser IndexedDB does not support strict durability".into(),
-        )),
-        StrictSubmitOutcome::SubmitFailed => {
-            Err(HalError::Store("idb tx request submission failed".into()))
-        }
-        StrictSubmitOutcome::Submitted => res,
-    }
+    observed.finish().await
 }
 
-async fn hydrate_mirror(db: &IdbDatabase) -> Result<MemoryMirror, HalError> {
-    let mut mirror = MemoryMirror::default();
+async fn read_kv_from_idb(
+    db: &IdbDatabase,
+    ns: KvNamespace,
+    key: &[u8],
+) -> Result<Option<Bytes>, HalError> {
     let tx = db
-        .transaction_with_str_sequence_and_mode(
-            &Array::of2(
-                &JsValue::from_str(STORE_KV),
-                &JsValue::from_str(STORE_BLOBS),
-            ),
-            IdbTransactionMode::Readonly,
-        )
-        .map_err(|_| HalError::Store("idb readonly hydrate tx failed".into()))?;
+        .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Store("idb readonly kv tx failed".into()))?;
     let observed = ObservedTx::new(tx);
-
-    // Queue ALL 3 readonly requests synchronously on `tx` BEFORE awaiting any of them (prevents IDB
-    // auto-commit `TransactionInactiveError` in real browsers!). Only blob keys (not payloads) are
-    // indexed in RAM so large files never OOM WASM linear memory on boot.
-    let kv_store = observed
+    let store = observed
         .tx()
         .object_store(STORE_KV)
         .map_err(|_| HalError::Store("kv_store missing".into()))?;
-    let blob_store = observed
-        .tx()
-        .object_store(STORE_BLOBS)
-        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
-
-    let (_g1, kv_keys_fut) = observe_request(
-        kv_store
-            .get_all_keys()
-            .map_err(|_| HalError::Store("kv get_all_keys failed".into()))?,
+    let k = JsValue::from_str(&encode_kv_idb_key(ns, key));
+    let (_g, req_fut) = observe_request(
+        store
+            .get(&k)
+            .map_err(|_| HalError::Store("kv get failed".into()))?,
     );
-    let (_g2, kv_vals_fut) = observe_request(
-        kv_store
-            .get_all()
-            .map_err(|_| HalError::Store("kv get_all failed".into()))?,
-    );
-    let (_g3, blob_keys_fut) = observe_request(
-        blob_store
-            .get_all_keys()
-            .map_err(|_| HalError::Store("blob get_all_keys failed".into()))?,
-    );
-
-    let kv_keys_val = kv_keys_fut.await?;
-    let kv_vals_val = kv_vals_fut.await?;
-    let blob_keys_val = blob_keys_fut.await?;
+    let val = req_fut.await?;
     observed.finish().await?;
-
-    let kv_keys = Array::from(&kv_keys_val);
-    let kv_vals = Array::from(&kv_vals_val);
-    if kv_keys.length() != kv_vals.length() {
-        return Err(HalError::Corrupt(
-            "corrupt IDB kv_store key/value count mismatch".into(),
-        ));
+    if val.is_null() || val.is_undefined() {
+        return Ok(None);
     }
-    for i in 0..kv_keys.length() {
-        let k_str = kv_keys
-            .get(i)
-            .as_string()
-            .ok_or_else(|| HalError::Corrupt("corrupt non-string key in IDB kv_store".into()))?;
-        let (ns, key) = decode_kv_idb_key(&k_str)?;
-        let arr = kv_vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
-            HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
-        })?;
-        mirror.kv.insert((ns, key), Bytes::from(arr.to_vec()));
-    }
-
-    let blob_keys = Array::from(&blob_keys_val);
-    for i in 0..blob_keys.length() {
-        let k_str = blob_keys
-            .get(i)
-            .as_string()
-            .ok_or_else(|| HalError::Corrupt("corrupt non-string key in IDB blob_chunks".into()))?;
-        let raw =
-            hex::decode(&k_str).map_err(|_| HalError::Corrupt("invalid blob id hex".into()))?;
-        let arr32: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| HalError::Corrupt("invalid blob id len".into()))?;
-        mirror.blob_ids.insert(BlobChunkId::from_bytes(arr32));
-    }
-    Ok(mirror)
+    let u8arr = val
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into()))?;
+    Ok(Some(Bytes::from(u8arr.to_vec())))
 }
 
 async fn read_blob_chunk_from_idb(
@@ -915,6 +895,34 @@ async fn read_blob_chunk_from_idb(
         .dyn_into::<Uint8Array>()
         .map_err(|_| HalError::Corrupt("corrupt non-Uint8Array value in IDB blob_chunks".into()))?;
     Ok(Some(Bytes::from(u8arr.to_vec())))
+}
+
+async fn list_blob_ids_from_idb(db: &IdbDatabase) -> Result<Vec<BlobChunkId>, HalError> {
+    let tx = db
+        .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
+        .map_err(|_| HalError::Store("idb readonly blob list tx failed".into()))?;
+    let observed = ObservedTx::new(tx);
+    let store = observed
+        .tx()
+        .object_store(STORE_BLOBS)
+        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+    let (_g, req_fut) = observe_request(
+        store
+            .get_all_keys()
+            .map_err(|_| HalError::Store("blob get_all_keys failed".into()))?,
+    );
+    let keys_val = req_fut.await?;
+    observed.finish().await?;
+    let keys = Array::from(&keys_val);
+    let mut out = Vec::new();
+    for i in 0..keys.length() {
+        let k_str = keys
+            .get(i)
+            .as_string()
+            .ok_or_else(|| HalError::Corrupt("corrupt non-string key in IDB blob_chunks".into()))?;
+        out.push(decode_blob_id_hex(&k_str)?);
+    }
+    Ok(out)
 }
 
 async fn estimate_browser_available_bytes() -> Option<u64> {
@@ -954,26 +962,15 @@ async fn estimate_browser_available_bytes() -> Option<u64> {
 impl RawStorePort for WasmIdbRawStore {
     fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
         let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
             if ops.is_empty() {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
                 return Ok(());
             }
             let _write_guard = self.write_gate.lock().await;
-            {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
-            }
-            let ops_clone = ops.clone();
-            run_strict_write_tx(&self.db, STORE_KV, move |tx| {
+            ensure_open(&self.closed)?;
+            run_strict_write_tx_stores(&self.db, &[STORE_KV], move |tx| {
                 let store = tx.object_store(STORE_KV)?;
-                for op in ops_clone {
+                for op in ops {
                     match op {
                         KvWriteOp::Put { ns, key, value } => {
                             let k = JsValue::from_str(&encode_kv_idb_key(ns, &key));
@@ -988,25 +985,7 @@ impl RawStorePort for WasmIdbRawStore {
                 }
                 Ok(())
             })
-            .await?;
-
-            // Persist-Before-Commit: update serialized mirror ONLY after strict IDB commit!
-            let mut guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active_mut()?;
-            for op in ops {
-                match op {
-                    KvWriteOp::Put { ns, key, value } => {
-                        mirror.kv.insert((ns, key), value);
-                    }
-                    KvWriteOp::Delete { ns, key } => {
-                        mirror.kv.remove(&(ns, key));
-                    }
-                }
-            }
-            Ok(())
+            .await
         });
         Box::pin(fut)
     }
@@ -1015,24 +994,18 @@ impl RawStorePort for WasmIdbRawStore {
         // Every write already completes a serialized IndexedDB `durability: "strict"` transaction.
         Box::pin(async move {
             let _write_guard = self.write_gate.lock().await;
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let _ = guard.active()?;
+            ensure_open(&self.closed)?;
             Ok(())
         })
     }
 
     fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         let key_owned = key.to_vec();
-        Box::pin(async move {
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.active()?.kv.get(&(ns, key_owned)).cloned())
-        })
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            read_kv_from_idb(&self.db, ns, &key_owned).await
+        });
+        Box::pin(fut)
     }
 
     fn multi_get(
@@ -1041,17 +1014,46 @@ impl RawStorePort for WasmIdbRawStore {
         keys: &[Vec<u8>],
     ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
         let keys_owned = keys.to_vec();
-        Box::pin(async move {
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active()?;
-            Ok(keys_owned
-                .into_iter()
-                .map(|k| mirror.kv.get(&(ns, k)).cloned())
-                .collect())
-        })
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            if keys_owned.is_empty() {
+                return Ok(Vec::new());
+            }
+            let tx = self
+                .db
+                .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+                .map_err(|_| HalError::Store("idb readonly multi_get tx failed".into()))?;
+            let observed = ObservedTx::new(tx);
+            let store = observed
+                .tx()
+                .object_store(STORE_KV)
+                .map_err(|_| HalError::Store("kv_store missing".into()))?;
+
+            // Queue ALL requests synchronously before awaiting any of them to prevent IDB auto-commit.
+            let mut pending = Vec::new();
+            for key in &keys_owned {
+                let k = JsValue::from_str(&encode_kv_idb_key(ns, key));
+                let req = store
+                    .get(&k)
+                    .map_err(|_| HalError::Store("kv multi_get failed".into()))?;
+                pending.push(observe_request(req));
+            }
+            let mut results = Vec::new();
+            for (_guard, req_fut) in pending {
+                let val = req_fut.await?;
+                if val.is_null() || val.is_undefined() {
+                    results.push(None);
+                } else {
+                    let u8arr = val.dyn_into::<Uint8Array>().map_err(|_| {
+                        HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
+                    })?;
+                    results.push(Some(Bytes::from(u8arr.to_vec())));
+                }
+            }
+            observed.finish().await?;
+            Ok(results)
+        });
+        Box::pin(fut)
     }
 
     fn scan_range(
@@ -1061,33 +1063,81 @@ impl RawStorePort for WasmIdbRawStore {
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
-        Box::pin(async move {
-            let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active()?;
-            let start = match &cursor {
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            let prefix_str = encode_kv_idb_key(ns, &range.prefix);
+            let upper_str = kv_prefix_exclusive_upper_bound(&prefix_str);
+            let (lower_str, lower_open) = match &cursor {
                 Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
-                    Bound::Excluded((ns, c.0.clone()))
+                    if !c.0.starts_with(&range.prefix) {
+                        return Ok(KvPage::new(Vec::new(), false));
+                    }
+                    (encode_kv_idb_key(ns, &c.0), true)
                 }
-                _ => Bound::Included((ns, range.prefix.clone())),
+                _ => (prefix_str, false),
             };
+            let key_range = IdbKeyRange::bound_with_lower_open_and_upper_open(
+                &JsValue::from_str(&lower_str),
+                &JsValue::from_str(&upper_str),
+                lower_open,
+                true,
+            )
+            .map_err(|_| HalError::Store("idb scan_range key range failed".into()))?;
+
+            let fetch_limit = limit.get().saturating_add(1);
+            let tx = self
+                .db
+                .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+                .map_err(|_| HalError::Store("idb readonly scan_range tx failed".into()))?;
+            let observed = ObservedTx::new(tx);
+            let store = observed
+                .tx()
+                .object_store(STORE_KV)
+                .map_err(|_| HalError::Store("kv_store missing".into()))?;
+            let range_js: &JsValue = key_range.as_ref();
+            let (_g1, keys_fut) = observe_request(
+                store
+                    .get_all_keys_with_key_and_limit(range_js, fetch_limit)
+                    .map_err(|_| HalError::Store("kv scan_range get_all_keys failed".into()))?,
+            );
+            let (_g2, vals_fut) = observe_request(
+                store
+                    .get_all_with_key_and_limit(range_js, fetch_limit)
+                    .map_err(|_| HalError::Store("kv scan_range get_all failed".into()))?,
+            );
+            let keys_val = keys_fut.await?;
+            let vals_val = vals_fut.await?;
+            observed.finish().await?;
+
+            let keys = Array::from(&keys_val);
+            let vals = Array::from(&vals_val);
+            if keys.length() != vals.length() {
+                return Err(HalError::Corrupt(
+                    "corrupt IDB kv_store key/value count mismatch".into(),
+                ));
+            }
+            let max_items = limit.get();
+            let has_more = keys.length() > max_items;
+            let take_count = keys.length().min(max_items);
             let mut entries = Vec::new();
-            let mut has_more = false;
-            for ((item_ns, k), v) in mirror.kv.range((start, Bound::Unbounded)) {
-                if *item_ns != ns || !k.starts_with(&range.prefix) {
-                    break;
+            for i in 0..take_count {
+                let k_str = keys.get(i).as_string().ok_or_else(|| {
+                    HalError::Corrupt("corrupt non-string key in IDB kv_store".into())
+                })?;
+                let (item_ns, key) = decode_kv_idb_key(&k_str)?;
+                if item_ns != ns || !key.starts_with(&range.prefix) {
+                    return Err(HalError::Corrupt(
+                        "IDB scan_range returned out-of-range key".into(),
+                    ));
                 }
-                if entries.len() == lim {
-                    has_more = true;
-                    break;
-                }
-                entries.push((k.clone(), v.clone()));
+                let arr = vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
+                    HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
+                })?;
+                entries.push((key, Bytes::from(arr.to_vec())));
             }
             Ok(KvPage::new(entries, has_more))
-        })
+        });
+        Box::pin(fut)
     }
 
     fn delete_range(
@@ -1097,54 +1147,45 @@ impl RawStorePort for WasmIdbRawStore {
         end_inclusive: Vec<u8>,
     ) -> HalFuture<'_, Result<u64, HalError>> {
         let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
             if start_inclusive > end_inclusive {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
                 return Ok(0);
             }
             let _write_guard = self.write_gate.lock().await;
-            let keys_to_delete: Vec<Vec<u8>> = {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let mirror = guard.active()?;
-                mirror
-                    .kv
-                    .range((ns, start_inclusive)..=(ns, end_inclusive))
-                    .map(|((_, k), _)| k.clone())
-                    .collect()
-            };
-            if keys_to_delete.is_empty() {
-                return Ok(0);
-            }
-            let idb_keys: Vec<String> = keys_to_delete
-                .iter()
-                .map(|k| encode_kv_idb_key(ns, k))
-                .collect();
-            run_strict_write_tx(&self.db, STORE_KV, move |tx| {
-                let store = tx.object_store(STORE_KV)?;
-                for key_str in idb_keys {
-                    let k = JsValue::from_str(&key_str);
-                    let _req = store.delete(&k)?;
-                }
-                Ok(())
-            })
-            .await?;
+            ensure_open(&self.closed)?;
 
-            let count = keys_to_delete.len() as u64;
-            let mut guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active_mut()?;
-            for k in keys_to_delete {
-                mirror.kv.remove(&(ns, k));
-            }
-            Ok(count)
+            let lower_str = encode_kv_idb_key(ns, &start_inclusive);
+            let upper_str = encode_kv_idb_key(ns, &end_inclusive);
+            let key_range = IdbKeyRange::bound_with_lower_open_and_upper_open(
+                &JsValue::from_str(&lower_str),
+                &JsValue::from_str(&upper_str),
+                false,
+                false,
+            )
+            .map_err(|_| HalError::Store("idb delete_range key range failed".into()))?;
+            let range_js: &JsValue = key_range.as_ref();
+
+            let observed = open_strict_write_tx(&self.db, &[STORE_KV])?;
+            let store = observed
+                .tx()
+                .object_store(STORE_KV)
+                .map_err(|_| HalError::Store("kv_store missing".into()))?;
+            // IndexedDB executes requests in FIFO order within a transaction, so `count`
+            // observes the exact number of matching keys before `delete` removes them atomically.
+            let (_g_count, count_fut) = observe_request(
+                store
+                    .count_with_key(range_js)
+                    .map_err(|_| HalError::Store("kv delete_range count failed".into()))?,
+            );
+            let (_g_del, del_fut) = observe_request(
+                store
+                    .delete(range_js)
+                    .map_err(|_| HalError::Store("kv delete_range delete failed".into()))?,
+            );
+            let count_val = count_fut.await?;
+            let _ = del_fut.await?;
+            observed.finish().await?;
+            js_count_to_u64(&count_val)
         });
         Box::pin(fut)
     }
@@ -1158,58 +1199,45 @@ impl RawStorePort for WasmIdbRawStore {
         chunks: Vec<(BlobChunkId, Bytes)>,
     ) -> HalFuture<'_, Result<(), HalError>> {
         let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
             if chunks.is_empty() {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
                 return Ok(());
             }
             let _write_guard = self.write_gate.lock().await;
-            {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
-            }
-            let ids: Vec<BlobChunkId> = chunks.iter().map(|(id, _)| *id).collect();
-            run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
-                let store = tx.object_store(STORE_BLOBS)?;
+            ensure_open(&self.closed)?;
+            let has_meta = self.db.object_store_names().contains(STORE_BLOB_META);
+            let stores: &[&str] = if has_meta {
+                &[STORE_BLOBS, STORE_BLOB_META]
+            } else {
+                &[STORE_BLOBS]
+            };
+            run_strict_write_tx_stores(&self.db, stores, move |tx| {
+                let blob_store = tx.object_store(STORE_BLOBS)?;
+                let meta_store = if has_meta {
+                    Some(tx.object_store(STORE_BLOB_META)?)
+                } else {
+                    None
+                };
                 for (id, bytes) in chunks {
                     let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                    let len_bytes = (bytes.len() as u64).to_le_bytes();
                     let v = Uint8Array::from(bytes.as_ref());
-                    let _req = store.put_with_key(&v.into(), &k)?;
+                    let _req = blob_store.put_with_key(&v.into(), &k)?;
+                    if let Some(meta) = &meta_store {
+                        let mv = Uint8Array::from(len_bytes.as_slice());
+                        let _mreq = meta.put_with_key(&mv.into(), &k)?;
+                    }
                 }
                 Ok(())
             })
-            .await?;
-            let mut guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active_mut()?;
-            for id in ids {
-                mirror.blob_ids.insert(id);
-            }
-            Ok(())
+            .await
         });
         Box::pin(fut)
     }
 
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         let fut = SendWrapper::new(async move {
-            let exists = {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                guard.active()?.blob_ids.contains(&id)
-            };
-            if !exists {
-                return Ok(None);
-            }
+            ensure_open(&self.closed)?;
             read_blob_chunk_from_idb(&self.db, id).await
         });
         Box::pin(fut)
@@ -1220,69 +1248,142 @@ impl RawStorePort for WasmIdbRawStore {
         ids: &[BlobChunkId],
     ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>> {
         let ids_owned = ids.to_vec();
-        Box::pin(async move {
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active()?;
-            Ok(ids_owned
-                .into_iter()
-                .filter(|id| mirror.blob_ids.contains(id))
-                .collect())
-        })
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            if ids_owned.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            let tx = self
+                .db
+                .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
+                .map_err(|_| HalError::Store("idb readonly has_blob_chunks tx failed".into()))?;
+            let observed = ObservedTx::new(tx);
+            let store = observed
+                .tx()
+                .object_store(STORE_BLOBS)
+                .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+            let mut pending = Vec::new();
+            for id in ids_owned {
+                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                let req = store
+                    .count_with_key(&k)
+                    .map_err(|_| HalError::Store("blob count failed".into()))?;
+                pending.push((id, observe_request(req)));
+            }
+            let mut present = BTreeSet::new();
+            for (id, (_guard, count_fut)) in pending {
+                let count_val = count_fut.await?;
+                if js_count_to_u64(&count_val)? > 0 {
+                    present.insert(id);
+                }
+            }
+            observed.finish().await?;
+            Ok(present)
+        });
+        Box::pin(fut)
     }
 
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
         let ids_owned = ids.to_vec();
         let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
             if ids_owned.is_empty() {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
                 return Ok(());
             }
             let _write_guard = self.write_gate.lock().await;
-            {
-                let guard = self
-                    .mirror
-                    .lock()
-                    .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-                let _ = guard.active()?;
-            }
-            let ids_clone = ids_owned.clone();
-            run_strict_write_tx(&self.db, STORE_BLOBS, move |tx| {
-                let store = tx.object_store(STORE_BLOBS)?;
-                for id in ids_clone {
+            ensure_open(&self.closed)?;
+            let has_meta = self.db.object_store_names().contains(STORE_BLOB_META);
+            let stores: &[&str] = if has_meta {
+                &[STORE_BLOBS, STORE_BLOB_META]
+            } else {
+                &[STORE_BLOBS]
+            };
+            run_strict_write_tx_stores(&self.db, stores, move |tx| {
+                let blob_store = tx.object_store(STORE_BLOBS)?;
+                let meta_store = if has_meta {
+                    Some(tx.object_store(STORE_BLOB_META)?)
+                } else {
+                    None
+                };
+                for id in ids_owned {
                     let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                    let _req = store.delete(&k)?;
+                    let _req = blob_store.delete(&k)?;
+                    if let Some(meta) = &meta_store {
+                        let _mreq = meta.delete(&k)?;
+                    }
                 }
                 Ok(())
             })
-            .await?;
-            let mut guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            let mirror = guard.active_mut()?;
-            for id in ids_owned {
-                mirror.blob_ids.remove(&id);
-            }
-            Ok(())
+            .await
         });
         Box::pin(fut)
     }
 
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
-        Box::pin(async move {
-            let guard = self
-                .mirror
-                .lock()
-                .map_err(|_| HalError::Store("mirror lock poisoned".into()))?;
-            Ok(guard.active()?.blob_ids.iter().copied().collect())
-        })
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            list_blob_ids_from_idb(&self.db).await
+        });
+        Box::pin(fut)
+    }
+
+    fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            if self.db.object_store_names().contains(STORE_BLOB_META) {
+                let tx = self
+                    .db
+                    .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
+                    .map_err(|_| HalError::Store("idb readonly blob_meta tx failed".into()))?;
+                let observed = ObservedTx::new(tx);
+                let store = observed
+                    .tx()
+                    .object_store(STORE_BLOB_META)
+                    .map_err(|_| HalError::Store("blob_meta missing".into()))?;
+                let (_g1, keys_fut) = observe_request(
+                    store
+                        .get_all_keys()
+                        .map_err(|_| HalError::Store("blob_meta get_all_keys failed".into()))?,
+                );
+                let (_g2, vals_fut) = observe_request(
+                    store
+                        .get_all()
+                        .map_err(|_| HalError::Store("blob_meta get_all failed".into()))?,
+                );
+                let keys_val = keys_fut.await?;
+                let vals_val = vals_fut.await?;
+                observed.finish().await?;
+
+                let keys = Array::from(&keys_val);
+                let vals = Array::from(&vals_val);
+                if keys.length() != vals.length() {
+                    return Err(HalError::Corrupt(
+                        "corrupt IDB blob_meta key/value count mismatch".into(),
+                    ));
+                }
+                let mut out = Vec::new();
+                for i in 0..keys.length() {
+                    let k_str = keys.get(i).as_string().ok_or_else(|| {
+                        HalError::Corrupt("corrupt non-string key in IDB blob_meta".into())
+                    })?;
+                    let id = decode_blob_id_hex(&k_str)?;
+                    let size = decode_blob_size_bytes(vals.get(i))?;
+                    out.push((id, size));
+                }
+                return Ok(out);
+            }
+
+            // Fallback for any pre-existing v1 dev store without `blob_meta`.
+            let ids = list_blob_ids_from_idb(&self.db).await?;
+            let mut out = Vec::new();
+            for id in ids {
+                if let Some(raw) = read_blob_chunk_from_idb(&self.db, id).await? {
+                    out.push((id, raw.len() as u64));
+                }
+            }
+            Ok(out)
+        });
+        Box::pin(fut)
     }
 
     fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
@@ -1309,24 +1410,44 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn wasm_idb_raw_store_persists_and_rehydrates_cleanly() {
+    async fn wasm_idb_raw_store_persists_lazily_and_tracks_blob_sizes() {
         if !has_browser_indexed_db() {
             return;
         }
         let ns_name = "driver-storage-test-v1";
+        destroy_namespace(ns_name).await.expect("cleanup 1");
         let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
         let ns = KvNamespace::Kernel(3);
+        let ns_other = KvNamespace::Kernel(4);
         let chunk_id = BlobChunkId::from_bytes([0x42; 32]);
+        let chunk_bytes = Bytes::from_static(b"opaque-blob-payload");
         store1
-            .commit_batch(vec![KvWriteOp::Put {
-                ns,
-                key: b"alpha".to_vec(),
-                value: Bytes::from_static(b"hello-idb"),
-            }])
+            .commit_batch(vec![
+                KvWriteOp::Put {
+                    ns,
+                    key: b"alpha/1".to_vec(),
+                    value: Bytes::from_static(b"hello-idb-1"),
+                },
+                KvWriteOp::Put {
+                    ns,
+                    key: b"alpha/2".to_vec(),
+                    value: Bytes::from_static(b"hello-idb-2"),
+                },
+                KvWriteOp::Put {
+                    ns,
+                    key: b"beta/1".to_vec(),
+                    value: Bytes::from_static(b"other-prefix"),
+                },
+                KvWriteOp::Put {
+                    ns: ns_other,
+                    key: b"alpha/1".to_vec(),
+                    value: Bytes::from_static(b"other-ns"),
+                },
+            ])
             .await
             .expect("commit");
         store1
-            .put_blob_chunk(chunk_id, Bytes::from_static(b"opaque-blob"))
+            .put_blob_chunk(chunk_id, chunk_bytes.clone())
             .await
             .expect("put blob");
         store1.flush_durable().await.expect("flush");
@@ -1334,9 +1455,76 @@ mod tests {
 
         let store2 = WasmIdbRawStore::open(ns_name).await.expect("reopen");
         assert_eq!(
-            store2.get(ns, b"alpha").await.expect("get"),
-            Some(Bytes::from_static(b"hello-idb"))
+            store2.get(ns, b"alpha/1").await.expect("get"),
+            Some(Bytes::from_static(b"hello-idb-1"))
         );
+        assert_eq!(
+            store2
+                .multi_get(
+                    ns,
+                    &[
+                        b"alpha/1".to_vec(),
+                        b"missing".to_vec(),
+                        b"alpha/2".to_vec()
+                    ]
+                )
+                .await
+                .expect("multi_get"),
+            vec![
+                Some(Bytes::from_static(b"hello-idb-1")),
+                None,
+                Some(Bytes::from_static(b"hello-idb-2")),
+            ]
+        );
+        let page1 = store2
+            .scan_range(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                None,
+                NonZeroU32::new(1).expect("nonzero"),
+            )
+            .await
+            .expect("scan page 1");
+        let (entries1, cursor1) = page1.into_parts();
+        assert_eq!(
+            entries1,
+            vec![(b"alpha/1".to_vec(), Bytes::from_static(b"hello-idb-1"))]
+        );
+        assert!(cursor1.is_some());
+        let page2 = store2
+            .scan_range(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                cursor1,
+                NonZeroU32::new(4).expect("nonzero"),
+            )
+            .await
+            .expect("scan page 2");
+        let (entries2, cursor2) = page2.into_parts();
+        assert_eq!(
+            entries2,
+            vec![(b"alpha/2".to_vec(), Bytes::from_static(b"hello-idb-2"))]
+        );
+        assert!(cursor2.is_none());
+
+        // Cursor strictly beyond prefix returns empty without IDB DataError.
+        let past_prefix = store2
+            .scan_range(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                Some(PageCursor(b"zeta".to_vec())),
+                NonZeroU32::new(4).expect("nonzero"),
+            )
+            .await
+            .expect("past prefix");
+        assert!(past_prefix.into_parts().0.is_empty());
+
         assert_eq!(
             store2
                 .has_blob_chunks(&[chunk_id, BlobChunkId::from_bytes([0x99; 32])])
@@ -1349,8 +1537,12 @@ mod tests {
             vec![chunk_id]
         );
         assert_eq!(
+            store2.list_blob_chunk_sizes().await.expect("list sizes"),
+            vec![(chunk_id, chunk_bytes.len() as u64)]
+        );
+        assert_eq!(
             store2.get_blob_chunk(chunk_id).await.expect("get blob"),
-            Some(Bytes::from_static(b"opaque-blob"))
+            Some(chunk_bytes)
         );
         store2
             .delete_blob_chunks(&[chunk_id])
@@ -1360,6 +1552,13 @@ mod tests {
             store2.get_blob_chunk(chunk_id).await.expect("deleted"),
             None
         );
+        assert!(
+            store2
+                .list_blob_chunk_sizes()
+                .await
+                .expect("sizes empty")
+                .is_empty()
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1368,6 +1567,7 @@ mod tests {
             return;
         }
         let ns_name = "driver-storage-delete-range-test-v1";
+        destroy_namespace(ns_name).await.expect("cleanup 2");
         let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
         let ns_wal = KvNamespace::Kernel(1);
         let ns_cold = KvNamespace::Kernel(5);

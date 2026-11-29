@@ -6,7 +6,7 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
-#include "spacekernel_webview_plugin.h"
+#include "space_webview_plugin.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
