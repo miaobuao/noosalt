@@ -324,6 +324,19 @@ class _RecordingClientGateway implements ClientGateway {
   }) async => const [];
 
   @override
+  Future<ServiceConnectionInfoDto> srvConnectTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required ServiceTargetInputDto target,
+    String? versionRange,
+  }) => srvConnect(
+    nodeId: nodeId,
+    pid: pid,
+    serviceId: target.contract,
+    versionRange: versionRange,
+  );
+
+  @override
   Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
@@ -335,6 +348,7 @@ class _RecordingClientGateway implements ClientGateway {
     return ServiceConnectionInfoDto(
       connectionId: connId,
       serviceId: serviceId,
+      endpointKind: ServiceEndpointKindDto.kernel,
     );
   }
 
@@ -346,6 +360,7 @@ class _RecordingClientGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
   }) async {
     final serviceId = _srvServiceByConn[connectionId] ?? '';

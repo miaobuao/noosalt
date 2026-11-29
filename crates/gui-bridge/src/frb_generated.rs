@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1406916902;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1019271493;
 
 // Section: executor
 
@@ -2418,6 +2418,53 @@ fn wire__crate__api__proc_spawn_instance_in_domain_impl(
         },
     )
 }
+fn wire__crate__api__proc_spawn_service_unit_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "proc_spawn_service_unit",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_app_id = <String>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            let api_unit_id = <String>::sse_decode(&mut deserializer);
+            let api_target_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::proc_spawn_service_unit(
+                            api_node_id,
+                            api_app_id,
+                            api_source_space_hex,
+                            api_unit_id,
+                            api_target_space_hex,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__proc_spawn_workbench_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3391,6 +3438,10 @@ fn wire__crate__api__srv_call_impl(
             let api_method = <String>::sse_decode(&mut deserializer);
             let api_params_json = <String>::sse_decode(&mut deserializer);
             let api_binary_payload = <Option<Vec<u8>>>::sse_decode(&mut deserializer);
+            let api_handles =
+                <Option<Vec<crate::api::dto::services::ServiceHandleAttachmentDto>>>::sse_decode(
+                    &mut deserializer,
+                );
             let api_host_approval_id = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
@@ -3403,6 +3454,7 @@ fn wire__crate__api__srv_call_impl(
                             api_method,
                             api_params_json,
                             api_binary_payload,
+                            api_handles,
                             api_host_approval_id,
                         )
                         .await?;
@@ -3459,6 +3511,52 @@ fn wire__crate__api__srv_connect_impl(
         },
     )
 }
+fn wire__crate__api__srv_connect_target_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_connect_target",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_target =
+                <crate::api::dto::services::ServiceTargetInputDto>::sse_decode(&mut deserializer);
+            let api_version_range = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::srv_connect_target(
+                            api_node_id,
+                            api_pid,
+                            api_target,
+                            api_version_range,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__srv_disconnect_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3491,6 +3589,311 @@ fn wire__crate__api__srv_disconnect_impl(
                         let output_ok =
                             crate::api::srv_disconnect(api_node_id, api_pid, api_connection_id)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_list_contract_providers_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_list_contract_providers",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_contract = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::srv_list_contract_providers(
+                            api_node_id,
+                            api_pid,
+                            api_contract,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_list_instances_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_list_instances",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_contract = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::srv_list_instances(api_node_id, api_pid, api_contract)
+                                .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_ready_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_ready",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_contracts = <Vec<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::srv_ready(api_node_id, api_pid, api_contracts).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_report_provider_launch_error_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_report_provider_launch_error",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_request_id = <String>::sse_decode(&mut deserializer);
+            let api_error_code =
+                <crate::api::dto::common::ClientErrorCodeDto>::sse_decode(&mut deserializer);
+            let api_message = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::srv_report_provider_launch_error(
+                            api_node_id,
+                            api_request_id,
+                            api_error_code,
+                            api_message,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_send_frame_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_send_frame",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_connection_id = <String>::sse_decode(&mut deserializer);
+            let api_frame =
+                <crate::api::dto::services::ServiceFrameInputDto>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::srv_send_frame(
+                            api_node_id,
+                            api_pid,
+                            api_connection_id,
+                            api_frame,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_set_contract_binding_by_host_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_set_contract_binding_by_host",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_scope =
+                <crate::api::dto::runtime::BindingScopeDto>::sse_decode(&mut deserializer);
+            let api_contract = <String>::sse_decode(&mut deserializer);
+            let api_target_package_id = <String>::sse_decode(&mut deserializer);
+            let api_target_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
+            let api_target_unit_id = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::srv_set_contract_binding_by_host(
+                            api_node_id,
+                            api_pid,
+                            api_scope,
+                            api_contract,
+                            api_target_package_id,
+                            api_target_source_space_hex,
+                            api_target_unit_id,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__srv_unready_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "srv_unready",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_contracts = <Vec<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::srv_unready(api_node_id, api_pid, api_contracts).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -5414,24 +5817,27 @@ impl SseDecode for crate::api::dto::common::ClientErrorCodeDto {
             2 => crate::api::dto::common::ClientErrorCodeDto::AlreadyExists,
             3 => crate::api::dto::common::ClientErrorCodeDto::DuplicateAccount,
             4 => crate::api::dto::common::ClientErrorCodeDto::PermissionDenied,
-            5 => crate::api::dto::common::ClientErrorCodeDto::KeyHostUnavailable,
-            6 => crate::api::dto::common::ClientErrorCodeDto::StorageBusy,
-            7 => crate::api::dto::common::ClientErrorCodeDto::StorageCorrupt,
-            8 => crate::api::dto::common::ClientErrorCodeDto::StorageVersionTooNew,
-            9 => crate::api::dto::common::ClientErrorCodeDto::StorageError,
-            10 => crate::api::dto::common::ClientErrorCodeDto::MissingObject,
-            11 => crate::api::dto::common::ClientErrorCodeDto::NetworkError,
-            12 => crate::api::dto::common::ClientErrorCodeDto::DeviceRetired,
-            13 => crate::api::dto::common::ClientErrorCodeDto::Conflict,
-            14 => crate::api::dto::common::ClientErrorCodeDto::ReadOnly,
-            15 => crate::api::dto::common::ClientErrorCodeDto::NotADirectory,
-            16 => crate::api::dto::common::ClientErrorCodeDto::IsADirectory,
-            17 => crate::api::dto::common::ClientErrorCodeDto::SessionInvalidated,
-            18 => crate::api::dto::common::ClientErrorCodeDto::Cancelled,
-            19 => crate::api::dto::common::ClientErrorCodeDto::Unsupported,
-            20 => crate::api::dto::common::ClientErrorCodeDto::WrongPassword,
-            21 => crate::api::dto::common::ClientErrorCodeDto::UnsupportedCardType,
-            22 => crate::api::dto::common::ClientErrorCodeDto::Internal,
+            5 => crate::api::dto::common::ClientErrorCodeDto::PermissionPromptRequired,
+            6 => crate::api::dto::common::ClientErrorCodeDto::ResourceExhausted,
+            7 => crate::api::dto::common::ClientErrorCodeDto::Timeout,
+            8 => crate::api::dto::common::ClientErrorCodeDto::KeyHostUnavailable,
+            9 => crate::api::dto::common::ClientErrorCodeDto::StorageBusy,
+            10 => crate::api::dto::common::ClientErrorCodeDto::StorageCorrupt,
+            11 => crate::api::dto::common::ClientErrorCodeDto::StorageVersionTooNew,
+            12 => crate::api::dto::common::ClientErrorCodeDto::StorageError,
+            13 => crate::api::dto::common::ClientErrorCodeDto::MissingObject,
+            14 => crate::api::dto::common::ClientErrorCodeDto::NetworkError,
+            15 => crate::api::dto::common::ClientErrorCodeDto::DeviceRetired,
+            16 => crate::api::dto::common::ClientErrorCodeDto::Conflict,
+            17 => crate::api::dto::common::ClientErrorCodeDto::ReadOnly,
+            18 => crate::api::dto::common::ClientErrorCodeDto::NotADirectory,
+            19 => crate::api::dto::common::ClientErrorCodeDto::IsADirectory,
+            20 => crate::api::dto::common::ClientErrorCodeDto::SessionInvalidated,
+            21 => crate::api::dto::common::ClientErrorCodeDto::Cancelled,
+            22 => crate::api::dto::common::ClientErrorCodeDto::Unsupported,
+            23 => crate::api::dto::common::ClientErrorCodeDto::WrongPassword,
+            24 => crate::api::dto::common::ClientErrorCodeDto::UnsupportedCardType,
+            25 => crate::api::dto::common::ClientErrorCodeDto::Internal,
             _ => unreachable!("Invalid variant for ClientErrorCodeDto: {}", inner),
         };
     }
@@ -5778,6 +6184,18 @@ impl SseDecode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         deserializer.cursor.read_i32::<NativeEndian>().unwrap()
+    }
+}
+
+impl SseDecode for crate::api::dto::services::InboundHandleScopeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::services::InboundHandleScopeDto::Call,
+            1 => crate::api::dto::services::InboundHandleScopeDto::Connection,
+            _ => unreachable!("Invalid variant for InboundHandleScopeDto: {}", inner),
+        };
     }
 }
 
@@ -6157,6 +6575,20 @@ impl SseDecode for Vec<(String, String)> {
     }
 }
 
+impl SseDecode for Vec<crate::api::dto::services::ServiceBusDirectiveDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(
+                <crate::api::dto::services::ServiceBusDirectiveDto>::sse_decode(deserializer),
+            );
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::dto::services::ServiceEventDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -6166,6 +6598,48 @@ impl SseDecode for Vec<crate::api::dto::services::ServiceEventDto> {
             ans_.push(<crate::api::dto::services::ServiceEventDto>::sse_decode(
                 deserializer,
             ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::dto::services::ServiceHandleAttachmentDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(
+                <crate::api::dto::services::ServiceHandleAttachmentDto>::sse_decode(deserializer),
+            );
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::dto::services::ServiceInstanceInfoDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(
+                <crate::api::dto::services::ServiceInstanceInfoDto>::sse_decode(deserializer),
+            );
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::dto::services::ServiceProviderCandidateDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(
+                <crate::api::dto::services::ServiceProviderCandidateDto>::sse_decode(deserializer),
+            );
         }
         return ans_;
     }
@@ -6642,6 +7116,30 @@ impl SseDecode for Option<crate::api::dto::services::BinaryAttachmentDto> {
     }
 }
 
+impl SseDecode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<bool>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::dto::common::ClientErrorCodeDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::dto::common::ClientErrorCodeDto>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::dto::common::ClientErrorDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -6820,11 +7318,35 @@ impl SseDecode for Option<u16> {
     }
 }
 
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<u64> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<u64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::dto::runtime::UnitKindDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::dto::runtime::UnitKindDto>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -6849,6 +7371,21 @@ impl SseDecode for Option<Vec<u8>> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<Vec<u8>>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<crate::api::dto::services::ServiceHandleAttachmentDto>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(
+                <Vec<crate::api::dto::services::ServiceHandleAttachmentDto>>::sse_decode(
+                    deserializer,
+                ),
+            );
         } else {
             return None;
         }
@@ -7409,6 +7946,52 @@ impl SseDecode for crate::api::dto::space::SelfProfileDto {
     }
 }
 
+impl SseDecode for crate::api::dto::services::ServiceBusDirectiveDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind =
+            <crate::api::dto::services::ServiceBusDirectiveKindDto>::sse_decode(deserializer);
+        let mut var_requestId = <Option<String>>::sse_decode(deserializer);
+        let mut var_contract = <Option<String>>::sse_decode(deserializer);
+        let mut var_appId = <Option<String>>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_unitId = <Option<String>>::sse_decode(deserializer);
+        let mut var_unitKind =
+            <Option<crate::api::dto::runtime::UnitKindDto>>::sse_decode(deserializer);
+        let mut var_targetSpaceHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_callerPid = <Option<u64>>::sse_decode(deserializer);
+        let mut var_callerIsGui = <Option<bool>>::sse_decode(deserializer);
+        let mut var_workerPid = <Option<u64>>::sse_decode(deserializer);
+        let mut var_reason = <Option<String>>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceBusDirectiveDto {
+            kind: var_kind,
+            request_id: var_requestId,
+            contract: var_contract,
+            app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
+            unit_id: var_unitId,
+            unit_kind: var_unitKind,
+            target_space_hex: var_targetSpaceHex,
+            caller_pid: var_callerPid,
+            caller_is_gui: var_callerIsGui,
+            worker_pid: var_workerPid,
+            reason: var_reason,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceBusDirectiveKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::services::ServiceBusDirectiveKindDto::EnsureProviderUnit,
+            1 => crate::api::dto::services::ServiceBusDirectiveKindDto::TerminateIdleWorker,
+            _ => unreachable!("Invalid variant for ServiceBusDirectiveKindDto: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::dto::services::ServiceCallResponseDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -7431,9 +8014,28 @@ impl SseDecode for crate::api::dto::services::ServiceConnectionInfoDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_connectionId = <String>::sse_decode(deserializer);
         let mut var_serviceId = <String>::sse_decode(deserializer);
+        let mut var_endpointKind =
+            <crate::api::dto::services::ServiceEndpointKindDto>::sse_decode(deserializer);
+        let mut var_providerPid = <Option<u64>>::sse_decode(deserializer);
+        let mut var_providerAppId = <Option<String>>::sse_decode(deserializer);
         return crate::api::dto::services::ServiceConnectionInfoDto {
             connection_id: var_connectionId,
             service_id: var_serviceId,
+            endpoint_kind: var_endpointKind,
+            provider_pid: var_providerPid,
+            provider_app_id: var_providerAppId,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceEndpointKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::services::ServiceEndpointKindDto::Kernel,
+            1 => crate::api::dto::services::ServiceEndpointKindDto::Userland,
+            _ => unreachable!("Invalid variant for ServiceEndpointKindDto: {}", inner),
         };
     }
 }
@@ -7456,6 +8058,116 @@ impl SseDecode for crate::api::dto::services::ServiceEventDto {
     }
 }
 
+impl SseDecode for crate::api::dto::services::ServiceFrameInputDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind =
+            <crate::api::dto::services::ServiceFrameKindDto>::sse_decode(deserializer);
+        let mut var_callId = <Option<String>>::sse_decode(deserializer);
+        let mut var_eventName = <Option<String>>::sse_decode(deserializer);
+        let mut var_dataJson = <Option<String>>::sse_decode(deserializer);
+        let mut var_binaryPayload = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_handles =
+            <Vec<crate::api::dto::services::ServiceHandleAttachmentDto>>::sse_decode(deserializer);
+        let mut var_errorCode =
+            <Option<crate::api::dto::common::ClientErrorCodeDto>>::sse_decode(deserializer);
+        let mut var_message = <Option<String>>::sse_decode(deserializer);
+        let mut var_frameCount = <Option<u32>>::sse_decode(deserializer);
+        let mut var_byteCount = <Option<u32>>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceFrameInputDto {
+            kind: var_kind,
+            call_id: var_callId,
+            event_name: var_eventName,
+            data_json: var_dataJson,
+            binary_payload: var_binaryPayload,
+            handles: var_handles,
+            error_code: var_errorCode,
+            message: var_message,
+            frame_count: var_frameCount,
+            byte_count: var_byteCount,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceFrameKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::services::ServiceFrameKindDto::CallChunk,
+            1 => crate::api::dto::services::ServiceFrameKindDto::CallReply,
+            2 => crate::api::dto::services::ServiceFrameKindDto::CallError,
+            3 => crate::api::dto::services::ServiceFrameKindDto::CallCancel,
+            4 => crate::api::dto::services::ServiceFrameKindDto::Emit,
+            5 => crate::api::dto::services::ServiceFrameKindDto::Ack,
+            _ => unreachable!("Invalid variant for ServiceFrameKindDto: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceHandleAttachmentDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_path = <String>::sse_decode(deserializer);
+        let mut var_writable = <bool>::sse_decode(deserializer);
+        let mut var_scope =
+            <crate::api::dto::services::InboundHandleScopeDto>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceHandleAttachmentDto {
+            path: var_path,
+            writable: var_writable,
+            scope: var_scope,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceInstanceInfoDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_instanceId = <String>::sse_decode(deserializer);
+        let mut var_pid = <u64>::sse_decode(deserializer);
+        let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_unitId = <String>::sse_decode(deserializer);
+        let mut var_unitKind = <crate::api::dto::runtime::UnitKindDto>::sse_decode(deserializer);
+        let mut var_contextDomainHex = <String>::sse_decode(deserializer);
+        let mut var_contracts = <Vec<String>>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceInstanceInfoDto {
+            instance_id: var_instanceId,
+            pid: var_pid,
+            app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
+            unit_id: var_unitId,
+            unit_kind: var_unitKind,
+            context_domain_hex: var_contextDomainHex,
+            contracts: var_contracts,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceProviderCandidateDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_packageRefKey = <String>::sse_decode(deserializer);
+        let mut var_unitId = <String>::sse_decode(deserializer);
+        let mut var_unitKind = <crate::api::dto::runtime::UnitKindDto>::sse_decode(deserializer);
+        let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
+        let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
+        let mut var_isBound = <bool>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceProviderCandidateDto {
+            app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
+            package_ref_key: var_packageRefKey,
+            unit_id: var_unitId,
+            unit_kind: var_unitKind,
+            name: var_name,
+            icon_data_url: var_iconDataUrl,
+            is_bound: var_isBound,
+        };
+    }
+}
+
 impl SseDecode for crate::api::dto::runtime::ServiceSpecDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -7466,6 +8178,35 @@ impl SseDecode for crate::api::dto::runtime::ServiceSpecDto {
             id: var_id,
             entry: var_entry,
             triggers: var_triggers,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceTargetInputDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind =
+            <crate::api::dto::services::ServiceTargetKindDto>::sse_decode(deserializer);
+        let mut var_contract = <String>::sse_decode(deserializer);
+        let mut var_spaceHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_instanceId = <Option<String>>::sse_decode(deserializer);
+        return crate::api::dto::services::ServiceTargetInputDto {
+            kind: var_kind,
+            contract: var_contract,
+            space_hex: var_spaceHex,
+            instance_id: var_instanceId,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::services::ServiceTargetKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::services::ServiceTargetKindDto::Contract,
+            1 => crate::api::dto::services::ServiceTargetKindDto::Instance,
+            _ => unreachable!("Invalid variant for ServiceTargetKindDto: {}", inner),
         };
     }
 }
@@ -8069,6 +8810,8 @@ impl SseDecode for crate::api::dto::common::WatchBatchDto {
             <Vec<crate::api::dto::common::WatchEventDto>>::sse_decode(deserializer);
         let mut var_serviceEvents =
             <Vec<crate::api::dto::services::ServiceEventDto>>::sse_decode(deserializer);
+        let mut var_serviceDirectives =
+            <Vec<crate::api::dto::services::ServiceBusDirectiveDto>>::sse_decode(deserializer);
         let mut var_nextCursor = <u64>::sse_decode(deserializer);
         let mut var_lagged = <bool>::sse_decode(deserializer);
         let mut var_fault =
@@ -8076,6 +8819,7 @@ impl SseDecode for crate::api::dto::common::WatchBatchDto {
         return crate::api::dto::common::WatchBatchDto {
             events: var_events,
             service_events: var_serviceEvents,
+            service_directives: var_serviceDirectives,
             next_cursor: var_nextCursor,
             lagged: var_lagged,
             fault: var_fault,
@@ -8256,74 +9000,93 @@ fn pde_ffi_dispatcher_primary_impl(
         59 => {
             wire__crate__api__proc_spawn_instance_in_domain_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => wire__crate__api__proc_spawn_workbench_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__reclaim_storage_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__remove_space_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__set_self_profile_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__set_storage_quota_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__shell_reset_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__srv_call_impl(port, ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__srv_connect_impl(port, ptr, rust_vec_len, data_len),
-        85 => wire__crate__api__srv_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__api__storage_overview_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__api__sys_abort_save_as_impl(port, ptr, rust_vec_len, data_len),
-        88 => wire__crate__api__sys_begin_save_as_impl(port, ptr, rust_vec_len, data_len),
-        89 => {
+        60 => wire__crate__api__proc_spawn_service_unit_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__proc_spawn_workbench_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__reclaim_storage_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__remove_space_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__set_self_profile_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__set_storage_quota_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__shell_reset_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__srv_call_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__srv_connect_impl(port, ptr, rust_vec_len, data_len),
+        86 => wire__crate__api__srv_connect_target_impl(port, ptr, rust_vec_len, data_len),
+        87 => wire__crate__api__srv_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__api__srv_list_contract_providers_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__api__srv_list_instances_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__api__srv_ready_impl(port, ptr, rust_vec_len, data_len),
+        91 => wire__crate__api__srv_report_provider_launch_error_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        92 => wire__crate__api__srv_send_frame_impl(port, ptr, rust_vec_len, data_len),
+        93 => wire__crate__api__srv_set_contract_binding_by_host_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        94 => wire__crate__api__srv_unready_impl(port, ptr, rust_vec_len, data_len),
+        95 => wire__crate__api__storage_overview_impl(port, ptr, rust_vec_len, data_len),
+        96 => wire__crate__api__sys_abort_save_as_impl(port, ptr, rust_vec_len, data_len),
+        97 => wire__crate__api__sys_begin_save_as_impl(port, ptr, rust_vec_len, data_len),
+        98 => {
             wire__crate__api__sys_commit_host_asset_from_vfs_impl(port, ptr, rust_vec_len, data_len)
         }
-        90 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
-        91 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
-        92 => wire__crate__api__sys_commit_save_as_stream_impl(port, ptr, rust_vec_len, data_len),
-        93 => {
+        99 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
+        100 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
+        101 => wire__crate__api__sys_commit_save_as_stream_impl(port, ptr, rust_vec_len, data_len),
+        102 => {
             wire__crate__api__sys_inspect_host_asset_source_impl(port, ptr, rust_vec_len, data_len)
         }
-        94 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
-        95 => wire__crate__api__sys_write_save_as_chunk_impl(port, ptr, rust_vec_len, data_len),
-        96 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
-        97 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
-        98 => wire__crate__api__vfs_abort_write_impl(port, ptr, rust_vec_len, data_len),
-        99 => wire__crate__api__vfs_append_log_impl(port, ptr, rust_vec_len, data_len),
-        100 => wire__crate__api__vfs_begin_write_impl(port, ptr, rust_vec_len, data_len),
-        101 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
-        102 => wire__crate__api__vfs_commit_write_impl(port, ptr, rust_vec_len, data_len),
-        103 => wire__crate__api__vfs_create_log_impl(port, ptr, rust_vec_len, data_len),
-        104 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
-        105 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
-        106 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
-        107 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        108 => wire__crate__api__vfs_mutate_log_impl(port, ptr, rust_vec_len, data_len),
-        109 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
-        110 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__api__vfs_read_log_impl(port, ptr, rust_vec_len, data_len),
-        112 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__vfs_read_version_impl(port, ptr, rust_vec_len, data_len),
-        115 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
-        116 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
-        117 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
-        118 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
-        119 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
-        120 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
-        121 => wire__crate__api__vfs_write_chunk_impl(port, ptr, rust_vec_len, data_len),
-        122 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
-        123 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
+        103 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
+        104 => wire__crate__api__sys_write_save_as_chunk_impl(port, ptr, rust_vec_len, data_len),
+        105 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
+        106 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
+        107 => wire__crate__api__vfs_abort_write_impl(port, ptr, rust_vec_len, data_len),
+        108 => wire__crate__api__vfs_append_log_impl(port, ptr, rust_vec_len, data_len),
+        109 => wire__crate__api__vfs_begin_write_impl(port, ptr, rust_vec_len, data_len),
+        110 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
+        111 => wire__crate__api__vfs_commit_write_impl(port, ptr, rust_vec_len, data_len),
+        112 => wire__crate__api__vfs_create_log_impl(port, ptr, rust_vec_len, data_len),
+        113 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
+        114 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__vfs_mutate_log_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
+        119 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
+        120 => wire__crate__api__vfs_read_log_impl(port, ptr, rust_vec_len, data_len),
+        121 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
+        122 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
+        123 => wire__crate__api__vfs_read_version_impl(port, ptr, rust_vec_len, data_len),
+        124 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
+        125 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
+        126 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
+        127 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
+        128 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
+        129 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
+        130 => wire__crate__api__vfs_write_chunk_impl(port, ptr, rust_vec_len, data_len),
+        131 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
+        132 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -8663,24 +9426,27 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::common::ClientErrorCodeD
             Self::AlreadyExists => 2.into_dart(),
             Self::DuplicateAccount => 3.into_dart(),
             Self::PermissionDenied => 4.into_dart(),
-            Self::KeyHostUnavailable => 5.into_dart(),
-            Self::StorageBusy => 6.into_dart(),
-            Self::StorageCorrupt => 7.into_dart(),
-            Self::StorageVersionTooNew => 8.into_dart(),
-            Self::StorageError => 9.into_dart(),
-            Self::MissingObject => 10.into_dart(),
-            Self::NetworkError => 11.into_dart(),
-            Self::DeviceRetired => 12.into_dart(),
-            Self::Conflict => 13.into_dart(),
-            Self::ReadOnly => 14.into_dart(),
-            Self::NotADirectory => 15.into_dart(),
-            Self::IsADirectory => 16.into_dart(),
-            Self::SessionInvalidated => 17.into_dart(),
-            Self::Cancelled => 18.into_dart(),
-            Self::Unsupported => 19.into_dart(),
-            Self::WrongPassword => 20.into_dart(),
-            Self::UnsupportedCardType => 21.into_dart(),
-            Self::Internal => 22.into_dart(),
+            Self::PermissionPromptRequired => 5.into_dart(),
+            Self::ResourceExhausted => 6.into_dart(),
+            Self::Timeout => 7.into_dart(),
+            Self::KeyHostUnavailable => 8.into_dart(),
+            Self::StorageBusy => 9.into_dart(),
+            Self::StorageCorrupt => 10.into_dart(),
+            Self::StorageVersionTooNew => 11.into_dart(),
+            Self::StorageError => 12.into_dart(),
+            Self::MissingObject => 13.into_dart(),
+            Self::NetworkError => 14.into_dart(),
+            Self::DeviceRetired => 15.into_dart(),
+            Self::Conflict => 16.into_dart(),
+            Self::ReadOnly => 17.into_dart(),
+            Self::NotADirectory => 18.into_dart(),
+            Self::IsADirectory => 19.into_dart(),
+            Self::SessionInvalidated => 20.into_dart(),
+            Self::Cancelled => 21.into_dart(),
+            Self::Unsupported => 22.into_dart(),
+            Self::WrongPassword => 23.into_dart(),
+            Self::UnsupportedCardType => 24.into_dart(),
+            Self::Internal => 25.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -9176,6 +9942,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::HttpHostPolicyD
     for crate::api::dto::runtime::HttpHostPolicyDecisionKindDto
 {
     fn into_into_dart(self) -> crate::api::dto::runtime::HttpHostPolicyDecisionKindDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::InboundHandleScopeDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Call => 0.into_dart(),
+            Self::Connection => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::InboundHandleScopeDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::InboundHandleScopeDto>
+    for crate::api::dto::services::InboundHandleScopeDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::InboundHandleScopeDto {
         self
     }
 }
@@ -10325,6 +11112,58 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::space::SelfProfileDto>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceBusDirectiveDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.request_id.into_into_dart().into_dart(),
+            self.contract.into_into_dart().into_dart(),
+            self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
+            self.unit_id.into_into_dart().into_dart(),
+            self.unit_kind.into_into_dart().into_dart(),
+            self.target_space_hex.into_into_dart().into_dart(),
+            self.caller_pid.into_into_dart().into_dart(),
+            self.caller_is_gui.into_into_dart().into_dart(),
+            self.worker_pid.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceBusDirectiveDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceBusDirectiveDto>
+    for crate::api::dto::services::ServiceBusDirectiveDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceBusDirectiveDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceBusDirectiveKindDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::EnsureProviderUnit => 0.into_dart(),
+            Self::TerminateIdleWorker => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceBusDirectiveKindDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceBusDirectiveKindDto>
+    for crate::api::dto::services::ServiceBusDirectiveKindDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceBusDirectiveKindDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceCallResponseDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -10352,6 +11191,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceConnect
         [
             self.connection_id.into_into_dart().into_dart(),
             self.service_id.into_into_dart().into_dart(),
+            self.endpoint_kind.into_into_dart().into_dart(),
+            self.provider_pid.into_into_dart().into_dart(),
+            self.provider_app_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -10364,6 +11206,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceConnect
     for crate::api::dto::services::ServiceConnectionInfoDto
 {
     fn into_into_dart(self) -> crate::api::dto::services::ServiceConnectionInfoDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceEndpointKindDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Kernel => 0.into_dart(),
+            Self::Userland => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceEndpointKindDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceEndpointKindDto>
+    for crate::api::dto::services::ServiceEndpointKindDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceEndpointKindDto {
         self
     }
 }
@@ -10392,6 +11255,136 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceEventDt
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceFrameInputDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.call_id.into_into_dart().into_dart(),
+            self.event_name.into_into_dart().into_dart(),
+            self.data_json.into_into_dart().into_dart(),
+            self.binary_payload.into_into_dart().into_dart(),
+            self.handles.into_into_dart().into_dart(),
+            self.error_code.into_into_dart().into_dart(),
+            self.message.into_into_dart().into_dart(),
+            self.frame_count.into_into_dart().into_dart(),
+            self.byte_count.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceFrameInputDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceFrameInputDto>
+    for crate::api::dto::services::ServiceFrameInputDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceFrameInputDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceFrameKindDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::CallChunk => 0.into_dart(),
+            Self::CallReply => 1.into_dart(),
+            Self::CallError => 2.into_dart(),
+            Self::CallCancel => 3.into_dart(),
+            Self::Emit => 4.into_dart(),
+            Self::Ack => 5.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceFrameKindDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceFrameKindDto>
+    for crate::api::dto::services::ServiceFrameKindDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceFrameKindDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceHandleAttachmentDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.path.into_into_dart().into_dart(),
+            self.writable.into_into_dart().into_dart(),
+            self.scope.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceHandleAttachmentDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceHandleAttachmentDto>
+    for crate::api::dto::services::ServiceHandleAttachmentDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceHandleAttachmentDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceInstanceInfoDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.instance_id.into_into_dart().into_dart(),
+            self.pid.into_into_dart().into_dart(),
+            self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
+            self.unit_id.into_into_dart().into_dart(),
+            self.unit_kind.into_into_dart().into_dart(),
+            self.context_domain_hex.into_into_dart().into_dart(),
+            self.contracts.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceInstanceInfoDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceInstanceInfoDto>
+    for crate::api::dto::services::ServiceInstanceInfoDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceInstanceInfoDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceProviderCandidateDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
+            self.package_ref_key.into_into_dart().into_dart(),
+            self.unit_id.into_into_dart().into_dart(),
+            self.unit_kind.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.icon_data_url.into_into_dart().into_dart(),
+            self.is_bound.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceProviderCandidateDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceProviderCandidateDto>
+    for crate::api::dto::services::ServiceProviderCandidateDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceProviderCandidateDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::ServiceSpecDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -10410,6 +11403,50 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::ServiceSpecDto>
     for crate::api::dto::runtime::ServiceSpecDto
 {
     fn into_into_dart(self) -> crate::api::dto::runtime::ServiceSpecDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceTargetInputDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.contract.into_into_dart().into_dart(),
+            self.space_hex.into_into_dart().into_dart(),
+            self.instance_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceTargetInputDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceTargetInputDto>
+    for crate::api::dto::services::ServiceTargetInputDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceTargetInputDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::services::ServiceTargetKindDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Contract => 0.into_dart(),
+            Self::Instance => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::services::ServiceTargetKindDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::services::ServiceTargetKindDto>
+    for crate::api::dto::services::ServiceTargetKindDto
+{
+    fn into_into_dart(self) -> crate::api::dto::services::ServiceTargetKindDto {
         self
     }
 }
@@ -11176,6 +12213,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::common::WatchBatchDto {
         [
             self.events.into_into_dart().into_dart(),
             self.service_events.into_into_dart().into_dart(),
+            self.service_directives.into_into_dart().into_dart(),
             self.next_cursor.into_into_dart().into_dart(),
             self.lagged.into_into_dart().into_dart(),
             self.fault.into_into_dart().into_dart(),
@@ -11486,24 +12524,27 @@ impl SseEncode for crate::api::dto::common::ClientErrorCodeDto {
                 crate::api::dto::common::ClientErrorCodeDto::AlreadyExists => 2,
                 crate::api::dto::common::ClientErrorCodeDto::DuplicateAccount => 3,
                 crate::api::dto::common::ClientErrorCodeDto::PermissionDenied => 4,
-                crate::api::dto::common::ClientErrorCodeDto::KeyHostUnavailable => 5,
-                crate::api::dto::common::ClientErrorCodeDto::StorageBusy => 6,
-                crate::api::dto::common::ClientErrorCodeDto::StorageCorrupt => 7,
-                crate::api::dto::common::ClientErrorCodeDto::StorageVersionTooNew => 8,
-                crate::api::dto::common::ClientErrorCodeDto::StorageError => 9,
-                crate::api::dto::common::ClientErrorCodeDto::MissingObject => 10,
-                crate::api::dto::common::ClientErrorCodeDto::NetworkError => 11,
-                crate::api::dto::common::ClientErrorCodeDto::DeviceRetired => 12,
-                crate::api::dto::common::ClientErrorCodeDto::Conflict => 13,
-                crate::api::dto::common::ClientErrorCodeDto::ReadOnly => 14,
-                crate::api::dto::common::ClientErrorCodeDto::NotADirectory => 15,
-                crate::api::dto::common::ClientErrorCodeDto::IsADirectory => 16,
-                crate::api::dto::common::ClientErrorCodeDto::SessionInvalidated => 17,
-                crate::api::dto::common::ClientErrorCodeDto::Cancelled => 18,
-                crate::api::dto::common::ClientErrorCodeDto::Unsupported => 19,
-                crate::api::dto::common::ClientErrorCodeDto::WrongPassword => 20,
-                crate::api::dto::common::ClientErrorCodeDto::UnsupportedCardType => 21,
-                crate::api::dto::common::ClientErrorCodeDto::Internal => 22,
+                crate::api::dto::common::ClientErrorCodeDto::PermissionPromptRequired => 5,
+                crate::api::dto::common::ClientErrorCodeDto::ResourceExhausted => 6,
+                crate::api::dto::common::ClientErrorCodeDto::Timeout => 7,
+                crate::api::dto::common::ClientErrorCodeDto::KeyHostUnavailable => 8,
+                crate::api::dto::common::ClientErrorCodeDto::StorageBusy => 9,
+                crate::api::dto::common::ClientErrorCodeDto::StorageCorrupt => 10,
+                crate::api::dto::common::ClientErrorCodeDto::StorageVersionTooNew => 11,
+                crate::api::dto::common::ClientErrorCodeDto::StorageError => 12,
+                crate::api::dto::common::ClientErrorCodeDto::MissingObject => 13,
+                crate::api::dto::common::ClientErrorCodeDto::NetworkError => 14,
+                crate::api::dto::common::ClientErrorCodeDto::DeviceRetired => 15,
+                crate::api::dto::common::ClientErrorCodeDto::Conflict => 16,
+                crate::api::dto::common::ClientErrorCodeDto::ReadOnly => 17,
+                crate::api::dto::common::ClientErrorCodeDto::NotADirectory => 18,
+                crate::api::dto::common::ClientErrorCodeDto::IsADirectory => 19,
+                crate::api::dto::common::ClientErrorCodeDto::SessionInvalidated => 20,
+                crate::api::dto::common::ClientErrorCodeDto::Cancelled => 21,
+                crate::api::dto::common::ClientErrorCodeDto::Unsupported => 22,
+                crate::api::dto::common::ClientErrorCodeDto::WrongPassword => 23,
+                crate::api::dto::common::ClientErrorCodeDto::UnsupportedCardType => 24,
+                crate::api::dto::common::ClientErrorCodeDto::Internal => 25,
                 _ => {
                     unimplemented!("");
                 }
@@ -11818,6 +12859,22 @@ impl SseEncode for i32 {
     }
 }
 
+impl SseEncode for crate::api::dto::services::InboundHandleScopeDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::services::InboundHandleScopeDto::Call => 0,
+                crate::api::dto::services::InboundHandleScopeDto::Connection => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::dto::space::InvitationClaimedDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -12098,12 +13155,52 @@ impl SseEncode for Vec<(String, String)> {
     }
 }
 
+impl SseEncode for Vec<crate::api::dto::services::ServiceBusDirectiveDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::dto::services::ServiceBusDirectiveDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::dto::services::ServiceEventDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::dto::services::ServiceEventDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::dto::services::ServiceHandleAttachmentDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::dto::services::ServiceHandleAttachmentDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::dto::services::ServiceInstanceInfoDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::dto::services::ServiceInstanceInfoDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::dto::services::ServiceProviderCandidateDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::dto::services::ServiceProviderCandidateDto>::sse_encode(item, serializer);
         }
     }
 }
@@ -12469,6 +13566,26 @@ impl SseEncode for Option<crate::api::dto::services::BinaryAttachmentDto> {
     }
 }
 
+impl SseEncode for Option<bool> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <bool>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::dto::common::ClientErrorCodeDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::dto::common::ClientErrorCodeDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::dto::common::ClientErrorDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -12611,12 +13728,32 @@ impl SseEncode for Option<u16> {
     }
 }
 
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<u64> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <u64>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::dto::runtime::UnitKindDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::dto::runtime::UnitKindDto>::sse_encode(value, serializer);
         }
     }
 }
@@ -12637,6 +13774,18 @@ impl SseEncode for Option<Vec<u8>> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <Vec<u8>>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<crate::api::dto::services::ServiceHandleAttachmentDto>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<crate::api::dto::services::ServiceHandleAttachmentDto>>::sse_encode(
+                value, serializer,
+            );
         }
     }
 }
@@ -13084,6 +14233,40 @@ impl SseEncode for crate::api::dto::space::SelfProfileDto {
     }
 }
 
+impl SseEncode for crate::api::dto::services::ServiceBusDirectiveDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::dto::services::ServiceBusDirectiveKindDto>::sse_encode(self.kind, serializer);
+        <Option<String>>::sse_encode(self.request_id, serializer);
+        <Option<String>>::sse_encode(self.contract, serializer);
+        <Option<String>>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
+        <Option<String>>::sse_encode(self.unit_id, serializer);
+        <Option<crate::api::dto::runtime::UnitKindDto>>::sse_encode(self.unit_kind, serializer);
+        <Option<String>>::sse_encode(self.target_space_hex, serializer);
+        <Option<u64>>::sse_encode(self.caller_pid, serializer);
+        <Option<bool>>::sse_encode(self.caller_is_gui, serializer);
+        <Option<u64>>::sse_encode(self.worker_pid, serializer);
+        <Option<String>>::sse_encode(self.reason, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceBusDirectiveKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::services::ServiceBusDirectiveKindDto::EnsureProviderUnit => 0,
+                crate::api::dto::services::ServiceBusDirectiveKindDto::TerminateIdleWorker => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::dto::services::ServiceCallResponseDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -13104,6 +14287,28 @@ impl SseEncode for crate::api::dto::services::ServiceConnectionInfoDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.connection_id, serializer);
         <String>::sse_encode(self.service_id, serializer);
+        <crate::api::dto::services::ServiceEndpointKindDto>::sse_encode(
+            self.endpoint_kind,
+            serializer,
+        );
+        <Option<u64>>::sse_encode(self.provider_pid, serializer);
+        <Option<String>>::sse_encode(self.provider_app_id, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceEndpointKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::services::ServiceEndpointKindDto::Kernel => 0,
+                crate::api::dto::services::ServiceEndpointKindDto::Userland => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
     }
 }
 
@@ -13118,12 +14323,117 @@ impl SseEncode for crate::api::dto::services::ServiceEventDto {
     }
 }
 
+impl SseEncode for crate::api::dto::services::ServiceFrameInputDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::dto::services::ServiceFrameKindDto>::sse_encode(self.kind, serializer);
+        <Option<String>>::sse_encode(self.call_id, serializer);
+        <Option<String>>::sse_encode(self.event_name, serializer);
+        <Option<String>>::sse_encode(self.data_json, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.binary_payload, serializer);
+        <Vec<crate::api::dto::services::ServiceHandleAttachmentDto>>::sse_encode(
+            self.handles,
+            serializer,
+        );
+        <Option<crate::api::dto::common::ClientErrorCodeDto>>::sse_encode(
+            self.error_code,
+            serializer,
+        );
+        <Option<String>>::sse_encode(self.message, serializer);
+        <Option<u32>>::sse_encode(self.frame_count, serializer);
+        <Option<u32>>::sse_encode(self.byte_count, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceFrameKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::services::ServiceFrameKindDto::CallChunk => 0,
+                crate::api::dto::services::ServiceFrameKindDto::CallReply => 1,
+                crate::api::dto::services::ServiceFrameKindDto::CallError => 2,
+                crate::api::dto::services::ServiceFrameKindDto::CallCancel => 3,
+                crate::api::dto::services::ServiceFrameKindDto::Emit => 4,
+                crate::api::dto::services::ServiceFrameKindDto::Ack => 5,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceHandleAttachmentDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.path, serializer);
+        <bool>::sse_encode(self.writable, serializer);
+        <crate::api::dto::services::InboundHandleScopeDto>::sse_encode(self.scope, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceInstanceInfoDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.instance_id, serializer);
+        <u64>::sse_encode(self.pid, serializer);
+        <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
+        <String>::sse_encode(self.unit_id, serializer);
+        <crate::api::dto::runtime::UnitKindDto>::sse_encode(self.unit_kind, serializer);
+        <String>::sse_encode(self.context_domain_hex, serializer);
+        <Vec<String>>::sse_encode(self.contracts, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceProviderCandidateDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
+        <String>::sse_encode(self.package_ref_key, serializer);
+        <String>::sse_encode(self.unit_id, serializer);
+        <crate::api::dto::runtime::UnitKindDto>::sse_encode(self.unit_kind, serializer);
+        <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
+        <Option<String>>::sse_encode(self.icon_data_url, serializer);
+        <bool>::sse_encode(self.is_bound, serializer);
+    }
+}
+
 impl SseEncode for crate::api::dto::runtime::ServiceSpecDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.id, serializer);
         <String>::sse_encode(self.entry, serializer);
         <Vec<String>>::sse_encode(self.triggers, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceTargetInputDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::dto::services::ServiceTargetKindDto>::sse_encode(self.kind, serializer);
+        <String>::sse_encode(self.contract, serializer);
+        <Option<String>>::sse_encode(self.space_hex, serializer);
+        <Option<String>>::sse_encode(self.instance_id, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::services::ServiceTargetKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::services::ServiceTargetKindDto::Contract => 0,
+                crate::api::dto::services::ServiceTargetKindDto::Instance => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
     }
 }
 
@@ -13586,6 +14896,10 @@ impl SseEncode for crate::api::dto::common::WatchBatchDto {
         <Vec<crate::api::dto::common::WatchEventDto>>::sse_encode(self.events, serializer);
         <Vec<crate::api::dto::services::ServiceEventDto>>::sse_encode(
             self.service_events,
+            serializer,
+        );
+        <Vec<crate::api::dto::services::ServiceBusDirectiveDto>>::sse_encode(
+            self.service_directives,
             serializer,
         );
         <u64>::sse_encode(self.next_cursor, serializer);

@@ -394,6 +394,60 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         pid: pid,
       );
 
+  Future<List<ServiceInstanceInfoDto>> srvListInstances(
+    BigInt pid,
+    String contract, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvListInstances(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        contract: contract,
+      );
+
+  Future<List<ServiceProviderCandidateDto>> srvListContractProviders(
+    BigInt pid,
+    String contract, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvListContractProviders(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        contract: contract,
+      );
+
+  Future<void> srvSetContractBindingByHost({
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required String contract,
+    required String targetPackageId,
+    String? targetSourceSpaceHex,
+    String? targetUnitId,
+    BigInt? nodeId,
+  }) =>
+      gateway.srvSetContractBindingByHost(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        scope: scope,
+        contract: contract,
+        targetPackageId: targetPackageId,
+        targetSourceSpaceHex: targetSourceSpaceHex,
+        targetUnitId: targetUnitId,
+      );
+
+  Future<ServiceConnectionInfoDto> srvConnectTarget(
+    BigInt pid,
+    ServiceTargetInputDto target, {
+    String? versionRange,
+    BigInt? nodeId,
+  }) =>
+      gateway.srvConnectTarget(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        target: target,
+        versionRange: versionRange,
+      );
+
   Future<ServiceConnectionInfoDto> srvConnect(
     BigInt pid,
     String serviceId, {
@@ -407,12 +461,76 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         versionRange: versionRange,
       );
 
+  Future<void> srvReady(
+    BigInt pid,
+    List<String> contracts, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvReady(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        contracts: contracts,
+      );
+
+  Future<void> srvUnready(
+    BigInt pid,
+    List<String> contracts, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvUnready(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        contracts: contracts,
+      );
+
+  Future<bool> srvReportProviderLaunchError({
+    required String requestId,
+    required ClientErrorCodeDto errorCode,
+    required String message,
+    BigInt? nodeId,
+  }) =>
+      gateway.srvReportProviderLaunchError(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        requestId: requestId,
+        errorCode: errorCode,
+        message: message,
+      );
+
+  Future<LaunchedProcessDto> procSpawnServiceUnit({
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+    BigInt? nodeId,
+  }) =>
+      gateway.procSpawnServiceUnit(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        appId: appId,
+        sourceSpaceHex: sourceSpaceHex,
+        unitId: unitId,
+        targetSpaceHex: targetSpaceHex,
+      );
+
+  Future<void> srvSendFrame(
+    BigInt pid,
+    String connectionId,
+    ServiceFrameInputDto frame, {
+    BigInt? nodeId,
+  }) =>
+      gateway.srvSendFrame(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        connectionId: connectionId,
+        frame: frame,
+      );
+
   Future<ServiceCallResponseDto> srvCall(
     BigInt pid,
     String connectionId,
     String method,
     String paramsJson, {
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
     BigInt? nodeId,
   }) =>
@@ -423,6 +541,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         method: method,
         paramsJson: paramsJson,
         binaryPayload: binaryPayload,
+        handles: handles,
         hostApprovalId: hostApprovalId,
       );
 

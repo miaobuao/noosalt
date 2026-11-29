@@ -1599,3 +1599,248 @@ test("createAvatarLoader verifies digest, size cap, authoritative MIME, creator 
   lruLoader.dispose();
   assert.deepEqual(lruRevoked, ["blob:lru/2", "blob:lru/1", "blob:lru/3"]);
 });
+
+test("api.srv supports symmetric userland serve/connect, async* streaming, AbortSignal cancel, handles, and events", async () => {
+  const clientH = createMockRuntimeHarness();
+  const serverH = createMockRuntimeHarness();
+  const clientPort = createMockPort("client");
+  const serverPort = createMockPort("server");
+
+  clientH.win.dispatch("message", {
+    source: clientH.parentWindow,
+    data: { type: "spacekernel:init", meta: { pid: 10, appId: "org.example.client" } },
+    ports: [clientPort],
+  });
+  serverH.win.dispatch("message", {
+    source: serverH.parentWindow,
+    data: { type: "spacekernel:init", meta: { pid: 20, appId: "org.example.llm" } },
+    ports: [serverPort],
+  });
+  await Promise.all([clientH.api.ready(), serverH.api.ready()]);
+
+  // Mini in-memory bus bridge between clientPort and serverPort.
+  let readyContracts = [];
+  let seq = 1;
+  const connId = "srv-conn-1";
+  const receivedCancels = [];
+  const emittedEvents = [];
+
+  const origServerPost = serverPort.postMessage.bind(serverPort);
+  serverPort.postMessage = (payload, transfers) => {
+    origServerPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "srv.ready") {
+        readyContracts = payload.params.contracts;
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+      } else if (payload.method === "srv.unready") {
+        readyContracts = [];
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+      } else if (payload.method === "srv.callChunk") {
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+        clientPort.respond({
+          event: "srv-event",
+          connectionId: payload.params.connectionId,
+          serviceId: "org.example.llm@1",
+          data: { kind: "srv.chunk", callId: payload.params.callId, data: payload.params.data },
+        });
+      } else if (payload.method === "srv.callReply") {
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+        clientPort.respond({
+          event: "srv-event",
+          connectionId: payload.params.connectionId,
+          serviceId: "org.example.llm@1",
+          data: {
+            kind: "srv.reply",
+            callId: payload.params.callId,
+            data: payload.params.data,
+            handles: (payload.params.handles || []).map((h, i) => ({
+              handleId: `out_${i}`,
+              path: `/open/out_${i}/reply.txt`,
+              displayName: "reply.txt",
+              kind: "file",
+              writable: Boolean(h.writable),
+            })),
+          },
+        });
+      } else if (payload.method === "srv.emit") {
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+        clientPort.respond({
+          event: "srv-event",
+          connectionId: payload.params.connectionId,
+          serviceId: "org.example.llm@1",
+          data: { kind: "srv.emit", event: payload.params.event, data: payload.params.data },
+        });
+      } else {
+        serverPort.respond({ id: payload.id, ok: true, result: null });
+      }
+    });
+  };
+
+  const origClientPost = clientPort.postMessage.bind(clientPort);
+  clientPort.postMessage = (payload, transfers) => {
+    origClientPost(payload, transfers);
+    queueMicrotask(() => {
+      if (payload.method === "srv.listInstances") {
+        clientPort.respond({
+          id: payload.id,
+          ok: true,
+          result: [
+            {
+              instanceId: "svc:20",
+              pid: 20,
+              appId: "org.example.llm",
+              sourceSpaceHex: null,
+              unitId: "gateway",
+              unitKind: "service",
+              contextDomainHex: "aa".repeat(32),
+              contracts: readyContracts,
+            },
+          ],
+        });
+      } else if (payload.method === "srv.connect") {
+        clientPort.respond({
+          id: payload.id,
+          ok: true,
+          result: {
+            connectionId: connId,
+            serviceId: "org.example.llm@1",
+            endpointKind: "userland",
+            providerPid: 20,
+            providerAppId: "org.example.llm",
+          },
+        });
+        serverPort.respond({
+          event: "srv-event",
+          connectionId: connId,
+          serviceId: "org.example.llm@1",
+          data: {
+            kind: "srv.connected",
+            contract: "org.example.llm@1",
+            caller: {
+              pid: 10,
+              appId: "org.example.client",
+              sourceSpaceHex: null,
+              packageRefKey: "bundled:org.example.client",
+              unitId: "main",
+              contextDomainHex: "aa".repeat(32),
+              instanceId: "inst-10",
+            },
+          },
+        });
+      } else if (payload.method === "srv.call") {
+        const callId = `call-${seq++}`;
+        clientPort.respond({ id: payload.id, ok: true, result: { callId, async: true } });
+        serverPort.respond({
+          event: "srv-event",
+          connectionId: payload.params.connectionId,
+          serviceId: "org.example.llm@1",
+          data: {
+            kind: "srv.call",
+            callId,
+            method: payload.params.method,
+            params: payload.params.params,
+            caller: {
+              pid: 10,
+              appId: "org.example.client",
+              sourceSpaceHex: null,
+              packageRefKey: "bundled:org.example.client",
+              unitId: "main",
+              contextDomainHex: "aa".repeat(32),
+              instanceId: "inst-10",
+            },
+            handles: (payload.params.handles || []).map((h, i) => ({
+              handleId: `sh_${i}`,
+              path: `/open/sh_${i}/input.png`,
+              displayName: "input.png",
+              kind: "file",
+              writable: false,
+              scope: h.scope || "call",
+            })),
+            callDepth: 1,
+          },
+        });
+      } else if (payload.method === "srv.callCancel") {
+        receivedCancels.push(payload.params.callId);
+        clientPort.respond({ id: payload.id, ok: true, result: null });
+        serverPort.respond({
+          event: "srv-event",
+          connectionId: payload.params.connectionId,
+          serviceId: "org.example.llm@1",
+          data: { kind: "srv.cancel", callId: payload.params.callId, reason: "caller_cancelled" },
+        });
+      } else {
+        clientPort.respond({ id: payload.id, ok: true, result: null });
+      }
+    });
+  };
+
+  let connectedCaller = null;
+  let serverSawAbort = false;
+  const stop = await serverH.api.srv.serve("org.example.llm@1", {
+    onConnect(ctx) {
+      connectedCaller = ctx.caller.appId;
+    },
+    async *onCall(req) {
+      if (req.method === "complete") {
+        await req.emit("status", { phase: "running" });
+        yield { data: { token: "Hello " } };
+        yield { data: { token: req.params.name } };
+        return {
+          data: { caller: req.caller.appId, inHandle: req.handles[0]?.path },
+          handles: [{ path: "/data/reply.txt", writable: false }],
+        };
+      }
+      if (req.method === "hang") {
+        await new Promise((resolve) => {
+          req.signal.addEventListener("abort", () => {
+            serverSawAbort = true;
+            resolve();
+          });
+        });
+      }
+      return { data: null };
+    },
+  });
+
+  const instances = await clientH.api.srv.listInstances("org.example.llm@1");
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].appId, "org.example.llm");
+
+  const conn = await clientH.api.srv.connect({
+    kind: "contract",
+    contract: "org.example.llm@1",
+  });
+  conn.onEvent((ev) => emittedEvents.push(ev));
+
+  const stream = conn.callStream(
+    "complete",
+    { name: "World" },
+    { handles: [{ path: "/space/input.png", writable: false, scope: "call" }] },
+  );
+  const tokens = [];
+  for await (const chunk of stream) {
+    tokens.push(chunk.data.token);
+  }
+  const reply = await stream.result;
+  assert.equal(connectedCaller, "org.example.client");
+  assert.deepEqual(tokens, ["Hello ", "World"]);
+  assert.equal(reply.data.caller, "org.example.client");
+  assert.equal(reply.data.inHandle, "/open/sh_0/input.png");
+  assert.equal(reply.handles[0].path, "/open/out_0/reply.txt");
+  assert.equal(emittedEvents.length, 1);
+  assert.equal(emittedEvents[0].channel, "status");
+
+  // AbortSignal cancellation propagates srv.cancel and aborts server req.signal!
+  const ac = new AbortController();
+  const hangStream = conn.callStream("hang", {}, { signal: ac.signal });
+  await hangStream.callId;
+  ac.abort();
+  await assert.rejects(() => hangStream.result, (err) => err.code === "Cancelled");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(receivedCancels.length, 1);
+  assert.equal(serverSawAbort, true);
+
+  await conn.disconnect();
+  await stop();
+  assert.deepEqual(readyContracts, []);
+});

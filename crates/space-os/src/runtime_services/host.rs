@@ -61,7 +61,11 @@ use super::streaming::{
 use crate::projectors::SpaceName;
 use crate::vfs::SpaceVfsBackend;
 
-pub use super::service_bus::{srv_call, srv_connect, srv_disconnect};
+pub use super::service_bus::{
+    srv_call, srv_call_with_handles, srv_connect, srv_connect_target, srv_disconnect,
+    srv_list_contract_providers, srv_list_instances, srv_ready, srv_report_provider_launch_error,
+    srv_send_frame, srv_unready,
+};
 pub use super::shell::{
     shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
     shell_pty_write, shell_reset,
@@ -987,18 +991,47 @@ pub fn subscribe_events(
     let task_fut = async move {
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
+        let mut directive_rx = service_bus.subscribe_directives();
         loop {
             enum NextPoll {
                 Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
                 Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
+                Directive(Result<ServiceBusDirective, tokio::sync::broadcast::error::RecvError>),
             }
 
             let next = tokio::select! {
                 res = fabric_rx.recv() => NextPoll::Fabric(res),
                 res = local_rx.recv() => NextPoll::Local(res),
+                res = directive_rx.recv() => NextPoll::Directive(res),
             };
 
             match next {
+                NextPoll::Directive(Ok(first)) => {
+                    let mut service_directives = vec![first];
+                    while service_directives.len() < 64 {
+                        match directive_rx.try_recv() {
+                            Ok(d) => service_directives.push(d),
+                            Err(_) => break,
+                        }
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
                 NextPoll::Local(Ok(first)) => {
                     let mut service_events = vec![first];
                     while service_events.len() < 128 {
@@ -1010,6 +1043,7 @@ pub fn subscribe_events(
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events,
+                        service_directives: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: false,
                         fault: None,
@@ -1090,6 +1124,7 @@ pub fn subscribe_events(
                     let batch = WatchBatch {
                         events: watch_events,
                         service_events,
+                        service_directives: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: false,
                         fault: None,
@@ -1102,6 +1137,7 @@ pub fn subscribe_events(
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
+                        service_directives: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,
@@ -2349,6 +2385,74 @@ pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
     })
 }
 
+pub async fn srv_set_contract_binding_by_host(
+    node_id: u64,
+    pid: u64,
+    scope: BindingScopeKind,
+    contract: String,
+    target_package_id: String,
+    target_source_space_hex: Option<String>,
+    target_unit_id: Option<String>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("srv set binding process", &e))?;
+        let actor = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("srv set binding actor", &e))?;
+        let space = proc_ref.space.unwrap_or_else(|| SpaceId::personal(actor));
+        let binding_scope = match scope {
+            BindingScopeKind::Global => super::bindings::BindingScope::Global,
+            BindingScopeKind::Space => super::bindings::BindingScope::Space,
+        };
+        pm.set_contract_binding_by_host(
+            space,
+            binding_scope,
+            &contract,
+            &target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("srv set contract binding", &e))
+    })
+    .await
+}
+
+pub async fn proc_spawn_service_unit(
+    node_id: u64,
+    app_id: String,
+    source_space_hex: Option<String>,
+    unit_id: String,
+    target_space_hex: Option<String>,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let target_space = match target_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            None => None,
+        };
+        let (_, launched) = pm
+            .spawn_service_unit(
+                target_space,
+                source_space_hex.as_deref(),
+                &app_id,
+                &unit_id,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn service unit", &e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
 pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
@@ -2363,7 +2467,7 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> 
         }
         if !killed.is_empty() {
             if let Ok(service_bus) = get_node_service_bus(node_id) {
-                service_bus.remove_pids(&killed);
+                service_bus.remove_pids_with_pm(&killed, &pm);
             }
             streaming.abort_for_pids(&fabric, &killed).await;
         }

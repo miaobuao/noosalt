@@ -385,7 +385,11 @@ async fn cleanup_killed_pids(
         shell_state.remove_pids(killed_pids).await;
     }
     if let Ok(service_bus) = get_node_service_bus(node_id) {
-        service_bus.remove_pids(killed_pids);
+        if let Ok((_, pm)) = super::host::get_node_vfs(node_id) {
+            service_bus.remove_pids_with_pm(killed_pids, &pm);
+        } else {
+            service_bus.remove_pids(killed_pids);
+        }
     }
     streaming.abort_for_pids(fabric, killed_pids).await;
 }
@@ -1307,7 +1311,7 @@ mod tests {
         CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, KernelContract,
     };
     use crate::runtime_services::process::TargetKind;
-    use crate::runtime_services::service_bus::ServiceKind;
+    use crate::runtime_services::service_bus::{ServiceEndpoint, ServiceKind};
     use crate::runtime_services::sys_tree::SysTree;
 
     const TEST_ICON_WEBP: &[u8] = &[
@@ -1534,7 +1538,7 @@ mod tests {
             pid: wild_pid,
             space,
             app_id: "org.example.wildcard".to_owned(),
-            kind: ServiceKind::DomainsGovernance,
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
         let denied = handle_domains_governance_call(
             &fabric,
@@ -1556,7 +1560,7 @@ mod tests {
             pid: gov_pid,
             space,
             app_id: "org.example.gov".to_owned(),
-            kind: ServiceKind::DomainsGovernance,
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
         let prep_resp = handle_domains_governance_call(
             &fabric,
@@ -1697,7 +1701,7 @@ mod tests {
             pid: wild_pid,
             space,
             app_id: "org.example.wildcard".to_owned(),
-            kind: ServiceKind::Media,
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::Media),
         };
         let sanitized = handle_media_call(
             &pm,
@@ -1726,7 +1730,7 @@ mod tests {
             pid: gov_pid,
             space,
             app_id: "org.example.gov".to_owned(),
-            kind: ServiceKind::HostAssets,
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::HostAssets),
         };
         let mut set_p = Map::new();
         set_p.insert("slot".to_owned(), Value::String("workbench.backdrop".to_owned()));

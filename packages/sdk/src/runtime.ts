@@ -43,6 +43,19 @@ import type {
   ShellPtyPollResult,
   SpaceChangeEvent,
   SpaceStatusSummary,
+  SrvCallChunk,
+  SrvCallOptions,
+  SrvCallRequest,
+  SrvCallResult,
+  SrvCallStream,
+  SrvCallerIdentity,
+  SrvConnectTarget,
+  SrvConnection,
+  SrvConnectionContext,
+  SrvHandlerReply,
+  SrvInstanceInfo,
+  SrvMountedHandle,
+  SrvServeHandler,
   SubjectPermissions,
   VfsBeginWriteOptions,
   VfsLogEvent,
@@ -66,6 +79,9 @@ const VALID_ERROR_CODES: ReadonlySet<SpaceKernelErrorCode> = new Set<SpaceKernel
   "AlreadyExists",
   "DuplicateAccount",
   "PermissionDenied",
+  "PermissionPromptRequired",
+  "ResourceExhausted",
+  "Timeout",
   "WrongPassword",
   "UnsupportedCardType",
   "KeyHostUnavailable",
@@ -582,6 +598,270 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     string,
     Set<(ev: ServiceEvent<unknown>) => void>
   >();
+  interface ActiveSrvClientStream {
+    connectionId: string;
+    callId: string;
+    pushChunk: (chunk: SrvCallChunk) => void;
+    resolveReply: (reply: SrvCallResult) => void;
+    rejectError: (err: Error) => void;
+    cleanup: () => void;
+  }
+  const activeSrvClientStreams = new Map<string, ActiveSrvClientStream>();
+  const earlySrvClientFrames = new Map<
+    string,
+    Array<{ kind: string; rawData: Record<string, unknown>; payload: Uint8Array }>
+  >();
+  const srvServeHandlers = new Map<string, SrvServeHandler>();
+  const srvServerContexts = new Map<string, SrvConnectionContext>();
+  const srvServerCallAborts = new Map<string, AbortController>();
+  const srvPendingAckByConn = new Map<string, { frames: number; bytes: number }>();
+
+  function scheduleSrvAck(connectionId: string, byteCount: number): void {
+    const cur = srvPendingAckByConn.get(connectionId) ?? { frames: 0, bytes: 0 };
+    cur.frames += 1;
+    cur.bytes += byteCount;
+    if (cur.frames >= 16 || cur.bytes >= 256 * 1024) {
+      srvPendingAckByConn.delete(connectionId);
+      void call("srv.ack", {
+        connectionId,
+        frameCount: cur.frames,
+        byteCount: cur.bytes,
+      }).catch(() => {});
+    } else {
+      srvPendingAckByConn.set(connectionId, cur);
+    }
+  }
+
+  function normalizeSrvCaller(raw: unknown): SrvCallerIdentity {
+    const m = isPlainRecord(raw) ? raw : {};
+    return {
+      pid: typeof m.pid === "number" ? m.pid : 0,
+      appId: typeof m.appId === "string" ? m.appId : "",
+      sourceSpaceHex:
+        typeof m.sourceSpaceHex === "string" ? m.sourceSpaceHex : null,
+      packageRefKey: typeof m.packageRefKey === "string" ? m.packageRefKey : "",
+      unitId: typeof m.unitId === "string" ? m.unitId : "",
+      contextDomainHex:
+        typeof m.contextDomainHex === "string" ? m.contextDomainHex : "",
+      instanceId: typeof m.instanceId === "string" ? m.instanceId : null,
+    };
+  }
+
+  function normalizeSrvMountedHandles(raw: unknown): SrvMountedHandle[] {
+    if (!Array.isArray(raw)) return [];
+    const out: SrvMountedHandle[] = [];
+    for (const item of raw) {
+      if (!isPlainRecord(item)) continue;
+      const handleId = typeof item.handleId === "string" ? item.handleId : "";
+      const path = typeof item.path === "string" ? item.path : "";
+      if (!handleId || !path) continue;
+      out.push({
+        handleId,
+        path,
+        displayName:
+          typeof item.displayName === "string" ? item.displayName : "",
+        kind: item.kind === "directory" ? "directory" : "file",
+        writable: item.writable === true,
+        scope:
+          item.scope === "connection"
+            ? "connection"
+            : item.scope === "call"
+              ? "call"
+              : undefined,
+      });
+    }
+    return out;
+  }
+
+  function normalizeHandlerReply(val: unknown): SrvHandlerReply {
+    if (val === undefined || val === null) {
+      return { data: null };
+    }
+    if (
+      isPlainRecord(val) &&
+      ("data" in val || "bytes" in val || "handles" in val)
+    ) {
+      const reply: SrvHandlerReply = {};
+      if ("data" in val) reply.data = val.data;
+      if (val.bytes !== undefined) reply.bytes = toUint8Array(val.bytes);
+      if (Array.isArray(val.handles)) {
+        reply.handles = val.handles as SrvHandlerReply["handles"];
+      }
+      return reply;
+    }
+    return { data: val };
+  }
+
+  function applySrvClientFrame(
+    entry: ActiveSrvClientStream,
+    kind: string,
+    rawData: Record<string, unknown>,
+    payload: Uint8Array,
+  ): void {
+    const key = `${entry.connectionId}:${entry.callId}`;
+    if (kind === "srv.chunk") {
+      entry.pushChunk({
+        data: rawData.data,
+        bytes: payload.byteLength > 0 ? payload : undefined,
+      });
+      return;
+    }
+    if (kind === "srv.reply") {
+      activeSrvClientStreams.delete(key);
+      entry.cleanup();
+      entry.resolveReply({
+        data: rawData.data,
+        bytes: payload.byteLength > 0 ? payload : undefined,
+        handles: normalizeSrvMountedHandles(rawData.handles),
+      });
+      return;
+    }
+    if (kind === "srv.error") {
+      activeSrvClientStreams.delete(key);
+      entry.cleanup();
+      const code = normalizeErrorCode(rawData.errorCode, "Internal");
+      const message =
+        typeof rawData.message === "string" ? rawData.message : "service error";
+      entry.rejectError(new RuntimeSpaceKernelError(code, message));
+    }
+  }
+
+  function makeServerConnectionContext(
+    connectionId: string,
+    contract: string,
+    caller: SrvCallerIdentity,
+  ): SrvConnectionContext {
+    return {
+      connectionId,
+      contract,
+      caller,
+      emit: (event: string, data?: unknown, bytes?: Uint8Array) => {
+        const params: Record<string, unknown> = {
+          connectionId,
+          event,
+          data: data === undefined ? null : data,
+        };
+        if (bytes !== undefined) params.bytes = toUint8Array(bytes);
+        return call<void>("srv.emit", params);
+      },
+    };
+  }
+
+  async function runServerCall(
+    handler: SrvServeHandler,
+    ctx: SrvConnectionContext,
+    callId: string,
+    method: string,
+    params: Record<string, unknown>,
+    handles: SrvMountedHandle[],
+    callDepth: number,
+    bytes: Uint8Array,
+  ): Promise<void> {
+    const abortKey = `${ctx.connectionId}:${callId}`;
+    const ac = new AbortController();
+    srvServerCallAborts.set(abortKey, ac);
+    const req: SrvCallRequest = {
+      ...ctx,
+      callId,
+      method,
+      params,
+      bytes: bytes.byteLength > 0 ? bytes : undefined,
+      handles,
+      callDepth,
+      signal: ac.signal,
+    };
+    try {
+      const returned = handler.onCall(req);
+      if (
+        returned !== null &&
+        typeof returned === "object" &&
+        Symbol.asyncIterator in returned &&
+        typeof (returned as { [Symbol.asyncIterator]?: unknown })[
+          Symbol.asyncIterator
+        ] === "function"
+      ) {
+        const iter = (
+          returned as AsyncGenerator<SrvCallChunk, SrvHandlerReply | void, unknown>
+        )[Symbol.asyncIterator]();
+        let finalReply: SrvHandlerReply = { data: null };
+        while (true) {
+          if (ac.signal.aborted) {
+            try {
+              await iter.return?.(undefined);
+            } catch {
+              // Ignore iterator cleanup error on cancel.
+            }
+            return;
+          }
+          const step = await iter.next();
+          if (ac.signal.aborted) return;
+          if (step.done) {
+            finalReply = normalizeHandlerReply(step.value);
+            break;
+          }
+          const chunk = isPlainRecord(step.value)
+            ? (step.value as SrvCallChunk)
+            : { data: step.value };
+          const chunkParams: Record<string, unknown> = {
+            connectionId: ctx.connectionId,
+            callId,
+            data: chunk.data === undefined ? null : chunk.data,
+          };
+          if (chunk.bytes !== undefined) {
+            chunkParams.bytes = toUint8Array(chunk.bytes);
+          }
+          await call<void>("srv.callChunk", chunkParams);
+        }
+        if (ac.signal.aborted) return;
+        const replyParams: Record<string, unknown> = {
+          connectionId: ctx.connectionId,
+          callId,
+          data: finalReply.data === undefined ? null : finalReply.data,
+        };
+        if (finalReply.bytes !== undefined) {
+          replyParams.bytes = toUint8Array(finalReply.bytes);
+        }
+        if (finalReply.handles && finalReply.handles.length > 0) {
+          replyParams.handles = finalReply.handles;
+        }
+        await call<void>("srv.callReply", replyParams);
+      } else {
+        const awaited = await returned;
+        if (ac.signal.aborted) return;
+        const finalReply = normalizeHandlerReply(awaited);
+        const replyParams: Record<string, unknown> = {
+          connectionId: ctx.connectionId,
+          callId,
+          data: finalReply.data === undefined ? null : finalReply.data,
+        };
+        if (finalReply.bytes !== undefined) {
+          replyParams.bytes = toUint8Array(finalReply.bytes);
+        }
+        if (finalReply.handles && finalReply.handles.length > 0) {
+          replyParams.handles = finalReply.handles;
+        }
+        await call<void>("srv.callReply", replyParams);
+      }
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      const code =
+        err instanceof RuntimeSpaceKernelError
+          ? err.code
+          : isPlainRecord(err) && typeof err.code === "string"
+            ? normalizeErrorCode(err.code, "Internal")
+            : "Internal";
+      const message =
+        err instanceof Error ? err.message : String(err ?? "service call failed");
+      await call<void>("srv.callError", {
+        connectionId: ctx.connectionId,
+        callId,
+        errorCode: code,
+        message,
+      }).catch(() => {});
+    } finally {
+      srvServerCallAborts.delete(abortKey);
+    }
+  }
   let readyResolve!: (meta: SessionMeta) => void;
   const readyPromise = new Promise<SessionMeta>((resolve) => {
     readyResolve = resolve;
@@ -854,11 +1134,145 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       const connectionId =
         typeof msg.connectionId === "string" ? msg.connectionId : "";
       if (!connectionId) return true;
-      const listeners = serviceEventListeners.get(connectionId);
-      if (!listeners || listeners.size === 0) return true;
       const serviceId =
         typeof msg.serviceId === "string" ? msg.serviceId : "";
       const rawData = isPlainRecord(msg.data) ? msg.data : {};
+      const payload =
+        msg.payload !== undefined
+          ? toUint8Array(msg.payload)
+          : msg.payloadBase64 !== undefined
+            ? toUint8Array(msg.payloadBase64)
+            : new Uint8Array(0);
+      const srvKind = typeof rawData.kind === "string" ? rawData.kind : "";
+
+      if (srvKind === "srv.connected") {
+        const contract =
+          typeof rawData.contract === "string" ? rawData.contract : serviceId;
+        const handler = srvServeHandlers.get(contract);
+        const caller = normalizeSrvCaller(rawData.caller);
+        const ctx = makeServerConnectionContext(connectionId, contract, caller);
+        srvServerContexts.set(connectionId, ctx);
+        if (handler?.onConnect) {
+          try {
+            void Promise.resolve(handler.onConnect(ctx)).catch(() => {});
+          } catch {
+            // Isolate provider onConnect errors.
+          }
+        }
+        return true;
+      }
+
+      if (srvKind === "srv.call") {
+        scheduleSrvAck(connectionId, payload.byteLength);
+        const handler = srvServeHandlers.get(serviceId);
+        const callId = typeof rawData.callId === "string" ? rawData.callId : "";
+        const methodName =
+          typeof rawData.method === "string" ? rawData.method : "";
+        const callParams = isPlainRecord(rawData.params) ? rawData.params : {};
+        const caller = normalizeSrvCaller(rawData.caller);
+        const handles = normalizeSrvMountedHandles(rawData.handles);
+        const callDepth =
+          typeof rawData.callDepth === "number" ? rawData.callDepth : 1;
+        const ctx =
+          srvServerContexts.get(connectionId) ??
+          makeServerConnectionContext(connectionId, serviceId, caller);
+        srvServerContexts.set(connectionId, ctx);
+        if (!handler) {
+          void call("srv.callError", {
+            connectionId,
+            callId,
+            errorCode: "NotFound",
+            message: `no handler registered for '${serviceId}'`,
+          }).catch(() => {});
+          return true;
+        }
+        void runServerCall(
+          handler,
+          ctx,
+          callId,
+          methodName,
+          callParams,
+          handles,
+          callDepth,
+          payload,
+        );
+        return true;
+      }
+
+      if (srvKind === "srv.cancel") {
+        const callId = typeof rawData.callId === "string" ? rawData.callId : "";
+        const ac = srvServerCallAborts.get(`${connectionId}:${callId}`);
+        if (ac) {
+          ac.abort();
+        }
+        return true;
+      }
+
+      if (
+        srvKind === "srv.chunk" ||
+        srvKind === "srv.reply" ||
+        srvKind === "srv.error"
+      ) {
+        if (srvKind === "srv.chunk") {
+          scheduleSrvAck(connectionId, payload.byteLength);
+        }
+        const callId = typeof rawData.callId === "string" ? rawData.callId : "";
+        const key = `${connectionId}:${callId}`;
+        const active = activeSrvClientStreams.get(key);
+        if (active) {
+          applySrvClientFrame(active, srvKind, rawData, payload);
+        } else if (callId) {
+          const list = earlySrvClientFrames.get(key) ?? [];
+          list.push({ kind: srvKind, rawData, payload });
+          earlySrvClientFrames.set(key, list);
+        }
+        return true;
+      }
+
+      if (srvKind === "srv.disconnected") {
+        const reason =
+          typeof rawData.reason === "string" ? rawData.reason : "disconnected";
+        // Abort any server calls on this connection and notify onDisconnect.
+        const prefix = `${connectionId}:`;
+        for (const [k, ac] of Array.from(srvServerCallAborts.entries())) {
+          if (k.startsWith(prefix)) {
+            ac.abort();
+            srvServerCallAborts.delete(k);
+          }
+        }
+        const ctx = srvServerContexts.get(connectionId);
+        if (ctx) {
+          srvServerContexts.delete(connectionId);
+          const handler = srvServeHandlers.get(ctx.contract);
+          if (handler?.onDisconnect) {
+            try {
+              void Promise.resolve(handler.onDisconnect(ctx, reason)).catch(
+                () => {},
+              );
+            } catch {
+              // Isolate provider onDisconnect errors.
+            }
+          }
+        }
+        // Reject any in-flight client calls on this connection.
+        for (const [k, stream] of Array.from(activeSrvClientStreams.entries())) {
+          if (stream.connectionId === connectionId) {
+            activeSrvClientStreams.delete(k);
+            stream.cleanup();
+            stream.rejectError(
+              new RuntimeSpaceKernelError("Cancelled", reason),
+            );
+          }
+        }
+        srvPendingAckByConn.delete(connectionId);
+      }
+
+      if (srvKind === "srv.emit") {
+        scheduleSrvAck(connectionId, payload.byteLength);
+      }
+
+      const listeners = serviceEventListeners.get(connectionId);
+      if (!listeners || listeners.size === 0) return true;
       const parsedData: unknown =
         serviceId === "sys.pubsub@1"
           ? parsePubsubWatchEvent(rawData)
@@ -866,18 +1280,16 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       if (serviceId === "sys.pubsub@1" && parsedData === null) {
         return true;
       }
-      const payload =
-        msg.payload !== undefined
-          ? toUint8Array(msg.payload)
-          : msg.payloadBase64 !== undefined
-            ? toUint8Array(msg.payloadBase64)
-            : new Uint8Array(0);
       const ev: ServiceEvent<unknown> = {
         connectionId,
         serviceId,
         appId: typeof rawData.appId === "string" ? rawData.appId : undefined,
         channel:
-          typeof rawData.channel === "string" ? rawData.channel : undefined,
+          typeof rawData.channel === "string"
+            ? rawData.channel
+            : typeof rawData.event === "string"
+              ? rawData.event
+              : undefined,
         senderUserHex:
           typeof rawData.authorUserHex === "string"
             ? rawData.authorUserHex
@@ -1531,6 +1943,315 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       return () => packagesChangeListeners.delete(fn);
     },
     connect: connectImpl,
+    srv: {
+      listInstances: (contract: string, opts?: CallOptions) =>
+        call<SrvInstanceInfo[]>("srv.listInstances", { contract }, undefined, opts),
+      connect: async (
+        target: SrvConnectTarget,
+        opts?: CallOptions & { versionRange?: string },
+      ): Promise<SrvConnection> => {
+        const normalizedTarget =
+          typeof target === "string"
+            ? { kind: "contract", contract: target }
+            : target;
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        const res = await call<{
+          connectionId: string;
+          serviceId: string;
+          endpointKind?: "kernel" | "userland";
+          providerPid?: number;
+          providerAppId?: string;
+        }>(
+          "srv.connect",
+          Object.assign({ target: normalizedTarget }, rest),
+          undefined,
+          callOpts,
+        );
+        const connectionId = res.connectionId;
+        const serviceId = res.serviceId;
+        const endpointKind = res.endpointKind === "userland" ? "userland" : "kernel";
+
+        const startStream = <TChunk = unknown, TReply = unknown>(
+          method: string,
+          params?: Record<string, unknown>,
+          callOptions?: SrvCallOptions,
+        ): SrvCallStream<TChunk, TReply> => {
+          const chunkQueue: SrvCallChunk<TChunk>[] = [];
+          let chunkWaiter: ((r: IteratorResult<SrvCallChunk<TChunk>>) => void) | null =
+            null;
+          let chunkRejecter: ((err: Error) => void) | null = null;
+          let done = false;
+          let terminalError: Error | null = null;
+          let resolveResult!: (val: SrvCallResult<TReply>) => void;
+          let rejectResult!: (err: Error) => void;
+          const resultPromise = new Promise<SrvCallResult<TReply>>((resolve, reject) => {
+            resolveResult = resolve;
+            rejectResult = reject;
+          });
+          // Avoid unhandled rejection if caller iterates via `for await` instead of awaiting `.result`.
+          resultPromise.catch(() => {});
+
+          let resolveCallId!: (id: string) => void;
+          let rejectCallId!: (err: Error) => void;
+          const callIdPromise = new Promise<string>((resolve, reject) => {
+            resolveCallId = resolve;
+            rejectCallId = reject;
+          });
+          callIdPromise.catch(() => {});
+
+          let boundCallId: string | null = null;
+          let cancelled = false;
+          const signal = callOptions?.signal;
+
+          const finishWithError = (err: Error) => {
+            if (done) return;
+            done = true;
+            terminalError = err;
+            if (chunkRejecter) {
+              const r = chunkRejecter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              r(err);
+            }
+            rejectResult(err);
+          };
+
+          const finishWithReply = (reply: SrvCallResult<TReply>) => {
+            if (done) return;
+            done = true;
+            if (chunkWaiter) {
+              const w = chunkWaiter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              w({ value: undefined, done: true });
+            }
+            resolveResult(reply);
+          };
+
+          const pushChunk = (chunk: SrvCallChunk<TChunk>) => {
+            if (done) return;
+            if (chunkWaiter) {
+              const w = chunkWaiter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              w({ value: chunk, done: false });
+            } else {
+              chunkQueue.push(chunk);
+            }
+          };
+
+          let onAbort: (() => void) | null = null;
+          const cleanup = () => {
+            if (signal && onAbort) {
+              signal.removeEventListener("abort", onAbort);
+              onAbort = null;
+            }
+          };
+
+          const cancelCall = async (): Promise<void> => {
+            if (cancelled || done) return;
+            cancelled = true;
+            cleanup();
+            const cid = boundCallId;
+            if (cid) {
+              activeSrvClientStreams.delete(`${connectionId}:${cid}`);
+              await call<void>("srv.callCancel", {
+                connectionId,
+                callId: cid,
+              }).catch(() => {});
+            }
+            finishWithError(new RuntimeSpaceKernelError("Cancelled", "operation cancelled"));
+          };
+
+          if (signal?.aborted) {
+            void cancelCall();
+          } else if (signal) {
+            onAbort = () => {
+              void cancelCall();
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+
+          if (endpointKind === "kernel") {
+            const rpcParams: Record<string, unknown> = Object.assign({}, params ?? {});
+            if (callOptions?.bytes !== undefined) {
+              rpcParams.bytes = toUint8Array(callOptions.bytes);
+            }
+            resolveCallId("kernel");
+            void call<TReply>(method, rpcParams, { connectionId }, callOptions).then(
+              (val) => {
+                cleanup();
+                finishWithReply({ data: val, handles: [] });
+              },
+              (err) => {
+                cleanup();
+                finishWithError(
+                  err instanceof Error ? err : new Error(String(err)),
+                );
+              },
+            );
+          } else {
+            const rpcParams: Record<string, unknown> = {
+              connectionId,
+              method,
+              params: params ?? {},
+            };
+            if (callOptions?.handles && callOptions.handles.length > 0) {
+              rpcParams.handles = callOptions.handles;
+            }
+            if (callOptions?.bytes !== undefined) {
+              rpcParams.bytes = toUint8Array(callOptions.bytes);
+            }
+            void call<{ callId?: string }>("srv.call", rpcParams, undefined, callOptions).then(
+              (resp) => {
+                const cid = typeof resp?.callId === "string" ? resp.callId : "";
+                if (!cid) {
+                  cleanup();
+                  const err = new RuntimeSpaceKernelError(
+                    "Internal",
+                    "missing callId from srv.call",
+                  );
+                  rejectCallId(err);
+                  finishWithError(err);
+                  return;
+                }
+                boundCallId = cid;
+                resolveCallId(cid);
+                if (cancelled) {
+                  void call<void>("srv.callCancel", {
+                    connectionId,
+                    callId: cid,
+                  }).catch(() => {});
+                  return;
+                }
+                const key = `${connectionId}:${cid}`;
+                const entry: ActiveSrvClientStream = {
+                  connectionId,
+                  callId: cid,
+                  pushChunk: pushChunk as (c: SrvCallChunk) => void,
+                  resolveReply: finishWithReply as (r: SrvCallResult) => void,
+                  rejectError: finishWithError,
+                  cleanup,
+                };
+                activeSrvClientStreams.set(key, entry);
+                const buffered = earlySrvClientFrames.get(key);
+                if (buffered) {
+                  earlySrvClientFrames.delete(key);
+                  for (const frame of buffered) {
+                    applySrvClientFrame(entry, frame.kind, frame.rawData, frame.payload);
+                  }
+                }
+              },
+              (err) => {
+                cleanup();
+                const error = err instanceof Error ? err : new Error(String(err));
+                rejectCallId(error);
+                finishWithError(error);
+              },
+            );
+          }
+
+          return {
+            callId: callIdPromise,
+            result: resultPromise,
+            cancel: cancelCall,
+            [Symbol.asyncIterator](): AsyncIterator<SrvCallChunk<TChunk>> {
+              return {
+                next(): Promise<IteratorResult<SrvCallChunk<TChunk>>> {
+                  if (chunkQueue.length > 0) {
+                    return Promise.resolve({
+                      value: chunkQueue.shift()!,
+                      done: false,
+                    });
+                  }
+                  if (terminalError) {
+                    return Promise.reject(terminalError);
+                  }
+                  if (done) {
+                    return Promise.resolve({ value: undefined, done: true });
+                  }
+                  return new Promise((resolve, reject) => {
+                    chunkWaiter = resolve;
+                    chunkRejecter = reject;
+                  });
+                },
+                async return(): Promise<IteratorResult<SrvCallChunk<TChunk>>> {
+                  await cancelCall();
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+        };
+
+        const disconnect = async (): Promise<void> => {
+          serviceEventListeners.delete(connectionId);
+          srvPendingAckByConn.delete(connectionId);
+          for (const [k, stream] of Array.from(activeSrvClientStreams.entries())) {
+            if (stream.connectionId === connectionId) {
+              activeSrvClientStreams.delete(k);
+              stream.cleanup();
+              stream.rejectError(
+                new RuntimeSpaceKernelError("Cancelled", "connection closed"),
+              );
+            }
+          }
+          await call<void>("srv.disconnect", { connectionId });
+        };
+
+        return {
+          serviceId,
+          connectionId,
+          endpointKind,
+          providerPid: res.providerPid,
+          providerAppId: res.providerAppId,
+          call: <T = unknown>(
+            method: string,
+            params?: Record<string, unknown>,
+            callOptions?: SrvCallOptions,
+          ) => startStream<unknown, T>(method, params, callOptions).result,
+          callStream: startStream,
+          onEvent: (fn: (ev: ServiceEvent) => void) => {
+            if (typeof fn !== "function") return () => {};
+            let set = serviceEventListeners.get(connectionId);
+            if (!set) {
+              set = new Set();
+              serviceEventListeners.set(connectionId, set);
+            }
+            set.add(fn as (ev: ServiceEvent<unknown>) => void);
+            return () => {
+              const current = serviceEventListeners.get(connectionId);
+              if (!current) return;
+              current.delete(fn as (ev: ServiceEvent<unknown>) => void);
+              if (current.size === 0) {
+                serviceEventListeners.delete(connectionId);
+              }
+            };
+          },
+          disconnect,
+          close: disconnect,
+        };
+      },
+      serve: async (
+        contract: string,
+        handler: SrvServeHandler,
+        opts?: CallOptions,
+      ): Promise<() => Promise<void>> => {
+        srvServeHandlers.set(contract, handler);
+        try {
+          await call<void>("srv.ready", { contracts: [contract] }, undefined, opts);
+        } catch (err) {
+          srvServeHandlers.delete(contract);
+          throw err;
+        }
+        return async () => {
+          srvServeHandlers.delete(contract);
+          await call<void>("srv.unready", { contracts: [contract] });
+        };
+      },
+    },
     vfs: {
       stat: (path, opts) => call("vfs.stat", { path }, undefined, opts),
       readdir: (path, opts) => call("vfs.readdir", { path }, undefined, opts),

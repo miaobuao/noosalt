@@ -681,6 +681,7 @@ void main() {
             ),
           ],
           serviceEvents: const [],
+          serviceDirectives: const [],
           nextCursor: BigInt.one,
           lagged: false,
         ),

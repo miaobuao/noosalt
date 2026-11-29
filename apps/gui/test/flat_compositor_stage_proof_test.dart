@@ -170,10 +170,62 @@ class _FakeHostGateway implements TrustedHostGateway {
   final StreamController<void> _locked = StreamController<void>.broadcast();
   final StreamController<Map<String, Object?>> _wmEvents =
       StreamController<Map<String, Object?>>.broadcast();
+  final StreamController<HostServiceDirectiveEvent> _serviceDirectives =
+      StreamController<HostServiceDirectiveEvent>.broadcast();
 
   void emitHostModal(bool active) => _hostModal.add(active);
   void emitLocked() => _locked.add(null);
   void emitSpaces(List<HostSpaceSummary> spaces) => _spacesUpdates.add(spaces);
+  void emitServiceDirective(HostServiceDirectiveEvent dir) =>
+      _serviceDirectives.add(dir);
+
+  @override
+  Stream<HostServiceDirectiveEvent> get serviceDirectives =>
+      _serviceDirectives.stream;
+
+  @override
+  Future<HostLaunchedProcess> spawnServiceUnit({
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+  }) async {
+    final pid = _nextPid++;
+    return HostLaunchedProcess(
+      pid: pid,
+      ppid: null,
+      appId: appId,
+      sourceSpaceHex: sourceSpaceHex,
+      name: {'en': appId},
+      iconDataUrl: null,
+      scope: targetSpaceHex == null ? 'home' : 'space',
+      uiKit: false,
+      launchType: 'singleton',
+      treeHashHex: 'hash_$pid',
+      entryPath: '/app/worker.js',
+      entryHtml: 'export {};',
+      appFiles: const [],
+      mounts: const [],
+      capabilities: const [],
+      httpHosts: const [],
+    );
+  }
+
+  final List<({String requestId, String errorCode, String message})>
+      providerLaunchErrors = [];
+
+  @override
+  Future<void> reportProviderLaunchError({
+    required String requestId,
+    required String errorCode,
+    required String message,
+  }) async {
+    providerLaunchErrors.add((
+      requestId: requestId,
+      errorCode: errorCode,
+      message: message,
+    ));
+  }
 
   @override
   Map<String, String> get currentTokens => const {'--ui-bg': '#ffffff'};
@@ -1123,6 +1175,98 @@ void main() {
           // Clicking the occluded floating window s1 via Stage shield raises Seat to s1
           ctrl.handleSurfaceInteracted(s1);
           expect(ctrl.state.seatTarget, s1);
+        } finally {
+          await ctrl.dispose();
+          await gw.dispose();
+        }
+      },
+    );
+
+    test(
+      'Compositor enforces foreground Seat gate on Surface /srv directives and fail-fast ResourceExhausted on busy worker pool',
+      () async {
+        final gw = _FakeHostGateway();
+        final backend = _FakeStageBackend();
+        final ctrl = CompositorController(gateway: gw, backend: backend);
+        try {
+          await ctrl.start();
+
+          // 1. Background / non-focused caller requesting a Surface provider MUST be rejected by the compositor focus gate!
+          gw.emitServiceDirective(
+            const HostServiceDirectiveEvent(
+              kind: 'ensure_provider_unit',
+              requestId: 'req_bg_ui',
+              contract: 'org.example.picker@1',
+              appId: 'org.example.uipicker',
+              unitId: 'main',
+              unitKind: 'surface',
+              callerPid: 9999,
+              callerIsGui: true,
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(gw.providerLaunchErrors, hasLength(1));
+          expect(gw.providerLaunchErrors.single.requestId, 'req_bg_ui');
+          expect(gw.providerLaunchErrors.single.errorCode, 'PermissionDenied');
+
+          // 2. Headless Service directive mounts into isolated WorkerPoolRuntime,
+          //    tracks in-flight calls, disarms ready timer on srv.ready, and reports
+          //    ResourceExhausted fail-fast when all per-domain slots are busy!
+          gw.emitServiceDirective(
+            const HostServiceDirectiveEvent(
+              kind: 'ensure_provider_unit',
+              requestId: 'req_w1',
+              contract: 'org.example.llm@1',
+              appId: 'org.example.llm1',
+              unitId: 'svc',
+              unitKind: 'service',
+              targetSpaceHex: 'aa',
+              callerPid: 10,
+              callerIsGui: true,
+            ),
+          );
+          gw.emitServiceDirective(
+            const HostServiceDirectiveEvent(
+              kind: 'ensure_provider_unit',
+              requestId: 'req_w2',
+              contract: 'org.example.llm@1',
+              appId: 'org.example.llm2',
+              unitId: 'svc',
+              unitKind: 'service',
+              targetSpaceHex: 'aa',
+              callerPid: 10,
+              callerIsGui: true,
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(ctrl.workerPool.activeSlots, hasLength(2));
+
+          // Mark both workers busy with an active call so LRU eviction cannot reclaim either.
+          for (final slot in ctrl.workerPool.activeSlots) {
+            ctrl.workerPool.markReady(slot.pid);
+            ctrl.workerPool.beginCall(slot.pid);
+          }
+
+          // 3rd worker in same domain MUST fail fast with ResourceExhausted back to kernel!
+          gw.emitServiceDirective(
+            const HostServiceDirectiveEvent(
+              kind: 'ensure_provider_unit',
+              requestId: 'req_w3_full',
+              contract: 'org.example.llm@1',
+              appId: 'org.example.llm3',
+              unitId: 'svc',
+              unitKind: 'service',
+              targetSpaceHex: 'aa',
+              callerPid: 10,
+              callerIsGui: true,
+            ),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          expect(gw.providerLaunchErrors.last.requestId, 'req_w3_full');
+          expect(
+            gw.providerLaunchErrors.last.errorCode,
+            'ResourceExhausted',
+          );
         } finally {
           await ctrl.dispose();
           await gw.dispose();

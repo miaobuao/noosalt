@@ -1162,6 +1162,67 @@ pub async fn update_client_preferences(
         .map_err(Into::into)
 }
 
+pub async fn srv_list_instances(
+    node_id: u64,
+    pid: u64,
+    contract: String,
+) -> Result<Vec<dto::ServiceInstanceInfoDto>, ClientErrorDto> {
+    host::srv_list_instances(node_id, pid, contract)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn srv_list_contract_providers(
+    node_id: u64,
+    pid: u64,
+    contract: String,
+) -> Result<Vec<dto::ServiceProviderCandidateDto>, ClientErrorDto> {
+    host::srv_list_contract_providers(node_id, pid, contract)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "host contract binding commit specifies scope, contract, and provider provenance"
+)]
+pub async fn srv_set_contract_binding_by_host(
+    node_id: u64,
+    pid: u64,
+    scope: dto::BindingScopeDto,
+    contract: String,
+    target_package_id: String,
+    target_source_space_hex: Option<String>,
+    target_unit_id: Option<String>,
+) -> Result<(), ClientErrorDto> {
+    host::srv_set_contract_binding_by_host(
+        node_id,
+        pid,
+        scope.into(),
+        contract,
+        target_package_id,
+        target_source_space_hex,
+        target_unit_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn srv_connect_target(
+    node_id: u64,
+    pid: u64,
+    target: dto::ServiceTargetInputDto,
+    version_range: Option<String>,
+) -> Result<dto::ServiceConnectionInfoDto, ClientErrorDto> {
+    let target_input = target.try_into().map_err(ClientErrorDto::from)?;
+    host::srv_connect_target(node_id, pid, target_input, version_range)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 pub async fn srv_connect(
     node_id: u64,
     pid: u64,
@@ -1174,9 +1235,65 @@ pub async fn srv_connect(
         .map_err(Into::into)
 }
 
+pub async fn srv_ready(
+    node_id: u64,
+    pid: u64,
+    contracts: Vec<String>,
+) -> Result<(), ClientErrorDto> {
+    host::srv_ready(node_id, pid, contracts)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn srv_unready(
+    node_id: u64,
+    pid: u64,
+    contracts: Vec<String>,
+) -> Result<(), ClientErrorDto> {
+    host::srv_unready(node_id, pid, contracts)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn srv_report_provider_launch_error(
+    node_id: u64,
+    request_id: String,
+    error_code: ClientErrorCodeDto,
+    message: String,
+) -> Result<bool, ClientErrorDto> {
+    host::srv_report_provider_launch_error(node_id, request_id, error_code.into(), message)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn proc_spawn_service_unit(
+    node_id: u64,
+    app_id: String,
+    source_space_hex: Option<String>,
+    unit_id: String,
+    target_space_hex: Option<String>,
+) -> Result<dto::LaunchedProcessDto, ClientErrorDto> {
+    host::proc_spawn_service_unit(node_id, app_id, source_space_hex, unit_id, target_space_hex)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn srv_send_frame(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+    frame: dto::ServiceFrameInputDto,
+) -> Result<(), ClientErrorDto> {
+    let frame_input = frame.try_into().map_err(ClientErrorDto::from)?;
+    host::srv_send_frame(node_id, pid, connection_id, frame_input)
+        .await
+        .map_err(Into::into)
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "service bus bridge call includes optional binary attachment and out-of-band host approval token"
+    reason = "service bus bridge call includes optional binary attachment, handle attachments, and out-of-band host approval token"
 )]
 pub async fn srv_call(
     node_id: u64,
@@ -1185,15 +1302,21 @@ pub async fn srv_call(
     method: String,
     params_json: String,
     binary_payload: Option<Vec<u8>>,
+    handles: Option<Vec<dto::ServiceHandleAttachmentDto>>,
     host_approval_id: Option<String>,
 ) -> Result<dto::ServiceCallResponseDto, ClientErrorDto> {
-    host::srv_call(
+    host::srv_call_with_handles(
         node_id,
         pid,
         connection_id,
         method,
         params_json,
         binary_payload,
+        handles
+            .unwrap_or_default()
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         host_approval_id,
     )
     .await

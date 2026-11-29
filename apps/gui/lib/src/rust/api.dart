@@ -1034,6 +1034,56 @@ Future<ClientPreferencesDto> updateClientPreferences({
   preferences: preferences,
 );
 
+Future<List<ServiceInstanceInfoDto>> srvListInstances({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String contract,
+}) => GuiBridgeLib.instance.api.crateApiSrvListInstances(
+  nodeId: nodeId,
+  pid: pid,
+  contract: contract,
+);
+
+Future<List<ServiceProviderCandidateDto>> srvListContractProviders({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String contract,
+}) => GuiBridgeLib.instance.api.crateApiSrvListContractProviders(
+  nodeId: nodeId,
+  pid: pid,
+  contract: contract,
+);
+
+Future<void> srvSetContractBindingByHost({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BindingScopeDto scope,
+  required String contract,
+  required String targetPackageId,
+  String? targetSourceSpaceHex,
+  String? targetUnitId,
+}) => GuiBridgeLib.instance.api.crateApiSrvSetContractBindingByHost(
+  nodeId: nodeId,
+  pid: pid,
+  scope: scope,
+  contract: contract,
+  targetPackageId: targetPackageId,
+  targetSourceSpaceHex: targetSourceSpaceHex,
+  targetUnitId: targetUnitId,
+);
+
+Future<ServiceConnectionInfoDto> srvConnectTarget({
+  required BigInt nodeId,
+  required BigInt pid,
+  required ServiceTargetInputDto target,
+  String? versionRange,
+}) => GuiBridgeLib.instance.api.crateApiSrvConnectTarget(
+  nodeId: nodeId,
+  pid: pid,
+  target: target,
+  versionRange: versionRange,
+);
+
 Future<ServiceConnectionInfoDto> srvConnect({
   required BigInt nodeId,
   required BigInt pid,
@@ -1046,6 +1096,64 @@ Future<ServiceConnectionInfoDto> srvConnect({
   versionRange: versionRange,
 );
 
+Future<void> srvReady({
+  required BigInt nodeId,
+  required BigInt pid,
+  required List<String> contracts,
+}) => GuiBridgeLib.instance.api.crateApiSrvReady(
+  nodeId: nodeId,
+  pid: pid,
+  contracts: contracts,
+);
+
+Future<void> srvUnready({
+  required BigInt nodeId,
+  required BigInt pid,
+  required List<String> contracts,
+}) => GuiBridgeLib.instance.api.crateApiSrvUnready(
+  nodeId: nodeId,
+  pid: pid,
+  contracts: contracts,
+);
+
+Future<bool> srvReportProviderLaunchError({
+  required BigInt nodeId,
+  required String requestId,
+  required ClientErrorCodeDto errorCode,
+  required String message,
+}) => GuiBridgeLib.instance.api.crateApiSrvReportProviderLaunchError(
+  nodeId: nodeId,
+  requestId: requestId,
+  errorCode: errorCode,
+  message: message,
+);
+
+Future<LaunchedProcessDto> procSpawnServiceUnit({
+  required BigInt nodeId,
+  required String appId,
+  String? sourceSpaceHex,
+  required String unitId,
+  String? targetSpaceHex,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnServiceUnit(
+  nodeId: nodeId,
+  appId: appId,
+  sourceSpaceHex: sourceSpaceHex,
+  unitId: unitId,
+  targetSpaceHex: targetSpaceHex,
+);
+
+Future<void> srvSendFrame({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String connectionId,
+  required ServiceFrameInputDto frame,
+}) => GuiBridgeLib.instance.api.crateApiSrvSendFrame(
+  nodeId: nodeId,
+  pid: pid,
+  connectionId: connectionId,
+  frame: frame,
+);
+
 Future<ServiceCallResponseDto> srvCall({
   required BigInt nodeId,
   required BigInt pid,
@@ -1053,6 +1161,7 @@ Future<ServiceCallResponseDto> srvCall({
   required String method,
   required String paramsJson,
   Uint8List? binaryPayload,
+  List<ServiceHandleAttachmentDto>? handles,
   String? hostApprovalId,
 }) => GuiBridgeLib.instance.api.crateApiSrvCall(
   nodeId: nodeId,
@@ -1061,6 +1170,7 @@ Future<ServiceCallResponseDto> srvCall({
   method: method,
   paramsJson: paramsJson,
   binaryPayload: binaryPayload,
+  handles: handles,
   hostApprovalId: hostApprovalId,
 );
 

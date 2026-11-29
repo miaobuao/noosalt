@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../bridge/web_shell_service.dart';
 import '../runtime/host_http_proxy.dart';
 import '../runtime/host_rpc_dispatcher.dart';
 import '../rust/api/dto.dart';
@@ -36,6 +37,8 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
       StreamController<HostDerivedSpawnEvent>.broadcast();
   final StreamController<HostProcessEvent> _processEventsCtrl =
       StreamController<HostProcessEvent>.broadcast();
+  final StreamController<HostServiceDirectiveEvent> _serviceDirectivesCtrl =
+      StreamController<HostServiceDirectiveEvent>.broadcast();
 
   Map<String, String> _tokens = const {};
   Map<String, Object?> _env = const {};
@@ -45,6 +48,7 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   bool _lastModalActive = false;
   bool _disposed = false;
   VoidCallback? _unsubServiceEvents;
+  VoidCallback? _unsubServiceDirectives;
   final Map<int, String> _domainByPid = <int, String>{};
 
   HostGatewayImpl({
@@ -69,6 +73,40 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     _unsubServiceEvents = controller.addServiceEventListener(
       nodeId,
       (ev) => _rpcDispatcher.dispatchServiceEvent(ev),
+    );
+    _unsubServiceDirectives = controller.addServiceDirectiveListener(
+      nodeId,
+      _handleServiceDirective,
+    );
+  }
+
+  void _handleServiceDirective(ServiceBusDirectiveDto dir) {
+    if (_disposed) return;
+    final kind = switch (dir.kind) {
+      ServiceBusDirectiveKindDto.ensureProviderUnit => 'ensure_provider_unit',
+      ServiceBusDirectiveKindDto.terminateIdleWorker => 'terminate_idle_worker',
+    };
+    final unitKind = switch (dir.unitKind) {
+      UnitKindDto.surface => 'surface',
+      UnitKindDto.service => 'service',
+      UnitKindDto.oneshot => 'oneshot',
+      null => null,
+    };
+    _serviceDirectivesCtrl.add(
+      HostServiceDirectiveEvent(
+        kind: kind,
+        requestId: dir.requestId,
+        contract: dir.contract,
+        appId: dir.appId,
+        sourceSpaceHex: dir.sourceSpaceHex,
+        unitId: dir.unitId,
+        unitKind: unitKind,
+        targetSpaceHex: dir.targetSpaceHex,
+        callerPid: dir.callerPid?.toInt(),
+        callerIsGui: dir.callerIsGui ?? false,
+        workerPid: dir.workerPid?.toInt(),
+        reason: dir.reason,
+      ),
     );
   }
 
@@ -108,6 +146,10 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
 
   @override
   Stream<HostProcessEvent> get processEvents => _processEventsCtrl.stream;
+
+  @override
+  Stream<HostServiceDirectiveEvent> get serviceDirectives =>
+      _serviceDirectivesCtrl.stream;
 
   void updateDesignState({
     required Map<String, String> tokens,
@@ -424,6 +466,44 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
   }
 
   @override
+  Future<HostLaunchedProcess> spawnServiceUnit({
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+  }) async {
+    final launched = await controller.procSpawnServiceUnit(
+      appId: appId,
+      sourceSpaceHex: sourceSpaceHex,
+      unitId: unitId,
+      targetSpaceHex: targetSpaceHex,
+      nodeId: nodeId,
+    );
+    _rpcDispatcher.registerChildProcess(
+      launched,
+      domainHex: targetSpaceHex,
+    );
+    if (targetSpaceHex != null && targetSpaceHex.isNotEmpty) {
+      _domainByPid[launched.pid.toInt()] = targetSpaceHex;
+    }
+    return _mapProcess(launched);
+  }
+
+  @override
+  Future<void> reportProviderLaunchError({
+    required String requestId,
+    required String errorCode,
+    required String message,
+  }) async {
+    await controller.srvReportProviderLaunchError(
+      requestId: requestId,
+      errorCode: parseClientErrorCodeWire(errorCode),
+      message: message,
+      nodeId: nodeId,
+    );
+  }
+
+  @override
   Future<List<int>> killProcess({required int pid}) async {
     final killed = await controller.gateway.procKill(
       nodeId: nodeId,
@@ -568,6 +648,7 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     if (_disposed) return;
     _disposed = true;
     _unsubServiceEvents?.call();
+    _unsubServiceDirectives?.call();
     controller.removeListener(_onControllerChanged);
     controller.rootModalDepth.removeListener(_onModalDepthChanged);
     await _rpcDispatcher.dispose();
@@ -579,5 +660,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     await _kernelWmEventsCtrl.close();
     await _derivedSpawnsCtrl.close();
     await _processEventsCtrl.close();
+    await _serviceDirectivesCtrl.close();
   }
 }

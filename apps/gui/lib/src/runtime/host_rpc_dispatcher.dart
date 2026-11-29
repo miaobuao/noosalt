@@ -607,6 +607,145 @@ class HostRpcDispatcher {
     return Uint8List(0);
   }
 
+  Uint8List? _extractBinaryAttachment(Map<String, dynamic> map) {
+    for (final key in const ['bytes', 'payload', 'data', 'input']) {
+      if (!map.containsKey(key)) continue;
+      final raw = map[key];
+      if (raw == null) {
+        if (key != 'data') map.remove(key);
+        continue;
+      }
+      if (raw is Uint8List) {
+        map.remove(key);
+        return raw;
+      }
+      if (raw is List<int>) {
+        map.remove(key);
+        return Uint8List.fromList(raw);
+      }
+      if (raw is List && key == 'bytes') {
+        final bytes = Uint8List(raw.length);
+        for (var i = 0; i < raw.length; i++) {
+          final e = raw[i];
+          if (e is! int || e < 0 || e > 255) {
+            throw ArgumentError('invalid binary byte array element at index $i');
+          }
+          bytes[i] = e;
+        }
+        map.remove(key);
+        return bytes;
+      }
+    }
+    if (map['payload'] is Map) {
+      final nested = Map<String, dynamic>.from(map['payload'] as Map);
+      for (final key in const ['bytes', 'data', 'input']) {
+        final raw = nested[key];
+        if (raw is Uint8List) {
+          nested.remove(key);
+          if (nested.isEmpty) {
+            map.remove('payload');
+          } else {
+            map['payload'] = nested;
+          }
+          return raw;
+        }
+      }
+    }
+    return null;
+  }
+
+  ServiceTargetInputDto _parseSrvTargetInput(Map<String, dynamic> params) {
+    final targetRaw = params['target'];
+    if (targetRaw is Map) {
+      final t = Map<String, dynamic>.from(targetRaw);
+      final kind = t['kind']?.toString().trim().toLowerCase();
+      final contract =
+          _optionalTrimmedString(t['contract']) ??
+          _optionalTrimmedString(t['serviceId']) ??
+          '';
+      if (contract.isEmpty) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'contract is required',
+        );
+      }
+      if (kind == 'instance') {
+        final instanceId = _optionalTrimmedString(t['instanceId']) ?? '';
+        if (instanceId.isEmpty) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.invalidInput,
+            'instanceId is required for instance target',
+          );
+        }
+        return ServiceTargetInputDto(
+          kind: ServiceTargetKindDto.instance,
+          contract: contract,
+          instanceId: instanceId,
+        );
+      }
+      return ServiceTargetInputDto(
+        kind: ServiceTargetKindDto.contract,
+        contract: contract,
+        spaceHex: _optionalTrimmedString(t['spaceHex']),
+      );
+    }
+    final contract =
+        _optionalTrimmedString(params['contract']) ??
+        _optionalTrimmedString(params['serviceId']) ??
+        '';
+    if (contract.isEmpty) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        'serviceId or contract is required',
+      );
+    }
+    final instanceId = _optionalTrimmedString(params['instanceId']);
+    if (instanceId != null) {
+      return ServiceTargetInputDto(
+        kind: ServiceTargetKindDto.instance,
+        contract: contract,
+        instanceId: instanceId,
+      );
+    }
+    return ServiceTargetInputDto(
+      kind: ServiceTargetKindDto.contract,
+      contract: contract,
+      spaceHex: _optionalTrimmedString(params['spaceHex']),
+    );
+  }
+
+  List<ServiceHandleAttachmentDto>? _parseSrvHandleAttachments(Object? raw) {
+    if (raw is! List || raw.isEmpty) return null;
+    final out = <ServiceHandleAttachmentDto>[];
+    for (final item in raw) {
+      if (item is! Map) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'handles entries must be objects',
+        );
+      }
+      final path = _optionalTrimmedString(item['path']);
+      if (path == null) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'handle attachment requires path',
+        );
+      }
+      final scopeRaw = item['scope']?.toString().trim().toLowerCase();
+      final scope = scopeRaw == 'connection'
+          ? InboundHandleScopeDto.connection
+          : InboundHandleScopeDto.call;
+      out.add(
+        ServiceHandleAttachmentDto(
+          path: path,
+          writable: item['writable'] == true,
+          scope: scope,
+        ),
+      );
+    }
+    return out;
+  }
+
   Map<String, Object?> _finishSaveAsTarget(
     BigInt desktopPid,
     BigInt callerPid,
@@ -1669,69 +1808,30 @@ class HostRpcDispatcher {
     if (trimmedConnId != null &&
         trimmedConnId.isNotEmpty &&
         method != 'sys.connect' &&
-        method != 'sys.disconnect') {
+        method != 'sys.disconnect' &&
+        method != 'srv.connect' &&
+        method != 'srv.disconnect' &&
+        method != 'srv.ready' &&
+        method != 'srv.unready' &&
+        method != 'srv.listInstances' &&
+        method != 'srv.callChunk' &&
+        method != 'srv.callReply' &&
+        method != 'srv.callError' &&
+        method != 'srv.callCancel' &&
+        method != 'srv.emit' &&
+        method != 'srv.ack') {
       final forwardedParams = Map<String, dynamic>.from(params);
-      Uint8List? binaryPayload;
-      for (final key in const ['bytes', 'payload', 'data', 'input']) {
-        if (forwardedParams.containsKey(key)) {
-          final raw = forwardedParams[key];
-          if (raw == null) {
-            forwardedParams.remove(key);
-            continue;
-          }
-          if (raw is Uint8List) {
-            binaryPayload = raw;
-            forwardedParams.remove(key);
-            break;
-          }
-          if (raw is List<int>) {
-            binaryPayload = Uint8List.fromList(raw);
-            forwardedParams.remove(key);
-            break;
-          }
-          if (raw is List) {
-            final bytes = Uint8List(raw.length);
-            for (var i = 0; i < raw.length; i++) {
-              final e = raw[i];
-              if (e is! int || e < 0 || e > 255) {
-                throw ArgumentError(
-                  'invalid binary byte array element at index $i',
-                );
-              }
-              bytes[i] = e;
-            }
-            binaryPayload = bytes;
-            forwardedParams.remove(key);
-            break;
-          }
-        }
-      }
-      if (binaryPayload == null && forwardedParams['payload'] is Map) {
-        final nested = Map<String, dynamic>.from(
-          forwardedParams['payload'] as Map,
-        );
-        for (final key in const ['bytes', 'data', 'input']) {
-          final raw = nested[key];
-          if (raw is Uint8List) {
-            binaryPayload = raw;
-            nested.remove(key);
-            break;
-          }
-        }
-        if (binaryPayload != null) {
-          if (nested.isEmpty) {
-            forwardedParams.remove('payload');
-          } else {
-            forwardedParams['payload'] = nested;
-          }
-        }
-      }
+      final parsedHandles = _parseSrvHandleAttachments(
+        forwardedParams.remove('__srvHandles'),
+      );
+      final binaryPayload = _extractBinaryAttachment(forwardedParams);
       final resp = await controller.srvCall(
         pid,
         trimmedConnId,
         method,
         jsonEncode(forwardedParams),
         binaryPayload: binaryPayload,
+        handles: parsedHandles,
         hostApprovalId: null,
         nodeId: nodeId,
       );
@@ -2428,16 +2528,72 @@ class HostRpcDispatcher {
           desk.pid,
           actionDescription: 'open permission request sheet',
         );
+        String? userlandSrvContract;
+        List<ServiceProviderCandidateDto> srvCandidates = const [];
+        List<CapabilityProviderCandidate> sheetProviders = const [];
+        if (reqTarget.kind == PermissionTargetKindDto.capability) {
+          final key = reqTarget.key ?? '';
+          if (key.startsWith('srv:connect:')) {
+            final contract = key.substring('srv:connect:'.length).trim();
+            if (contract.isNotEmpty &&
+                contract != '*' &&
+                !contract.startsWith('kernel.')) {
+              userlandSrvContract = contract;
+              try {
+                srvCandidates = await controller.srvListContractProviders(
+                  pid,
+                  contract,
+                  nodeId: nodeId,
+                );
+                if (srvCandidates.length > 1 &&
+                    !srvCandidates.any((c) => c.isBound)) {
+                  sheetProviders = <CapabilityProviderCandidate>[
+                    for (final c in srvCandidates)
+                      CapabilityProviderCandidate(
+                        id: '${c.packageRefKey}::${c.unitId}',
+                        label: _resolveAppLabel(c.name, c.appId),
+                      ),
+                  ];
+                }
+              } catch (_) {
+                srvCandidates = const [];
+                sheetProviders = const [];
+              }
+            }
+          }
+        }
         final sheetChoice = await uiDelegate.showCapabilityGrant(
           appName: _resolveAppLabel(targetApp.name, targetApp.appId),
           target: reqTarget,
           handle: prepared.handle,
           reason: callerReason ?? prepared.reason,
+          providerCandidates: sheetProviders,
         );
+        final decision = sheetChoice?.decision ?? PermissionDecisionDto.prompt;
+        if (userlandSrvContract != null &&
+            sheetChoice?.selectedProviderId != null &&
+            (decision == PermissionDecisionDto.grantSession ||
+                decision == PermissionDecisionDto.grantPersistent)) {
+          final chosenId = sheetChoice!.selectedProviderId!;
+          for (final c in srvCandidates) {
+            if ('${c.packageRefKey}::${c.unitId}' == chosenId) {
+              await controller.srvSetContractBindingByHost(
+                pid: pid,
+                scope: BindingScopeDto.space,
+                contract: userlandSrvContract,
+                targetPackageId: c.appId,
+                targetSourceSpaceHex: c.sourceSpaceHex,
+                targetUnitId: c.unitId,
+                nodeId: nodeId,
+              );
+              break;
+            }
+          }
+        }
         final committed = await controller.permissionsCommitApproval(
           pid: pid,
           approvalId: prepared.approvalId!,
-          decision: sheetChoice?.decision ?? PermissionDecisionDto.prompt,
+          decision: decision,
           nodeId: nodeId,
         );
         _applyPermissionProcessUpdates(committed.updates, desk);
@@ -2559,26 +2715,220 @@ class HostRpcDispatcher {
           handle: hostCommitted.handle,
         );
 
-      case 'sys.connect':
-        final serviceId = params['serviceId']?.toString().trim() ?? '';
-        if (serviceId.isEmpty) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.invalidInput,
-            'serviceId is required',
-          );
-        }
-        final versionRange = _optionalTrimmedString(params['versionRange']);
-        final conn = await controller.srvConnect(
+      case 'srv.listInstances':
+        final listContract = _requireNonEmptyString(params, 'contract');
+        final instances = await controller.srvListInstances(
           pid,
-          serviceId,
+          listContract,
+          nodeId: nodeId,
+        );
+        return <Map<String, Object?>>[
+          for (final inst in instances)
+            <String, Object?>{
+              'instanceId': inst.instanceId,
+              'pid': inst.pid.toInt(),
+              'appId': inst.appId,
+              'sourceSpaceHex': inst.sourceSpaceHex,
+              'unitId': inst.unitId,
+              'unitKind': switch (inst.unitKind) {
+                UnitKindDto.surface => 'surface',
+                UnitKindDto.service => 'service',
+                UnitKindDto.oneshot => 'oneshot',
+              },
+              'contextDomainHex': inst.contextDomainHex,
+              'contracts': inst.contracts,
+            },
+        ];
+
+      case 'srv.connect':
+      case 'sys.connect':
+        final targetInput = _parseSrvTargetInput(params);
+        final versionRange = _optionalTrimmedString(params['versionRange']);
+        final conn = await controller.srvConnectTarget(
+          pid,
+          targetInput,
           versionRange: versionRange,
           nodeId: nodeId,
         );
         return <String, Object?>{
           'connectionId': conn.connectionId,
           'serviceId': conn.serviceId,
+          'endpointKind': conn.endpointKind == ServiceEndpointKindDto.userland
+              ? 'userland'
+              : 'kernel',
+          if (conn.providerPid != null) 'providerPid': conn.providerPid!.toInt(),
+          if (conn.providerAppId != null) 'providerAppId': conn.providerAppId,
         };
 
+      case 'srv.ready':
+        final rawContracts = params['contracts'];
+        final contracts = rawContracts is List
+            ? [for (final item in rawContracts) item.toString().trim()]
+                .where((s) => s.isNotEmpty)
+                .toList()
+            : <String>[];
+        await controller.srvReady(pid, contracts, nodeId: nodeId);
+        return null;
+
+      case 'srv.unready':
+        final rawUnready = params['contracts'];
+        final unreadyContracts = rawUnready is List
+            ? [for (final item in rawUnready) item.toString().trim()]
+                .where((s) => s.isNotEmpty)
+                .toList()
+            : <String>[];
+        await controller.srvUnready(pid, unreadyContracts, nodeId: nodeId);
+        return null;
+
+      case 'srv.call':
+        final callConnId = _requireNonEmptyString(params, 'connectionId');
+        final callMethod = _requireNonEmptyString(params, 'method');
+        final rawCallParams = params['params'];
+        final callParamsMap = rawCallParams is Map
+            ? Map<String, dynamic>.from(rawCallParams)
+            : <String, dynamic>{};
+        Uint8List? callBinary = _extractBinaryAttachment(
+          Map<String, dynamic>.from(params)..remove('params'),
+        );
+        callBinary ??= _extractBinaryAttachment(callParamsMap);
+        final callHandles = _parseSrvHandleAttachments(params['handles']);
+        final callResp = await controller.srvCall(
+          pid,
+          callConnId,
+          callMethod,
+          jsonEncode(callParamsMap),
+          binaryPayload: callBinary,
+          handles: callHandles,
+          hostApprovalId: null,
+          nodeId: nodeId,
+        );
+        if (callResp.pendingApproval != null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'native host confirmation required',
+          );
+        }
+        final decoded = callResp.resultJson.trim().isEmpty
+            ? null
+            : jsonDecode(callResp.resultJson);
+        final bin = callResp.binary;
+        if (bin != null) {
+          final out = decoded is Map
+              ? Map<String, Object?>.from(decoded)
+              : <String, Object?>{};
+          out[bin.key] = bin.payload;
+          return out;
+        }
+        return decoded;
+
+      case 'srv.callChunk':
+        final chunkConnId = _requireNonEmptyString(params, 'connectionId');
+        final chunkCallId = _requireNonEmptyString(params, 'callId');
+        final chunkCopy = Map<String, dynamic>.from(params);
+        final chunkBin = _extractBinaryAttachment(chunkCopy);
+        await controller.srvSendFrame(
+          pid,
+          chunkConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.callChunk,
+            callId: chunkCallId,
+            dataJson: jsonEncode(chunkCopy['data']),
+            binaryPayload: chunkBin,
+            handles: const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.callReply':
+        final replyConnId = _requireNonEmptyString(params, 'connectionId');
+        final replyCallId = _requireNonEmptyString(params, 'callId');
+        final replyCopy = Map<String, dynamic>.from(params);
+        final replyBin = _extractBinaryAttachment(replyCopy);
+        final replyHandles = _parseSrvHandleAttachments(replyCopy['handles']);
+        await controller.srvSendFrame(
+          pid,
+          replyConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.callReply,
+            callId: replyCallId,
+            dataJson: jsonEncode(replyCopy['data']),
+            binaryPayload: replyBin,
+            handles: replyHandles ?? const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.callError':
+        final errConnId = _requireNonEmptyString(params, 'connectionId');
+        final errCallId = _requireNonEmptyString(params, 'callId');
+        await controller.srvSendFrame(
+          pid,
+          errConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.callError,
+            callId: errCallId,
+            errorCode: parseClientErrorCodeWire(params['errorCode']?.toString()),
+            message: params['message']?.toString() ?? 'service error',
+            handles: const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.callCancel':
+        final cancelConnId = _requireNonEmptyString(params, 'connectionId');
+        final cancelCallId = _requireNonEmptyString(params, 'callId');
+        await controller.srvSendFrame(
+          pid,
+          cancelConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.callCancel,
+            callId: cancelCallId,
+            handles: const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.emit':
+        final emitConnId = _requireNonEmptyString(params, 'connectionId');
+        final emitName = _requireNonEmptyString(params, 'event');
+        final emitCopy = Map<String, dynamic>.from(params);
+        final emitBin = _extractBinaryAttachment(emitCopy);
+        await controller.srvSendFrame(
+          pid,
+          emitConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.emit,
+            eventName: emitName,
+            dataJson: jsonEncode(emitCopy['data']),
+            binaryPayload: emitBin,
+            handles: const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.ack':
+        final ackConnId = _requireNonEmptyString(params, 'connectionId');
+        final frameCount = (params['frameCount'] as num?)?.toInt() ?? 1;
+        final byteCount = (params['byteCount'] as num?)?.toInt() ?? 0;
+        await controller.srvSendFrame(
+          pid,
+          ackConnId,
+          ServiceFrameInputDto(
+            kind: ServiceFrameKindDto.ack,
+            frameCount: frameCount < 0 ? 0 : frameCount,
+            byteCount: byteCount < 0 ? 0 : byteCount,
+            handles: const [],
+          ),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'srv.disconnect':
       case 'sys.disconnect':
         final connectionId = params['connectionId']?.toString().trim() ?? '';
         if (connectionId.isEmpty) {

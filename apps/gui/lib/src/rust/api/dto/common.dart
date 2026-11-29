@@ -7,9 +7,10 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+import 'runtime.dart';
 import 'services.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 enum BundleKindDto { pairing, invitation, recoveryAssist }
 
@@ -47,6 +48,9 @@ enum ClientErrorCodeDto {
   alreadyExists,
   duplicateAccount,
   permissionDenied,
+  permissionPromptRequired,
+  resourceExhausted,
+  timeout,
   keyHostUnavailable,
   storageBusy,
   storageCorrupt,
@@ -150,6 +154,7 @@ enum NodeIdentityStateDto { uninitialized, locked, unlocked }
 class WatchBatchDto {
   final List<WatchEventDto> events;
   final List<ServiceEventDto> serviceEvents;
+  final List<ServiceBusDirectiveDto> serviceDirectives;
   final BigInt nextCursor;
   final bool lagged;
   final ClientErrorDto? fault;
@@ -157,6 +162,7 @@ class WatchBatchDto {
   const WatchBatchDto({
     required this.events,
     required this.serviceEvents,
+    required this.serviceDirectives,
     required this.nextCursor,
     required this.lagged,
     this.fault,
@@ -166,6 +172,7 @@ class WatchBatchDto {
   int get hashCode =>
       events.hashCode ^
       serviceEvents.hashCode ^
+      serviceDirectives.hashCode ^
       nextCursor.hashCode ^
       lagged.hashCode ^
       fault.hashCode;
@@ -177,6 +184,7 @@ class WatchBatchDto {
           runtimeType == other.runtimeType &&
           events == other.events &&
           serviceEvents == other.serviceEvents &&
+          serviceDirectives == other.serviceDirectives &&
           nextCursor == other.nextCursor &&
           lagged == other.lagged &&
           fault == other.fault;
