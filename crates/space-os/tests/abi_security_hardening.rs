@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+const PKG_WORKBENCH: &str = "sys.workbench";
+
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
@@ -29,9 +31,8 @@ use space_os::runtime_services::manifest::{
     CAP_INTENT_SECURITY, CAP_INTENT_SET_HOST_ASSET, CAP_IO_HTTP, CAP_IO_MEDIA, CAP_PUBSUB_WATCH,
     CAP_SYS_HOST, CAP_SYS_PKG, CAP_SYS_SERVICE, CAP_SYS_SPACES, CAP_SYS_WM, CAP_VFS_MOUNT,
     CONTRACT_SURFACE_FILES, CONTRACT_SURFACE_WM, DomainKind, DomainManageScope, DomainReadScope,
-    GrantedCapability, HostCapabilityScope, PKG_WORKBENCH, PkgScope, SecurityActionGroup,
-    VfsMountGrant, VfsMountMode, VfsMountPartition, VfsMountScope,
-    validate_capability_mutual_exclusion,
+    GrantedCapability, HostCapabilityScope, PkgScope, SecurityActionGroup, VfsMountGrant,
+    VfsMountMode, VfsMountPartition, VfsMountScope, validate_capability_mutual_exclusion,
 };
 use space_os::runtime_services::model::HostAssetMediaKind;
 use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
@@ -1667,7 +1668,6 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
     let conflict_err = AppManifest::parse_validated(
         conflicting_manifest.to_string().as_bytes(),
         "org.example.conflict",
-        false,
     )
     .expect_err("conflicting mount_point subpaths across units must be rejected");
     assert!(
@@ -1700,12 +1700,9 @@ async fn multi_unit_oneshot_dedup_surface_handlers_mount_conflict_and_no_compres
             ]
         }
     });
-    let parsed = AppManifest::parse_validated(
-        multi_manifest.to_string().as_bytes(),
-        "org.example.multi",
-        false,
-    )
-    .expect("valid multi manifest");
+    let parsed =
+        AppManifest::parse_validated(multi_manifest.to_string().as_bytes(), "org.example.multi")
+            .expect("valid multi manifest");
     assert_eq!(parsed.file_handlers.len(), 1);
     assert_eq!(parsed.file_handlers[0].id, "surface-open");
 
@@ -1936,8 +1933,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(
             exfil_manifest.to_string().as_bytes(),
-            "org.example.exfilfiles",
-            false,
+            "org.example.exfilfiles"
         )
         .is_err(),
         "manifest combining vfs:mount(all_spaces, files) and io:http MUST be rejected"
@@ -1960,8 +1956,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(
             dual_mount_manifest.to_string().as_bytes(),
-            "org.example.dualmount",
-            false,
+            "org.example.dualmount"
         )
         .is_err(),
         "manifest combining vfs:mount(all_spaces, files) and vfs:mount(all_spaces, apps) MUST be rejected"
@@ -2000,8 +1995,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(
             split_exfil_manifest.to_string().as_bytes(),
-            "org.example.splitexfil",
-            false,
+            "org.example.splitexfil"
         )
         .is_err(),
         "multi-unit package splitting vfs:mount(all_spaces, files) and io:http MUST be rejected"
@@ -2057,8 +2051,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(
             own_data_exfil_manifest.to_string().as_bytes(),
-            "org.example.exfilchat",
-            false,
+            "org.example.exfilchat"
         )
         .is_err(),
         "manifest combining vfs:mount(all_spaces, own_data) and io:http MUST be rejected"
@@ -2082,8 +2075,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
     assert!(
         AppManifest::parse_validated(
             mic_no_reason.to_string().as_bytes(),
-            "org.example.micnoreason",
-            false,
+            "org.example.micnoreason"
         )
         .is_err(),
         "tier-2 microphone capability without reason MUST be rejected"
@@ -2109,12 +2101,8 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            mic_bg_service.to_string().as_bytes(),
-            "org.example.micbg",
-            false,
-        )
-        .is_err(),
+        AppManifest::parse_validated(mic_bg_service.to_string().as_bytes(), "org.example.micbg")
+            .is_err(),
         "headless service unit requesting microphone capability MUST be rejected"
     );
 
@@ -3441,7 +3429,7 @@ async fn custom_workbench_process_lifecycle_follows_compositor_capability_not_bu
 
     // 2. Uninstalling the custom workbench package still tears down its running process cleanly.
     let uninstall =
-        h.pm.uninstall_package(space_a, custom_wb_id)
+        h.pm.uninstall_package(Some(space_a), custom_wb_id)
             .await
             .expect("uninstall custom workbench");
     assert!(uninstall.removed);
@@ -3492,8 +3480,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
         assert!(
             AppManifest::parse_validated(
                 coarse_etc.to_string().as_bytes(),
-                "org.example.coarseetc",
-                false
+                "org.example.coarseetc"
             )
             .is_err(),
             "coarse 'etc' partition for scope '{scope}' MUST be rejected"
@@ -3827,8 +3814,7 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
     assert!(
         AppManifest::parse_validated(
             split_domain_http.to_string().as_bytes(),
-            "org.example.splitdomhttp",
-            false
+            "org.example.splitdomhttp"
         )
         .is_err(),
         "multi-unit split combining domain:read(all_spaces) and io:http MUST be rejected"
@@ -3853,12 +3839,8 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             ]
         }
     });
-    AppManifest::parse_validated(
-        app_store_manifest.to_string().as_bytes(),
-        "sys.app-store",
-        true,
-    )
-    .expect("sys.app-store (current_space, own_data) + (all_spaces, apps) MUST be allowed");
+    AppManifest::parse_validated(app_store_manifest.to_string().as_bytes(), "sys.app-store")
+        .expect("sys.app-store (current_space, own_data) + (all_spaces, apps) MUST be allowed");
 
     //    (b) Files + read-only member directory, Chat + member directory + aliases, and single-space + HTTP.
     let allowed_sets: Vec<(&str, DomainKind, Vec<GrantedCapability>)> = vec![
@@ -4327,12 +4309,8 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            empty_actions.to_string().as_bytes(),
-            "org.example.secempty",
-            false
-        )
-        .is_err(),
+        AppManifest::parse_validated(empty_actions.to_string().as_bytes(), "org.example.secempty")
+            .is_err(),
         "intent:security with empty actions MUST be rejected"
     );
 
@@ -4357,8 +4335,7 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
     assert!(
         AppManifest::parse_validated(
             headless_sec.to_string().as_bytes(),
-            "org.example.secheadless",
-            false
+            "org.example.secheadless"
         )
         .is_err(),
         "headless service unit MUST NOT request intent:security"

@@ -80,7 +80,6 @@ impl From<model::ProcessKindInfo> for ProcessKindDto {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageInstallStatusDto {
-    BuiltIn,
     NotInstalled,
     Installed,
     UpdateAvailable,
@@ -89,7 +88,6 @@ pub enum PackageInstallStatusDto {
 impl From<model::PackageInstallStatusKind> for PackageInstallStatusDto {
     fn from(v: model::PackageInstallStatusKind) -> Self {
         match v {
-            model::PackageInstallStatusKind::BuiltIn => Self::BuiltIn,
             model::PackageInstallStatusKind::NotInstalled => Self::NotInstalled,
             model::PackageInstallStatusKind::Installed => Self::Installed,
             model::PackageInstallStatusKind::UpdateAvailable => Self::UpdateAvailable,
@@ -255,7 +253,6 @@ pub struct PackageSummaryDto {
     pub description: Option<HashMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeDto,
-    pub built_in: bool,
     pub availability: PackageAvailabilityDto,
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
@@ -288,7 +285,6 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             description: v.description.map(|m| m.into_iter().collect()),
             ui_kit: v.ui_kit,
             launch_type: v.launch_type.into(),
-            built_in: v.built_in,
             availability: v.availability.into(),
             source_path: v.source_path,
             install_status: v.install_status.into(),
@@ -372,7 +368,6 @@ pub struct LaunchedProcessDto {
     pub scope: DomainKindDto,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeDto,
-    pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
     pub entry_html: String,
@@ -395,7 +390,6 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             scope: v.scope.into(),
             ui_kit: v.ui_kit,
             launch_type: v.launch_type.into(),
-            built_in: v.built_in,
             tree_hash_hex: v.tree_hash_hex,
             entry_path: v.entry_path,
             entry_html: v.entry_html,
@@ -507,7 +501,6 @@ pub struct OpenHandlerCandidateDto {
     pub source_space_hex: Option<String>,
     pub name: HashMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierDto,
     pub match_reason: String,
@@ -520,7 +513,6 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
             source_space_hex: v.source_space_hex,
             name: v.name.into_iter().collect(),
             icon_data_url: v.icon_data_url,
-            built_in: v.built_in,
             handler_id: v.handler_id,
             tier: v.tier.into(),
             match_reason: v.match_reason,

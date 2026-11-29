@@ -365,7 +365,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
             {(sid) => (
               <div class="inline-flex items-center gap-2 rounded-xl border border-[var(--ui-primary)]/35 bg-[var(--ui-surface)]/90 px-3 py-1.5 shadow-sm">
                 <AppIcon
-                  appId={draggedInst()?.appId ?? "sys.workbench"}
+                  appId={draggedInst()?.appId ?? ""}
                   iconDataUrl={draggedInst()?.iconDataUrl}
                   size={16}
                 />
@@ -430,7 +430,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                         {(sid) => (
                           <>
                             <AppIcon
-                              appId={draggedInst()?.appId ?? "sys.workbench"}
+                              appId={draggedInst()?.appId ?? ""}
                               iconDataUrl={draggedInst()?.iconDataUrl}
                               size={14}
                             />
@@ -477,7 +477,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                     )}
                   >
                     <AppIcon
-                      appId={inst()?.appId ?? "sys.workbench"}
+                      appId={inst()?.appId ?? ""}
                       iconDataUrl={inst()?.iconDataUrl}
                       size={15}
                     />
@@ -875,7 +875,7 @@ export function WorkspaceCanvas(props: WorkspaceCanvasProps) {
                       class="ns-anim-pop pointer-events-none fixed z-50 flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[9px] border border-[var(--ui-primary)]/45 bg-[var(--ui-surface)]/95 px-2.5 text-xs font-medium text-[var(--ui-ink)] shadow-lg backdrop-blur-sm"
                     >
                       <AppIcon
-                        appId={inst()?.appId ?? "sys.workbench"}
+                        appId={inst()?.appId ?? ""}
                         iconDataUrl={inst()?.iconDataUrl}
                         size={14}
                       />

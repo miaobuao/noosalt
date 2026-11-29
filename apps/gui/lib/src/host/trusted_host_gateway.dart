@@ -27,7 +27,6 @@ class HostLaunchedProcess {
   final String scope;
   final bool uiKit;
   final String launchType;
-  final bool builtIn;
   final String treeHashHex;
   final String entryPath;
   final String entryHtml;
@@ -46,7 +45,6 @@ class HostLaunchedProcess {
     required this.scope,
     required this.uiKit,
     required this.launchType,
-    required this.builtIn,
     required this.treeHashHex,
     required this.entryPath,
     required this.entryHtml,

@@ -28,22 +28,24 @@ use super::instances::{
 };
 use super::manifest::{
     Actor, ApprovedMount, CONTRACT_SURFACE_WM, ContextDomain, DomainKind, DomainManageScope,
-    DomainReadScope, GrantedCapability, LaunchType, PKG_WORKBENCH, PackageRef, PkgScope,
-    RequestedMount, SecurityActionGroup, UnitActivation, UnitKind, UnitSpec, UnitSubject,
-    UnitTrigger, VfsMountGrant, VfsMountMode, VfsMountPartition, VfsMountScope,
-    collect_tree_entries, guess_bundle_mime, http_host_matches_pattern, is_reserved_system_package,
-    load_safe_icon_data_url, parse_capability_set, topic_pattern_matches, validate_app_mount_point,
-    validate_capability_mutual_exclusion, validate_event_topic, validate_package_id,
+    DomainReadScope, GrantedCapability, LaunchType, PackageRef, PkgScope, RequestedMount,
+    SecurityActionGroup, UnitActivation, UnitKind, UnitSpec, UnitSubject, UnitTrigger,
+    VfsMountGrant, VfsMountMode, VfsMountPartition, VfsMountScope, collect_tree_entries,
+    guess_bundle_mime, http_host_matches_pattern, load_safe_icon_data_url, parse_capability_set,
+    topic_pattern_matches, validate_app_mount_point, validate_capability_mutual_exclusion,
+    validate_event_topic, validate_package_id,
 };
 use super::model::{ApprovedHttpHostInfo, HttpHostPolicyDecision};
 use super::open::{
     OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
 };
 use super::package::{
-    PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, UpdateIfNotExpandedOutcome,
-    inspect_source_package, install_from_source, is_package_installed_in_any_space,
-    list_installed_packages, list_installed_unit_sources, parse_source_package_path,
-    parse_space_id_hex, ready_personal_space, resolve_builtin_package, resolve_runnable_package,
+    PackageAvailabilityScope, PackageSourceLocator, PackageSummary, ResolvedRunnablePackage,
+    UpdateIfNotExpandedOutcome, inspect_source_package, install_from_source,
+    is_package_installed_in_any_space, list_installed_packages, list_installed_unit_sources,
+    parse_source_package_path, parse_space_id_hex, ready_personal_space,
+    resolve_bundled_contract_provider, resolve_cold_boot_global_package,
+    resolve_installed_contract_provider, resolve_runnable_package, resolve_uninstall_source,
     uninstall_package, update_if_not_expanded,
 };
 use super::sys_tree::SysTree;
@@ -354,7 +356,6 @@ pub struct ProcessSummary {
     pub source_space_hex: Option<String>,
     pub name: super::manifest::LocalizedText,
     pub space_hex: String,
-    pub built_in: bool,
     pub active_target: Option<OpenTargetInfo>,
 }
 
@@ -379,7 +380,6 @@ pub struct LaunchedProcess {
     pub scope: DomainKind,
     pub ui_kit: bool,
     pub launch_type: LaunchType,
-    pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
     pub entry_html: String,
@@ -478,7 +478,6 @@ pub struct AppProcess {
     pub source_space: Option<SpaceId>,
     pub app_id: String,
     pub name: super::manifest::LocalizedText,
-    pub built_in: bool,
     pub safe_mode: bool,
     pub namespace: Arc<Namespace>,
     space_mounts: RwLock<Vec<BoundSpaceMount>>,
@@ -1817,7 +1816,6 @@ impl ProcessManager {
                     source_space_hex: p.source_space.map(|s| hex::encode(s.as_bytes())),
                     name: p.name.clone(),
                     space_hex: space_hex.clone(),
-                    built_in: p.built_in,
                     active_target,
                 });
             }
@@ -1860,10 +1858,10 @@ impl ProcessManager {
         } = opts;
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let home_space = SpaceId::personal(actor);
-        // Defense-in-depth: third-party `DomainKind::Home` packages may ONLY execute when
-        // sourced from Personal Space or explicitly installed with `Global` availability.
+        // Defense-in-depth (uniform across all package origins): `DomainKind::Home` packages
+        // may ONLY execute when sourced from Personal Space or explicitly installed with
+        // `Global` availability.
         if pkg.manifest.scope == DomainKind::Home
-            && !pkg.built_in
             && pkg.source_space != Some(home_space)
             && pkg.availability != PackageAvailabilityScope::Global
         {
@@ -2226,7 +2224,6 @@ impl ProcessManager {
             source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
             name: pkg.manifest.name.clone(),
-            built_in: pkg.built_in,
             safe_mode,
             namespace: ns,
             space_mounts: RwLock::new(effective_mounts),
@@ -2255,7 +2252,6 @@ impl ProcessManager {
             scope: domain_kind,
             ui_kit: pkg.manifest.ui_kit,
             launch_type: pkg.manifest.launch_type,
-            built_in: pkg.built_in,
             tree_hash_hex: pkg.tree_hash_hex,
             entry_path: entry_path.as_str().to_owned(),
             entry_html,
@@ -2284,8 +2280,9 @@ impl ProcessManager {
     /// account's default personal volume (or local-only `/var` cold-start if not yet synced,
     /// NEVER creating a duplicate personal root domain).
     ///
-    /// Device-local contract bindings are honored only in `SessionGraphical`; `SessionRescue`
-    /// bypasses all custom bindings and runs built-in `sys.workbench` with `safe_mode = true`.
+    /// Device-local contract bindings are honored in `SessionGraphical`; `SessionRescue`
+    /// bypasses custom bindings and runs the read-only distribution fallback provider for
+    /// `CONTRACT_SURFACE_WM` with `safe_mode = true`.
     pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, VfsError> {
         let rescue_mode = target == TargetKind::SessionRescue;
         let ready_home = ready_personal_space(&self.fabric).await?;
@@ -2297,64 +2294,75 @@ impl ProcessManager {
         let _guard = self.registry_lock.lock().await;
         let (mut resolved, target_unit_id) = if rescue_mode {
             (
-                resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
+                resolve_bundled_contract_provider(&self.sys, CONTRACT_SURFACE_WM).await?,
                 None,
             )
-        } else if let Some(home) = ready_home {
-            let bindings = list_bindings(&self.local_fs, home).await?;
-            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WM) {
-                match resolve_runnable_package(
-                    &self.sys,
-                    &self.local_fs,
-                    home,
-                    home,
-                    binding.target_source_space_hex.as_deref(),
-                    &binding.target_package_id,
-                    false,
-                )
-                .await
-                {
-                    Ok(pkg)
-                        if {
-                            let surface_unit = match binding
-                                .target_unit_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                Some(uid) => pkg
-                                    .manifest
-                                    .unit(uid)
-                                    .filter(|u| u.kind == UnitKind::Surface),
-                                None => pkg
-                                    .manifest
-                                    .units
-                                    .iter()
-                                    .find(|u| u.kind == UnitKind::Surface),
-                            };
-                            surface_unit.is_some_and(|u| {
-                                u.provides.iter().any(|p| p == CONTRACT_SURFACE_WM)
-                            })
-                        } =>
+        } else {
+            let bound = if let Some(home) = ready_home {
+                let bindings = list_bindings(&self.local_fs, home).await?;
+                if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_WM) {
+                    match resolve_runnable_package(
+                        &self.sys,
+                        &self.local_fs,
+                        home,
+                        home,
+                        binding.target_source_space_hex.as_deref(),
+                        &binding.target_package_id,
+                        false,
+                    )
+                    .await
                     {
-                        (pkg, binding.target_unit_id.clone())
+                        Ok(pkg)
+                            if {
+                                let surface_unit = match binding
+                                    .target_unit_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(uid) => pkg
+                                        .manifest
+                                        .unit(uid)
+                                        .filter(|u| u.kind == UnitKind::Surface),
+                                    None => pkg
+                                        .manifest
+                                        .units
+                                        .iter()
+                                        .find(|u| u.kind == UnitKind::Surface),
+                                };
+                                surface_unit.is_some_and(|u| {
+                                    u.provides.iter().any(|p| p == CONTRACT_SURFACE_WM)
+                                })
+                            } =>
+                        {
+                            Some((pkg, binding.target_unit_id.clone()))
+                        }
+                        _ => None,
                     }
-                    _ => (
-                        resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
-                        None,
-                    ),
+                } else {
+                    None
                 }
             } else {
+                None
+            };
+
+            if let Some(found) = bound {
+                found
+            } else if let Some(installed_wm) = resolve_installed_contract_provider(
+                &self.sys,
+                &self.local_fs,
+                ready_home,
+                CONTRACT_SURFACE_WM,
+            )
+            .await?
+            {
+                (installed_wm, None)
+            } else {
                 (
-                    resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
+                    resolve_bundled_contract_provider(&self.sys, CONTRACT_SURFACE_WM).await?,
                     None,
                 )
             }
-        } else {
-            (
-                resolve_builtin_package(&self.sys, PKG_WORKBENCH).await?,
-                None,
-            )
         };
         drop(_guard);
 
@@ -2433,10 +2441,14 @@ impl ProcessManager {
                 .await?
             }
             None => {
-                if !is_reserved_system_package(app_id) {
-                    return Err(VfsError::PermissionDenied);
-                }
-                resolve_builtin_package(&self.sys, app_id).await?
+                resolve_cold_boot_global_package(
+                    &self.sys,
+                    &self.local_fs,
+                    source_space_hex,
+                    app_id,
+                    wb.safe_mode,
+                )
+                .await?
             }
         };
         drop(_guard);
@@ -2457,7 +2469,7 @@ impl ProcessManager {
         };
         let pkg_ref = match resolved.source_space {
             Some(src) => PackageRef::domain(src.default_domain(), &resolved.app_id),
-            None => PackageRef::built_in(&resolved.app_id),
+            None => PackageRef::bundled(&resolved.app_id),
         };
 
         // Check `singleton` deduplication before spawning a new process.
@@ -2871,15 +2883,26 @@ impl ProcessManager {
         installed_at_ms: u64,
         expected_source_hash_hex: Option<&str>,
     ) -> Result<PackageInstallOutcome, VfsError> {
-        let src_space = source_space.unwrap_or(target_space);
-        let (_, app_id) = parse_source_package_path(source_path)?;
+        let locator = parse_source_package_path(source_path)?;
+        let app_id = locator.app_id().to_owned();
+        let resolved_src_space = match locator {
+            PackageSourceLocator::Bundled { .. } => {
+                if source_space.is_some() {
+                    return Err(VfsError::InvalidInput(
+                        "bundled package path '/sys/apps/...' must not specify source_space".into(),
+                    ));
+                }
+                None
+            }
+            PackageSourceLocator::Space { .. } => Some(source_space.unwrap_or(target_space)),
+        };
         let _guard = self.registry_lock.lock().await;
         let summary = Box::pin(install_from_source(
             &self.fabric,
             &self.sys,
             &self.local_fs,
             target_space,
-            src_space,
+            resolved_src_space,
             source_path,
             approved_mounts,
             approved_capabilities,
@@ -2888,7 +2911,7 @@ impl ProcessManager {
             expected_source_hash_hex,
         ))
         .await?;
-        let killed_pids = self.kill_processes_for_package(Some(src_space), &app_id)?;
+        let killed_pids = self.kill_processes_for_package(resolved_src_space, &app_id)?;
         Ok(PackageInstallOutcome {
             summary,
             killed_pids,
@@ -2936,21 +2959,33 @@ impl ProcessManager {
         source_path: &str,
         installed_at_ms: u64,
     ) -> Result<PackageUpdateOutcome, VfsError> {
-        let src_space = source_space.unwrap_or(target_space);
-        let (_, app_id) = parse_source_package_path(source_path)?;
+        let locator = parse_source_package_path(source_path)?;
+        let app_id = locator.app_id().to_owned();
+        let resolved_src_space = match locator {
+            PackageSourceLocator::Bundled { .. } => {
+                if source_space.is_some() {
+                    return Err(VfsError::InvalidInput(
+                        "bundled package path '/sys/apps/...' must not specify source_space".into(),
+                    ));
+                }
+                None
+            }
+            PackageSourceLocator::Space { .. } => Some(source_space.unwrap_or(target_space)),
+        };
         let _guard = self.registry_lock.lock().await;
         let outcome = Box::pin(update_if_not_expanded(
             &self.fabric,
+            &self.sys,
             &self.local_fs,
             target_space,
-            src_space,
+            resolved_src_space,
             source_path,
             installed_at_ms,
         ))
         .await?;
         let killed_pids = match &outcome {
             UpdateIfNotExpandedOutcome::Updated(_) => {
-                self.kill_processes_for_package(Some(src_space), &app_id)?
+                self.kill_processes_for_package(resolved_src_space, &app_id)?
             }
             UpdateIfNotExpandedOutcome::Unchanged(_)
             | UpdateIfNotExpandedOutcome::ReapprovalRequired(_) => Vec::new(),
@@ -2985,21 +3020,28 @@ impl ProcessManager {
 
     pub async fn uninstall_package(
         &self,
-        source_space: SpaceId,
+        source_space: Option<SpaceId>,
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        let removed = uninstall_package(&self.local_fs, source_space, app_id).await?;
+        let removed = uninstall_package(&self.sys, &self.local_fs, source_space, app_id).await?;
         let mut killed_pids = Vec::new();
         if removed {
-            let source_hex = hex::encode(source_space.as_bytes());
-            purge_all_space_bindings_for_package(&self.local_fs, app_id, Some(&source_hex)).await?;
-            if !is_package_installed_in_any_space(&self.local_fs, Some(&source_hex), app_id).await?
+            let source_hex = source_space.map(|s| hex::encode(s.as_bytes()));
+            purge_all_space_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
+                .await?;
+            if !is_package_installed_in_any_space(
+                &self.sys,
+                &self.local_fs,
+                source_hex.as_deref(),
+                app_id,
+            )
+            .await?
             {
-                purge_global_bindings_for_package(&self.local_fs, app_id, Some(&source_hex))
+                purge_global_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
                     .await?;
             }
-            killed_pids = self.kill_processes_for_package(Some(source_space), app_id)?;
+            killed_pids = self.kill_processes_for_package(source_space, app_id)?;
         }
         Ok(PackageUninstallOutcome {
             removed,
@@ -3014,9 +3056,17 @@ impl ProcessManager {
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let proc_ref = self.ensure_pkg_manage(pid)?;
-        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => parse_space_id_hex(raw)?,
-            None => proc_ref.require_space()?,
+        let own_space = proc_ref.require_space()?;
+        let source_space = {
+            let _guard = self.registry_lock.lock().await;
+            resolve_uninstall_source(
+                &self.sys,
+                &self.local_fs,
+                own_space,
+                source_space_hex,
+                app_id,
+            )
+            .await?
         };
         self.uninstall_package(source_space, app_id).await
     }
@@ -3032,9 +3082,7 @@ impl ProcessManager {
                 .read()
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
-                .filter(|p| {
-                    p.app_id == app_id && source_space.is_none_or(|src| p.source_space == Some(src))
-                })
+                .filter(|p| p.app_id == app_id && p.source_space == source_space)
                 .map(|p| p.pid)
                 .collect()
         };
@@ -3094,7 +3142,7 @@ impl ProcessManager {
             let cur_hex = hex::encode(proc_space.as_bytes());
             if let Some(pref) = matches
                 .iter()
-                .find(|p| p.built_in || p.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+                .find(|p| p.source_space_hex.as_deref() == Some(cur_hex.as_str()))
             {
                 *pref
             } else {
@@ -3617,7 +3665,7 @@ impl ProcessManager {
             let cur_hex = hex::encode(target_space.as_bytes());
             if let Some(pref) = matching_cands
                 .iter()
-                .find(|c| c.built_in || c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+                .find(|c| c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
             {
                 (*pref).clone()
             } else {

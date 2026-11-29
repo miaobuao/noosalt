@@ -73,7 +73,7 @@ export function PackageCard(props: PackageCardProps) {
       props.activeDesktopSourceSpaceHex === srcSpaceHex());
   const sourceSpaceLabel = () => {
     const hex = srcSpaceHex();
-    if (!hex || props.pkg.builtIn) return null;
+    if (!hex) return null;
     const name = props.spaceNames?.get(hex.toLowerCase());
     return name ? props.dict.fromSpaceName(name) : props.dict.crossSpaceOrigin(hex);
   };
@@ -121,23 +121,26 @@ export function PackageCard(props: PackageCardProps) {
       </Show>
 
       <Show when={props.pkg.installStatus === "Installed"}>
-        <NsButton
-          variant="outlined"
-          size="sm"
-          class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
-          data-pkg-uninstall={props.pkg.appId}
-          disabled={props.busy}
-          onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
+        <Show
+          when={!isActiveDesktop()}
+          fallback={
+            <span class="inline-flex items-center gap-1.5 rounded-md border border-ui-primary/25 bg-ui-primary-container/65 px-2 py-0.5 text-[0.6875rem] font-semibold text-ui-on-primary-container">
+              <span class="h-1.5 w-1.5 rounded-full bg-ui-primary" aria-hidden="true" />
+              <span>{props.dict.activeDesktop}</span>
+            </span>
+          }
         >
-          {props.dict.uninstall}
-        </NsButton>
-      </Show>
-
-      <Show when={props.pkg.installStatus === "BuiltIn" && isActiveDesktop()}>
-        <span class="inline-flex items-center gap-1.5 rounded-md border border-ui-primary/25 bg-ui-primary-container/65 px-2 py-0.5 text-[0.6875rem] font-semibold text-ui-on-primary-container">
-          <span class="h-1.5 w-1.5 rounded-full bg-ui-primary" aria-hidden="true" />
-          <span>{props.dict.activeDesktop}</span>
-        </span>
+          <NsButton
+            variant="outlined"
+            size="sm"
+            class="min-h-[30px] rounded-full px-3.5 text-[0.75rem] font-semibold"
+            data-pkg-uninstall={props.pkg.appId}
+            disabled={props.busy}
+            onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
+          >
+            {props.dict.uninstall}
+          </NsButton>
+        </Show>
       </Show>
     </div>
   );

@@ -1,5 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
+  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
+  CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
   type HostSecurityAction,
@@ -71,9 +73,15 @@ function spaceMonogram(name: string): string {
 }
 
 function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): boolean {
-  if (pkg.appId === "sys.workbench") return false;
+  if (pkg.provides.includes(CONTRACT_SURFACE_WM)) return false;
   if (pkg.scope === "home") return false;
-  if (space.isPersonal && pkg.appId === "sys.members") return false;
+  if (
+    space.isPersonal &&
+    (pkg.requestedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE) ||
+      pkg.approvedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE))
+  ) {
+    return false;
+  }
   return true;
 }
 

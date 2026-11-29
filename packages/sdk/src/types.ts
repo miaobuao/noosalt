@@ -10,7 +10,6 @@ export type UnitKind = "Surface" | "Service" | "Oneshot";
 export type UnitActivation = "Manual" | "OnDemand";
 export type PackageAvailabilityScope = "Global" | "SpaceScoped";
 export type PackageInstallStatus =
-  | "BuiltIn"
   | "NotInstalled"
   | "Installed"
   | "UpdateAvailable";
@@ -541,7 +540,7 @@ export interface HostNodeStatus {
   pendingPairingsCount: number;
 }
 
-export type HostStorageItemCategory = "file" | "chat_media";
+export type HostStorageItemCategory = "file" | "app_data";
 
 export interface HostLargeFile {
   spaceHex: string;
@@ -560,7 +559,7 @@ export interface HostSpaceStorage {
   iconDataUrl: string | null;
   totalBytes: number;
   filesBytes: number;
-  chatMediaBytes: number;
+  appDataBytes: number;
   otherBytes: number;
   largestFiles: HostLargeFile[];
 }
@@ -571,7 +570,7 @@ export interface HostStorageOverview {
   quotaBytes: number | null;
   availableDiskBytes: number | null;
   filesBytes: number;
-  chatMediaBytes: number;
+  appDataBytes: number;
   historyBytes: number;
   reclaimableBytes: number;
   otherBytes: number;
@@ -760,7 +759,6 @@ export interface PackageSummary {
   description?: LocalizedText | null;
   uiKit: boolean;
   launchType: LaunchType;
-  builtIn: boolean;
   availability?: PackageAvailabilityScope;
   sourcePath: string;
   installStatus: PackageInstallStatus;
@@ -799,7 +797,6 @@ export interface LaunchedProcessBase {
   scope?: DomainKind;
   uiKit: boolean;
   launchType: LaunchType;
-  builtIn: boolean;
   treeHashHex: string;
   entryPath: string;
   mounts: VfsMountInfo[];
@@ -855,7 +852,6 @@ export interface ProcessSummary {
   sourceSpaceHex?: string | null;
   name: string;
   spaceHex: string;
-  builtIn: boolean;
   activeTarget: OpenTarget | null;
 }
 
@@ -1242,7 +1238,6 @@ export interface PartialSessionMeta {
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;
-  builtIn?: boolean;
   mounts?: VfsMountInfo[];
   capabilities?: string[];
   launchTarget?: OpenTarget | null;
@@ -1259,7 +1254,6 @@ export interface SessionMeta {
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;
-  builtIn?: boolean;
   mounts: VfsMountInfo[];
   capabilities: string[];
   launchTarget: OpenTarget | null;

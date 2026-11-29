@@ -17,9 +17,7 @@ pub mod permission_fs;
 pub mod session;
 pub mod vfs_adapter;
 
-pub use builtins::{
-    AppCopyBuiltin, UserAppPackageId, is_reserved_system_package, is_valid_package_id,
-};
+pub use builtins::{AppCopyBuiltin, UserAppPackageId, is_valid_package_id};
 pub use permission_fs::{
     FsOperation, FsPermissionHook, PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle,
 };
@@ -129,12 +127,6 @@ cat /space/docs/list.txt /space/docs/out.txt
                 "expected managers_only at {p}"
             );
         }
-
-        let cp_reserved = sh
-            .execute(None, "app-copy /sys/apps/sys.demo /space/apps/sys.evil")
-            .await;
-        assert_ne!(cp_reserved.exit_code, 0);
-        assert!(cp_reserved.stderr.contains("reserved sys/core"));
 
         let cp_short = sh
             .execute(None, "app-copy /sys/apps/sys.demo /space/apps/my-app")

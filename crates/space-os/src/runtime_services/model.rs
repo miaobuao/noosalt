@@ -132,7 +132,7 @@ pub struct NodeStatus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageItemCategory {
     File,
-    ChatMedia,
+    AppData,
 }
 
 /// Metadata-only descriptor for one of the largest items stored locally.
@@ -156,7 +156,7 @@ pub struct SpaceStorageInfo {
     pub icon_data_url: Option<String>,
     pub total_bytes: u64,
     pub files_bytes: u64,
-    pub chat_media_bytes: u64,
+    pub app_data_bytes: u64,
     pub other_bytes: u64,
     pub largest_files: Vec<LargeFileInfo>,
 }
@@ -169,7 +169,7 @@ pub struct StorageOverview {
     pub quota_bytes: Option<u64>,
     pub available_disk_bytes: Option<u64>,
     pub files_bytes: u64,
-    pub chat_media_bytes: u64,
+    pub app_data_bytes: u64,
     pub history_bytes: u64,
     pub reclaimable_bytes: u64,
     pub other_bytes: u64,
@@ -608,7 +608,6 @@ pub struct UnitSummaryInfo {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageInstallStatusKind {
-    BuiltIn,
     NotInstalled,
     Installed,
     UpdateAvailable,
@@ -648,7 +647,6 @@ pub struct PackageSummaryInfo {
     pub description: Option<BTreeMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeKind,
-    pub built_in: bool,
     pub availability: PackageAvailabilityKind,
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
@@ -698,7 +696,6 @@ pub struct LaunchedProcessInfo {
     pub scope: DomainKindInfo,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeKind,
-    pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
     pub entry_html: String,
@@ -751,7 +748,6 @@ pub struct OpenHandlerCandidateInfo {
     pub source_space_hex: Option<String>,
     pub name: BTreeMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierKind,
     pub match_reason: String,

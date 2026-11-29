@@ -252,9 +252,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errInternal => '工作区发生内部错误。';
 
   @override
-  String get installStatusBuiltIn => '内置';
-
-  @override
   String get installStatusNotInstalled => '未安装';
 
   @override
@@ -322,9 +319,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get capServiceBackground => '运行后台服务';
-
-  @override
-  String get useBuiltInDesktop => '使用内置桌面';
 
   @override
   String get writableMount => '读写';

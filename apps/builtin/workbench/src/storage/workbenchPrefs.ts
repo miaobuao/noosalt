@@ -28,19 +28,6 @@ export interface DockPinsPref {
   updatedAtMs: number;
 }
 
-export const DEFAULT_DOCK_PINS: readonly DockPinSpec[] = [
-  { appId: "sys.files", spaceHex: null },
-  { appId: "sys.chat", spaceHex: null },
-  { appId: "sys.agent", spaceHex: null },
-  { appId: "sys.members", spaceHex: null },
-  { appId: "sys.markdown", spaceHex: null },
-  { appId: "sys.text-editor", spaceHex: null },
-  { appId: "sys.media-viewer", spaceHex: null },
-  { appId: "sys.terminal", spaceHex: null },
-  { appId: "sys.app-store", spaceHex: null },
-  { appId: "sys.settings", spaceHex: null },
-];
-
 export interface SpaceAliasEntry {
   spaceHex: string;
   alias: string;
@@ -321,9 +308,10 @@ export function mergeWorkbenchPrefsDocuments(
 
 export function resolveEffectiveDockPins(
   prefs: WorkbenchPrefsDocument,
+  fallbackPins: readonly DockPinSpec[] = [],
 ): DockPinSpec[] {
   if (prefs.dockPins.updatedAtMs === 0) {
-    return DEFAULT_DOCK_PINS.map((p) => ({ ...p }));
+    return normalizeDockPinsList(fallbackPins);
   }
   return prefs.dockPins.items.map((p) => ({ ...p }));
 }
@@ -351,11 +339,12 @@ export function pinToDockInPrefs(
   doc: WorkbenchPrefsDocument,
   pin: DockPinSpec,
   nowMs = Date.now(),
+  fallbackPins: readonly DockPinSpec[] = [],
 ): WorkbenchPrefsDocument {
   const normalized = normalizeDockPinsList([pin]);
   if (normalized.length === 0) return doc;
   const target = normalized[0]!;
-  const current = resolveEffectiveDockPins(doc);
+  const current = resolveEffectiveDockPins(doc, fallbackPins);
   const key = dockPinKey(target);
   if (current.some((item) => dockPinKey(item) === key)) {
     return doc.dockPins.updatedAtMs > 0
@@ -369,9 +358,10 @@ export function unpinFromDockInPrefs(
   doc: WorkbenchPrefsDocument,
   pin: DockPinSpec,
   nowMs = Date.now(),
+  fallbackPins: readonly DockPinSpec[] = [],
 ): WorkbenchPrefsDocument {
   const targetKey = dockPinKey(pin);
-  const current = resolveEffectiveDockPins(doc);
+  const current = resolveEffectiveDockPins(doc, fallbackPins);
   const next = current.filter((item) => dockPinKey(item) !== targetKey);
   if (next.length === current.length && doc.dockPins.updatedAtMs > 0) {
     return doc;
@@ -384,9 +374,10 @@ export function moveDockPinInPrefs(
   pin: DockPinSpec,
   delta: -1 | 1,
   nowMs = Date.now(),
+  fallbackPins: readonly DockPinSpec[] = [],
 ): WorkbenchPrefsDocument {
   const targetKey = dockPinKey(pin);
-  const current = resolveEffectiveDockPins(doc);
+  const current = resolveEffectiveDockPins(doc, fallbackPins);
   const idx = current.findIndex((item) => dockPinKey(item) === targetKey);
   if (idx < 0) return doc;
   const nextIdx = idx + delta;

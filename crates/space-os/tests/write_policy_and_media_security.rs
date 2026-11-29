@@ -24,8 +24,9 @@ use space_os::projectors::{
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_SYS_WM, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, PKG_WORKBENCH,
+    ApprovedMount, CAP_SYS_WM, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
 };
+const PKG_WORKBENCH: &str = "sys.workbench";
 use space_os::runtime_services::media::{
     ContentDigest, MediaError, SafeImageBounds, SafeRasterMime, read_safe_image, sanitize_raster,
 };

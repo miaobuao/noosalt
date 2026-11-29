@@ -21,7 +21,6 @@ pub struct OpenHandlerCandidate {
     pub source_space_hex: Option<String>,
     pub name: LocalizedText,
     pub icon_data_url: Option<String>,
-    pub built_in: bool,
     pub handler_id: String,
     pub tier: MatchTier,
     pub match_reason: String,
@@ -111,12 +110,6 @@ fn find_candidate_for_binding<'a>(
                 && c.source_space_hex.as_deref() == Some(target_src.as_str())
         });
     }
-    if let Some(builtin) = candidates
-        .iter()
-        .find(|c| c.app_id == binding.target_package_id && c.source_space_hex.is_none())
-    {
-        return Some(builtin);
-    }
     let matches: Vec<&OpenHandlerCandidate> = candidates
         .iter()
         .filter(|c| c.app_id == binding.target_package_id)
@@ -157,7 +150,6 @@ pub fn resolve_open_candidates(
                 source_space_hex: pkg.source_space_hex.clone(),
                 name: pkg.name.clone(),
                 icon_data_url: pkg.icon_data_url.clone(),
-                built_in: pkg.built_in,
                 handler_id,
                 tier,
                 match_reason,

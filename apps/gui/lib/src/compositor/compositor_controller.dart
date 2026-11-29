@@ -322,7 +322,6 @@ class CompositorController {
       'name': proc.name,
       'iconDataUrl': proc.iconDataUrl,
       'kind': 'Gui',
-      'builtIn': proc.builtIn,
       'mounts': proc.mounts,
       'capabilities': proc.capabilities,
       'launchTarget': ?target,

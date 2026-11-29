@@ -13,8 +13,7 @@ use crate::permission_fs::{FsOperation, FsPermissionHook, ShellFsPolicyHandle};
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 
-/// Validated non-system reverse-DNS user app package ID (guarantees `is_valid_package_id`
-/// and `!is_reserved_system_package` by construction).
+/// Validated reverse-DNS app package ID (guarantees `is_valid_package_id` by construction).
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UserAppPackageId(String);
 
@@ -22,12 +21,7 @@ impl UserAppPackageId {
     pub fn parse(raw: &str) -> Result<Self, String> {
         if !is_valid_package_id(raw) {
             return Err(format!(
-                "invalid reverse-DNS package id '{raw}' (expected e.g. u.<hex>.my-app)"
-            ));
-        }
-        if is_reserved_system_package(raw) {
-            return Err(format!(
-                "permission denied: '{raw}' uses reserved sys/core namespace"
+                "invalid reverse-DNS package id '{raw}' (expected at least 2 dot-separated segments, e.g. u.alice.my-app)"
             ));
         }
         Ok(Self(raw.to_owned()))
@@ -43,8 +37,7 @@ pub fn is_valid_package_id(id: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = id.split('.').collect();
-    let min_segments = if is_reserved_system_package(id) { 2 } else { 3 };
-    if segments.len() < min_segments {
+    if segments.len() < 2 {
         return false;
     }
     for (idx, seg) in segments.iter().enumerate() {
@@ -68,10 +61,6 @@ pub fn is_valid_package_id(id: &str) -> bool {
         }
     }
     true
-}
-
-pub fn is_reserved_system_package(id: &str) -> bool {
-    id == "sys" || id.starts_with("sys.") || id == "core" || id.starts_with("core.")
 }
 
 fn resolve_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
@@ -314,7 +303,7 @@ fn copy_dir_recursive_managers_only<'a>(
 }
 
 /// Builtin command `app-copy` clones a malleable app package directory while
-/// enforcing reverse-DNS package naming, rejecting reserved `sys.*`,
+/// enforcing reverse-DNS package naming,
 /// validating the source `package.json` (`spaceApp.schemaVersion == 1`) before writing,
 /// and enforcing `ManagersOnly` write policy under `/space/apps`.
 pub struct AppCopyBuiltin {

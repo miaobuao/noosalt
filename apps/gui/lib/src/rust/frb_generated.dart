@@ -7085,8 +7085,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   LaunchedProcessDto dco_decode_launched_process_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 18)
-      throw Exception('unexpected arr length: expect 18 but see ${arr.length}');
+    if (arr.length != 17)
+      throw Exception('unexpected arr length: expect 17 but see ${arr.length}');
     return LaunchedProcessDto(
       pid: dco_decode_u_64(arr[0]),
       ppid: dco_decode_opt_box_autoadd_u_64(arr[1]),
@@ -7098,14 +7098,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       scope: dco_decode_domain_kind_dto(arr[7]),
       uiKit: dco_decode_bool(arr[8]),
       launchType: dco_decode_launch_type_dto(arr[9]),
-      builtIn: dco_decode_bool(arr[10]),
-      treeHashHex: dco_decode_String(arr[11]),
-      entryPath: dco_decode_String(arr[12]),
-      entryHtml: dco_decode_String(arr[13]),
-      appFiles: dco_decode_list_app_bundle_file_dto(arr[14]),
-      mounts: dco_decode_list_vfs_mount_dto(arr[15]),
-      capabilities: dco_decode_list_String(arr[16]),
-      httpHosts: dco_decode_list_String(arr[17]),
+      treeHashHex: dco_decode_String(arr[10]),
+      entryPath: dco_decode_String(arr[11]),
+      entryHtml: dco_decode_String(arr[12]),
+      appFiles: dco_decode_list_app_bundle_file_dto(arr[13]),
+      mounts: dco_decode_list_vfs_mount_dto(arr[14]),
+      capabilities: dco_decode_list_String(arr[15]),
+      httpHosts: dco_decode_list_String(arr[16]),
     );
   }
 
@@ -7430,17 +7429,16 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   OpenHandlerCandidateDto dco_decode_open_handler_candidate_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return OpenHandlerCandidateDto(
       appId: dco_decode_String(arr[0]),
       sourceSpaceHex: dco_decode_opt_String(arr[1]),
       name: dco_decode_Map_String_String_None(arr[2]),
       iconDataUrl: dco_decode_opt_String(arr[3]),
-      builtIn: dco_decode_bool(arr[4]),
-      handlerId: dco_decode_String(arr[5]),
-      tier: dco_decode_open_handler_match_tier_dto(arr[6]),
-      matchReason: dco_decode_String(arr[7]),
+      handlerId: dco_decode_String(arr[4]),
+      tier: dco_decode_open_handler_match_tier_dto(arr[5]),
+      matchReason: dco_decode_String(arr[6]),
     );
   }
 
@@ -7688,8 +7686,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   PackageSummaryDto dco_decode_package_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 28)
-      throw Exception('unexpected arr length: expect 28 but see ${arr.length}');
+    if (arr.length != 27)
+      throw Exception('unexpected arr length: expect 27 but see ${arr.length}');
     return PackageSummaryDto(
       appId: dco_decode_String(arr[0]),
       sourceSpaceHex: dco_decode_opt_String(arr[1]),
@@ -7701,26 +7699,25 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       description: dco_decode_opt_Map_String_String_None(arr[7]),
       uiKit: dco_decode_bool(arr[8]),
       launchType: dco_decode_launch_type_dto(arr[9]),
-      builtIn: dco_decode_bool(arr[10]),
-      availability: dco_decode_package_availability_dto(arr[11]),
-      sourcePath: dco_decode_String(arr[12]),
-      installStatus: dco_decode_package_install_status_dto(arr[13]),
-      installedHashHex: dco_decode_opt_String(arr[14]),
-      sourceHashHex: dco_decode_opt_String(arr[15]),
-      permissionSetHashHex: dco_decode_opt_String(arr[16]),
-      httpHosts: dco_decode_list_String(arr[17]),
-      requestedMounts: dco_decode_list_app_mount_spec_dto(arr[18]),
-      approvedMounts: dco_decode_list_app_mount_spec_dto(arr[19]),
-      mountReasons: dco_decode_Map_String_Map_String_String_None_None(arr[20]),
-      requestedCapabilities: dco_decode_list_String(arr[21]),
-      approvedCapabilities: dco_decode_list_String(arr[22]),
+      availability: dco_decode_package_availability_dto(arr[10]),
+      sourcePath: dco_decode_String(arr[11]),
+      installStatus: dco_decode_package_install_status_dto(arr[12]),
+      installedHashHex: dco_decode_opt_String(arr[13]),
+      sourceHashHex: dco_decode_opt_String(arr[14]),
+      permissionSetHashHex: dco_decode_opt_String(arr[15]),
+      httpHosts: dco_decode_list_String(arr[16]),
+      requestedMounts: dco_decode_list_app_mount_spec_dto(arr[17]),
+      approvedMounts: dco_decode_list_app_mount_spec_dto(arr[18]),
+      mountReasons: dco_decode_Map_String_Map_String_String_None_None(arr[19]),
+      requestedCapabilities: dco_decode_list_String(arr[20]),
+      approvedCapabilities: dco_decode_list_String(arr[21]),
       capabilityReasons: dco_decode_Map_String_Map_String_String_None_None(
-        arr[23],
+        arr[22],
       ),
-      fileHandlers: dco_decode_list_file_handler_dto(arr[24]),
-      services: dco_decode_list_service_spec_dto(arr[25]),
-      provides: dco_decode_list_String(arr[26]),
-      units: dco_decode_list_unit_summary_dto(arr[27]),
+      fileHandlers: dco_decode_list_file_handler_dto(arr[23]),
+      services: dco_decode_list_service_spec_dto(arr[24]),
+      provides: dco_decode_list_String(arr[25]),
+      units: dco_decode_list_unit_summary_dto(arr[26]),
     );
   }
 
@@ -8138,7 +8135,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       iconDataUrl: dco_decode_opt_String(arr[4]),
       totalBytes: dco_decode_u_64(arr[5]),
       filesBytes: dco_decode_u_64(arr[6]),
-      chatMediaBytes: dco_decode_u_64(arr[7]),
+      appDataBytes: dco_decode_u_64(arr[7]),
       otherBytes: dco_decode_u_64(arr[8]),
       largestFiles: dco_decode_list_large_file_dto(arr[9]),
     );
@@ -8182,7 +8179,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       quotaBytes: dco_decode_opt_box_autoadd_u_64(arr[2]),
       availableDiskBytes: dco_decode_opt_box_autoadd_u_64(arr[3]),
       filesBytes: dco_decode_u_64(arr[4]),
-      chatMediaBytes: dco_decode_u_64(arr[5]),
+      appDataBytes: dco_decode_u_64(arr[5]),
       historyBytes: dco_decode_u_64(arr[6]),
       reclaimableBytes: dco_decode_u_64(arr[7]),
       otherBytes: dco_decode_u_64(arr[8]),
@@ -9356,7 +9353,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_scope = sse_decode_domain_kind_dto(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
     var var_launchType = sse_decode_launch_type_dto(deserializer);
-    var var_builtIn = sse_decode_bool(deserializer);
     var var_treeHashHex = sse_decode_String(deserializer);
     var var_entryPath = sse_decode_String(deserializer);
     var var_entryHtml = sse_decode_String(deserializer);
@@ -9375,7 +9371,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       scope: var_scope,
       uiKit: var_uiKit,
       launchType: var_launchType,
-      builtIn: var_builtIn,
       treeHashHex: var_treeHashHex,
       entryPath: var_entryPath,
       entryHtml: var_entryHtml,
@@ -9947,7 +9942,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
     var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
-    var var_builtIn = sse_decode_bool(deserializer);
     var var_handlerId = sse_decode_String(deserializer);
     var var_tier = sse_decode_open_handler_match_tier_dto(deserializer);
     var var_matchReason = sse_decode_String(deserializer);
@@ -9956,7 +9950,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourceSpaceHex: var_sourceSpaceHex,
       name: var_name,
       iconDataUrl: var_iconDataUrl,
-      builtIn: var_builtIn,
       handlerId: var_handlerId,
       tier: var_tier,
       matchReason: var_matchReason,
@@ -10349,7 +10342,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_description = sse_decode_opt_Map_String_String_None(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
     var var_launchType = sse_decode_launch_type_dto(deserializer);
-    var var_builtIn = sse_decode_bool(deserializer);
     var var_availability = sse_decode_package_availability_dto(deserializer);
     var var_sourcePath = sse_decode_String(deserializer);
     var var_installStatus = sse_decode_package_install_status_dto(deserializer);
@@ -10381,7 +10373,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       description: var_description,
       uiKit: var_uiKit,
       launchType: var_launchType,
-      builtIn: var_builtIn,
       availability: var_availability,
       sourcePath: var_sourcePath,
       installStatus: var_installStatus,
@@ -10860,7 +10851,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
     var var_totalBytes = sse_decode_u_64(deserializer);
     var var_filesBytes = sse_decode_u_64(deserializer);
-    var var_chatMediaBytes = sse_decode_u_64(deserializer);
+    var var_appDataBytes = sse_decode_u_64(deserializer);
     var var_otherBytes = sse_decode_u_64(deserializer);
     var var_largestFiles = sse_decode_list_large_file_dto(deserializer);
     return SpaceStorageDto(
@@ -10871,7 +10862,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       iconDataUrl: var_iconDataUrl,
       totalBytes: var_totalBytes,
       filesBytes: var_filesBytes,
-      chatMediaBytes: var_chatMediaBytes,
+      appDataBytes: var_appDataBytes,
       otherBytes: var_otherBytes,
       largestFiles: var_largestFiles,
     );
@@ -10923,7 +10914,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_quotaBytes = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_availableDiskBytes = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_filesBytes = sse_decode_u_64(deserializer);
-    var var_chatMediaBytes = sse_decode_u_64(deserializer);
+    var var_appDataBytes = sse_decode_u_64(deserializer);
     var var_historyBytes = sse_decode_u_64(deserializer);
     var var_reclaimableBytes = sse_decode_u_64(deserializer);
     var var_otherBytes = sse_decode_u_64(deserializer);
@@ -10939,7 +10930,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       quotaBytes: var_quotaBytes,
       availableDiskBytes: var_availableDiskBytes,
       filesBytes: var_filesBytes,
-      chatMediaBytes: var_chatMediaBytes,
+      appDataBytes: var_appDataBytes,
       historyBytes: var_historyBytes,
       reclaimableBytes: var_reclaimableBytes,
       otherBytes: var_otherBytes,
@@ -12090,7 +12081,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_domain_kind_dto(self.scope, serializer);
     sse_encode_bool(self.uiKit, serializer);
     sse_encode_launch_type_dto(self.launchType, serializer);
-    sse_encode_bool(self.builtIn, serializer);
     sse_encode_String(self.treeHashHex, serializer);
     sse_encode_String(self.entryPath, serializer);
     sse_encode_String(self.entryHtml, serializer);
@@ -12588,7 +12578,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
     sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
-    sse_encode_bool(self.builtIn, serializer);
     sse_encode_String(self.handlerId, serializer);
     sse_encode_open_handler_match_tier_dto(self.tier, serializer);
     sse_encode_String(self.matchReason, serializer);
@@ -12954,7 +12943,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_Map_String_String_None(self.description, serializer);
     sse_encode_bool(self.uiKit, serializer);
     sse_encode_launch_type_dto(self.launchType, serializer);
-    sse_encode_bool(self.builtIn, serializer);
     sse_encode_package_availability_dto(self.availability, serializer);
     sse_encode_String(self.sourcePath, serializer);
     sse_encode_package_install_status_dto(self.installStatus, serializer);
@@ -13348,7 +13336,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_String(self.iconDataUrl, serializer);
     sse_encode_u_64(self.totalBytes, serializer);
     sse_encode_u_64(self.filesBytes, serializer);
-    sse_encode_u_64(self.chatMediaBytes, serializer);
+    sse_encode_u_64(self.appDataBytes, serializer);
     sse_encode_u_64(self.otherBytes, serializer);
     sse_encode_list_large_file_dto(self.largestFiles, serializer);
   }
@@ -13391,7 +13379,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_box_autoadd_u_64(self.quotaBytes, serializer);
     sse_encode_opt_box_autoadd_u_64(self.availableDiskBytes, serializer);
     sse_encode_u_64(self.filesBytes, serializer);
-    sse_encode_u_64(self.chatMediaBytes, serializer);
+    sse_encode_u_64(self.appDataBytes, serializer);
     sse_encode_u_64(self.historyBytes, serializer);
     sse_encode_u_64(self.reclaimableBytes, serializer);
     sse_encode_u_64(self.otherBytes, serializer);

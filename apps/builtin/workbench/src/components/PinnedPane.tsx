@@ -172,7 +172,7 @@ export function PinnedPane(props: PinnedPaneProps) {
                     )}
                   >
                     <AppIcon
-                      appId={inst()?.appId ?? "sys.workbench"}
+                      appId={inst()?.appId ?? ""}
                       iconDataUrl={inst()?.iconDataUrl}
                       size={15}
                     />

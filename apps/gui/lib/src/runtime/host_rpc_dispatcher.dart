@@ -301,7 +301,7 @@ class HostRpcDispatcher {
         'sizeBytes': f.sizeBytes.toInt(),
         'category': switch (f.category) {
           StorageItemCategoryDto.file => 'file',
-          StorageItemCategoryDto.chatMedia => 'chat_media',
+          StorageItemCategoryDto.appData => 'app_data',
         },
       };
 
@@ -312,7 +312,7 @@ class HostRpcDispatcher {
         'quotaBytes': o.quotaBytes?.toInt(),
         'availableDiskBytes': o.availableDiskBytes?.toInt(),
         'filesBytes': o.filesBytes.toInt(),
-        'chatMediaBytes': o.chatMediaBytes.toInt(),
+        'appDataBytes': o.appDataBytes.toInt(),
         'historyBytes': o.historyBytes.toInt(),
         'reclaimableBytes': o.reclaimableBytes.toInt(),
         'otherBytes': o.otherBytes.toInt(),
@@ -330,7 +330,7 @@ class HostRpcDispatcher {
               'iconDataUrl': s.iconDataUrl,
               'totalBytes': s.totalBytes.toInt(),
               'filesBytes': s.filesBytes.toInt(),
-              'chatMediaBytes': s.chatMediaBytes.toInt(),
+              'appDataBytes': s.appDataBytes.toInt(),
               'otherBytes': s.otherBytes.toInt(),
               'largestFiles': [
                 for (final f in s.largestFiles) _largeFileToWire(f),
@@ -446,7 +446,6 @@ class HostRpcDispatcher {
       'name': proc.name,
       'iconDataUrl': proc.iconDataUrl,
       'kind': _processKindWire(proc.kind),
-      'builtIn': proc.builtIn,
       'mounts': mountsToList(proc.mounts),
       'capabilities': proc.capabilities,
       if (target != null) 'launchTarget': openTargetToMap(target),
@@ -471,7 +470,6 @@ class HostRpcDispatcher {
     'scope': _domainKindWire(p.scope),
     'uiKit': p.uiKit,
     'launchType': _launchTypeWire(p.launchType),
-    'builtIn': p.builtIn,
     'treeHashHex': p.treeHashHex,
     'entryPath': p.entryPath,
     'mounts': mountsToList(p.mounts),
@@ -651,7 +649,6 @@ class HostRpcDispatcher {
   };
 
   String _installStatusWire(PackageInstallStatusDto s) => switch (s) {
-    PackageInstallStatusDto.builtIn => 'BuiltIn',
     PackageInstallStatusDto.notInstalled => 'NotInstalled',
     PackageInstallStatusDto.installed => 'Installed',
     PackageInstallStatusDto.updateAvailable => 'UpdateAvailable',
@@ -844,7 +841,6 @@ class HostRpcDispatcher {
     'scope': _domainKindWire(p.scope),
     'uiKit': p.uiKit,
     'launchType': _launchTypeWire(p.launchType),
-    'builtIn': p.builtIn,
     'availability':
         p.availability == PackageAvailabilityDto.global ? 'Global' : 'SpaceScoped',
     'sourcePath': p.sourcePath,
@@ -1153,7 +1149,6 @@ class HostRpcDispatcher {
     scope: cur.scope,
     uiKit: cur.uiKit,
     launchType: cur.launchType,
-    builtIn: cur.builtIn,
     treeHashHex: cur.treeHashHex,
     entryPath: cur.entryPath,
     entryHtml: cur.entryHtml,
@@ -1522,7 +1517,6 @@ class HostRpcDispatcher {
         );
         switch (approval) {
           case null:
-          case PackageUseBuiltInFallback():
             return <String, Object?>{'status': 'cancelled'};
           case PackageApproved(
             :final mounts,
@@ -1579,7 +1573,6 @@ class HostRpcDispatcher {
         );
         switch (approval) {
           case null:
-          case PackageUseBuiltInFallback():
             return <String, Object?>{'status': 'cancelled'};
           case PackageApproved(
             :final mounts,

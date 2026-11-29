@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DEFAULT_DOCK_PINS,
   WORKBENCH_PREFS_PATH,
   applyPrefsToSpaces,
   emptyWorkbenchPrefsDocument,
@@ -210,18 +209,24 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
   assert.ok(clamped.aliases[0].updatedAtMs < Number.MAX_SAFE_INTEGER);
 });
 
-test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts, reordering, and commutative merge", () => {
+test("workbenchPrefs syncs customizable dockPins with dynamic defaults, Space shortcuts, reordering, and commutative merge", () => {
+  const sampleDefaults = [
+    { appId: "org.example.files", spaceHex: null },
+    { appId: "org.example.chat", spaceHex: null },
+    { appId: "org.example.agent", spaceHex: null },
+    { appId: "org.example.settings", spaceHex: null },
+  ];
   const empty = emptyWorkbenchPrefsDocument();
-  assert.deepEqual(resolveEffectiveDockPins(empty), DEFAULT_DOCK_PINS);
+  assert.deepEqual(resolveEffectiveDockPins(empty, sampleDefaults), sampleDefaults);
 
-  let devA = pinToDockInPrefs(empty, { appId: "sys.chat", spaceHex: TEAM_A }, 2000);
-  devA = moveDockPinInPrefs(devA, { appId: "sys.chat", spaceHex: TEAM_A }, -1, 2001);
-  const expectedDevA = [...DEFAULT_DOCK_PINS];
-  expectedDevA.splice(expectedDevA.length - 1, 0, { appId: "sys.chat", spaceHex: TEAM_A });
-  assert.deepEqual(resolveEffectiveDockPins(devA), expectedDevA);
+  let devA = pinToDockInPrefs(empty, { appId: "org.example.chat", spaceHex: TEAM_A }, 2000, sampleDefaults);
+  devA = moveDockPinInPrefs(devA, { appId: "org.example.chat", spaceHex: TEAM_A }, -1, 2001, sampleDefaults);
+  const expectedDevA = [...sampleDefaults];
+  expectedDevA.splice(expectedDevA.length - 1, 0, { appId: "org.example.chat", spaceHex: TEAM_A });
+  assert.deepEqual(resolveEffectiveDockPins(devA, sampleDefaults), expectedDevA);
 
-  let devB = unpinFromDockInPrefs(empty, { appId: "sys.agent", spaceHex: null }, 2010);
-  devB = pinToDockInPrefs(devB, { appId: "sys.members", spaceHex: TEAM_B }, 2011);
+  let devB = unpinFromDockInPrefs(empty, { appId: "org.example.agent", spaceHex: null }, 2010, sampleDefaults);
+  devB = pinToDockInPrefs(devB, { appId: "org.example.members", spaceHex: TEAM_B }, 2011, sampleDefaults);
 
   assert.deepEqual(
     mergeWorkbenchPrefsDocuments([devA, devB]),
@@ -229,15 +234,15 @@ test("workbenchPrefs syncs customizable dockPins with defaults, Space shortcuts,
   );
   const merged = mergeWorkbenchPrefsDocuments([devA, devB]);
   const expectedMerged = [
-    ...DEFAULT_DOCK_PINS.filter((p) => p.appId !== "sys.agent"),
-    { appId: "sys.members", spaceHex: TEAM_B },
+    ...sampleDefaults.filter((p) => p.appId !== "org.example.agent"),
+    { appId: "org.example.members", spaceHex: TEAM_B },
   ];
-  assert.deepEqual(resolveEffectiveDockPins(merged), expectedMerged);
+  assert.deepEqual(resolveEffectiveDockPins(merged, sampleDefaults), expectedMerged);
 
   // Explicit empty dock customization persists instead of reverting to defaults.
   let cleared = empty;
-  for (const pin of DEFAULT_DOCK_PINS) {
-    cleared = unpinFromDockInPrefs(cleared, pin, 3000);
+  for (const pin of sampleDefaults) {
+    cleared = unpinFromDockInPrefs(cleared, pin, 3000, sampleDefaults);
   }
-  assert.deepEqual(resolveEffectiveDockPins(cleared), []);
+  assert.deepEqual(resolveEffectiveDockPins(cleared, sampleDefaults), []);
 });

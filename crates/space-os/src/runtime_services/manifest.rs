@@ -14,8 +14,6 @@ use crate::vfs::SchemaVersionV1;
 
 pub const PACKAGE_MANIFEST_FILE: &str = "package.json";
 
-pub const PKG_WORKBENCH: &str = "sys.workbench";
-
 pub const CONTRACT_SURFACE_WM: &str = "sys.surface.wm@1";
 pub const CONTRACT_SURFACE_FILES: &str = "sys.surface.files@1";
 pub const CONTRACT_BUILDER_STATIC: &str = "sys.builder.static@1";
@@ -230,13 +228,13 @@ pub enum DomainKind {
 /// Axis 3: stable, globally unambiguous package provenance identity.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PackageRef {
-    BuiltIn { id: String },
+    Bundled { id: String },
     Domain { source: ContextDomain, id: String },
 }
 
 impl PackageRef {
-    pub fn built_in(id: impl Into<String>) -> Self {
-        Self::BuiltIn { id: id.into() }
+    pub fn bundled(id: impl Into<String>) -> Self {
+        Self::Bundled { id: id.into() }
     }
 
     pub fn domain(source: ContextDomain, id: impl Into<String>) -> Self {
@@ -248,27 +246,23 @@ impl PackageRef {
 
     pub fn package_id(&self) -> &str {
         match self {
-            Self::BuiltIn { id } | Self::Domain { id, .. } => id.as_str(),
+            Self::Bundled { id } | Self::Domain { id, .. } => id.as_str(),
         }
     }
 
     pub fn source_domain(&self) -> Option<ContextDomain> {
         match self {
-            Self::BuiltIn { .. } => None,
+            Self::Bundled { .. } => None,
             Self::Domain { source, .. } => Some(*source),
         }
     }
 
-    pub fn is_built_in(&self) -> bool {
-        matches!(self, Self::BuiltIn { .. })
-    }
-
     /// Canonical domain-local partition / subdomain tag key:
-    /// - Built-in packages: `builtin:<pkgId>` (<= 136 bytes)
-    /// - Third-party packages: `origin:<64-hex-source-domain>:<pkgId>` (<= 200 bytes)
+    /// - Distribution-bundled source packages: `bundled:<pkgId>` (<= 136 bytes)
+    /// - Space-origin packages: `origin:<64-hex-source-domain>:<pkgId>` (<= 200 bytes)
     pub fn domain_local_key(&self) -> String {
         match self {
-            Self::BuiltIn { id } => format!("builtin:{id}"),
+            Self::Bundled { id } => format!("bundled:{id}"),
             Self::Domain { source, id } => {
                 format!("origin:{}:{id}", hex::encode(source.as_bytes()))
             }
@@ -1007,10 +1001,9 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
         )));
     }
     let segments: Vec<&str> = id.split('.').collect();
-    let min_segments = if is_reserved_system_package(id) { 2 } else { 3 };
-    if segments.len() < min_segments {
+    if segments.len() < 2 {
         return Err(VfsError::InvalidInput(format!(
-            "package id '{id}' must contain at least {min_segments} dot-separated segments"
+            "package id '{id}' must contain at least 2 dot-separated segments"
         )));
     }
     for (idx, seg) in segments.iter().enumerate() {
@@ -1038,10 +1031,6 @@ pub fn validate_package_id(id: &str) -> Result<(), VfsError> {
         }
     }
     Ok(())
-}
-
-pub fn is_reserved_system_package(id: &str) -> bool {
-    id == "sys" || id.starts_with("sys.") || id == "core" || id.starts_with("core.")
 }
 
 pub fn validate_semver(raw: &str) -> Result<(), VfsError> {
@@ -2167,11 +2156,7 @@ fn validate_and_normalize_capability(
 
 impl AppManifest {
     /// Strictly parses and validates a package's single-source-of-truth `package.json`.
-    pub fn parse_validated(
-        bytes: &[u8],
-        expected_id: &str,
-        allow_reserved_system: bool,
-    ) -> Result<Self, VfsError> {
+    pub fn parse_validated(bytes: &[u8], expected_id: &str) -> Result<Self, VfsError> {
         let raw: RawPackageJson = serde_json::from_slice(bytes)
             .map_err(|e| VfsError::InvalidInput(format!("invalid package.json: {e}")))?;
 
@@ -2281,18 +2266,11 @@ impl AppManifest {
             file_handlers: Vec::new(),
             services: Vec::new(),
         };
-        manifest.validate_for_package(expected_id, allow_reserved_system)
+        manifest.validate_for_package(expected_id)
     }
 
-    pub fn validate_for_package(
-        mut self,
-        expected_id: &str,
-        allow_reserved_system: bool,
-    ) -> Result<Self, VfsError> {
+    pub fn validate_for_package(mut self, expected_id: &str) -> Result<Self, VfsError> {
         validate_package_id(expected_id)?;
-        if !allow_reserved_system && is_reserved_system_package(expected_id) {
-            return Err(VfsError::PermissionDenied);
-        }
 
         let trimmed_id = self.id.trim();
         if trimmed_id != expected_id {
@@ -3136,7 +3114,7 @@ mod manifest_tests {
                 "entry": "index.html"
             }
         }"#;
-        assert!(AppManifest::parse_validated(plain_name, "com.example.demo", false).is_err());
+        assert!(AppManifest::parse_validated(plain_name, "com.example.demo").is_err());
 
         let plain_reason = br#"{
             "name": "com.example.demo",
@@ -3151,7 +3129,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(AppManifest::parse_validated(plain_reason, "com.example.demo", false).is_err());
+        assert!(AppManifest::parse_validated(plain_reason, "com.example.demo").is_err());
 
         let plain_desc = br#"{
             "name": "com.example.demo",
@@ -3164,7 +3142,7 @@ mod manifest_tests {
                 "entry": "index.html"
             }
         }"#;
-        assert!(AppManifest::parse_validated(plain_desc, "com.example.demo", false).is_err());
+        assert!(AppManifest::parse_validated(plain_desc, "com.example.demo").is_err());
     }
 
     #[test]
@@ -3181,9 +3159,8 @@ mod manifest_tests {
             }
         }"#
         .as_bytes();
-        let parsed =
-            AppManifest::parse_validated(valid_without_space_app_desc, "com.example.demo", false)
-                .expect("valid manifest");
+        let parsed = AppManifest::parse_validated(valid_without_space_app_desc, "com.example.demo")
+            .expect("valid manifest");
         assert_eq!(parsed.description, None);
         assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("示例"));
         assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "示例");
@@ -3200,7 +3177,7 @@ mod manifest_tests {
                 "entry": "index.html"
             }
         }"#;
-        assert!(AppManifest::parse_validated(invalid_key, "com.example.demo", false).is_err());
+        assert!(AppManifest::parse_validated(invalid_key, "com.example.demo").is_err());
 
         let duplicate_canonical = r#"{
             "name": "com.example.demo",
@@ -3213,9 +3190,7 @@ mod manifest_tests {
             }
         }"#
         .as_bytes();
-        assert!(
-            AppManifest::parse_validated(duplicate_canonical, "com.example.demo", false).is_err()
-        );
+        assert!(AppManifest::parse_validated(duplicate_canonical, "com.example.demo").is_err());
 
         let empty_map = br#"{
             "name": "com.example.demo",
@@ -3227,7 +3202,7 @@ mod manifest_tests {
                 "entry": "index.html"
             }
         }"#;
-        assert!(AppManifest::parse_validated(empty_map, "com.example.demo", false).is_err());
+        assert!(AppManifest::parse_validated(empty_map, "com.example.demo").is_err());
 
         let fallback_map = BTreeMap::from([
             ("de".to_owned(), "Hallo".to_owned()),
@@ -3255,7 +3230,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(AppManifest::parse_validated(coarse_etc, "com.example.badetc", false).is_err());
+        assert!(AppManifest::parse_validated(coarse_etc, "com.example.badetc").is_err());
 
         // App Store pattern: (all_spaces, apps, rw) + (current_space, own_data, rw) is ALLOWED.
         let app_store_like = br#"{
@@ -3273,7 +3248,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(AppManifest::parse_validated(app_store_like, "com.example.store", false).is_ok());
+        assert!(AppManifest::parse_validated(app_store_like, "com.example.store").is_ok());
 
         // Forbidden: (all_spaces, apps) + (all_spaces, own_data).
         let apps_plus_all_data = br#"{
@@ -3291,10 +3266,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(
-            AppManifest::parse_validated(apps_plus_all_data, "com.example.badstore", false)
-                .is_err()
-        );
+        assert!(AppManifest::parse_validated(apps_plus_all_data, "com.example.badstore").is_err());
 
         // Forbidden: domain:read(all_spaces) + io:http.
         let domain_all_plus_http = br#"{
@@ -3312,9 +3284,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(
-            AppManifest::parse_validated(domain_all_plus_http, "com.example.exfil", false).is_err()
-        );
+        assert!(AppManifest::parse_validated(domain_all_plus_http, "com.example.exfil").is_err());
 
         // Forbidden: etc_members(rw) on Space-scoped app.
         let space_etc_rw = br#"{
@@ -3331,7 +3301,7 @@ mod manifest_tests {
                 ]
             }
         }"#;
-        assert!(AppManifest::parse_validated(space_etc_rw, "com.example.spaceetc", false).is_err());
+        assert!(AppManifest::parse_validated(space_etc_rw, "com.example.spaceetc").is_err());
 
         // Partial order: app_children -> space_governance MUST expand permissions!
         let old_m = AppManifest::parse_validated(
@@ -3351,7 +3321,6 @@ mod manifest_tests {
                 }
             }"#,
             "com.example.gov",
-            false,
         )
         .unwrap();
         let widened_gov = AppManifest::parse_validated(
@@ -3371,7 +3340,6 @@ mod manifest_tests {
                 }
             }"#,
             "com.example.gov",
-            false,
         )
         .unwrap();
         assert!(old_m.has_expanded_permissions(&widened_gov));
@@ -3393,7 +3361,6 @@ mod manifest_tests {
                 }
             }"#,
             "com.example.gov",
-            false,
         )
         .unwrap();
         assert!(old_m.has_expanded_permissions(&widened_sec));

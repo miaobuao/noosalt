@@ -260,7 +260,7 @@ class _RecordingClientGateway implements ClientGateway {
         totalUsedBytes: BigInt.zero,
         physicalBlobBytes: BigInt.zero,
         filesBytes: BigInt.zero,
-        chatMediaBytes: BigInt.zero,
+        appDataBytes: BigInt.zero,
         historyBytes: BigInt.zero,
         reclaimableBytes: BigInt.zero,
         otherBytes: BigInt.zero,
@@ -427,7 +427,6 @@ class _RecordingClientGateway implements ClientGateway {
       scope: DomainKindDto.home,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
-      builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
       entryHtml:
@@ -468,7 +467,6 @@ class _RecordingClientGateway implements ClientGateway {
       scope: DomainKindDto.space,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
-      builtIn: true,
       treeHashHex: '11',
       entryPath: '/app/index.html',
       entryHtml:

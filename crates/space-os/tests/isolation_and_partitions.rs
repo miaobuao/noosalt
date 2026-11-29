@@ -17,11 +17,14 @@ use peer_fabric::{
 use space_os::projectors::project_dir;
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    AppManifest, CAP_IO_HTTP, CAP_SYS_SERVICE, CAP_SYS_WM, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM,
-    PKG_WORKBENCH, PackageRef,
+    AppManifest, ApprovedMount, CAP_IO_HTTP, CAP_SYS_SERVICE, CAP_SYS_WM, CAP_VFS_MOUNT,
+    CONTRACT_SURFACE_WM, PackageRef,
 };
+const PKG_WORKBENCH: &str = "sys.workbench";
 use space_os::runtime_services::model::HttpHostPolicyDecision;
-use space_os::runtime_services::package::{PackageAvailabilityScope, UpdateIfNotExpandedOutcome};
+use space_os::runtime_services::package::{
+    PackageAvailabilityScope, PackageInstallStatus, UpdateIfNotExpandedOutcome,
+};
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
 use space_os::vfs::SpaceVfsBackend;
@@ -837,7 +840,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
 
     // 2. Partition network between Alice (Owner) and Bob (Manager), then concurrently create
     //    `data/<key>` with colliding + distinct files!
-    let data_key = PackageRef::built_in("sys.chat").domain_local_key();
+    let data_key = PackageRef::bundled("sys.chat").domain_local_key();
     hub.set_partition(alice.endpoint, bob.endpoint, true);
     hub.set_partition(alice.endpoint, carol.endpoint, true);
     hub.set_partition(bob.endpoint, carol.endpoint, true);
@@ -929,7 +932,7 @@ async fn five_partition_write_policy_jail_and_deterministic_conflict_merge_with_
 
     // 4. Plain Editor (Carol) CAN write inside `data/<key>`, CANNOT delete a non-conflicting
     //    `data/<single_key>` from `ManagersOnly` `data/`!
-    let single_key = PackageRef::built_in("sys.notes").domain_local_key();
+    let single_key = PackageRef::bundled("sys.notes").domain_local_key();
     let single_res = ensure_app_data_dir(&alice.facade, domain, &single_key)
         .await
         .expect("alice init single_key");
@@ -1068,12 +1071,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            with_unknown.to_string().as_bytes(),
-            "org.example.bad",
-            false
-        )
-        .is_err()
+        AppManifest::parse_validated(with_unknown.to_string().as_bytes(), "org.example.bad")
+            .is_err()
     );
 
     // 2. Deprecated `accent` field rejected.
@@ -1089,12 +1088,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            with_accent.to_string().as_bytes(),
-            "org.example.accent",
-            false
-        )
-        .is_err()
+        AppManifest::parse_validated(with_accent.to_string().as_bytes(), "org.example.accent")
+            .is_err()
     );
 
     // 3. Missing or unsafe icon rejected.
@@ -1115,7 +1110,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             }
         });
         assert!(
-            AppManifest::parse_validated(pkg.to_string().as_bytes(), "org.example.badicon", false)
+            AppManifest::parse_validated(pkg.to_string().as_bytes(), "org.example.badicon")
                 .is_err(),
             "icon '{bad_icon}' must be rejected"
         );
@@ -1136,8 +1131,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     assert!(
         AppManifest::parse_validated(
             missing_reason.to_string().as_bytes(),
-            "org.example.noreason",
-            false
+            "org.example.noreason"
         )
         .is_err()
     );
@@ -1162,12 +1156,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            headless_wm.to_string().as_bytes(),
-            "org.example.headlesswm",
-            false
-        )
-        .is_err()
+        AppManifest::parse_validated(headless_wm.to_string().as_bytes(), "org.example.headlesswm")
+            .is_err()
     );
 
     let fast_timer = serde_json::json!({
@@ -1187,12 +1177,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            fast_timer.to_string().as_bytes(),
-            "org.example.fasttimer",
-            false
-        )
-        .is_err()
+        AppManifest::parse_validated(fast_timer.to_string().as_bytes(), "org.example.fasttimer")
+            .is_err()
     );
 
     let long_oneshot = serde_json::json!({
@@ -1214,8 +1200,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
     assert!(
         AppManifest::parse_validated(
             long_oneshot.to_string().as_bytes(),
-            "org.example.longoneshot",
-            false
+            "org.example.longoneshot"
         )
         .is_err()
     );
@@ -1237,12 +1222,8 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         }
     });
     assert!(
-        AppManifest::parse_validated(
-            long_idle.to_string().as_bytes(),
-            "org.example.longidle",
-            false
-        )
-        .is_err()
+        AppManifest::parse_validated(long_idle.to_string().as_bytes(), "org.example.longidle")
+            .is_err()
     );
 
     // 6. Permission-set expansion requires re-approval in `update_if_not_expanded`.
@@ -1388,9 +1369,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         })
         .to_string()
         .as_bytes(),
-        "org.example.perunit",
-        false,
-    )
+        "org.example.perunit")
     .expect("base_multi");
 
     // Flipping exported false -> true on privileged unit `ui` MUST count as expansion.
@@ -1434,9 +1413,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         })
         .to_string()
         .as_bytes(),
-        "org.example.perunit",
-        false,
-    )
+        "org.example.perunit")
     .expect("flipped_exported");
     assert!(base_multi.has_expanded_permissions(&flipped_exported));
 
@@ -1484,9 +1461,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         })
         .to_string()
         .as_bytes(),
-        "org.example.perunit",
-        false,
-    )
+        "org.example.perunit")
     .expect("shifted_cap");
     assert!(base_multi.has_expanded_permissions(&shifted_cap));
 
@@ -1531,9 +1506,7 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         })
         .to_string()
         .as_bytes(),
-        "org.example.perunit",
-        false,
-    )
+        "org.example.perunit")
     .expect("widened_mode");
     assert!(base_multi.has_expanded_permissions(&widened_mode));
 
@@ -1578,9 +1551,226 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
         })
         .to_string()
         .as_bytes(),
-        "org.example.perunit",
-        false,
-    )
+        "org.example.perunit")
     .expect("widened_subpath");
     assert!(base_multi.has_expanded_permissions(&widened_subpath));
+}
+
+#[tokio::test]
+async fn application_parity_uniform_lifecycle_and_global_mounts() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(202, 1_760_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 41, 141, 41).await;
+
+    let personal = SpaceId::personal(alice.user.user_id());
+    init_space(&alice, personal, "Personal", vec![], [41; 32])
+        .await
+        .expect("init personal");
+    let space_a = SpaceId::from_bytes([0x41; 32]);
+    let space_b = SpaceId::from_bytes([0x42; 32]);
+    init_space(&alice, space_a, "Space A", vec![], [42; 32])
+        .await
+        .expect("init space A");
+    init_space(&alice, space_b, "Space B", vec![], [43; 32])
+        .await
+        .expect("init space B");
+
+    // 1. Uninstalling the sole remaining WM contract provider must be refused uniformly.
+    let err = alice
+        .pm
+        .uninstall_package(None, PKG_WORKBENCH)
+        .await
+        .expect_err("must not uninstall last WM provider");
+    assert!(matches!(err, VfsError::PermissionDenied));
+
+    // 2. Publish and install a Space-authored WM provider in Personal Space.
+    let custom_wm_id = "org.acme.custom-wm";
+    let custom_wm_pkg = serde_json::json!({
+        "name": custom_wm_id,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "scope": "home",
+            "displayName": { "en": "Custom WM" },
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_WM],
+                    "capabilities": [
+                        { "id": CAP_SYS_WM, "reason": { "en": "Manage windows" } }
+                    ]
+                }
+            ]
+        }
+    });
+    let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    write_space_app(
+        &personal_backend,
+        custom_wm_id,
+        &custom_wm_pkg,
+        &[("index.html", b"<html><body>custom wm</body></html>")],
+    )
+    .await;
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(personal),
+            custom_wm_id,
+            vec![],
+            vec![CAP_SYS_WM.to_owned()],
+            PackageAvailabilityScope::Global,
+            1_000,
+        )
+        .await
+        .expect("install Space-authored WM");
+
+    // 3. With a replacement WM installed, the bundled workbench can be uninstalled cleanly
+    //    and stays uninstalled across registry reloads, then reinstalled from /sys/apps/.
+    let uninstalled = alice
+        .pm
+        .uninstall_package(None, PKG_WORKBENCH)
+        .await
+        .expect("uninstall bundled workbench once another WM exists");
+    assert!(uninstalled.removed);
+
+    let installed_after_uninstall = alice
+        .pm
+        .list_installed_packages(personal)
+        .await
+        .expect("list installed");
+    assert!(
+        !installed_after_uninstall
+            .iter()
+            .any(|p| p.app_id == PKG_WORKBENCH),
+        "uninstalled bundled app must not resurrect on reload"
+    );
+    let inspected = alice
+        .pm
+        .inspect_source_package(personal, None, &format!("/sys/apps/{PKG_WORKBENCH}"))
+        .await
+        .expect("inspect uninstalled bundled source");
+    assert_eq!(inspected.install_status, PackageInstallStatus::NotInstalled);
+
+    let reinstalled = alice
+        .pm
+        .install_from_source(
+            personal,
+            None,
+            &format!("/sys/apps/{PKG_WORKBENCH}"),
+            vec![],
+            vec![CAP_SYS_WM.to_owned()],
+            PackageAvailabilityScope::Global,
+            2_000,
+        )
+        .await
+        .expect("reinstall bundled package via uniform install flow");
+    assert_eq!(
+        reinstalled.summary.install_status,
+        PackageInstallStatus::Installed
+    );
+
+    // 4. A Space-authored app installed with Global availability receives its approved
+    //    `/space` mount uniformly in another Space (space_b), matching bundled Global apps.
+    let reader_id = "org.acme.global-reader";
+    let reader_pkg = serde_json::json!({
+        "name": reader_id,
+        "version": "1.0.0",
+        "spaceApp": {
+            "schemaVersion": 1,
+            "scope": "space",
+            "displayName": { "en": "Global Reader" },
+            "icon": "assets/icon.svg",
+            "units": [
+                {
+                    "id": "main",
+                    "kind": "surface",
+                    "entry": "index.html",
+                    "capabilities": [
+                        {
+                            "id": CAP_VFS_MOUNT,
+                            "scope": "current_space",
+                            "partition": "files",
+                            "mode": "ro",
+                            "mountPoint": "/space",
+                            "subpath": "/",
+                            "reason": { "en": "Read files in active Space" }
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let backend_a = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space_a);
+    write_space_app(
+        &backend_a,
+        reader_id,
+        &reader_pkg,
+        &[("index.html", b"<html><body>reader</body></html>")],
+    )
+    .await;
+
+    let files_ro_cap = "vfs:mount:current_space:files:ro".to_owned();
+    let mount_spec = ApprovedMount {
+        mount_point: "/space".to_owned(),
+        space_subpath: "/".to_owned(),
+        writable: false,
+    };
+    // Install from App Store context (personal) with Global availability, sourced from space_a.
+    alice
+        .pm
+        .install_from_source(
+            personal,
+            Some(space_a),
+            reader_id,
+            vec![mount_spec],
+            vec![files_ro_cap],
+            PackageAvailabilityScope::Global,
+            3_000,
+        )
+        .await
+        .expect("install global Space app from personal App Store context");
+
+    let backend_b = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space_b);
+    backend_b
+        .write(
+            &VfsPath::parse("/files/hello.txt").expect("p"),
+            b"parity-ok",
+        )
+        .await
+        .expect("write file in space_b");
+
+    let wb = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let source_a_hex = hex::encode(space_a.as_bytes());
+    let (launched, _) = alice
+        .pm
+        .spawn_instance_in_domain(
+            wb.pid,
+            Some(space_b),
+            Some(&source_a_hex),
+            reader_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn global Space app in space_b");
+    let child_pid = launched.expect("fresh launch").pid;
+    let bytes = alice
+        .pm
+        .process(child_pid)
+        .expect("child process")
+        .namespace
+        .read(&VfsPath::parse("/space/hello.txt").expect("p"))
+        .await
+        .expect("Global Space app must receive approved /space mount in space_b");
+    assert_eq!(bytes, b"parity-ok");
 }

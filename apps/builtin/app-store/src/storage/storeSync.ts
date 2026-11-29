@@ -168,7 +168,7 @@ export function makeInstalledKey(
   appId: string,
   sourceSpaceHex: string | null,
 ): string {
-  const src = sourceSpaceHex ? sourceSpaceHex.toLowerCase() : "builtin";
+  const src = sourceSpaceHex ? sourceSpaceHex.toLowerCase() : "bundled";
   return `${src}::${appId}`;
 }
 
@@ -518,8 +518,7 @@ export function computeCrossDeviceReconciliation(input: {
   for (const pkg of input.localInstalled) {
     if (
       pkg.installStatus === "Installed" ||
-      pkg.installStatus === "UpdateAvailable" ||
-      pkg.installStatus === "BuiltIn"
+      pkg.installStatus === "UpdateAvailable"
     ) {
       installedKeys.add(makeInstalledKey(pkg.appId, pkg.sourceSpaceHex ?? null));
     }
@@ -529,7 +528,6 @@ export function computeCrossDeviceReconciliation(input: {
   const remoteOnlyApps: SyncedInstalledApp[] = [];
   for (const rec of input.syncDoc.installed) {
     if (rec.deleted) continue;
-    if (rec.sourceSpaceHex === null) continue;
     if (!installedKeys.has(rec.key)) {
       remoteOnlyKeys.add(rec.key);
       remoteOnlyApps.push(rec);
