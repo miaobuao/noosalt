@@ -91,7 +91,12 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
     case "srv:connect:kernel.portal.security.space@1":
     case "srv:connect:kernel.portal.security.account@1":
       return dict.permCapSecurityDialogs;
+    case "srv:connect:*":
+      return dict.permCapSrvAny;
     default:
+      if (key.startsWith("srv:connect:")) {
+        return dict.permCapSrvContract(key.slice("srv:connect:".length));
+      }
       return key;
   }
 }
@@ -243,7 +248,16 @@ export function PermissionsSection(props: PermissionsSectionProps) {
                             const key = targetUniqueKey(subject, entry.target);
                             const isBusy = () => props.busyKey === key;
                             return (
-                              <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 max-[640px]:flex-col max-[640px]:items-stretch">
+                              <div
+                                data-permission-row={
+                                  entry.target.kind === "capability"
+                                    ? entry.target.key
+                                    : entry.target.kind === "handle"
+                                      ? entry.target.handleId
+                                      : `${entry.target.host}:${entry.target.port}`
+                                }
+                                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 max-[640px]:flex-col max-[640px]:items-stretch"
+                              >
                                 <div class="flex min-w-0 flex-1 items-start gap-2.5">
                                   <Show when={entry.target.kind === "handle"}>
                                     <FolderIcon

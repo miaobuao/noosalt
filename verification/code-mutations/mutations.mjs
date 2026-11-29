@@ -1832,22 +1832,16 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'host-assets-source-pin-version-toctou-bypass',
+    id: 'host-assets-write-capability-bypass',
     layer: 'space-os',
-    invariant: 'commit_host_asset_from_vfs MUST reject versioned VFS sources whose live source_pin disagrees with expected_source_pin',
+    invariant: 'ensure_can_write_asset MUST require kernel.host.assets.write@1 before committing host assets from VFS or bytes',
     file: 'crates/space-os/src/runtime_services/host_assets.rs',
-    before: `        if live_pin != trimmed_pin {
-            return Err(ClientError::new(
-                ClientErrorCode::Conflict,
-                "host asset source file changed between confirmation and commit",
-            ));
-        }`,
-    after: `        if false && live_pin != trimmed_pin {
-            return Err(ClientError::new(
-                ClientErrorCode::Conflict,
-                "host asset source file changed between confirmation and commit",
-            ));
-        }`,
+    before: `    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
+        Ok(())
+    } else {`,
+    after: `    if true || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
+        Ok(())
+    } else {`,
     cargoArgs: [
       'test',
       '-p',
@@ -1855,26 +1849,16 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'abi_security_hardening',
-      'host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset',
+      'host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
     ],
   },
   {
-    id: 'host-assets-source-pin-digest-toctou-bypass',
+    id: 'srv-handle-write-escalation-bypass',
     layer: 'space-os',
-    invariant: 'commit_host_asset_from_vfs MUST reject unversioned VFS sources whose streamed BLAKE3 pin disagrees with expected_source_pin',
-    file: 'crates/space-os/src/runtime_services/host_assets.rs',
-    before: `            if streamed_pin != trimmed_pin {
-                return Err(ClientError::new(
-                    ClientErrorCode::Conflict,
-                    "host asset source content changed between confirmation and commit",
-                ));
-            }`,
-    after: `            if false && streamed_pin != trimmed_pin {
-                return Err(ClientError::new(
-                    ClientErrorCode::Conflict,
-                    "host asset source content changed between confirmation and commit",
-                ));
-            }`,
+    invariant: 'resolve_transfer_source MUST attenuate transferred /open/<handle> writability by sender_writable so read-only handles never escalate to writable',
+    file: 'crates/space-os/src/runtime_services/process.rs',
+    before: `                let effective_writable = requested_writable && sender_writable;`,
+    after: `                let effective_writable = requested_writable;`,
     cargoArgs: [
       'test',
       '-p',
@@ -1882,7 +1866,7 @@ export const CODE_SECURITY_MUTATIONS = [
       '--locked',
       '--test',
       'abi_security_hardening',
-      'host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset',
+      'host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation',
     ],
   },
   {

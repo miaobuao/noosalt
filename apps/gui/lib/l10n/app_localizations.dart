@@ -1628,48 +1628,6 @@ abstract class AppLocalizations {
   /// **'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.'**
   String get removeSpaceConfirmBody;
 
-  /// No description provided for @capSysSetHostAsset.
-  ///
-  /// In en, this message translates to:
-  /// **'Request setting a media file as a device-local host asset'**
-  String get capSysSetHostAsset;
-
-  /// No description provided for @setHostAssetConfirmTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Set device media asset?'**
-  String get setHostAssetConfirmTitle;
-
-  /// No description provided for @setHostAssetConfirmBody.
-  ///
-  /// In en, this message translates to:
-  /// **'{app} wants to set \"{fileName}\" ({kind}, {size}) for slot \"{slot}\" on this device.'**
-  String setHostAssetConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-    String slot,
-  );
-
-  /// No description provided for @setWallpaperKindImage.
-  ///
-  /// In en, this message translates to:
-  /// **'Image'**
-  String get setWallpaperKindImage;
-
-  /// No description provided for @setWallpaperKindVideo.
-  ///
-  /// In en, this message translates to:
-  /// **'Video'**
-  String get setWallpaperKindVideo;
-
-  /// No description provided for @setHostAssetConfirmAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Apply asset'**
-  String get setHostAssetConfirmAction;
-
   /// No description provided for @confirmRevokeGrantTitle.
   ///
   /// In en, this message translates to:
@@ -1955,6 +1913,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'You have read-only access in this Space'**
   String get portalPickerReadOnlyRoleNote;
+
+  /// No description provided for @capSrvConnectAny.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect to approved app services'**
+  String get capSrvConnectAny;
+
+  /// No description provided for @capSrvConnectContract.
+  ///
+  /// In en, this message translates to:
+  /// **'Connect to {contract}'**
+  String capSrvConnectContract(String contract);
 }
 
 class _AppLocalizationsDelegate

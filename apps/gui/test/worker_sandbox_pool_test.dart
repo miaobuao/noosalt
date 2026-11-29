@@ -365,6 +365,11 @@ void main() {
       }
       expect(prelude, contains('self.onmessage = null;'));
       expect(prelude, contains('savedRevokeObjectURL(u)'));
+      // Minified Rollup/Rolldown ES module imports (`import{...}from"./chunk.js"`) MUST match.
+      expect(
+        prelude,
+        contains(r"(\b(?:import|export)\s*(?:[^'" '"`' r";]*?\bfrom\s*)?|\bimport\s*\(\s*)(['" '"' r"])([^'" '"' r"]+)\2"),
+      );
     });
   });
 }

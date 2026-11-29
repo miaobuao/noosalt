@@ -442,32 +442,6 @@ Future<void> sysAbortSaveAs({
   sessionId: sessionId,
 );
 
-Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
-  required BigInt nodeId,
-  required BigInt callerPid,
-  required String slot,
-  required String path,
-}) => GuiBridgeLib.instance.api.crateApiSysInspectHostAssetSource(
-  nodeId: nodeId,
-  callerPid: callerPid,
-  slot: slot,
-  path: path,
-);
-
-Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
-  required BigInt nodeId,
-  required BigInt callerPid,
-  required String slot,
-  required String path,
-  required String expectedSourcePin,
-}) => GuiBridgeLib.instance.api.crateApiSysCommitHostAssetFromVfs(
-  nodeId: nodeId,
-  callerPid: callerPid,
-  slot: slot,
-  path: path,
-  expectedSourcePin: expectedSourcePin,
-);
-
 Future<void> bindingsSetPrivilegedContract({
   required BigInt nodeId,
   required String spaceHex,
@@ -872,84 +846,8 @@ Future<void> shellPtyClose({
 Future<void> shellReset({required BigInt nodeId, required BigInt pid}) =>
     GuiBridgeLib.instance.api.crateApiShellReset(nodeId: nodeId, pid: pid);
 
-Future<List<MemberDto>> membersList({
-  required BigInt nodeId,
-  required BigInt pid,
-  String? spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiMembersList(
-  nodeId: nodeId,
-  pid: pid,
-  spaceHex: spaceHex,
-);
-
-Future<SelfProfileDto> getSelfProfile({
-  required BigInt nodeId,
-  String? spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiGetSelfProfile(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-);
-
 Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) =>
     GuiBridgeLib.instance.api.crateApiGetSelfAvatarBytes(nodeId: nodeId);
-
-Future<SelfProfileDto> setSelfProfile({
-  required BigInt nodeId,
-  required ProfileTextUpdateDto nameUpdate,
-  required ProfileAvatarUpdateDto avatarUpdate,
-}) => GuiBridgeLib.instance.api.crateApiSetSelfProfile(
-  nodeId: nodeId,
-  nameUpdate: nameUpdate,
-  avatarUpdate: avatarUpdate,
-);
-
-Future<SelfProfileDto> membersGetSelfProfile({
-  required BigInt nodeId,
-  required BigInt pid,
-  String? spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiMembersGetSelfProfile(
-  nodeId: nodeId,
-  pid: pid,
-  spaceHex: spaceHex,
-);
-
-Future<SelfProfileDto> membersSetSelfProfile({
-  required BigInt nodeId,
-  required BigInt pid,
-  required ProfileTextUpdateDto nameUpdate,
-  required ProfileAvatarUpdateDto avatarUpdate,
-}) => GuiBridgeLib.instance.api.crateApiMembersSetSelfProfile(
-  nodeId: nodeId,
-  pid: pid,
-  nameUpdate: nameUpdate,
-  avatarUpdate: avatarUpdate,
-);
-
-Future<SelfProfileDto> membersSetSpaceProfile({
-  required BigInt nodeId,
-  required BigInt pid,
-  String? spaceHex,
-  required ProfileTextUpdateDto nameUpdate,
-  required ProfileAvatarUpdateDto avatarUpdate,
-}) => GuiBridgeLib.instance.api.crateApiMembersSetSpaceProfile(
-  nodeId: nodeId,
-  pid: pid,
-  spaceHex: spaceHex,
-  nameUpdate: nameUpdate,
-  avatarUpdate: avatarUpdate,
-);
-
-Future<String?> membersSetAlias({
-  required BigInt nodeId,
-  required BigInt pid,
-  required String targetUserHex,
-  String? alias,
-}) => GuiBridgeLib.instance.api.crateApiMembersSetAlias(
-  nodeId: nodeId,
-  pid: pid,
-  targetUserHex: targetUserHex,
-  alias: alias,
-);
 
 Future<AccountsWorkspaceDto> openAccountsWorkspace({
   required String rootDir,

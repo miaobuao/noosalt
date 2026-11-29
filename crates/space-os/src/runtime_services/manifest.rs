@@ -351,7 +351,9 @@ impl SpaceTreeNodeKind {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SpaceTreeNode {
     /// `/files` (whole partition when `subpath` is `None`, or a normalized non-root subpath).
-    Files { subpath: Option<VfsPath> },
+    Files {
+        subpath: Option<VfsPath>,
+    },
     OwnData,
     Apps,
     Members,
@@ -425,9 +427,7 @@ pub struct SpaceMountGrant {
 
 impl SpaceMountGrant {
     pub fn is_covered_by(&self, older: &Self) -> bool {
-        self.scope <= older.scope
-            && self.node.is_covered_by(&older.node)
-            && self.mode <= older.mode
+        self.scope <= older.scope && self.node.is_covered_by(&older.node) && self.mode <= older.mode
     }
 
     pub fn tier(&self) -> CapabilityTier {
@@ -519,7 +519,6 @@ pub enum KernelContract {
     PortalOpen,
     PortalPick,
     PortalSaveAs,
-    PortalHostAsset,
     PortalSecuritySpace,
     PortalSecurityAccount,
 }
@@ -547,7 +546,6 @@ impl KernelContract {
         Self::PortalOpen,
         Self::PortalPick,
         Self::PortalSaveAs,
-        Self::PortalHostAsset,
         Self::PortalSecuritySpace,
         Self::PortalSecurityAccount,
     ];
@@ -575,7 +573,6 @@ impl KernelContract {
             "kernel.portal.open@1" => Some(Self::PortalOpen),
             "kernel.portal.pick@1" => Some(Self::PortalPick),
             "kernel.portal.save_as@1" => Some(Self::PortalSaveAs),
-            "kernel.portal.host_asset@1" => Some(Self::PortalHostAsset),
             "kernel.portal.security.space@1" => Some(Self::PortalSecuritySpace),
             "kernel.portal.security.account@1" => Some(Self::PortalSecurityAccount),
             _ => None,
@@ -605,7 +602,6 @@ impl KernelContract {
             Self::PortalOpen => "kernel.portal.open@1",
             Self::PortalPick => "kernel.portal.pick@1",
             Self::PortalSaveAs => "kernel.portal.save_as@1",
-            Self::PortalHostAsset => "kernel.portal.host_asset@1",
             Self::PortalSecuritySpace => "kernel.portal.security.space@1",
             Self::PortalSecurityAccount => "kernel.portal.security.account@1",
         }
@@ -613,11 +609,9 @@ impl KernelContract {
 
     pub const fn tier(self) -> CapabilityTier {
         match self {
-            Self::Media
-            | Self::PortalOpen
-            | Self::PortalPick
-            | Self::PortalSaveAs
-            | Self::PortalHostAsset => CapabilityTier::Tier0,
+            Self::Media | Self::PortalOpen | Self::PortalPick | Self::PortalSaveAs => {
+                CapabilityTier::Tier0
+            }
             Self::DomainsChildrenRead
             | Self::DomainsChildrenManage
             | Self::DomainsRead
@@ -654,7 +648,6 @@ impl KernelContract {
                 | Self::PortalOpen
                 | Self::PortalPick
                 | Self::PortalSaveAs
-                | Self::PortalHostAsset
                 | Self::PortalSecuritySpace
                 | Self::PortalSecurityAccount
         )
@@ -737,7 +730,9 @@ impl ContractId {
                 first.is_ascii_lowercase() || first.is_ascii_digit()
             };
             if !first_ok
-                || !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+                || !bytes.all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
             {
                 return Err(VfsError::InvalidInput(format!(
                     "invalid characters in contract '{raw}'"
@@ -1067,10 +1062,8 @@ impl GrantedCapability {
     /// Single-dimension security property flags enforced by [`validate_capability_invariants`].
     pub fn security_flags(&self) -> CapabilitySecurityFlags {
         match self {
-            Self::Vfs(VfsGrant::LocalRead) => {
-                CapabilitySecurityFlags::AMBIENT_BULK_DATA
-                    .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
-            }
+            Self::Vfs(VfsGrant::LocalRead) => CapabilitySecurityFlags::AMBIENT_BULK_DATA
+                .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE),
             Self::Vfs(VfsGrant::Space(m)) => {
                 let mut f = CapabilitySecurityFlags::NONE;
                 if matches!(m.node, SpaceTreeNode::Root) {
@@ -1109,8 +1102,10 @@ impl GrantedCapability {
     /// is strictly a `Prompt`-eligible manifest upper bound and NEVER silently grants an
     /// unapproved userland contract at runtime.
     pub fn is_runtime_granted_by(&self, held: &Self) -> bool {
-        if matches!(self, Self::Srv(SrvGrant::Userland(ContractPattern::Exact(_))))
-            && matches!(held, Self::Srv(SrvGrant::Userland(ContractPattern::Any)))
+        if matches!(
+            self,
+            Self::Srv(SrvGrant::Userland(ContractPattern::Exact(_)))
+        ) && matches!(held, Self::Srv(SrvGrant::Userland(ContractPattern::Any)))
         {
             return false;
         }
@@ -1742,9 +1737,9 @@ impl CapabilityGrantSpec {
                 }
                 let mut out = Vec::with_capacity(args.hosts.len());
                 for raw in &args.hosts {
-                    out.push(GrantedCapability::Io(IoGrant::Http(HttpHostPattern::parse(
-                        raw,
-                    )?)));
+                    out.push(GrantedCapability::Io(IoGrant::Http(
+                        HttpHostPattern::parse(raw)?,
+                    )));
                 }
                 Ok(out)
             }
@@ -3111,9 +3106,7 @@ pub(crate) async fn require_valid_package_icon(
     let file_name = icon_path.file_name().unwrap_or_default();
     let bytes = backend.read(&icon_path).await?;
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
-        return Err(VfsError::InvalidInput(
-            "package icon size invalid".into(),
-        ));
+        return Err(VfsError::InvalidInput("package icon size invalid".into()));
     }
     super::space_meta::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
 }
@@ -3150,20 +3143,11 @@ mod manifest_tests {
         .expect("valid i18n manifest");
 
         assert_eq!(parsed.name.get("zh-CN").map(String::as_str), Some("笔记"));
-        assert_eq!(
-            resolve_localized_text(&parsed.name, "zh-Hans-CN"),
-            "Notes"
-        );
+        assert_eq!(resolve_localized_text(&parsed.name, "zh-Hans-CN"), "Notes");
         assert_eq!(resolve_localized_text(&parsed.name, "zh-CN"), "笔记");
         let desc = parsed.description.as_ref().expect("description");
-        assert_eq!(
-            resolve_localized_text(desc, "zh-Hans-CN"),
-            "协作笔记"
-        );
-        assert_eq!(
-            resolve_localized_text(desc, "fr-FR"),
-            "Collaborative notes"
-        );
+        assert_eq!(resolve_localized_text(desc, "zh-Hans-CN"), "协作笔记");
+        assert_eq!(resolve_localized_text(desc, "fr-FR"), "Collaborative notes");
     }
 
     #[test]
@@ -3179,8 +3163,11 @@ mod manifest_tests {
             }
         });
         assert!(
-            AppManifest::parse_validated(&serde_json::to_vec(&plain_name).unwrap(), "org.example.bad")
-                .is_err()
+            AppManifest::parse_validated(
+                &serde_json::to_vec(&plain_name).unwrap(),
+                "org.example.bad"
+            )
+            .is_err()
         );
 
         let missing_tier2_reason = serde_json::json!({
@@ -3210,7 +3197,11 @@ mod manifest_tests {
         // 1. Canonical key roundtrip across all 3 planes.
         let sample_caps = vec![
             GrantedCapability::Vfs(VfsGrant::LocalRead),
-            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+            GrantedCapability::vfs_space(
+                SpaceScope::Current,
+                SpaceTreeNode::OwnData,
+                VfsMountMode::Rw,
+            ),
             GrantedCapability::vfs_space(
                 SpaceScope::Current,
                 SpaceTreeNode::Files {
@@ -3225,7 +3216,9 @@ mod manifest_tests {
             GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(
                 ContractId::parse_userland("org.example.llm@1").unwrap(),
             ))),
-            GrantedCapability::Io(IoGrant::Http(HttpHostPattern::parse("*.openai.com").unwrap())),
+            GrantedCapability::Io(IoGrant::Http(
+                HttpHostPattern::parse("*.openai.com").unwrap(),
+            )),
             GrantedCapability::Io(IoGrant::Media(MediaDeviceScope::Microphone)),
             GrantedCapability::Io(IoGrant::Shell),
         ];
@@ -3283,11 +3276,19 @@ mod manifest_tests {
         // Redline 1: AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS
         let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
         for bulk in [
-            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Files { subpath: None }, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(
+                SpaceScope::All,
+                SpaceTreeNode::Files { subpath: None },
+                VfsMountMode::Ro,
+            ),
             GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw),
             GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw),
             GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
-            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(
+                SpaceScope::Current,
+                SpaceTreeNode::Root,
+                VfsMountMode::Ro,
+            ),
             GrantedCapability::Vfs(VfsGrant::LocalRead),
             GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
         ] {
@@ -3300,7 +3301,11 @@ mod manifest_tests {
 
         // Redline 2: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
         for raw_root in [
-            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
+            GrantedCapability::vfs_space(
+                SpaceScope::Current,
+                SpaceTreeNode::Root,
+                VfsMountMode::Ro,
+            ),
             GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw),
             GrantedCapability::Vfs(VfsGrant::LocalRead),
         ] {
@@ -3318,7 +3323,11 @@ mod manifest_tests {
 
         // Valid combination: Agent (`current_space:own_data:rw` + `io:http:*` + `srv:connect:*`).
         let agent_set = BTreeSet::from([
-            GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+            GrantedCapability::vfs_space(
+                SpaceScope::Current,
+                SpaceTreeNode::OwnData,
+                VfsMountMode::Rw,
+            ),
             http_any,
             userland_any,
             GrantedCapability::kernel_srv(KernelContract::PkgRead),
@@ -3339,8 +3348,11 @@ mod manifest_tests {
             }
         });
         assert!(
-            AppManifest::parse_validated(&serde_json::to_vec(&legacy_actions).unwrap(), "org.example.legacy")
-                .is_err()
+            AppManifest::parse_validated(
+                &serde_json::to_vec(&legacy_actions).unwrap(),
+                "org.example.legacy"
+            )
+            .is_err()
         );
     }
 }

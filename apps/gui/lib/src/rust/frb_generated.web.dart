@@ -124,9 +124,6 @@ abstract class GuiBridgeLibApiImplPlatform
   LaunchedProcessDto dco_decode_box_autoadd_launched_process_dto(dynamic raw);
 
   @protected
-  MemberAvatarDto dco_decode_box_autoadd_member_avatar_dto(dynamic raw);
-
-  @protected
   MemberRoleDto dco_decode_box_autoadd_member_role_dto(dynamic raw);
 
   @protected
@@ -149,16 +146,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PickedHandleDto dco_decode_box_autoadd_picked_handle_dto(dynamic raw);
-
-  @protected
-  ProfileAvatarUpdateDto dco_decode_box_autoadd_profile_avatar_update_dto(
-    dynamic raw,
-  );
-
-  @protected
-  ProfileTextUpdateDto dco_decode_box_autoadd_profile_text_update_dto(
-    dynamic raw,
-  );
 
   @protected
   SafeRasterImageDto dco_decode_box_autoadd_safe_raster_image_dto(dynamic raw);
@@ -254,15 +241,6 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw);
 
   @protected
-  HostAssetInfoDto dco_decode_host_asset_info_dto(dynamic raw);
-
-  @protected
-  HostAssetMediaKindDto dco_decode_host_asset_media_kind_dto(dynamic raw);
-
-  @protected
-  HostAssetSourceInfoDto dco_decode_host_asset_source_info_dto(dynamic raw);
-
-  @protected
   HttpHostPolicyDecisionDto dco_decode_http_host_policy_decision_dto(
     dynamic raw,
   );
@@ -329,9 +307,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<LargeFileDto> dco_decode_list_large_file_dto(dynamic raw);
-
-  @protected
-  List<MemberDto> dco_decode_list_member_dto(dynamic raw);
 
   @protected
   List<OpenHandlerCandidateDto> dco_decode_list_open_handler_candidate_dto(
@@ -436,12 +411,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  MemberAvatarDto dco_decode_member_avatar_dto(dynamic raw);
-
-  @protected
-  MemberDto dco_decode_member_dto(dynamic raw);
-
-  @protected
   MemberRoleDto dco_decode_member_role_dto(dynamic raw);
 
   @protected
@@ -511,9 +480,6 @@ abstract class GuiBridgeLibApiImplPlatform
   LaunchedProcessDto? dco_decode_opt_box_autoadd_launched_process_dto(
     dynamic raw,
   );
-
-  @protected
-  MemberAvatarDto? dco_decode_opt_box_autoadd_member_avatar_dto(dynamic raw);
 
   @protected
   MemberRoleDto? dco_decode_opt_box_autoadd_member_role_dto(dynamic raw);
@@ -642,20 +608,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessKindDto dco_decode_process_kind_dto(dynamic raw);
 
   @protected
-  ProfileAvatarUpdateDto dco_decode_profile_avatar_update_dto(dynamic raw);
-
-  @protected
-  ProfileAvatarUpdateKindDto dco_decode_profile_avatar_update_kind_dto(
-    dynamic raw,
-  );
-
-  @protected
-  ProfileTextUpdateDto dco_decode_profile_text_update_dto(dynamic raw);
-
-  @protected
-  ProfileTextUpdateKindDto dco_decode_profile_text_update_kind_dto(dynamic raw);
-
-  @protected
   (String, Map<String, String>) dco_decode_record_string_map_string_string_none(
     dynamic raw,
   );
@@ -674,9 +626,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   SaveBindingSpecDto dco_decode_save_binding_spec_dto(dynamic raw);
-
-  @protected
-  SelfProfileDto dco_decode_self_profile_dto(dynamic raw);
 
   @protected
   ServiceBusDirectiveDto dco_decode_service_bus_directive_dto(dynamic raw);
@@ -972,11 +921,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  MemberAvatarDto sse_decode_box_autoadd_member_avatar_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   MemberRoleDto sse_decode_box_autoadd_member_role_dto(
     SseDeserializer deserializer,
   );
@@ -1009,16 +953,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PickedHandleDto sse_decode_box_autoadd_picked_handle_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ProfileAvatarUpdateDto sse_decode_box_autoadd_profile_avatar_update_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ProfileTextUpdateDto sse_decode_box_autoadd_profile_text_update_dto(
     SseDeserializer deserializer,
   );
 
@@ -1140,19 +1074,6 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer);
 
   @protected
-  HostAssetInfoDto sse_decode_host_asset_info_dto(SseDeserializer deserializer);
-
-  @protected
-  HostAssetMediaKindDto sse_decode_host_asset_media_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  HostAssetSourceInfoDto sse_decode_host_asset_source_info_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   HttpHostPolicyDecisionDto sse_decode_http_host_policy_decision_dto(
     SseDeserializer deserializer,
   );
@@ -1243,9 +1164,6 @@ abstract class GuiBridgeLibApiImplPlatform
   List<LargeFileDto> sse_decode_list_large_file_dto(
     SseDeserializer deserializer,
   );
-
-  @protected
-  List<MemberDto> sse_decode_list_member_dto(SseDeserializer deserializer);
 
   @protected
   List<OpenHandlerCandidateDto> sse_decode_list_open_handler_candidate_dto(
@@ -1378,12 +1296,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  MemberAvatarDto sse_decode_member_avatar_dto(SseDeserializer deserializer);
-
-  @protected
-  MemberDto sse_decode_member_dto(SseDeserializer deserializer);
-
-  @protected
   MemberRoleDto sse_decode_member_role_dto(SseDeserializer deserializer);
 
   @protected
@@ -1465,11 +1377,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LaunchedProcessDto? sse_decode_opt_box_autoadd_launched_process_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  MemberAvatarDto? sse_decode_opt_box_autoadd_member_avatar_dto(
     SseDeserializer deserializer,
   );
 
@@ -1640,26 +1547,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessKindDto sse_decode_process_kind_dto(SseDeserializer deserializer);
 
   @protected
-  ProfileAvatarUpdateDto sse_decode_profile_avatar_update_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ProfileAvatarUpdateKindDto sse_decode_profile_avatar_update_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ProfileTextUpdateDto sse_decode_profile_text_update_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ProfileTextUpdateKindDto sse_decode_profile_text_update_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   (String, Map<String, String>) sse_decode_record_string_map_string_string_none(
     SseDeserializer deserializer,
   );
@@ -1688,9 +1575,6 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto sse_decode_save_binding_spec_dto(
     SseDeserializer deserializer,
   );
-
-  @protected
-  SelfProfileDto sse_decode_self_profile_dto(SseDeserializer deserializer);
 
   @protected
   ServiceBusDirectiveDto sse_decode_service_bus_directive_dto(
@@ -2071,12 +1955,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_box_autoadd_member_avatar_dto(
-    MemberAvatarDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_member_role_dto(
     MemberRoleDto self,
     SseSerializer serializer,
@@ -2115,18 +1993,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_box_autoadd_picked_handle_dto(
     PickedHandleDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_profile_avatar_update_dto(
-    ProfileAvatarUpdateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_profile_text_update_dto(
-    ProfileTextUpdateDto self,
     SseSerializer serializer,
   );
 
@@ -2287,24 +2153,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_host_asset_info_dto(
-    HostAssetInfoDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_host_asset_media_kind_dto(
-    HostAssetMediaKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_host_asset_source_info_dto(
-    HostAssetSourceInfoDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_http_host_policy_decision_dto(
     HttpHostPolicyDecisionDto self,
     SseSerializer serializer,
@@ -2409,12 +2257,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_large_file_dto(
     List<LargeFileDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_member_dto(
-    List<MemberDto> self,
     SseSerializer serializer,
   );
 
@@ -2584,15 +2426,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_member_avatar_dto(
-    MemberAvatarDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_member_dto(MemberDto self, SseSerializer serializer);
-
-  @protected
   void sse_encode_member_role_dto(MemberRoleDto self, SseSerializer serializer);
 
   @protected
@@ -2688,12 +2521,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_box_autoadd_launched_process_dto(
     LaunchedProcessDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_member_avatar_dto(
-    MemberAvatarDto? self,
     SseSerializer serializer,
   );
 
@@ -2905,30 +2732,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_profile_avatar_update_dto(
-    ProfileAvatarUpdateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_profile_avatar_update_kind_dto(
-    ProfileAvatarUpdateKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_profile_text_update_dto(
-    ProfileTextUpdateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_profile_text_update_kind_dto(
-    ProfileTextUpdateKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_record_string_map_string_string_none(
     (String, Map<String, String>) self,
     SseSerializer serializer,
@@ -2961,12 +2764,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_save_binding_spec_dto(
     SaveBindingSpecDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_self_profile_dto(
-    SelfProfileDto self,
     SseSerializer serializer,
   );
 

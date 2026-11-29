@@ -20,6 +20,7 @@ import type {
   LaunchedProcessBase,
   ListInstalledOptions,
   MediaCaptureLevelEvent,
+  MemberInfo,
   SpaceKernelApi,
   SpaceKernelErrorCode,
   SpaceKernelServiceConnection,
@@ -30,7 +31,6 @@ import type {
   PermissionTarget,
   PickedHandle,
   PortalPickOptions,
-  ProfilePatch,
   PubsubServiceConnection,
   PubsubWatchEvent,
   SafeRasterImage,
@@ -70,6 +70,13 @@ import type {
   WmLaunchResult,
 } from "./types.ts";
 import { collectTransferables } from "./transferables.ts";
+import {
+  CONTRACT_MEMBERS_DIRECTORY,
+  readSelfProfileFromVfs,
+  resolveSpaceMembersFromVfs,
+  setSelfProfileAndPropagateVfs,
+  setSpaceMemberProfileVfs,
+} from "./memberProfiles.ts";
 
 export const SPACEKERNEL_FRAME_MIME = "application/x-spacekernel-frame";
 
@@ -506,25 +513,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       animated: Boolean(raw.animated),
       creatorUserHex: creator,
     };
-  }
-
-  function buildProfilePatchParams(patch: ProfilePatch): Record<string, unknown> {
-    const params: Record<string, unknown> = {};
-    if (patch.displayName !== undefined) {
-      if (patch.displayName === null) {
-        params.clearDisplayName = true;
-      } else {
-        params.displayName = patch.displayName;
-      }
-    }
-    if (patch.avatarBytes !== undefined) {
-      if (patch.avatarBytes === null) {
-        params.clearAvatar = true;
-      } else {
-        params.bytes = toUint8Array(patch.avatarBytes).slice();
-      }
-    }
-    return params;
   }
 
   function stripCallOptions<T extends Record<string, unknown>>(
@@ -2282,9 +2270,23 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         return toUint8Array(res);
       },
       writeText: (path, text, opts) =>
-        call("vfs.write", { path, text }, undefined, opts),
+        call(
+          "vfs.write",
+          opts?.writePolicy !== undefined
+            ? { path, text, writePolicy: opts.writePolicy }
+            : { path, text },
+          undefined,
+          opts,
+        ),
       writeBytes: (path, bytes, opts) =>
-        call("vfs.write", { path, bytes: toUint8Array(bytes) }, undefined, opts),
+        call(
+          "vfs.write",
+          opts?.writePolicy !== undefined
+            ? { path, bytes: toUint8Array(bytes), writePolicy: opts.writePolicy }
+            : { path, bytes: toUint8Array(bytes) },
+          undefined,
+          opts,
+        ),
       open: (path, opts) =>
         call(
           "vfs.open",
@@ -2543,8 +2545,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         call<OpenTarget>("sys.commitSaveAsStream", { sessionId }, undefined, opts),
       abortSaveAs: (sessionId: string, opts?: CallOptions) =>
         call<void>("sys.abortSaveAs", { sessionId }, undefined, opts),
-      setHostAsset: (slot, path, opts) =>
-        call("sys.setHostAsset", { slot, path }, undefined, opts),
       launchTarget: () => sessionMeta.launchTarget,
     },
     portal: {
@@ -2795,6 +2795,8 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           undefined,
           opts,
         ),
+      commitAssetFromVfs: (slot, path, opts) =>
+        call("host.commitAssetFromVfs", { slot, path }, undefined, opts),
       clearAsset: (slot, opts) =>
         call<void>("host.clearAsset", { slot }, undefined, opts),
     },
@@ -2927,33 +2929,37 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       },
     },
     members: {
-      list: (opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          (opts ?? {}) as Record<string, unknown>,
-        );
-        return call("members.list", rest, undefined, callOpts);
+      list: async (opts) => {
+        const capKey = `srv:connect:${CONTRACT_MEMBERS_DIRECTORY}`;
+        if (sessionMeta.capabilities.includes(capKey)) {
+          try {
+            const conn = await api.srv.connect(
+              { kind: "contract", contract: CONTRACT_MEMBERS_DIRECTORY },
+              opts,
+            );
+            try {
+              const reply = await conn.call<{ members?: MemberInfo[] }>(
+                "listMembers",
+                opts?.spaceHex ? { spaceHex: opts.spaceHex } : {},
+                opts,
+              );
+              if (Array.isArray(reply.data?.members)) {
+                return reply.data.members;
+              }
+            } finally {
+              await conn.close().catch(() => {});
+            }
+          } catch {
+            // Fall back to direct VFS + cryptographic domain roster if provider is unavailable or revoked.
+          }
+        }
+        return resolveSpaceMembersFromVfs(api, opts);
       },
-      getSelfProfile: (opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          (opts ?? {}) as Record<string, unknown>,
-        );
-        return call("members.getSelfProfile", rest, undefined, callOpts);
-      },
+      getSelfProfile: (opts) => readSelfProfileFromVfs(api, opts),
       setSelfProfile: (patch, opts) =>
-        call("members.setSelfProfile", buildProfilePatchParams(patch), undefined, opts),
-      setSpaceProfile: (patch, opts) => {
-        const { rest, callOpts } = stripCallOptions(
-          (opts ?? {}) as Record<string, unknown>,
-        );
-        return call(
-          "members.setSpaceProfile",
-          { ...rest, ...buildProfilePatchParams(patch) },
-          undefined,
-          callOpts,
-        );
-      },
-      setAlias: (targetUserHex, alias, opts) =>
-        call("members.setAlias", { targetUserHex, alias }, undefined, opts),
+        setSelfProfileAndPropagateVfs(api, patch, opts),
+      setSpaceProfile: (patch, opts) =>
+        setSpaceMemberProfileVfs(api, patch, opts),
       createInvite: (opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as unknown as Record<string, unknown>,

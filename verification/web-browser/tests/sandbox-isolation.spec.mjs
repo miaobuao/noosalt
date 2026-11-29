@@ -53,17 +53,31 @@ test("sandbox isolation, forged stage-attach nonce, capability denial, and neste
     } catch {
       result.storageBlocked = true;
     }
-    if (globalThis.spacekernel && typeof globalThis.spacekernel.call === "function") {
+    if (globalThis.spacekernel) {
       try {
-        await globalThis.spacekernel.call("proc.spawn", { appId: "sys.files" });
+        await globalThis.spacekernel.wm.launch({ appId: "sys.files", domainHex: "00".repeat(32) });
       } catch {
         result.procSpawnDenied = true;
       }
+      let domainsDenied = false;
+      let directoryDenied = false;
       try {
-        await globalThis.spacekernel.call("members.list", {});
+        await globalThis.spacekernel.srv.connect({
+          kind: "contract",
+          contract: "kernel.domains.read@1",
+        });
       } catch {
-        result.membersDenied = true;
+        domainsDenied = true;
       }
+      try {
+        await globalThis.spacekernel.srv.connect({
+          kind: "contract",
+          contract: "std.members.directory@1",
+        });
+      } catch {
+        directoryDenied = true;
+      }
+      result.membersDenied = domainsDenied && directoryDenied;
     } else {
       result.procSpawnDenied = true;
       result.membersDenied = true;

@@ -139,6 +139,9 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         if (
           app.provides.includes(CONTRACT_SURFACE_WM) ||
           app.scope === "home" ||
+          (Array.isArray(app.units) &&
+            app.units.length > 0 &&
+            !app.units.some((u) => u.kind === "Surface")) ||
           (space.isPersonal &&
             (app.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||
               app.approvedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE))) ||

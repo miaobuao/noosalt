@@ -745,13 +745,51 @@ String buildIsolatedWorkerPreludeJs() {
         read: (path) => call('vfs.read', { path, encoding: 'utf8' }),
         readText: (path) => call('vfs.read', { path, encoding: 'utf8' }).then((r) => (r && typeof r.text === 'string' ? r.text : '')),
         readBytes: (path) => call('vfs.read', { path, encoding: 'bytes' }).then((r) => toBytes(r && r.bytes !== undefined ? r.bytes : r)),
-        write: (path, data) => call('vfs.write', { path, data }),
-        writeText: (path, text) => call('vfs.write', { path, text }),
-        writeBytes: (path, bytes) => call('vfs.write', { path, bytes: toBytes(bytes) }),
+        write: (path, data, opts) => {
+          const p = typeof data === 'string' ? { path, text: data } : { path, bytes: toBytes(data) };
+          if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
+          return call('vfs.write', p);
+        },
+        writeText: (path, text, opts) => {
+          const p = { path, text };
+          if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
+          return call('vfs.write', p);
+        },
+        writeBytes: (path, bytes, opts) => {
+          const p = { path, bytes: toBytes(bytes) };
+          if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
+          return call('vfs.write', p);
+        },
         open: (path, opts) => call('vfs.open', { path, writable: Boolean(opts && opts.writable) }),
         readRange: (handleId, offset, len) => call('vfs.readRange', { handleId, offset, len }),
+        close: (handleId) => call('vfs.close', { handleId }),
         remove: (path) => call('vfs.remove', { path }),
-        mkdir: (path) => call('vfs.mkdir', { path }),
+        mkdir: (path, opts) => {
+          const p = { path };
+          if (opts && opts.writePolicy) p.writePolicy = opts.writePolicy;
+          return call('vfs.mkdir', p);
+        },
+        createLog: (path, opts) => call('vfs.createLog', Object.assign({ path }, opts || {})),
+        appendLog: (path, content) => {
+          const p = typeof content === 'string' ? { path, text: content } : { path, bytes: toBytes(content) };
+          return call('vfs.appendLog', p);
+        },
+        mutateLog: (path, ownerHex, nonceHex, parentRecordHexes, op) => {
+          const p = { path, ownerHex, nonceHex, parentRecordHexes: Array.isArray(parentRecordHexes) ? parentRecordHexes : [], kind: op && op.kind ? op.kind : 'Redact' };
+          if (op && op.kind === 'Edit') {
+            if (typeof op.body === 'string') p.text = op.body;
+            else p.bytes = toBytes(op.body);
+          }
+          return call('vfs.mutateLog', p);
+        },
+        readLog: (path, opts) => call('vfs.readLog', Object.assign({ path }, opts || {})),
+      }),
+      media: Object.freeze({
+        sanitizeRaster: (bytes, bounds) => call('media.sanitizeRaster', Object.assign({ bytes: toBytes(bytes) }, bounds ? { bounds } : {})),
+        readSafeImage: (path, bounds) => call('media.readSafeImage', Object.assign({ path }, bounds ? { bounds } : {})),
+      }),
+      spaces: Object.freeze({
+        list: () => call('spaces.list', {}),
       }),
       permissions: Object.freeze({
         query: (target) => call('permissions.query', { target }),
@@ -839,7 +877,7 @@ String buildIsolatedWorkerPreludeJs() {
         const baseDir = slashIdx === -1 ? '' : path.slice(0, slashIdx);
         let source = decoder.decode(entry.bytes);
         source = source.replace(
-          /(\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?|\bimport\s*\(\s*)(['"])([^'"]+)\2/g,
+          /(\b(?:import|export)\s*(?:[^'"`;]*?\bfrom\s*)?|\bimport\s*\(\s*)(['"])([^'"]+)\2/g,
           function(full, prefix, quote, spec) {
             const resolved = normalizeRel(baseDir, spec);
             if (!resolved) return full;

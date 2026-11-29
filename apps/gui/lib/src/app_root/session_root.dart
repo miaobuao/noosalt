@@ -440,21 +440,6 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
   );
 
   @override
-  Future<bool> showSetHostAssetConfirm({
-    required String appName,
-    required HostAssetSourceInfoDto source,
-  }) async {
-    final result = await _runHostModal(
-      () => showSetHostAssetConfirmModal(
-        context,
-        appName: appName,
-        source: source,
-      ),
-    );
-    return result == true;
-  }
-
-  @override
   Future<bool> confirmRevokeGrant({
     required String spaceName,
     required String grantIdHex,

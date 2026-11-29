@@ -90,17 +90,18 @@ fn opt_str(params: &Map<String, Value>, key: &str) -> Result<Option<String>, Cli
             let trimmed = s.trim();
             Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
         }
-        Some(_) => Err(ClientError::invalid_input(format!("{key} must be a string"))),
+        Some(_) => Err(ClientError::invalid_input(format!(
+            "{key} must be a string"
+        ))),
     }
 }
 
 fn opt_u64(params: &Map<String, Value>, key: &str) -> Result<Option<u64>, ClientError> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| ClientError::invalid_input(format!("{key} must be an unsigned integer"))),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            ClientError::invalid_input(format!("{key} must be an unsigned integer"))
+        }),
     }
 }
 
@@ -363,9 +364,9 @@ fn parse_string_array(raw: Option<&Value>, label: &str) -> Result<Vec<String>, C
         .ok_or_else(|| ClientError::invalid_input(format!("{label} must be an array")))?;
     let mut out = Vec::new();
     for item in arr {
-        let s = item
-            .as_str()
-            .ok_or_else(|| ClientError::invalid_input(format!("{label} entries must be strings")))?;
+        let s = item.as_str().ok_or_else(|| {
+            ClientError::invalid_input(format!("{label} entries must be strings"))
+        })?;
         out.push(s.to_owned());
     }
     Ok(out)
@@ -559,7 +560,8 @@ pub(crate) async fn handle_domains_governance_call(
                 .map_err(|e| ClientError::from_vfs("governance revokeGrant", &e))?;
             let grant_id_hex = req_str(params, "grantIdHex")?;
             let grant_id_bytes = parse_hex_32(&grant_id_hex, "grantIdHex")?;
-            let digest = compute_params_digest(&[b"revokeGrant", space.as_bytes(), &grant_id_bytes]);
+            let digest =
+                compute_params_digest(&[b"revokeGrant", space.as_bytes(), &grant_id_bytes]);
             let Some(appr_id) = host_approval_id else {
                 let issued = pm
                     .grant_store()
@@ -1141,6 +1143,16 @@ pub(crate) async fn handle_host_assets_call(
                 "asset": host_asset_to_json(&saved),
             })))
         }
+        "commitFromVfs" => {
+            let slot = req_str(params, "slot")?;
+            let path = req_str(params, "path")?;
+            let saved =
+                host_assets::commit_host_asset_from_vfs_path(fabric, pm, conn.pid, &slot, &path)
+                    .await?;
+            Ok(ok_json(serde_json::json!({
+                "asset": host_asset_to_json(&saved),
+            })))
+        }
         "clear" => {
             let slot = req_str(params, "slot")?;
             host_assets::clear_host_asset(fabric, pm, conn.pid, &slot).await?;
@@ -1170,7 +1182,11 @@ pub(crate) async fn handle_portal_security_call(
     let proc_ref = pm
         .ensure_security_action(conn.pid, contract)
         .map_err(|e| ClientError::from_vfs("security action", &e))?;
-    let digest = compute_params_digest(&[b"securityAction", contract.as_str().as_bytes(), action.as_bytes()]);
+    let digest = compute_params_digest(&[
+        b"securityAction",
+        contract.as_str().as_bytes(),
+        action.as_bytes(),
+    ]);
     let approval_id = pm
         .grant_store()
         .issue_kernel_write_approval(
@@ -1307,9 +1323,7 @@ mod tests {
     use super::*;
     use crate::SpaceOs;
     use crate::runtime_services::instances::LaunchOrigin;
-    use crate::runtime_services::manifest::{
-        CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, KernelContract,
-    };
+    use crate::runtime_services::manifest::{CAP_SRV_CONNECT, CONTRACT_SURFACE_WM, KernelContract};
     use crate::runtime_services::process::TargetKind;
     use crate::runtime_services::service_bus::{ServiceEndpoint, ServiceKind};
     use crate::runtime_services::sys_tree::SysTree;
@@ -1572,7 +1586,10 @@ mod tests {
         )
         .await
         .expect("prepare createInvitation");
-        assert_eq!(prep_resp.result_json, "null", "approval token must never leak in result_json");
+        assert_eq!(
+            prep_resp.result_json, "null",
+            "approval token must never leak in result_json"
+        );
         let appr_id = prep_resp
             .pending_approval
             .expect("pending_approval")
@@ -1581,7 +1598,10 @@ mod tests {
             .list_domain_grants(space.default_domain())
             .await
             .expect("list grants");
-        assert!(grants_before.is_empty(), "prepare must NOT create any grant");
+        assert!(
+            grants_before.is_empty(),
+            "prepare must NOT create any grant"
+        );
 
         // 2b. Attempting to smuggle `approvalId` inside untrusted JSON `params` while
         //     `host_approval_id` is `None` MUST NEVER commit!
@@ -1648,7 +1668,12 @@ mod tests {
             .as_str()
             .expect("invitationHex")
             .to_owned();
-        assert!(!created_json["bundleHex"].as_str().expect("bundle").is_empty());
+        assert!(
+            !created_json["bundleHex"]
+                .as_str()
+                .expect("bundle")
+                .is_empty()
+        );
 
         // 5. Replaying the same consumed `host_approval_id` MUST fail closed!
         let replay_err = handle_domains_governance_call(
@@ -1666,16 +1691,10 @@ mod tests {
         // 6. Parameter tampering on `revokeGrant` (`params_digest` mismatch) MUST fail closed!
         let mut rev_prep = Map::new();
         rev_prep.insert("grantIdHex".to_owned(), Value::String(inv_hex.clone()));
-        let rev_prep_resp = handle_domains_governance_call(
-            &fabric,
-            &pm,
-            &gov_conn,
-            "revokeGrant",
-            &rev_prep,
-            None,
-        )
-        .await
-        .expect("prepare revokeGrant");
+        let rev_prep_resp =
+            handle_domains_governance_call(&fabric, &pm, &gov_conn, "revokeGrant", &rev_prep, None)
+                .await
+                .expect("prepare revokeGrant");
         let rev_appr = rev_prep_resp
             .pending_approval
             .expect("rev approval")
@@ -1733,7 +1752,10 @@ mod tests {
             endpoint: ServiceEndpoint::Kernel(ServiceKind::HostAssets),
         };
         let mut set_p = Map::new();
-        set_p.insert("slot".to_owned(), Value::String("workbench.backdrop".to_owned()));
+        set_p.insert(
+            "slot".to_owned(),
+            Value::String("workbench.backdrop".to_owned()),
+        );
         set_p.insert("fileName".to_owned(), Value::String("bg.webp".to_owned()));
         let set_resp = handle_host_assets_call(
             &fabric,
@@ -1749,26 +1771,23 @@ mod tests {
         assert_eq!(set_json["asset"]["slot"], "workbench.backdrop");
 
         let mut range_p = Map::new();
-        range_p.insert("slot".to_owned(), Value::String("workbench.backdrop".to_owned()));
+        range_p.insert(
+            "slot".to_owned(),
+            Value::String("workbench.backdrop".to_owned()),
+        );
         range_p.insert("offset".to_owned(), serde_json::json!(0));
         range_p.insert("len".to_owned(), serde_json::json!(1024));
-        let range_resp = handle_host_assets_call(
-            &fabric,
-            &pm,
-            &asset_conn,
-            "readRange",
-            &range_p,
-            None,
-        )
-        .await
-        .expect("readRange");
-        assert_eq!(
-            range_resp.binary.expect("binary").payload,
-            TEST_ICON_WEBP
-        );
+        let range_resp =
+            handle_host_assets_call(&fabric, &pm, &asset_conn, "readRange", &range_p, None)
+                .await
+                .expect("readRange");
+        assert_eq!(range_resp.binary.expect("binary").payload, TEST_ICON_WEBP);
 
         let mut clear_p = Map::new();
-        clear_p.insert("slot".to_owned(), Value::String("workbench.backdrop".to_owned()));
+        clear_p.insert(
+            "slot".to_owned(),
+            Value::String("workbench.backdrop".to_owned()),
+        );
         let _ = handle_host_assets_call(&fabric, &pm, &asset_conn, "clear", &clear_p, None)
             .await
             .expect("clear");

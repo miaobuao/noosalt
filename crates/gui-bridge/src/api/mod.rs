@@ -562,31 +562,6 @@ pub async fn sys_abort_save_as(
         .map_err(Into::into)
 }
 
-pub async fn sys_inspect_host_asset_source(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    path: String,
-) -> Result<HostAssetSourceInfoDto, ClientErrorDto> {
-    host::sys_inspect_host_asset_source(node_id, caller_pid, slot, path)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn sys_commit_host_asset_from_vfs(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    path: String,
-    expected_source_pin: String,
-) -> Result<HostAssetInfoDto, ClientErrorDto> {
-    host::sys_commit_host_asset_from_vfs(node_id, caller_pid, slot, path, expected_source_pin)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
@@ -973,97 +948,12 @@ pub async fn shell_reset(node_id: u64, pid: u64) -> Result<(), ClientErrorDto> {
     host::shell_reset(node_id, pid).await.map_err(Into::into)
 }
 
-pub async fn members_list(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<Vec<MemberDto>, ClientErrorDto> {
-    host::members_list(node_id, pid, space_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn get_self_profile(
-    node_id: u64,
-    space_hex: Option<String>,
-) -> Result<SelfProfileDto, ClientErrorDto> {
-    host::get_self_profile(node_id, space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
 pub async fn get_self_avatar_bytes(
     node_id: u64,
 ) -> Result<Option<SafeRasterImageDto>, ClientErrorDto> {
     host::get_self_avatar_bytes(node_id)
         .await
         .map(|opt| opt.map(Into::into))
-        .map_err(Into::into)
-}
-
-pub async fn set_self_profile(
-    node_id: u64,
-    name_update: ProfileTextUpdateDto,
-    avatar_update: ProfileAvatarUpdateDto,
-) -> Result<SelfProfileDto, ClientErrorDto> {
-    let name_upd = name_update.try_into()?;
-    let avatar_upd = avatar_update.try_into()?;
-    host::set_self_profile(node_id, name_upd, avatar_upd)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_get_self_profile(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<SelfProfileDto, ClientErrorDto> {
-    host::members_get_self_profile(node_id, pid, space_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_set_self_profile(
-    node_id: u64,
-    pid: u64,
-    name_update: ProfileTextUpdateDto,
-    avatar_update: ProfileAvatarUpdateDto,
-) -> Result<SelfProfileDto, ClientErrorDto> {
-    let name_upd = name_update.try_into()?;
-    let avatar_upd = avatar_update.try_into()?;
-    host::members_set_self_profile(node_id, pid, name_upd, avatar_upd)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_set_space_profile(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-    name_update: ProfileTextUpdateDto,
-    avatar_update: ProfileAvatarUpdateDto,
-) -> Result<SelfProfileDto, ClientErrorDto> {
-    let name_upd = name_update.try_into()?;
-    let avatar_upd = avatar_update.try_into()?;
-    host::members_set_space_profile(node_id, pid, space_hex, name_upd, avatar_upd)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn members_set_alias(
-    node_id: u64,
-    pid: u64,
-    target_user_hex: String,
-    alias: Option<String>,
-) -> Result<Option<String>, ClientErrorDto> {
-    host::members_set_alias(node_id, pid, target_user_hex, alias)
-        .await
         .map_err(Into::into)
 }
 

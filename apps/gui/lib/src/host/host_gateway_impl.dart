@@ -460,7 +460,28 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
           'fileHandlers': const <Object?>[],
           'services': const <Object?>[],
           'provides': p.provides,
-          'units': const <Object?>[],
+          'units': [
+            for (final u in p.units)
+              <String, Object?>{
+                'id': u.id,
+                'kind': switch (u.kind) {
+                  UnitKindDto.surface => 'Surface',
+                  UnitKindDto.service => 'Service',
+                  UnitKindDto.oneshot => 'Oneshot',
+                },
+                'activation': switch (u.activation) {
+                  UnitActivationDto.manual => 'Manual',
+                  UnitActivationDto.onDemand => 'OnDemand',
+                },
+                'launchType': switch (u.launchType) {
+                  LaunchTypeDto.singleton => 'singleton',
+                  LaunchTypeDto.specified => 'specified',
+                  LaunchTypeDto.multiton => 'multiton',
+                },
+                'exported': u.exported,
+                'provides': u.provides,
+              },
+          ],
         },
     ];
   }

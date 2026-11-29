@@ -669,30 +669,6 @@ class _RecordingClientGateway implements ClientGateway {
   }) async => [pid];
 
   @override
-  Future<List<MemberDto>> membersList({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  }) async => const [
-    MemberDto(
-      userHex: _ownerHex,
-      role: MemberRoleDto.owner,
-      displayName: 'Alice Owner',
-      profileName: 'Alice Owner',
-      hasSpaceNameOverride: false,
-      hasSpaceAvatarOverride: false,
-    ),
-    MemberDto(
-      userHex: _editorHex,
-      role: MemberRoleDto.editor,
-      displayName: 'Bob Editor',
-      profileName: 'Bob Editor',
-      hasSpaceNameOverride: false,
-      hasSpaceAvatarOverride: false,
-    ),
-  ];
-
-  @override
   Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);
 
   @override
@@ -769,9 +745,6 @@ void main() {
       dispatcher.registerChildProcess(membersProc);
       dispatcher.syncFocusedPid(membersProc.pid);
       final membersPid = membersProc.pid;
-
-      final members = await dispatcher.dispatch(membersPid, 'members.list', {});
-      expect(members, hasLength(2));
 
       // 3. Members requests invitation -> Trusted modal opens and native WebView hides!
       final inviteFuture = dispatcher.dispatch(

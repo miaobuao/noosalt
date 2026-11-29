@@ -555,35 +555,4 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         pid: pid,
         connectionId: connectionId,
       );
-
-  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-    BigInt? nodeId,
-  }) => gateway.sysInspectHostAssetSource(
-    nodeId: nodeId ?? _requireActiveNodeId(),
-    callerPid: callerPid,
-    slot: slot,
-    path: path,
-  );
-
-  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-    required String expectedSourcePin,
-    BigInt? nodeId,
-  }) async {
-    final info = await gateway.sysCommitHostAssetFromVfs(
-      nodeId: nodeId ?? _requireActiveNodeId(),
-      callerPid: callerPid,
-      slot: slot,
-      path: path,
-      expectedSourcePin: expectedSourcePin,
-    );
-    _hostAssets[info.slot] = info;
-    _safeNotify();
-    return info;
-  }
 }

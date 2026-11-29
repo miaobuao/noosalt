@@ -969,7 +969,6 @@ void main() {
             'permissions.setByHost',
             'sys.saveAs',
             'sys.open',
-            'sys.setHostAsset',
             'pkg.installFromSource',
             'host.openSecurityAction',
             'members.createInvite',

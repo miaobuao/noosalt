@@ -125,6 +125,7 @@ pub struct NodeStatusDto {
     pub device_hex: Option<String>,
     pub endpoint_hex: String,
     pub addrs: Vec<String>,
+    pub default_display_name: Option<String>,
 }
 
 impl From<model::NodeStatus> for NodeStatusDto {
@@ -151,6 +152,7 @@ impl From<model::NodeStatus> for NodeStatusDto {
             device_hex,
             endpoint_hex: v.endpoint_hex,
             addrs: v.addrs,
+            default_display_name: v.default_display_name,
         }
     }
 }
@@ -288,67 +290,6 @@ impl From<ClientUiScaleModeDto> for model::ClientUiScaleMode {
         match v {
             ClientUiScaleModeDto::Auto => Self::Auto,
             ClientUiScaleModeDto::Manual => Self::Manual,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostAssetMediaKindDto {
-    Image,
-    Video,
-}
-
-impl From<model::HostAssetMediaKind> for HostAssetMediaKindDto {
-    fn from(v: model::HostAssetMediaKind) -> Self {
-        match v {
-            model::HostAssetMediaKind::Image => Self::Image,
-            model::HostAssetMediaKind::Video => Self::Video,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostAssetSourceInfoDto {
-    pub slot: String,
-    pub file_name: String,
-    pub mime: String,
-    pub kind: HostAssetMediaKindDto,
-    pub size_bytes: u64,
-    pub source_pin: String,
-}
-
-impl From<model::HostAssetSourceInfo> for HostAssetSourceInfoDto {
-    fn from(v: model::HostAssetSourceInfo) -> Self {
-        Self {
-            slot: v.slot,
-            file_name: v.file_name,
-            mime: v.mime,
-            kind: v.kind.into(),
-            size_bytes: v.size_bytes,
-            source_pin: v.source_pin,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostAssetInfoDto {
-    pub slot: String,
-    pub revision: u64,
-    pub file_name: String,
-    pub mime: String,
-    pub kind: HostAssetMediaKindDto,
-    pub size_bytes: u64,
-}
-
-impl From<model::HostAssetInfo> for HostAssetInfoDto {
-    fn from(v: model::HostAssetInfo) -> Self {
-        Self {
-            slot: v.slot,
-            revision: v.revision,
-            file_name: v.file_name,
-            mime: v.mime,
-            kind: v.kind.into(),
-            size_bytes: v.size_bytes,
         }
     }
 }

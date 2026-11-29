@@ -72,6 +72,18 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
+                "std.members.directory@1"
+              ]
+            },
+            "reason": {
+              "en": "Display member display names and your private contact aliases via the read-only member directory service",
+              "zh": "通过只读成员目录服务展示成员名称与你的私密联系人备注"
+            }
+          },
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
                 "kernel.domains.children.manage@1"
               ]
             }

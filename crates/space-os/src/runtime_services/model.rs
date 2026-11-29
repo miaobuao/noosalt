@@ -126,6 +126,7 @@ pub struct NodeStatus {
     pub identity: NodeIdentityState,
     pub endpoint_hex: String,
     pub addrs: Vec<String>,
+    pub default_display_name: Option<String>,
 }
 
 /// Category tag for an individual large file entry in the local storage overview.
@@ -202,58 +203,6 @@ pub struct SpaceInfo {
     pub crypto_ready: bool,
     pub is_personal: bool,
     pub icon_data_url: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MemberAvatarInfo {
-    pub digest: String,
-    pub mime: String,
-    pub width: u32,
-    pub height: u32,
-    pub size_bytes: u64,
-    pub frames: u32,
-    pub animated: bool,
-    pub file_name: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MemberInfo {
-    pub user_hex: String,
-    pub role: MemberRole,
-    pub display_name: Option<String>,
-    pub profile_name: Option<String>,
-    pub local_alias: Option<String>,
-    pub avatar: Option<MemberAvatarInfo>,
-    pub has_space_name_override: bool,
-    pub has_space_avatar_override: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SelfProfileInfo {
-    pub default_display_name: Option<String>,
-    pub default_avatar: Option<MemberAvatarInfo>,
-    pub space_display_name: Option<String>,
-    pub space_avatar: Option<MemberAvatarInfo>,
-    pub has_space_name_override: bool,
-    pub has_space_avatar_override: bool,
-}
-
-/// Explicit three-state text field patch so callers distinguish "leave unchanged",
-/// "set value", and "clear / reset to default".
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ProfileTextUpdate {
-    Keep,
-    Set(String),
-    Clear,
-}
-
-/// Explicit three-state avatar patch so callers distinguish "leave unchanged",
-/// "upload new raster bytes", and "clear / reset to default".
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ProfileAvatarUpdate {
-    Keep,
-    SetBytes(Vec<u8>),
-    Clear,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1067,16 +1016,6 @@ pub enum ClientUiScaleMode {
 pub enum HostAssetMediaKind {
     Image,
     Video,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostAssetSourceInfo {
-    pub slot: String,
-    pub file_name: String,
-    pub mime: String,
-    pub kind: HostAssetMediaKind,
-    pub size_bytes: u64,
-    pub source_pin: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

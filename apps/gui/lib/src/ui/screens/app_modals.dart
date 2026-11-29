@@ -19,8 +19,7 @@ export 'modals/app_picker_modals.dart'
         SaveAsResult,
         showOpenWithChooserModal,
         showPortalPickerModal,
-        showSaveAsModal,
-        showSetHostAssetConfirmModal;
+        showSaveAsModal;
 export 'modals/invite_modals.dart'
     show
         CreatedInvitation,

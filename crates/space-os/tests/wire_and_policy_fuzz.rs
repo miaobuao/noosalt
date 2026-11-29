@@ -212,8 +212,11 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     );
     let cap_all_own_data =
         GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw);
-    let cap_cur_own_data =
-        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw);
+    let cap_cur_own_data = GrantedCapability::vfs_space(
+        SpaceScope::Current,
+        SpaceTreeNode::OwnData,
+        VfsMountMode::Rw,
+    );
     let cap_all_apps =
         GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw);
     let cap_all_members_ro =
@@ -271,16 +274,16 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
                 || set.contains(&cap_all_apps)
                 || set.contains(&cap_all_members_ro)
                 || set.contains(&cap_all_root);
-            let has_raw_root =
-                set.contains(&cap_cur_root) || set.contains(&cap_all_root) || set.contains(&cap_local_read);
+            let has_raw_root = set.contains(&cap_cur_root)
+                || set.contains(&cap_all_root)
+                || set.contains(&cap_local_read);
             let has_ambient_bulk = has_all_any || has_raw_root || has_domain_all;
             let has_control_plane = set.contains(&cap_wm) || set.contains(&cap_space_gov);
 
             let scope_ok = scope == DomainKind::Home
                 || !(has_all_any || set.contains(&cap_local_read) || has_domain_all);
-            let expected_ok = scope_ok
-                && !(has_ambient_bulk && has_http)
-                && !(has_raw_root && has_control_plane);
+            let expected_ok =
+                scope_ok && !(has_ambient_bulk && has_http) && !(has_raw_root && has_control_plane);
 
             assert_eq!(
                 validate_capability_invariants(&set, scope).is_ok(),

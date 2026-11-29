@@ -36,8 +36,12 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
-                "kernel.portal.host_asset@1"
+                "std.host.backdrop@1"
               ]
+            },
+            "reason": {
+              "en": "Set the currently viewed image or video as the device workbench backdrop via /srv",
+              "zh": "通过 /srv 将当前浏览的图片或视频设为工作台背景"
             }
           }
         ],

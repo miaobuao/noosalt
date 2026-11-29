@@ -33,7 +33,6 @@ use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
 use super::grants::HandleResourceKind;
-use super::host_assets;
 use super::manifest::{
     DomainKind, GrantedCapability, KernelContract, LaunchType, UnitActivation, UnitKind,
 };
@@ -816,12 +815,21 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
                 }
             }
         };
+        let default_display_name = if matches!(identity, NodeIdentityState::Unlocked { .. }) {
+            member_profiles::read_default_display_name(&fabric)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Ok(NodeStatus {
             node_id,
             store_hex: hex::encode(fabric.store_id()),
             identity,
             endpoint_hex: hex::encode(status.endpoint.as_bytes()),
             addrs: status.addrs,
+            default_display_name,
         })
     })
     .await
@@ -2023,7 +2031,6 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
             .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
         let space = SpaceId::from_bytes(rand_32()?);
         let _ = ensure_root_space_initialized(&fabric, space, trimmed, owner).await?;
-        member_profiles::backfill_default_profile_for_space(&fabric, space, now_epoch_ms()).await;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         let info = fabric
             .domain_info(space.default_domain())
@@ -2129,14 +2136,6 @@ pub async fn claim_invitation(
             .claim_invitation(bundle)
             .await
             .map_err(|e| ClientError::from_fabric("claim invitation", &e))?;
-        if status.phase == InvitationClaimPhase::Admitted {
-            member_profiles::backfill_default_profile_for_space(
-                &fabric,
-                SpaceId::from_domain(status.domain),
-                now_epoch_ms(),
-            )
-            .await;
-        }
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
         Ok(InvitationClaimed {
             invitation_hex: hex::encode(status.invitation_id.as_bytes()),
@@ -2199,47 +2198,6 @@ pub async fn cancel_pending_invitation(
     .await
 }
 
-pub async fn members_list(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<Vec<MemberInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space, include_private_aliases, allow_default_backfill) = pm
-            .ensure_members_read(pid, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members list", &e))?;
-        member_profiles::list_resolved_space_members_with_scope(
-            &fabric,
-            space,
-            now_epoch_ms(),
-            include_private_aliases,
-            allow_default_backfill,
-        )
-        .await
-    })
-    .await
-}
-
-pub async fn get_self_profile(
-    node_id: u64,
-    space_hex: Option<String>,
-) -> Result<SelfProfileInfo, ClientError> {
-    run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
-        let space = match space_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "space_hex")?)),
-            None => None,
-        };
-        member_profiles::get_self_profile_info(&fabric, space).await
-    })
-    .await
-}
-
 pub async fn get_self_avatar_bytes(
     node_id: u64,
 ) -> Result<Option<SafeRasterImageInfo>, ClientError> {
@@ -2254,117 +2212,6 @@ pub async fn get_self_avatar_bytes(
         }
         let img = member_profiles::read_verified_self_avatar(&fabric).await?;
         Ok(img.map(map_safe_raster))
-    })
-    .await
-}
-
-pub async fn set_self_profile(
-    node_id: u64,
-    name_update: ProfileTextUpdate,
-    avatar_update: ProfileAvatarUpdate,
-) -> Result<SelfProfileInfo, ClientError> {
-    run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
-        member_profiles::set_self_profile_and_propagate(
-            &fabric,
-            name_update,
-            avatar_update,
-            now_epoch_ms(),
-        )
-        .await
-    })
-    .await
-}
-
-pub async fn members_get_self_profile(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-) -> Result<SelfProfileInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (space, include_default) = pm
-            .ensure_etc_members_profile_read(pid, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members getSelfProfile", &e))?;
-        let mut info = member_profiles::get_self_profile_info(&fabric, space).await?;
-        if !include_default {
-            info.default_display_name = None;
-            info.default_avatar = None;
-        }
-        Ok(info)
-    })
-    .await
-}
-
-pub async fn members_set_self_profile(
-    node_id: u64,
-    pid: u64,
-    name_update: ProfileTextUpdate,
-    avatar_update: ProfileAvatarUpdate,
-) -> Result<SelfProfileInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let _ = pm
-            .ensure_personal_etc_members_write(pid)
-            .map_err(|e| ClientError::from_vfs("members setSelfProfile", &e))?;
-        member_profiles::set_self_profile_and_propagate(
-            &fabric,
-            name_update,
-            avatar_update,
-            now_epoch_ms(),
-        )
-        .await
-    })
-    .await
-}
-
-pub async fn members_set_space_profile(
-    node_id: u64,
-    pid: u64,
-    space_hex: Option<String>,
-    name_update: ProfileTextUpdate,
-    avatar_update: ProfileAvatarUpdate,
-) -> Result<SelfProfileInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let (_, space, include_default) = pm
-            .ensure_space_etc_members_write(pid, space_hex.as_deref())
-            .map_err(|e| ClientError::from_vfs("members setSpaceProfile", &e))?;
-        let mut info = member_profiles::set_space_member_profile(
-            &fabric,
-            space,
-            name_update,
-            avatar_update,
-            now_epoch_ms(),
-        )
-        .await?;
-        if !include_default {
-            info.default_display_name = None;
-            info.default_avatar = None;
-        }
-        Ok(info)
-    })
-    .await
-}
-
-pub async fn members_set_alias(
-    node_id: u64,
-    pid: u64,
-    target_user_hex: String,
-    alias: Option<String>,
-) -> Result<Option<String>, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let _ = pm
-            .ensure_member_aliases_write(pid)
-            .map_err(|e| ClientError::from_vfs("members setAlias", &e))?;
-        member_profiles::set_member_alias(
-            &fabric,
-            &target_user_hex,
-            alias.as_deref(),
-            now_epoch_ms(),
-        )
-        .await
     })
     .await
 }
@@ -2440,12 +2287,7 @@ pub async fn proc_spawn_service_unit(
             None => None,
         };
         let (_, launched) = pm
-            .spawn_service_unit(
-                target_space,
-                source_space_hex.as_deref(),
-                &app_id,
-                &unit_id,
-            )
+            .spawn_service_unit(target_space, source_space_hex.as_deref(), &app_id, &unit_id)
             .await
             .map_err(|e| ClientError::from_vfs("spawn service unit", &e))?;
         Ok(map_launched_process(launched))
@@ -3958,41 +3800,6 @@ pub async fn vfs_read_log(
             events: page.events.into_iter().map(map_log_event).collect(),
             next_cursor: page.next_cursor,
         })
-    })
-    .await
-}
-
-pub async fn sys_inspect_host_asset_source(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    path: String,
-) -> Result<HostAssetSourceInfo, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        host_assets::inspect_host_asset_source(&pm, caller_pid, &slot, &path).await
-    })
-    .await
-}
-
-pub async fn sys_commit_host_asset_from_vfs(
-    node_id: u64,
-    caller_pid: u64,
-    slot: String,
-    path: String,
-    expected_source_pin: String,
-) -> Result<HostAssetInfo, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        host_assets::commit_host_asset_from_vfs(
-            &fabric,
-            &pm,
-            caller_pid,
-            &slot,
-            &path,
-            &expected_source_pin,
-        )
-        .await
     })
     .await
 }

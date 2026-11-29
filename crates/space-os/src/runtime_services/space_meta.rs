@@ -1058,8 +1058,7 @@ mod tests {
         assert_eq!(webp_ext, "webp");
         assert!(webp_url.starts_with("data:image/webp;base64,"));
 
-        let (gif_ext, gif_url) =
-            validate_and_encode_space_icon("anim.gif", MINIMAL_GIF).unwrap();
+        let (gif_ext, gif_url) = validate_and_encode_space_icon("anim.gif", MINIMAL_GIF).unwrap();
         assert_eq!(gif_ext, "gif");
         assert!(gif_url.starts_with("data:image/gif;base64,"));
 

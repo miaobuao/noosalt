@@ -87,6 +87,16 @@ export function spaceAppBundlePlugin({ appRoot, outDir, rawPkg }) {
       if (!builtFiles.some((f) => f.endsWith(".css"))) {
         throw new Error(`${appId}: missing compiled .css output in dist`);
       }
+      if (Array.isArray(rawPkg.spaceApp.units)) {
+        for (const unit of rawPkg.spaceApp.units) {
+          const entry = String(unit?.entry || "").trim().replace(/^\/+/, "");
+          if (entry && !builtFiles.includes(entry)) {
+            throw new Error(
+              `${appId}: missing declared unit entry '${entry}' in dist`,
+            );
+          }
+        }
+      }
     },
   };
 }
@@ -111,6 +121,17 @@ export function defineSpaceAppConfig(options = {}) {
     : isBuiltinApp
       ? path.join(sysAppsCrate, "dist", "apps", appId)
       : path.join(appRoot, "dist");
+
+  const workerEntries = options.workerEntries ?? {};
+  const workerInputs = {};
+  const workerOutFileByName = new Map();
+  for (const [entryKey, srcRel] of Object.entries(workerEntries)) {
+    const normalizedOut = entryKey.endsWith(".js") ? entryKey : `${entryKey}.js`;
+    const rollupName = `worker_${entryKey.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+    workerInputs[rollupName] = path.resolve(appRoot, srcRel);
+    workerOutFileByName.set(rollupName, normalizedOut);
+  }
+  const hasWorkers = workerOutFileByName.size > 0;
 
   return {
     root: appRoot,
@@ -137,8 +158,17 @@ export function defineSpaceAppConfig(options = {}) {
       assetsInlineLimit: 0,
       sourcemap: false,
       rollupOptions: {
+        ...(hasWorkers
+          ? {
+              input: {
+                main: path.join(appRoot, "index.html"),
+                ...workerInputs,
+              },
+            }
+          : {}),
         output: {
-          entryFileNames: "assets/main.js",
+          entryFileNames: (chunkInfo) =>
+            workerOutFileByName.get(chunkInfo.name) ?? "assets/main.js",
           chunkFileNames: "assets/[name]-[hash].js",
           assetFileNames: "assets/[name][extname]",
         },

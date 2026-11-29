@@ -8,7 +8,8 @@ import 'common.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `HostAssetInfoDto`, `HostAssetMediaKindDto`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class AccountIdentityDto {
   final String userHex;
@@ -201,86 +202,6 @@ class DeviceInfoDto {
 
 enum DeviceStatusDto { managementHost, active, retired }
 
-class HostAssetInfoDto {
-  final String slot;
-  final BigInt revision;
-  final String fileName;
-  final String mime;
-  final HostAssetMediaKindDto kind;
-  final BigInt sizeBytes;
-
-  const HostAssetInfoDto({
-    required this.slot,
-    required this.revision,
-    required this.fileName,
-    required this.mime,
-    required this.kind,
-    required this.sizeBytes,
-  });
-
-  @override
-  int get hashCode =>
-      slot.hashCode ^
-      revision.hashCode ^
-      fileName.hashCode ^
-      mime.hashCode ^
-      kind.hashCode ^
-      sizeBytes.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is HostAssetInfoDto &&
-          runtimeType == other.runtimeType &&
-          slot == other.slot &&
-          revision == other.revision &&
-          fileName == other.fileName &&
-          mime == other.mime &&
-          kind == other.kind &&
-          sizeBytes == other.sizeBytes;
-}
-
-enum HostAssetMediaKindDto { image, video }
-
-class HostAssetSourceInfoDto {
-  final String slot;
-  final String fileName;
-  final String mime;
-  final HostAssetMediaKindDto kind;
-  final BigInt sizeBytes;
-  final String sourcePin;
-
-  const HostAssetSourceInfoDto({
-    required this.slot,
-    required this.fileName,
-    required this.mime,
-    required this.kind,
-    required this.sizeBytes,
-    required this.sourcePin,
-  });
-
-  @override
-  int get hashCode =>
-      slot.hashCode ^
-      fileName.hashCode ^
-      mime.hashCode ^
-      kind.hashCode ^
-      sizeBytes.hashCode ^
-      sourcePin.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is HostAssetSourceInfoDto &&
-          runtimeType == other.runtimeType &&
-          slot == other.slot &&
-          fileName == other.fileName &&
-          mime == other.mime &&
-          kind == other.kind &&
-          sizeBytes == other.sizeBytes &&
-          sourcePin == other.sourcePin;
-}
-
 class ManagementActionResultDto {
   final String controlHex;
 
@@ -340,6 +261,7 @@ class NodeStatusDto {
   final String? deviceHex;
   final String endpointHex;
   final List<String> addrs;
+  final String? defaultDisplayName;
 
   const NodeStatusDto({
     required this.nodeId,
@@ -349,6 +271,7 @@ class NodeStatusDto {
     this.deviceHex,
     required this.endpointHex,
     required this.addrs,
+    this.defaultDisplayName,
   });
 
   @override
@@ -359,7 +282,8 @@ class NodeStatusDto {
       userHex.hashCode ^
       deviceHex.hashCode ^
       endpointHex.hashCode ^
-      addrs.hashCode;
+      addrs.hashCode ^
+      defaultDisplayName.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -372,7 +296,8 @@ class NodeStatusDto {
           userHex == other.userHex &&
           deviceHex == other.deviceHex &&
           endpointHex == other.endpointHex &&
-          addrs == other.addrs;
+          addrs == other.addrs &&
+          defaultDisplayName == other.defaultDisplayName;
 }
 
 class PreparedEncryptedRecoveryCardDto {
