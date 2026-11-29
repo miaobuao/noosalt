@@ -943,6 +943,19 @@ class _RpcTestGateway implements ClientGateway {
   final Map<String, String> _srvServiceByConn = {};
 
   @override
+  Future<ServiceConnectionInfoDto> srvConnectTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required ServiceTargetInputDto target,
+    String? versionRange,
+  }) => srvConnect(
+    nodeId: nodeId,
+    pid: pid,
+    serviceId: target.contract,
+    versionRange: versionRange,
+  );
+
+  @override
   Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
@@ -954,6 +967,7 @@ class _RpcTestGateway implements ClientGateway {
     return ServiceConnectionInfoDto(
       connectionId: connId,
       serviceId: serviceId,
+      endpointKind: ServiceEndpointKindDto.kernel,
     );
   }
 
@@ -965,6 +979,7 @@ class _RpcTestGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
   }) async {
     srvCalls.add((
@@ -2769,6 +2784,7 @@ void main() {
               binaryPayload: Uint8List.fromList([0xca, 0xfe]),
             ),
           ],
+          serviceDirectives: const [],
           nextCursor: BigInt.one,
           lagged: false,
         ),

@@ -65,6 +65,9 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
   bool _disposed = false;
   final Map<BigInt, Set<void Function(ServiceEventDto)>>
       _serviceEventListeners = <BigInt, Set<void Function(ServiceEventDto)>>{};
+  final Map<BigInt, Set<void Function(ServiceBusDirectiveDto)>>
+      _serviceDirectiveListeners =
+      <BigInt, Set<void Function(ServiceBusDirectiveDto)>>{};
 
   _WorkspaceControllerBase({
     required this.gateway,
@@ -288,6 +291,24 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
       current?.remove(listener);
       if (current != null && current.isEmpty) {
         _serviceEventListeners.remove(nodeId);
+      }
+    };
+  }
+
+  VoidCallback addServiceDirectiveListener(
+    BigInt nodeId,
+    void Function(ServiceBusDirectiveDto) listener,
+  ) {
+    final listeners = _serviceDirectiveListeners.putIfAbsent(
+      nodeId,
+      () => <void Function(ServiceBusDirectiveDto)>{},
+    );
+    listeners.add(listener);
+    return () {
+      final current = _serviceDirectiveListeners[nodeId];
+      current?.remove(listener);
+      if (current != null && current.isEmpty) {
+        _serviceDirectiveListeners.remove(nodeId);
       }
     };
   }
@@ -599,6 +620,19 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
                 listeners,
               )) {
                 listener(ev);
+              }
+            }
+          }
+        }
+        if (batch.serviceDirectives.isNotEmpty) {
+          final listeners = _serviceDirectiveListeners[id];
+          if (listeners != null && listeners.isNotEmpty) {
+            for (final dir in batch.serviceDirectives) {
+              for (final listener
+                  in List<void Function(ServiceBusDirectiveDto)>.of(
+                    listeners,
+                  )) {
+                listener(dir);
               }
             }
           }

@@ -9,6 +9,9 @@ pub enum ClientErrorCodeDto {
     AlreadyExists,
     DuplicateAccount,
     PermissionDenied,
+    PermissionPromptRequired,
+    ResourceExhausted,
+    Timeout,
     KeyHostUnavailable,
     StorageBusy,
     StorageCorrupt,
@@ -37,6 +40,9 @@ impl From<ClientErrorCode> for ClientErrorCodeDto {
             ClientErrorCode::AlreadyExists => Self::AlreadyExists,
             ClientErrorCode::DuplicateAccount => Self::DuplicateAccount,
             ClientErrorCode::PermissionDenied => Self::PermissionDenied,
+            ClientErrorCode::PermissionPromptRequired => Self::PermissionPromptRequired,
+            ClientErrorCode::ResourceExhausted => Self::ResourceExhausted,
+            ClientErrorCode::Timeout => Self::Timeout,
             ClientErrorCode::KeyHostUnavailable => Self::KeyHostUnavailable,
             ClientErrorCode::StorageBusy => Self::StorageBusy,
             ClientErrorCode::StorageCorrupt => Self::StorageCorrupt,
@@ -55,6 +61,39 @@ impl From<ClientErrorCode> for ClientErrorCodeDto {
             ClientErrorCode::WrongPassword => Self::WrongPassword,
             ClientErrorCode::UnsupportedCardType => Self::UnsupportedCardType,
             ClientErrorCode::Internal => Self::Internal,
+        }
+    }
+}
+
+impl From<ClientErrorCodeDto> for ClientErrorCode {
+    fn from(v: ClientErrorCodeDto) -> Self {
+        match v {
+            ClientErrorCodeDto::InvalidInput => Self::InvalidInput,
+            ClientErrorCodeDto::NotFound => Self::NotFound,
+            ClientErrorCodeDto::AlreadyExists => Self::AlreadyExists,
+            ClientErrorCodeDto::DuplicateAccount => Self::DuplicateAccount,
+            ClientErrorCodeDto::PermissionDenied => Self::PermissionDenied,
+            ClientErrorCodeDto::PermissionPromptRequired => Self::PermissionPromptRequired,
+            ClientErrorCodeDto::ResourceExhausted => Self::ResourceExhausted,
+            ClientErrorCodeDto::Timeout => Self::Timeout,
+            ClientErrorCodeDto::KeyHostUnavailable => Self::KeyHostUnavailable,
+            ClientErrorCodeDto::StorageBusy => Self::StorageBusy,
+            ClientErrorCodeDto::StorageCorrupt => Self::StorageCorrupt,
+            ClientErrorCodeDto::StorageVersionTooNew => Self::StorageVersionTooNew,
+            ClientErrorCodeDto::StorageError => Self::StorageError,
+            ClientErrorCodeDto::MissingObject => Self::MissingObject,
+            ClientErrorCodeDto::NetworkError => Self::NetworkError,
+            ClientErrorCodeDto::DeviceRetired => Self::DeviceRetired,
+            ClientErrorCodeDto::Conflict => Self::Conflict,
+            ClientErrorCodeDto::ReadOnly => Self::ReadOnly,
+            ClientErrorCodeDto::NotADirectory => Self::NotADirectory,
+            ClientErrorCodeDto::IsADirectory => Self::IsADirectory,
+            ClientErrorCodeDto::SessionInvalidated => Self::SessionInvalidated,
+            ClientErrorCodeDto::Cancelled => Self::Cancelled,
+            ClientErrorCodeDto::Unsupported => Self::Unsupported,
+            ClientErrorCodeDto::WrongPassword => Self::WrongPassword,
+            ClientErrorCodeDto::UnsupportedCardType => Self::UnsupportedCardType,
+            ClientErrorCodeDto::Internal => Self::Internal,
         }
     }
 }
@@ -275,6 +314,7 @@ impl From<model::WatchEvent> for WatchEventDto {
 pub struct WatchBatchDto {
     pub events: Vec<WatchEventDto>,
     pub service_events: Vec<super::ServiceEventDto>,
+    pub service_directives: Vec<super::ServiceBusDirectiveDto>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientErrorDto>,
@@ -285,6 +325,7 @@ impl From<model::WatchBatch> for WatchBatchDto {
         Self {
             events: v.events.into_iter().map(Into::into).collect(),
             service_events: v.service_events.into_iter().map(Into::into).collect(),
+            service_directives: v.service_directives.into_iter().map(Into::into).collect(),
             next_cursor: v.next_cursor,
             lagged: v.lagged,
             fault: v.fault.map(Into::into),

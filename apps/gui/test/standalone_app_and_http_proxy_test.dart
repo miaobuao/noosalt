@@ -221,8 +221,22 @@ class _StandaloneTestGateway implements ClientGateway {
     return ServiceConnectionInfoDto(
       connectionId: connId,
       serviceId: serviceId,
+      endpointKind: ServiceEndpointKindDto.kernel,
     );
   }
+
+  @override
+  Future<ServiceConnectionInfoDto> srvConnectTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required ServiceTargetInputDto target,
+    String? versionRange,
+  }) => srvConnect(
+    nodeId: nodeId,
+    pid: pid,
+    serviceId: target.contract,
+    versionRange: versionRange,
+  );
 
   @override
   Future<ServiceCallResponseDto> srvCall({
@@ -232,6 +246,7 @@ class _StandaloneTestGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
   }) async {
     final serviceId = _srvServiceByConn[connectionId] ?? '';

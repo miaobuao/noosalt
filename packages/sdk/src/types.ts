@@ -195,6 +195,9 @@ export type SpaceKernelErrorCode =
   | "AlreadyExists"
   | "DuplicateAccount"
   | "PermissionDenied"
+  | "PermissionPromptRequired"
+  | "ResourceExhausted"
+  | "Timeout"
   | "WrongPassword"
   | "UnsupportedCardType"
   | "KeyHostUnavailable"
@@ -1346,6 +1349,128 @@ export interface SpaceKernelServiceConnection {
   close(): Promise<void>;
 }
 
+export type SrvConnectTarget =
+  | string
+  | { kind: "contract"; contract: string; spaceHex?: string }
+  | { kind: "instance"; instanceId: string; contract: string };
+
+export type SrvHandleScope = "call" | "connection";
+
+export interface SrvHandleInput {
+  path: string;
+  writable?: boolean;
+  scope?: SrvHandleScope;
+}
+
+export interface SrvMountedHandle {
+  handleId: string;
+  path: string;
+  displayName: string;
+  kind: "file" | "directory";
+  writable: boolean;
+  scope?: SrvHandleScope;
+}
+
+export interface SrvCallerIdentity {
+  pid: number;
+  appId: string;
+  sourceSpaceHex: string | null;
+  packageRefKey: string;
+  unitId: string;
+  contextDomainHex: string;
+  instanceId: string | null;
+}
+
+export interface SrvInstanceInfo {
+  instanceId: string;
+  pid: number;
+  appId: string;
+  sourceSpaceHex: string | null;
+  unitId: string;
+  unitKind: "surface" | "service" | "oneshot";
+  contextDomainHex: string;
+  contracts: string[];
+}
+
+export interface SrvCallOptions extends CallOptions {
+  handles?: SrvHandleInput[];
+  bytes?: Uint8Array;
+}
+
+export interface SrvCallChunk<T = unknown> {
+  data?: T;
+  bytes?: Uint8Array;
+}
+
+export interface SrvCallResult<T = unknown> {
+  data?: T;
+  bytes?: Uint8Array;
+  handles: SrvMountedHandle[];
+}
+
+export interface SrvCallStream<TChunk = unknown, TReply = unknown>
+  extends AsyncIterable<SrvCallChunk<TChunk>> {
+  readonly callId: Promise<string>;
+  readonly result: Promise<SrvCallResult<TReply>>;
+  cancel(): Promise<void>;
+}
+
+export interface SrvConnection {
+  readonly serviceId: string;
+  readonly connectionId: string;
+  readonly endpointKind: "kernel" | "userland";
+  readonly providerPid?: number;
+  readonly providerAppId?: string;
+  call<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: SrvCallOptions,
+  ): Promise<SrvCallResult<T>>;
+  callStream<TChunk = unknown, TReply = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    opts?: SrvCallOptions,
+  ): SrvCallStream<TChunk, TReply>;
+  onEvent(fn: (ev: ServiceEvent) => void): () => void;
+  disconnect(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface SrvConnectionContext {
+  readonly connectionId: string;
+  readonly contract: string;
+  readonly caller: SrvCallerIdentity;
+  emit(event: string, data?: unknown, bytes?: Uint8Array): Promise<void>;
+}
+
+export interface SrvCallRequest extends SrvConnectionContext {
+  readonly callId: string;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+  readonly bytes?: Uint8Array;
+  readonly handles: SrvMountedHandle[];
+  readonly callDepth: number;
+  readonly signal: AbortSignal;
+}
+
+export interface SrvHandlerReply<T = unknown> {
+  data?: T;
+  bytes?: Uint8Array;
+  handles?: SrvHandleInput[];
+}
+
+export interface SrvServeHandler {
+  onConnect?: (ctx: SrvConnectionContext) => void | Promise<void>;
+  onCall: (
+    req: SrvCallRequest,
+  ) =>
+    | Promise<SrvHandlerReply | unknown>
+    | AsyncGenerator<SrvCallChunk, SrvHandlerReply | void, unknown>
+    | SrvHandlerReply
+    | unknown;
+  onDisconnect?: (ctx: SrvConnectionContext, reason: string) => void | Promise<void>;
+}
+
 export interface PartialSessionMeta {
   abiVersion?: 1;
   pid?: number;
@@ -1425,6 +1550,18 @@ export interface SpaceKernelApi {
       versionRange?: string,
       opts?: CallOptions,
     ): Promise<SpaceKernelServiceConnection>;
+  };
+  srv: {
+    listInstances: (contract: string, opts?: CallOptions) => Promise<SrvInstanceInfo[]>;
+    connect: (
+      target: SrvConnectTarget,
+      opts?: CallOptions & { versionRange?: string },
+    ) => Promise<SrvConnection>;
+    serve: (
+      contract: string,
+      handler: SrvServeHandler,
+      opts?: CallOptions,
+    ) => Promise<() => Promise<void>>;
   };
   vfs: {
     stat: (path: string, opts?: CallOptions) => Promise<VfsStat>;

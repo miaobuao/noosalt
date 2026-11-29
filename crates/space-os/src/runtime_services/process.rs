@@ -44,8 +44,8 @@ use super::model::{
     DomainKindInfo, HttpHostPolicyDecision, PermissionCommitInfo, PermissionDecisionKind,
     PermissionPersistenceKind, PermissionProcessUpdateInfo, PermissionQueryInfo,
     PermissionRequestOutcomeInfo, PermissionStateKind, PermissionTargetInput, PickedHandleInfo,
-    PickedHandleOutcomeInfo, SpacePickerEntryInfo, SubjectGrantItemInfo, SubjectPermissionsInfo,
-    VfsMountInfo,
+    PickedHandleOutcomeInfo, ServiceProviderCandidateInfo, SpacePickerEntryInfo,
+    SubjectGrantItemInfo, SubjectPermissionsInfo, UnitKindInfo, VfsMountInfo,
 };
 use super::open::{
     OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
@@ -325,6 +325,23 @@ fn narrow_unit_mounts(
     Ok(narrowed)
 }
 
+/// Narrow a package strictly to the specified `UnitSpec` so each unit runs with only its own
+/// declared capabilities, mounts, and entrypoint.
+fn narrow_package_to_unit(
+    pkg: &mut ResolvedRunnablePackage,
+    unit: UnitSpec,
+) -> Result<UnitSpec, VfsError> {
+    let unit_caps = unit.capability_keys();
+    let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
+    pkg.approved_capabilities
+        .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
+    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts())?;
+    pkg.manifest.entry = unit.entry.clone();
+    pkg.manifest.ui_kit = unit.ui_kit;
+    pkg.manifest.launch_type = unit.launch_type;
+    Ok(unit)
+}
+
 /// Narrow a GUI Surface process strictly to its target `Surface` Unit's declared
 /// capabilities and requested mounts so a Surface never inherits Service/Oneshot unit privileges.
 fn narrow_package_to_surface_unit(
@@ -346,15 +363,7 @@ fn narrow_package_to_surface_unit(
             .cloned()
             .ok_or(VfsError::PermissionDenied)?,
     };
-    let unit_caps = unit.capability_keys();
-    let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
-    pkg.approved_capabilities
-        .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
-    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts())?;
-    pkg.manifest.entry = unit.entry.clone();
-    pkg.manifest.ui_kit = unit.ui_kit;
-    pkg.manifest.launch_type = unit.launch_type;
-    Ok(unit)
+    narrow_package_to_unit(pkg, unit)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -475,6 +484,37 @@ pub struct UnitTriggerMatch {
     pub trigger: UnitTrigger,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResolvedUserlandProvider {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub package_ref: PackageRef,
+    pub manifest_scope: DomainKind,
+    pub unit: UnitSpec,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferredHandleMount {
+    pub handle_id: String,
+    pub path: String,
+    pub display_name: String,
+    pub kind: HandleResourceKind,
+    pub writable: bool,
+    pub receiver_mounts: Vec<VfsMountInfo>,
+}
+
+enum ResolvedTransferTarget {
+    Space {
+        resource: ResourceRef,
+        display_name: String,
+        writable: bool,
+    },
+    SnapshotFile {
+        display_name: String,
+        bytes: Vec<u8>,
+    },
+}
+
 pub struct AppProcess {
     pub pid: u64,
     pub ppid: Option<u64>,
@@ -486,6 +526,9 @@ pub struct AppProcess {
     pub package_ref: PackageRef,
     pub package_revision_hex: String,
     pub unit_id: String,
+    pub unit_kind: UnitKind,
+    pub unit_exported: bool,
+    pub unit_provides: Vec<String>,
     pub space: Option<SpaceId>,
     pub source_space: Option<SpaceId>,
     pub app_id: String,
@@ -2321,6 +2364,9 @@ impl ProcessManager {
             package_ref,
             package_revision_hex: pkg.tree_hash_hex.clone(),
             unit_id,
+            unit_kind: unit.kind,
+            unit_exported: unit.exported,
+            unit_provides: unit.provides.clone(),
             space: Some(context_space),
             source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
@@ -3284,6 +3330,33 @@ impl ProcessManager {
         .await
     }
 
+    /// Trusted host-only operation for committing a user-selected contract provider binding
+    /// (e.g. from the Unified Capability Grant Sheet multi-provider dropdown).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "host contract binding commit specifies space, scope, contract, and provider unit provenance"
+    )]
+    pub async fn set_contract_binding_by_host(
+        &self,
+        space: SpaceId,
+        scope: BindingScope,
+        contract: &str,
+        target_package_id: &str,
+        target_source_space_hex: Option<String>,
+        target_unit_id: Option<String>,
+    ) -> Result<(), VfsError> {
+        self.validate_and_set_binding(
+            space,
+            scope,
+            BindingMatchKind::Contract,
+            contract,
+            target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+    }
+
     /// Trusted host-only operation for modifying device-local privileged surface contracts
     /// (`sys.surface.wm@1`, `sys.surface.files@1`) after explicit native
     /// user confirmation. Ordinary user-space `set_binding_for_pid` always denies these keys.
@@ -3349,6 +3422,16 @@ impl ProcessManager {
         grant: &HandleGrant,
     ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, VfsError>
     {
+        self.mount_handle_grant_on_ns_inner(ns, grant, false).await
+    }
+
+    async fn mount_handle_grant_on_ns_inner(
+        &self,
+        ns: &Arc<Namespace>,
+        grant: &HandleGrant,
+        allow_child_domain: bool,
+    ) -> Result<Option<(HandleGrant, Option<BoundSpaceMount>, Option<BoundOpenFile>)>, VfsError>
+    {
         let info = self
             .fabric
             .domain_info(grant.resource.domain)
@@ -3357,7 +3440,7 @@ impl ProcessManager {
         let Some(info) = info else {
             return Ok(None);
         };
-        if info.parent_domain.is_some()
+        if (!allow_child_domain && info.parent_domain.is_some())
             || !info.crypto_ready
             || info.domain_roots.is_empty()
             || info.local_role.is_none()
@@ -3522,6 +3605,482 @@ impl ProcessManager {
             dh.remove(&valid_id);
         }
         Ok(removed)
+    }
+
+    pub fn instance_id_for_pid(&self, pid: u64) -> Option<String> {
+        self.instances
+            .read()
+            .ok()
+            .and_then(|g| g.instance_id_for_pid(pid).map(str::to_owned))
+    }
+
+    pub fn find_running_process_by_instance(&self, instance_id: &str) -> Option<Arc<AppProcess>> {
+        let trimmed = instance_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(pid) = self.instances.read().ok().and_then(|g| {
+            g.get_by_instance(trimmed)
+                .and_then(|m| g.active_pid_for_surface(&m.surface_id))
+        }) && let Ok(p) = self.process(pid)
+        {
+            return Some(p);
+        }
+        // Also support addressing a running headless service process by synthetic `svc:<pid>` ID.
+        if let Some(raw_pid) = trimmed.strip_prefix("svc:")
+            && let Ok(pid) = raw_pid.parse::<u64>()
+            && let Ok(p) = self.process(pid)
+            && p.kind == ProcessKind::Service
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    pub fn running_processes(&self) -> Vec<Arc<AppProcess>> {
+        let Ok(map) = self.processes.read() else {
+            return Vec::new();
+        };
+        map.values().cloned().collect()
+    }
+
+    /// Spawns a headless `Service` or `Oneshot` unit process narrowed strictly to its declared
+    /// unit capabilities and mounts (refusing `Surface` units).
+    pub async fn spawn_service_unit(
+        &self,
+        target_space: Option<SpaceId>,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        unit_id: &str,
+    ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
+        validate_package_id(app_id)?;
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+        let personal_space = SpaceId::personal(actor);
+        let resolved_space = match target_space {
+            Some(sp) => Some(sp),
+            None => ready_personal_space(&self.fabric).await?,
+        };
+        let can_write = match resolved_space {
+            Some(sp) => self.space_is_writable(sp).await.unwrap_or(false),
+            None => false,
+        };
+        let _guard = self.registry_lock.lock().await;
+        let mut resolved = match resolved_space {
+            Some(sp) => {
+                resolve_runnable_package(
+                    &self.sys,
+                    &self.local_fs,
+                    sp,
+                    personal_space,
+                    source_space_hex,
+                    app_id,
+                    false,
+                )
+                .await?
+            }
+            None => {
+                resolve_cold_boot_global_package(
+                    &self.sys,
+                    &self.local_fs,
+                    source_space_hex,
+                    app_id,
+                    false,
+                )
+                .await?
+            }
+        };
+        drop(_guard);
+
+        let unit = resolved
+            .manifest
+            .unit(unit_id.trim())
+            .cloned()
+            .ok_or(VfsError::NotFound)?;
+        if unit.kind == UnitKind::Surface {
+            return Err(VfsError::PermissionDenied);
+        }
+        let narrowed_unit = narrow_package_to_unit(&mut resolved, unit)?;
+        let effective_space = match resolved.manifest.scope {
+            DomainKind::Home => ready_personal_space(&self.fabric).await?,
+            DomainKind::Space => resolved_space,
+        };
+        self.build_and_register_process(
+            effective_space,
+            resolved,
+            SpawnProcessOptions {
+                ppid: None,
+                kind: ProcessKind::Service,
+                unit: narrowed_unit,
+                can_write_space: can_write,
+                safe_mode: false,
+            },
+        )
+        .await
+    }
+
+    /// Lists all installed exported provider units visible in `space` for `contract`, annotated
+    /// with whether a local `Space > Global` contract binding currently selects them.
+    pub async fn list_contract_provider_candidates(
+        &self,
+        space: SpaceId,
+        contract: &str,
+    ) -> Result<Vec<ServiceProviderCandidateInfo>, VfsError> {
+        let trimmed = contract.trim();
+        let bindings = list_bindings(&self.local_fs, space).await?;
+        let bound = resolve_contract_binding(&bindings, trimmed);
+        let installed = list_installed_packages(&self.sys, &self.local_fs, space).await?;
+        let mut out = Vec::new();
+        for pkg in installed {
+            let pkg_ref = match pkg.source_space_hex.as_deref() {
+                Some(hex_str) => {
+                    let src_sp = parse_space_id_hex(hex_str)?;
+                    PackageRef::domain(src_sp.default_domain(), &pkg.app_id)
+                }
+                None => PackageRef::bundled(&pkg.app_id),
+            };
+            let is_bound = bound.is_some_and(|b| {
+                b.target_package_id == pkg.app_id
+                    && b.target_source_space_hex == pkg.source_space_hex
+            });
+            for unit in pkg.units {
+                if !unit.exported || !unit.provides.iter().any(|c| c == trimmed) {
+                    continue;
+                }
+                out.push(ServiceProviderCandidateInfo {
+                    app_id: pkg.app_id.clone(),
+                    source_space_hex: pkg.source_space_hex.clone(),
+                    package_ref_key: pkg_ref.domain_local_key(),
+                    unit_id: unit.id,
+                    unit_kind: match unit.kind {
+                        UnitKind::Surface => UnitKindInfo::Surface,
+                        UnitKind::Service => UnitKindInfo::Service,
+                        UnitKind::Oneshot => UnitKindInfo::Oneshot,
+                    },
+                    name: pkg.name.clone(),
+                    icon_data_url: pkg.icon_data_url.clone(),
+                    is_bound,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_bound
+                .cmp(&a.is_bound)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+                .then_with(|| a.source_space_hex.cmp(&b.source_space_hex))
+                .then_with(|| a.unit_id.cmp(&b.unit_id))
+        });
+        Ok(out)
+    }
+
+    /// Resolves the authoritative provider unit for a userland `contract` in `space`:
+    /// 1. Honors local `Space > Global` `bindings` (never allowing an unbound new package to hijack
+    ///    an existing binding).
+    /// 2. Falls back ONLY when exactly 1 installed exported provider exists; refuses silently
+    ///    picking when multiple unbound providers compete (`VfsError::Conflict`).
+    pub async fn resolve_userland_contract_provider(
+        &self,
+        space: SpaceId,
+        contract: &str,
+    ) -> Result<ResolvedUserlandProvider, VfsError> {
+        let trimmed = contract.trim();
+        let bindings = list_bindings(&self.local_fs, space).await?;
+        let bound = resolve_contract_binding(&bindings, trimmed).cloned();
+        let units = list_installed_unit_sources(&self.sys, &self.local_fs, space).await?;
+        let mut matches: Vec<ResolvedUserlandProvider> = Vec::new();
+        for src in units {
+            let source_space = match src.source_space_hex.as_deref() {
+                Some(hex_str) => Some(parse_space_id_hex(hex_str)?),
+                None => None,
+            };
+            let pkg_ref = match source_space {
+                Some(sp) => PackageRef::domain(sp.default_domain(), &src.app_id),
+                None => PackageRef::bundled(&src.app_id),
+            };
+            for unit in src.manifest.units {
+                if !unit.exported || !unit.provides.iter().any(|c| c == trimmed) {
+                    continue;
+                }
+                matches.push(ResolvedUserlandProvider {
+                    app_id: src.app_id.clone(),
+                    source_space_hex: src.source_space_hex.clone(),
+                    package_ref: pkg_ref.clone(),
+                    manifest_scope: src.manifest.scope,
+                    unit,
+                });
+            }
+        }
+        if let Some(b) = bound {
+            return matches
+                .into_iter()
+                .find(|m| {
+                    m.app_id == b.target_package_id
+                        && m.source_space_hex == b.target_source_space_hex
+                        && b.target_unit_id
+                            .as_deref()
+                            .is_none_or(|uid| uid == m.unit.id)
+                })
+                .ok_or(VfsError::NotFound);
+        }
+        match matches.len() {
+            0 => Err(VfsError::NotFound),
+            1 => matches.into_iter().next().ok_or(VfsError::NotFound),
+            _ => Err(VfsError::Conflict),
+        }
+    }
+
+    async fn resolve_transfer_source(
+        &self,
+        sender_proc: &AppProcess,
+        source_vfs_path: &str,
+        requested_writable: bool,
+    ) -> Result<ResolvedTransferTarget, VfsError> {
+        let vfs_path = VfsPath::parse(source_vfs_path)?;
+        let st = sender_proc.namespace.stat(&vfs_path).await?;
+        let handle_kind = match st.kind {
+            VfsNodeKind::File => HandleResourceKind::File,
+            VfsNodeKind::Directory => HandleResourceKind::Directory,
+            VfsNodeKind::AppendLog => {
+                return Err(VfsError::InvalidInput(
+                    "append-log objects cannot be passed as file/directory handles".into(),
+                ));
+            }
+        };
+        let raw_name = vfs_path.segments().last().unwrap_or(match handle_kind {
+            HandleResourceKind::File => "file",
+            HandleResourceKind::Directory => "folder",
+        });
+        let display_name = sanitize_handle_display_name(raw_name, handle_kind);
+        let source = sender_proc.resolve_caller_source(&vfs_path)?;
+        match source {
+            ResolvedCallerSource::Space {
+                space_path,
+                space_backend,
+                source_resource,
+                writable: sender_writable,
+                ..
+            } => {
+                let effective_writable = requested_writable && sender_writable;
+                let (domain, object) = if let Some(res) = source_resource {
+                    (res.domain(), res.object())
+                } else {
+                    let obj_ref = space_backend.resolve_object_ref(&space_path).await?;
+                    (obj_ref.domain, obj_ref.object)
+                };
+                let info = self
+                    .fabric
+                    .domain_info(domain)
+                    .await
+                    .map_err(map_fabric_err)?
+                    .ok_or(VfsError::NotFound)?;
+                if !info.crypto_ready
+                    || info.domain_roots.is_empty()
+                    || info.local_role.is_none()
+                    || info.parent_access_blocked
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                let domain_writable = matches!(info.local_role, Some(role) if role.can_edit());
+                let attenuated_writable = effective_writable && domain_writable;
+                let root_domain = info.parent_domain.unwrap_or(domain);
+                let space = SpaceId::from_bytes(*root_domain.as_bytes());
+                Ok(ResolvedTransferTarget::Space {
+                    resource: ResourceRef {
+                        space,
+                        domain,
+                        object,
+                        kind: handle_kind,
+                    },
+                    display_name,
+                    writable: attenuated_writable,
+                })
+            }
+            ResolvedCallerSource::NonSpace { .. } => {
+                if handle_kind != HandleResourceKind::File {
+                    return Err(VfsError::InvalidInput(
+                        "non-space directory handles cannot be transferred across services".into(),
+                    ));
+                }
+                let bytes = sender_proc.namespace.read(&vfs_path).await?;
+                Ok(ResolvedTransferTarget::SnapshotFile {
+                    display_name,
+                    bytes,
+                })
+            }
+        }
+    }
+
+    async fn mount_transfer_target(
+        &self,
+        receiver_proc: &AppProcess,
+        target: ResolvedTransferTarget,
+        register_receiver_owned: bool,
+    ) -> Result<TransferredHandleMount, VfsError> {
+        match target {
+            ResolvedTransferTarget::Space {
+                resource,
+                display_name,
+                writable,
+            } => {
+                let handle_id = if register_receiver_owned {
+                    derive_space_handle_id(&receiver_proc.subject_key(), &resource)
+                } else {
+                    let seq = receiver_proc.next_handle_seq.fetch_add(1, Ordering::Relaxed);
+                    let mut raw = [0u8; 6];
+                    self.fabric.fill_random(&mut raw);
+                    format!("sh_{seq}_{}", hex::encode(raw))
+                };
+                let grant = HandleGrant {
+                    handle_id: handle_id.clone(),
+                    resource: resource.clone(),
+                    mode: if writable {
+                        VfsMountMode::Rw
+                    } else {
+                        VfsMountMode::Ro
+                    },
+                    display_name: display_name.clone(),
+                };
+                if register_receiver_owned {
+                    self.grants
+                        .upsert_handle_grant(
+                            &receiver_proc.subject_key(),
+                            grant.clone(),
+                            HostGrantDecision::GrantSession,
+                            Some(receiver_proc.pid),
+                        )
+                        .await?;
+                }
+                let (mounted, sm_entry, oh_entry) = self
+                    .mount_handle_grant_on_ns_inner(&receiver_proc.namespace, &grant, true)
+                    .await?
+                    .ok_or(VfsError::PermissionDenied)?;
+                Self::record_mounted_handle_on_process(receiver_proc, &mounted, sm_entry, oh_entry)?;
+                let mounts = receiver_proc
+                    .namespace
+                    .mounts()?
+                    .into_iter()
+                    .map(vfs_mount_info_from)
+                    .collect();
+                Ok(TransferredHandleMount {
+                    handle_id: mounted.handle_id.clone(),
+                    path: mounted.accessible_path(),
+                    display_name: mounted.display_name.clone(),
+                    kind: mounted.resource.kind,
+                    writable: mounted.mode.is_writable(),
+                    receiver_mounts: mounts,
+                })
+            }
+            ResolvedTransferTarget::SnapshotFile {
+                display_name,
+                bytes,
+            } => {
+                let seq = receiver_proc.next_handle_seq.fetch_add(1, Ordering::Relaxed);
+                let mut raw = [0u8; 6];
+                self.fabric.fill_random(&mut raw);
+                let handle_id = format!("sh_{seq}_{}", hex::encode(raw));
+                let mem = Arc::new(MemoryBackend::new());
+                let rel_file = VfsPath::parse(&format!("/{display_name}"))?;
+                mem.write(&rel_file, &bytes).await?;
+                let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+                receiver_proc.namespace.bind(
+                    mount_root,
+                    Arc::new(ReadOnlyBackend::new(mem as Arc<dyn VfsBackend>)),
+                    false,
+                    format!("srv-handle:{handle_id}"),
+                )?;
+                let full_path = VfsPath::parse(&format!("/open/{handle_id}/{display_name}"))?;
+                let oh_entry = BoundOpenFile {
+                    file_vfs_path: full_path.clone(),
+                    source: BoundOpenSource::NonSpace,
+                    target_info: OpenTargetInfo {
+                        handle_id: handle_id.clone(),
+                        path: full_path.as_str().to_owned(),
+                        display_path: display_name.clone(),
+                        name: display_name.clone(),
+                        mime: "application/octet-stream".to_owned(),
+                        action: "view".to_owned(),
+                        writable: false,
+                    },
+                };
+                if let Ok(mut oh) = receiver_proc.open_handles.write() {
+                    oh.retain(|h| h.target_info.handle_id != handle_id);
+                    oh.push(oh_entry);
+                }
+                let mounts = receiver_proc
+                    .namespace
+                    .mounts()?
+                    .into_iter()
+                    .map(vfs_mount_info_from)
+                    .collect();
+                Ok(TransferredHandleMount {
+                    handle_id,
+                    path: full_path.as_str().to_owned(),
+                    display_name,
+                    kind: HandleResourceKind::File,
+                    writable: false,
+                    receiver_mounts: mounts,
+                })
+            }
+        }
+    }
+
+    /// Mounts an attenuated inbound `/open/<handle>` from `caller_pid` onto `provider_pid`.
+    /// Lifetime is governed strictly by the `/srv` call or connection and auto-unmounted on end.
+    pub async fn mount_transient_transferred_handle(
+        &self,
+        caller_pid: u64,
+        provider_pid: u64,
+        source_vfs_path: &str,
+        requested_writable: bool,
+    ) -> Result<TransferredHandleMount, VfsError> {
+        let caller_proc = self.process(caller_pid)?;
+        let provider_proc = self.process(provider_pid)?;
+        let target = self
+            .resolve_transfer_source(&caller_proc, source_vfs_path, requested_writable)
+            .await?;
+        self.mount_transfer_target(&provider_proc, target, false)
+            .await
+    }
+
+    /// Grants an attenuated outbound reply `/open/<handle>` from `provider_pid` onto `caller_pid`
+    /// as a standard receiver-owned session `/open/<handle>` in `GrantStore`.
+    pub async fn grant_receiver_owned_handle(
+        &self,
+        provider_pid: u64,
+        caller_pid: u64,
+        source_vfs_path: &str,
+        requested_writable: bool,
+    ) -> Result<TransferredHandleMount, VfsError> {
+        let provider_proc = self.process(provider_pid)?;
+        let caller_proc = self.process(caller_pid)?;
+        let target = self
+            .resolve_transfer_source(&provider_proc, source_vfs_path, requested_writable)
+            .await?;
+        self.mount_transfer_target(&caller_proc, target, true).await
+    }
+
+    /// Immediately unmounts transferred `/open/<handle>` entries on `pid`, bumping
+    /// `mount_revocation_epoch` so any stale open file handles or in-flight writes fail closed.
+    pub fn unmount_transferred_handles(&self, pid: u64, handle_ids: &[String]) -> Vec<VfsMountInfo> {
+        if handle_ids.is_empty() {
+            return Vec::new();
+        }
+        let Ok(proc_ref) = self.process(pid) else {
+            return Vec::new();
+        };
+        for hid in handle_ids {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort unmount of transferred service handle during teardown"
+            )]
+            let _ = Self::unmount_handle_on_process(&proc_ref, hid);
+        }
+        proc_ref
+            .namespace
+            .mounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(vfs_mount_info_from)
+            .collect()
     }
 
     /// Trusted L5 directory listing for the Space File/Folder Picker (`kernel.portal.pick@1`),

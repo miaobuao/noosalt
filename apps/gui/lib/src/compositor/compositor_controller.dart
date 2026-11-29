@@ -469,9 +469,152 @@ class CompositorController {
     _subs.add(
       gateway.processEvents.listen((ev) {
         if (_disposed) return;
+        if (workerPool.slotForPid(ev.pid) != null) {
+          if (ev.eventName == 'srv-event') {
+            final data = ev.payload['data'];
+            if (data is Map) {
+              final kind = data['kind']?.toString();
+              if (kind == 'srv.call') {
+                workerPool.beginCall(ev.pid);
+              } else if (kind == 'srv.cancel') {
+                workerPool.endCall(ev.pid);
+              }
+            }
+          }
+          backend.pushWorkerEvent(ev.pid, ev.eventName, ev.payload);
+          return;
+        }
         backend.pushProcessEvent(ev.pid, ev.eventName, ev.payload);
       }),
     );
+    _subs.add(
+      gateway.serviceDirectives.listen((dir) {
+        if (_disposed) return;
+        unawaited(_handleServiceDirective(dir));
+      }),
+    );
+  }
+
+  Future<void> _handleServiceDirective(HostServiceDirectiveEvent dir) async {
+    if (_disposed) return;
+    if (dir.kind == 'terminate_idle_worker') {
+      final pid = dir.workerPid;
+      if (pid != null) {
+        await workerPool.terminateWorker(
+          pid,
+          reason: dir.reason ?? 'kernel_terminate_directive',
+        );
+      }
+      return;
+    }
+    if (dir.kind != 'ensure_provider_unit') return;
+    final requestId = dir.requestId ?? '';
+    final appId = dir.appId ?? '';
+    final unitId = dir.unitId ?? '';
+    final unitKind = dir.unitKind ?? 'service';
+    if (requestId.isEmpty || appId.isEmpty || unitId.isEmpty) return;
+
+    if (unitKind == 'surface') {
+      final callerPid = dir.callerPid;
+      final wb = _workbenchProc;
+      final callerTarget = callerPid == null
+          ? null
+          : (callerPid == wb?.pid
+              ? CompositorStateMachine.seatWm
+              : _surfaceIdByPid[callerPid]);
+      if (!dir.callerIsGui ||
+          wb == null ||
+          callerTarget == null ||
+          !state.canInitiateHostOperation(callerTarget)) {
+        await gateway.reportProviderLaunchError(
+          requestId: requestId,
+          errorCode: 'PermissionDenied',
+          message: 'foreground focus is required to activate surface provider',
+        );
+        return;
+      }
+      try {
+        final res = await gateway.spawnInstanceInDomain(
+          workbenchPid: wb.pid,
+          appId: appId,
+          domainHex: dir.targetSpaceHex,
+          sourceSpaceHex: dir.sourceSpaceHex,
+        );
+        final proc = res.process;
+        if (proc != null) {
+          _processesByPid[proc.pid] = proc;
+          _surfaceIdByPid[proc.pid] = res.surfaceId;
+          _pidBySurfaceId[res.surfaceId] = proc.pid;
+          _instanceIdBySurfaceId[res.surfaceId] = res.instanceId;
+          _surfaceIdByInstanceId[res.instanceId] = res.surfaceId;
+          _domainIdBySurfaceId[res.surfaceId] = res.domainId;
+          state.registerSurface(
+            res.surfaceId,
+            state: SurfaceLifecycleState.running,
+          );
+          await backend.mountSurface(
+            surfaceId: res.surfaceId,
+            process: proc,
+            isWorkbench: false,
+          );
+        }
+      } catch (err) {
+        final encoded = gateway.encodeError(err);
+        await gateway.reportProviderLaunchError(
+          requestId: requestId,
+          errorCode: encoded.errorCode,
+          message: encoded.errorMessage,
+        );
+      }
+      return;
+    }
+
+    // Headless `service` or `oneshot` worker unit -> isolated WorkerPoolRuntime.
+    HostLaunchedProcess? spawned;
+    try {
+      spawned = await gateway.spawnServiceUnit(
+        appId: appId,
+        sourceSpaceHex: dir.sourceSpaceHex,
+        unitId: unitId,
+        targetSpaceHex: dir.targetSpaceHex,
+      );
+      _processesByPid[spawned.pid] = spawned;
+      await workerPool.spawnWorker(
+        process: spawned,
+        domainKey: (dir.targetSpaceHex != null && dir.targetSpaceHex!.isNotEmpty)
+            ? dir.targetSpaceHex!.toLowerCase()
+            : 'home',
+        kind: unitKind == 'oneshot'
+            ? HeadlessWorkerKind.oneshot
+            : HeadlessWorkerKind.service,
+        unitId: unitId,
+      );
+    } on WorkerPoolExhaustedException catch (err) {
+      if (spawned != null) {
+        _processesByPid.remove(spawned.pid);
+        unawaited(
+          gateway.killProcess(pid: spawned.pid).catchError((_) => const <int>[]),
+        );
+      }
+      await gateway.reportProviderLaunchError(
+        requestId: requestId,
+        errorCode: 'ResourceExhausted',
+        message: err.message,
+      );
+    } catch (err) {
+      if (spawned != null) {
+        _processesByPid.remove(spawned.pid);
+        unawaited(
+          gateway.killProcess(pid: spawned.pid).catchError((_) => const <int>[]),
+        );
+      }
+      final encoded = gateway.encodeError(err);
+      await gateway.reportProviderLaunchError(
+        requestId: requestId,
+        errorCode: encoded.errorCode,
+        message: encoded.errorMessage,
+      );
+    }
   }
 
   Future<void> _handleDerivedChildSpawn(HostDerivedSpawnEvent ev) async {
@@ -880,6 +1023,29 @@ class CompositorController {
           params: params,
           connectionId: connectionId,
         );
+
+      case 'srv.ready':
+        final readyRes = await gateway.dispatchKernelRpc(
+          pid: callerPid,
+          method: method,
+          params: params,
+          connectionId: connectionId,
+        );
+        workerPool.markReady(callerPid);
+        return readyRes;
+
+      case 'srv.callReply':
+      case 'srv.callError':
+        try {
+          return await gateway.dispatchKernelRpc(
+            pid: callerPid,
+            method: method,
+            params: params,
+            connectionId: connectionId,
+          );
+        } finally {
+          workerPool.endCall(callerPid);
+        }
 
       default:
         if (_foregroundHostOpMethods.contains(method)) {

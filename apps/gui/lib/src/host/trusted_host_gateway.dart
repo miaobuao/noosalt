@@ -106,6 +106,38 @@ class HostProcessEvent {
   });
 }
 
+/// Unidirectional `/srv` service-bus lifecycle directive emitted by the kernel
+/// and consumed by the compositor / headless worker pool.
+class HostServiceDirectiveEvent {
+  final String kind; // 'ensure_provider_unit' | 'terminate_idle_worker'
+  final String? requestId;
+  final String? contract;
+  final String? appId;
+  final String? sourceSpaceHex;
+  final String? unitId;
+  final String? unitKind; // 'surface' | 'service' | 'oneshot'
+  final String? targetSpaceHex;
+  final int? callerPid;
+  final bool callerIsGui;
+  final int? workerPid;
+  final String? reason;
+
+  const HostServiceDirectiveEvent({
+    required this.kind,
+    this.requestId,
+    this.contract,
+    this.appId,
+    this.sourceSpaceHex,
+    this.unitId,
+    this.unitKind,
+    this.targetSpaceHex,
+    this.callerPid,
+    this.callerIsGui = false,
+    this.workerPid,
+    this.reason,
+  });
+}
+
 /// Pure host-to-compositor boundary Space summary for `spaces@1:read`.
 class HostSpaceSummary {
   final String spaceHex;
@@ -154,10 +186,24 @@ abstract interface class TrustedHostGateway {
   Stream<Map<String, Object?>> get kernelWmEvents;
   Stream<HostDerivedSpawnEvent> get derivedChildSpawns;
   Stream<HostProcessEvent> get processEvents;
+  Stream<HostServiceDirectiveEvent> get serviceDirectives;
 
   Future<Uint8List> readSysAsset(String path);
 
   Future<HostLaunchedProcess> spawnWorkbench({required bool safeMode});
+
+  Future<HostLaunchedProcess> spawnServiceUnit({
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+  });
+
+  Future<void> reportProviderLaunchError({
+    required String requestId,
+    required String errorCode,
+    required String message,
+  });
 
   Future<Map<String, Object?>> sessionSnapshot({required int workbenchPid});
 

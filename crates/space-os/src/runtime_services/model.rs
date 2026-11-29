@@ -348,10 +348,130 @@ pub struct WatchEvent {
     pub detail: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceEndpointKind {
+    Kernel,
+    Userland,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceTargetInput {
+    Contract {
+        contract: String,
+        space_hex: Option<String>,
+    },
+    Instance {
+        instance_id: String,
+        contract: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InboundHandleScopeKind {
+    Call,
+    Connection,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceHandleAttachmentInput {
+    pub path: String,
+    pub writable: bool,
+    pub scope: InboundHandleScopeKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceCallerIdentity {
+    pub pid: u64,
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub package_ref_key: String,
+    pub unit_id: String,
+    pub context_domain_hex: String,
+    pub instance_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceInstanceInfo {
+    pub instance_id: String,
+    pub pid: u64,
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub unit_id: String,
+    pub unit_kind: UnitKindInfo,
+    pub context_domain_hex: String,
+    pub contracts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceProviderCandidateInfo {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub package_ref_key: String,
+    pub unit_id: String,
+    pub unit_kind: UnitKindInfo,
+    pub name: BTreeMap<String, String>,
+    pub icon_data_url: Option<String>,
+    pub is_bound: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceFrameInput {
+    CallChunk {
+        call_id: String,
+        data_json: String,
+        binary_payload: Option<Vec<u8>>,
+    },
+    CallReply {
+        call_id: String,
+        data_json: String,
+        binary_payload: Option<Vec<u8>>,
+        handles: Vec<ServiceHandleAttachmentInput>,
+    },
+    CallError {
+        call_id: String,
+        error_code: super::error::ClientErrorCode,
+        message: String,
+    },
+    CallCancel {
+        call_id: String,
+    },
+    Emit {
+        event_name: String,
+        data_json: String,
+        binary_payload: Option<Vec<u8>>,
+    },
+    Ack {
+        frame_count: u32,
+        byte_count: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceBusDirective {
+    EnsureProviderUnit {
+        request_id: String,
+        contract: String,
+        app_id: String,
+        source_space_hex: Option<String>,
+        unit_id: String,
+        unit_kind: UnitKindInfo,
+        target_space_hex: Option<String>,
+        caller_pid: u64,
+        caller_is_gui: bool,
+    },
+    TerminateIdleWorker {
+        pid: u64,
+        reason: String,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceConnectionInfo {
     pub connection_id: String,
     pub service_id: String,
+    pub endpoint_kind: ServiceEndpointKind,
+    pub provider_pid: Option<u64>,
+    pub provider_app_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -388,6 +508,7 @@ pub struct ServiceEvent {
 pub struct WatchBatch {
     pub events: Vec<WatchEvent>,
     pub service_events: Vec<ServiceEvent>,
+    pub service_directives: Vec<ServiceBusDirective>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientError>,

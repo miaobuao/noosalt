@@ -92,6 +92,7 @@ class WorkerPoolRuntime {
   final Duration oneshotMaxLifetime;
   final Duration defaultReadyTimeout;
   final DateTime Function() _now;
+  final Duration _idleSweepInterval;
   final void Function(int pid, String reason)? onWorkerTerminated;
 
   final Map<int, HeadlessWorkerSlot> _slotsByPid = <int, HeadlessWorkerSlot>{};
@@ -108,12 +109,25 @@ class WorkerPoolRuntime {
     DateTime Function()? clock,
     this.onWorkerTerminated,
     Duration? idleSweepInterval,
-  }) : _now = clock ?? DateTime.now {
-    final sweep = idleSweepInterval ?? const Duration(seconds: 15);
-    if (sweep > Duration.zero) {
-      _idleSweepTimer = Timer.periodic(sweep, (_) {
-        unawaited(sweepIdleServices());
-      });
+  }) : _now = clock ?? DateTime.now,
+       _idleSweepInterval = idleSweepInterval ?? const Duration(seconds: 15);
+
+  void _ensureIdleSweepTimer() {
+    if (_disposed ||
+        _idleSweepTimer != null ||
+        _idleSweepInterval <= Duration.zero ||
+        _slotsByPid.isEmpty) {
+      return;
+    }
+    _idleSweepTimer = Timer.periodic(_idleSweepInterval, (_) {
+      unawaited(sweepIdleServices());
+    });
+  }
+
+  void _maybeStopIdleSweepTimer() {
+    if (_slotsByPid.isEmpty) {
+      _idleSweepTimer?.cancel();
+      _idleSweepTimer = null;
     }
   }
 
@@ -223,6 +237,7 @@ class WorkerPoolRuntime {
       }
     }
 
+    _ensureIdleSweepTimer();
     return slot;
   }
 
@@ -280,6 +295,7 @@ class WorkerPoolRuntime {
     final slot = _slotsByPid.remove(pid);
     if (slot == null) return false;
     slot._cancelTimers();
+    _maybeStopIdleSweepTimer();
     try {
       await backend.terminateWorker(workerId: slot.workerId, pid: pid);
     } finally {

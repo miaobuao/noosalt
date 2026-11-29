@@ -1885,4 +1885,94 @@ export const CODE_SECURITY_MUTATIONS = [
       'host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset',
     ],
   },
+  {
+    id: 'srv-userland-permission-prompt-bypass',
+    layer: 'space-os',
+    invariant: 'userland srv.connect MUST reject Prompt permission state with PermissionPromptRequired instead of connecting silently',
+    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    before: `            PermissionStateKind::Prompt => {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionPromptRequired,
+                    format!("permission prompt required to connect to '{contract}'"),
+                ));
+            }`,
+    after: `            PermissionStateKind::Prompt => {}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::service_bus::tests::userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_identity',
+    ],
+  },
+  {
+    id: 'srv-caller-identity-stamp-bypass',
+    layer: 'space-os',
+    invariant: 'userland srv.call MUST always stamp kernel CallerIdentity and never trust caller fields from userland params',
+    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    before: `                "caller": caller_identity_to_json(&caller_identity),`,
+    after: `                "caller": params.get("caller").cloned().unwrap_or_else(|| caller_identity_to_json(&caller_identity)),`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::service_bus::tests::userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_identity',
+    ],
+  },
+  {
+    id: 'srv-call-handle-auto-unmount-bypass',
+    layer: 'space-os',
+    invariant: 'revoke_call_scoped_handles MUST immediately unmount Call-scoped /open/<handle> mounts when a call completes or cancels',
+    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    before: `fn revoke_call_scoped_handles(pm: &ProcessManager, provider_pid: u64, call_handles: &[String]) {
+    if !call_handles.is_empty() {
+        let _ = pm.unmount_transferred_handles(provider_pid, call_handles);
+    }
+}`,
+    after: `fn revoke_call_scoped_handles(pm: &ProcessManager, provider_pid: u64, call_handles: &[String]) {
+    let _ = (pm, provider_pid, call_handles);
+}`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::service_bus::tests::userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount',
+    ],
+  },
+  {
+    id: 'srv-headless-surface-launch-bypass',
+    layer: 'space-os',
+    invariant: 'userland srv.connect MUST forbid headless service workers from activating foreground Surface providers',
+    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    before: `                if provider.unit.kind == UnitKind::Surface
+                    && caller_proc.kind == ProcessKind::Service
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "headless worker cannot activate foreground surface provider",
+                    ));
+                }`,
+    after: `                if false
+                    && provider.unit.kind == UnitKind::Surface
+                    && caller_proc.kind == ProcessKind::Service
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "headless worker cannot activate foreground surface provider",
+                    ));
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::service_bus::tests::userland_srv_prevents_binding_hijack_recursion_cross_space_and_headless_surface_launch',
+    ],
+  },
 ];

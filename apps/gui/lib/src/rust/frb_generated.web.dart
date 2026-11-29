@@ -101,6 +101,12 @@ abstract class GuiBridgeLibApiImplPlatform
   BinaryAttachmentDto dco_decode_box_autoadd_binary_attachment_dto(dynamic raw);
 
   @protected
+  bool dco_decode_box_autoadd_bool(dynamic raw);
+
+  @protected
+  ClientErrorCodeDto dco_decode_box_autoadd_client_error_code_dto(dynamic raw);
+
+  @protected
   ClientErrorDto dco_decode_box_autoadd_client_error_dto(dynamic raw);
 
   @protected
@@ -161,10 +167,26 @@ abstract class GuiBridgeLibApiImplPlatform
   SaveBindingSpecDto dco_decode_box_autoadd_save_binding_spec_dto(dynamic raw);
 
   @protected
+  ServiceFrameInputDto dco_decode_box_autoadd_service_frame_input_dto(
+    dynamic raw,
+  );
+
+  @protected
+  ServiceTargetInputDto dco_decode_box_autoadd_service_target_input_dto(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
+
+  @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  UnitKindDto dco_decode_box_autoadd_unit_kind_dto(dynamic raw);
 
   @protected
   VfsLogMutationOpDto dco_decode_box_autoadd_vfs_log_mutation_op_dto(
@@ -252,6 +274,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int dco_decode_i_32(dynamic raw);
+
+  @protected
+  InboundHandleScopeDto dco_decode_inbound_handle_scope_dto(dynamic raw);
 
   @protected
   InvitationClaimedDto dco_decode_invitation_claimed_dto(dynamic raw);
@@ -342,7 +367,25 @@ abstract class GuiBridgeLibApiImplPlatform
   List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
 
   @protected
+  List<ServiceBusDirectiveDto> dco_decode_list_service_bus_directive_dto(
+    dynamic raw,
+  );
+
+  @protected
   List<ServiceEventDto> dco_decode_list_service_event_dto(dynamic raw);
+
+  @protected
+  List<ServiceHandleAttachmentDto>
+  dco_decode_list_service_handle_attachment_dto(dynamic raw);
+
+  @protected
+  List<ServiceInstanceInfoDto> dco_decode_list_service_instance_info_dto(
+    dynamic raw,
+  );
+
+  @protected
+  List<ServiceProviderCandidateDto>
+  dco_decode_list_service_provider_candidate_dto(dynamic raw);
 
   @protected
   List<ServiceSpecDto> dco_decode_list_service_spec_dto(dynamic raw);
@@ -446,6 +489,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
+
+  @protected
+  ClientErrorCodeDto? dco_decode_opt_box_autoadd_client_error_code_dto(
+    dynamic raw,
+  );
+
+  @protected
   ClientErrorDto? dco_decode_opt_box_autoadd_client_error_dto(dynamic raw);
 
   @protected
@@ -500,7 +551,13 @@ abstract class GuiBridgeLibApiImplPlatform
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  UnitKindDto? dco_decode_opt_box_autoadd_unit_kind_dto(dynamic raw);
 
   @protected
   VfsWritePolicyDto? dco_decode_opt_box_autoadd_vfs_write_policy_dto(
@@ -509,6 +566,10 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  List<ServiceHandleAttachmentDto>?
+  dco_decode_opt_list_service_handle_attachment_dto(dynamic raw);
 
   @protected
   PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw);
@@ -618,16 +679,52 @@ abstract class GuiBridgeLibApiImplPlatform
   SelfProfileDto dco_decode_self_profile_dto(dynamic raw);
 
   @protected
+  ServiceBusDirectiveDto dco_decode_service_bus_directive_dto(dynamic raw);
+
+  @protected
+  ServiceBusDirectiveKindDto dco_decode_service_bus_directive_kind_dto(
+    dynamic raw,
+  );
+
+  @protected
   ServiceCallResponseDto dco_decode_service_call_response_dto(dynamic raw);
 
   @protected
   ServiceConnectionInfoDto dco_decode_service_connection_info_dto(dynamic raw);
 
   @protected
+  ServiceEndpointKindDto dco_decode_service_endpoint_kind_dto(dynamic raw);
+
+  @protected
   ServiceEventDto dco_decode_service_event_dto(dynamic raw);
 
   @protected
+  ServiceFrameInputDto dco_decode_service_frame_input_dto(dynamic raw);
+
+  @protected
+  ServiceFrameKindDto dco_decode_service_frame_kind_dto(dynamic raw);
+
+  @protected
+  ServiceHandleAttachmentDto dco_decode_service_handle_attachment_dto(
+    dynamic raw,
+  );
+
+  @protected
+  ServiceInstanceInfoDto dco_decode_service_instance_info_dto(dynamic raw);
+
+  @protected
+  ServiceProviderCandidateDto dco_decode_service_provider_candidate_dto(
+    dynamic raw,
+  );
+
+  @protected
   ServiceSpecDto dco_decode_service_spec_dto(dynamic raw);
+
+  @protected
+  ServiceTargetInputDto dco_decode_service_target_input_dto(dynamic raw);
+
+  @protected
+  ServiceTargetKindDto dco_decode_service_target_kind_dto(dynamic raw);
 
   @protected
   ShellCommandRecordDto dco_decode_shell_command_record_dto(dynamic raw);
@@ -844,6 +941,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  ClientErrorCodeDto sse_decode_box_autoadd_client_error_code_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ClientErrorDto sse_decode_box_autoadd_client_error_dto(
     SseDeserializer deserializer,
   );
@@ -928,10 +1033,28 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  ServiceFrameInputDto sse_decode_box_autoadd_service_frame_input_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceTargetInputDto sse_decode_box_autoadd_service_target_input_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  UnitKindDto sse_decode_box_autoadd_unit_kind_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   VfsLogMutationOpDto sse_decode_box_autoadd_vfs_log_mutation_op_dto(
@@ -1041,6 +1164,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
+
+  @protected
+  InboundHandleScopeDto sse_decode_inbound_handle_scope_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   InvitationClaimedDto sse_decode_invitation_claimed_dto(
@@ -1159,9 +1287,27 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<ServiceBusDirectiveDto> sse_decode_list_service_bus_directive_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<ServiceEventDto> sse_decode_list_service_event_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<ServiceHandleAttachmentDto>
+  sse_decode_list_service_handle_attachment_dto(SseDeserializer deserializer);
+
+  @protected
+  List<ServiceInstanceInfoDto> sse_decode_list_service_instance_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ServiceProviderCandidateDto>
+  sse_decode_list_service_provider_candidate_dto(SseDeserializer deserializer);
 
   @protected
   List<ServiceSpecDto> sse_decode_list_service_spec_dto(
@@ -1297,6 +1443,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  ClientErrorCodeDto? sse_decode_opt_box_autoadd_client_error_code_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ClientErrorDto? sse_decode_opt_box_autoadd_client_error_dto(
     SseDeserializer deserializer,
   );
@@ -1365,7 +1519,15 @@ abstract class GuiBridgeLibApiImplPlatform
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  UnitKindDto? sse_decode_opt_box_autoadd_unit_kind_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   VfsWritePolicyDto? sse_decode_opt_box_autoadd_vfs_write_policy_dto(
@@ -1374,6 +1536,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  List<ServiceHandleAttachmentDto>?
+  sse_decode_opt_list_service_handle_attachment_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PackageAvailabilityDto sse_decode_package_availability_dto(
@@ -1525,6 +1693,16 @@ abstract class GuiBridgeLibApiImplPlatform
   SelfProfileDto sse_decode_self_profile_dto(SseDeserializer deserializer);
 
   @protected
+  ServiceBusDirectiveDto sse_decode_service_bus_directive_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceBusDirectiveKindDto sse_decode_service_bus_directive_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ServiceCallResponseDto sse_decode_service_call_response_dto(
     SseDeserializer deserializer,
   );
@@ -1535,10 +1713,50 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  ServiceEndpointKindDto sse_decode_service_endpoint_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ServiceEventDto sse_decode_service_event_dto(SseDeserializer deserializer);
 
   @protected
+  ServiceFrameInputDto sse_decode_service_frame_input_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceFrameKindDto sse_decode_service_frame_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceHandleAttachmentDto sse_decode_service_handle_attachment_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceInstanceInfoDto sse_decode_service_instance_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceProviderCandidateDto sse_decode_service_provider_candidate_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ServiceSpecDto sse_decode_service_spec_dto(SseDeserializer deserializer);
+
+  @protected
+  ServiceTargetInputDto sse_decode_service_target_input_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ServiceTargetKindDto sse_decode_service_target_kind_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ShellCommandRecordDto sse_decode_shell_command_record_dto(
@@ -1817,6 +2035,15 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_client_error_code_dto(
+    ClientErrorCodeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_client_error_dto(
     ClientErrorDto self,
     SseSerializer serializer,
@@ -1916,10 +2143,31 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_service_frame_input_dto(
+    ServiceFrameInputDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_service_target_input_dto(
+    ServiceTargetInputDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_unit_kind_dto(
+    UnitKindDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_vfs_log_mutation_op_dto(
@@ -2072,6 +2320,12 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_inbound_handle_scope_dto(
+    InboundHandleScopeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_invitation_claimed_dto(
     InvitationClaimedDto self,
     SseSerializer serializer,
@@ -2216,8 +2470,32 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_service_bus_directive_dto(
+    List<ServiceBusDirectiveDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_service_event_dto(
     List<ServiceEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_service_handle_attachment_dto(
+    List<ServiceHandleAttachmentDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_service_instance_info_dto(
+    List<ServiceInstanceInfoDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_service_provider_candidate_dto(
+    List<ServiceProviderCandidateDto> self,
     SseSerializer serializer,
   );
 
@@ -2384,6 +2662,15 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_client_error_code_dto(
+    ClientErrorCodeDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_client_error_dto(
     ClientErrorDto? self,
     SseSerializer serializer,
@@ -2462,7 +2749,16 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_unit_kind_dto(
+    UnitKindDto? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_vfs_write_policy_dto(
@@ -2473,6 +2769,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_list_prim_u_8_strict(
     Uint8List? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_list_service_handle_attachment_dto(
+    List<ServiceHandleAttachmentDto>? self,
     SseSerializer serializer,
   );
 
@@ -2669,6 +2971,18 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_service_bus_directive_dto(
+    ServiceBusDirectiveDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_bus_directive_kind_dto(
+    ServiceBusDirectiveKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_service_call_response_dto(
     ServiceCallResponseDto self,
     SseSerializer serializer,
@@ -2681,14 +2995,62 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_service_endpoint_kind_dto(
+    ServiceEndpointKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_service_event_dto(
     ServiceEventDto self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_service_frame_input_dto(
+    ServiceFrameInputDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_frame_kind_dto(
+    ServiceFrameKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_handle_attachment_dto(
+    ServiceHandleAttachmentDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_instance_info_dto(
+    ServiceInstanceInfoDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_provider_candidate_dto(
+    ServiceProviderCandidateDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_service_spec_dto(
     ServiceSpecDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_target_input_dto(
+    ServiceTargetInputDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_service_target_kind_dto(
+    ServiceTargetKindDto self,
     SseSerializer serializer,
   );
 

@@ -603,11 +603,74 @@ abstract interface class ClientGateway {
     required ClientPreferencesDto preferences,
   });
 
+  Future<List<ServiceInstanceInfoDto>> srvListInstances({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String contract,
+  });
+
+  Future<List<ServiceProviderCandidateDto>> srvListContractProviders({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String contract,
+  });
+
+  Future<void> srvSetContractBindingByHost({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required String contract,
+    required String targetPackageId,
+    String? targetSourceSpaceHex,
+    String? targetUnitId,
+  });
+
+  Future<ServiceConnectionInfoDto> srvConnectTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required ServiceTargetInputDto target,
+    String? versionRange,
+  });
+
   Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
     required String serviceId,
     String? versionRange,
+  });
+
+  Future<void> srvReady({
+    required BigInt nodeId,
+    required BigInt pid,
+    required List<String> contracts,
+  });
+
+  Future<void> srvUnready({
+    required BigInt nodeId,
+    required BigInt pid,
+    required List<String> contracts,
+  });
+
+  Future<bool> srvReportProviderLaunchError({
+    required BigInt nodeId,
+    required String requestId,
+    required ClientErrorCodeDto errorCode,
+    required String message,
+  });
+
+  Future<LaunchedProcessDto> procSpawnServiceUnit({
+    required BigInt nodeId,
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+  });
+
+  Future<void> srvSendFrame({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required ServiceFrameInputDto frame,
   });
 
   Future<ServiceCallResponseDto> srvCall({
@@ -617,6 +680,7 @@ abstract interface class ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
   });
 
@@ -1721,6 +1785,60 @@ class FrbClientGateway implements ClientGateway {
       frb.updateClientPreferences(rootDir: rootDir, preferences: preferences);
 
   @override
+  Future<List<ServiceInstanceInfoDto>> srvListInstances({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String contract,
+  }) =>
+      frb.srvListInstances(nodeId: nodeId, pid: pid, contract: contract);
+
+  @override
+  Future<List<ServiceProviderCandidateDto>> srvListContractProviders({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String contract,
+  }) =>
+      frb.srvListContractProviders(
+        nodeId: nodeId,
+        pid: pid,
+        contract: contract,
+      );
+
+  @override
+  Future<void> srvSetContractBindingByHost({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required String contract,
+    required String targetPackageId,
+    String? targetSourceSpaceHex,
+    String? targetUnitId,
+  }) =>
+      frb.srvSetContractBindingByHost(
+        nodeId: nodeId,
+        pid: pid,
+        scope: scope,
+        contract: contract,
+        targetPackageId: targetPackageId,
+        targetSourceSpaceHex: targetSourceSpaceHex,
+        targetUnitId: targetUnitId,
+      );
+
+  @override
+  Future<ServiceConnectionInfoDto> srvConnectTarget({
+    required BigInt nodeId,
+    required BigInt pid,
+    required ServiceTargetInputDto target,
+    String? versionRange,
+  }) =>
+      frb.srvConnectTarget(
+        nodeId: nodeId,
+        pid: pid,
+        target: target,
+        versionRange: versionRange,
+      );
+
+  @override
   Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
@@ -1735,6 +1853,66 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
+  Future<void> srvReady({
+    required BigInt nodeId,
+    required BigInt pid,
+    required List<String> contracts,
+  }) =>
+      frb.srvReady(nodeId: nodeId, pid: pid, contracts: contracts);
+
+  @override
+  Future<void> srvUnready({
+    required BigInt nodeId,
+    required BigInt pid,
+    required List<String> contracts,
+  }) =>
+      frb.srvUnready(nodeId: nodeId, pid: pid, contracts: contracts);
+
+  @override
+  Future<bool> srvReportProviderLaunchError({
+    required BigInt nodeId,
+    required String requestId,
+    required ClientErrorCodeDto errorCode,
+    required String message,
+  }) =>
+      frb.srvReportProviderLaunchError(
+        nodeId: nodeId,
+        requestId: requestId,
+        errorCode: errorCode,
+        message: message,
+      );
+
+  @override
+  Future<LaunchedProcessDto> procSpawnServiceUnit({
+    required BigInt nodeId,
+    required String appId,
+    String? sourceSpaceHex,
+    required String unitId,
+    String? targetSpaceHex,
+  }) =>
+      frb.procSpawnServiceUnit(
+        nodeId: nodeId,
+        appId: appId,
+        sourceSpaceHex: sourceSpaceHex,
+        unitId: unitId,
+        targetSpaceHex: targetSpaceHex,
+      );
+
+  @override
+  Future<void> srvSendFrame({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required ServiceFrameInputDto frame,
+  }) =>
+      frb.srvSendFrame(
+        nodeId: nodeId,
+        pid: pid,
+        connectionId: connectionId,
+        frame: frame,
+      );
+
+  @override
   Future<ServiceCallResponseDto> srvCall({
     required BigInt nodeId,
     required BigInt pid,
@@ -1742,6 +1920,7 @@ class FrbClientGateway implements ClientGateway {
     required String method,
     required String paramsJson,
     Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
     String? hostApprovalId,
   }) =>
       frb.srvCall(
@@ -1751,6 +1930,7 @@ class FrbClientGateway implements ClientGateway {
         method: method,
         paramsJson: paramsJson,
         binaryPayload: binaryPayload,
+        handles: handles,
         hostApprovalId: hostApprovalId,
       );
 

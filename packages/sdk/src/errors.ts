@@ -7,6 +7,7 @@ const ERROR_MESSAGES_EN: Record<SpaceKernelErrorCode, string> = {
   DuplicateAccount:
     "This identity is already registered in another account on this device.",
   PermissionDenied: "Permission denied.",
+  PermissionPromptRequired: "Permission approval is required before continuing.",
   WrongPassword: "Incorrect recovery password.",
   UnsupportedCardType:
     "This recovery card format is not supported by this version.",
@@ -26,6 +27,8 @@ const ERROR_MESSAGES_EN: Record<SpaceKernelErrorCode, string> = {
   SessionInvalidated: "App session was closed or invalidated.",
   StaleFocusGrant: "Window focus authorization expired.",
   Cancelled: "Operation was cancelled.",
+  ResourceExhausted: "Service capacity limit reached. Please try again later.",
+  Timeout: "The operation timed out.",
   Unsupported: "This operation is not supported in this environment.",
   Internal: "Unexpected workspace error.",
 };
@@ -36,6 +39,7 @@ const ERROR_MESSAGES_ZH: Record<SpaceKernelErrorCode, string> = {
   AlreadyExists: "同名项目已存在。",
   DuplicateAccount: "该身份已添加到此设备上的其他账号。",
   PermissionDenied: "没有执行该操作的权限。",
+  PermissionPromptRequired: "继续前需要先确认权限授权。",
   WrongPassword: "恢复密码不正确。",
   UnsupportedCardType: "当前版本不支持该恢复卡片类型。",
   KeyHostUnavailable: "系统密钥存储不可用或未解锁。",
@@ -53,6 +57,8 @@ const ERROR_MESSAGES_ZH: Record<SpaceKernelErrorCode, string> = {
   SessionInvalidated: "应用会话已关闭或失效。",
   StaleFocusGrant: "窗口焦点授权已过期。",
   Cancelled: "操作已取消。",
+  ResourceExhausted: "后台服务容量已达上限，请稍后重试。",
+  Timeout: "操作已超时。",
   Unsupported: "当前环境暂不支持此操作。",
   Internal: "工作区发生内部错误。",
 };

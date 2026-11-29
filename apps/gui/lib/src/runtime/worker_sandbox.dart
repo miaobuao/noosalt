@@ -114,6 +114,28 @@ String buildIsolatedWorkerPreludeJs() {
     let nextId = 1;
     const pending = new Map();
     const listeners = new Map();
+    const srvEventListeners = new Map();
+    const activeClientStreams = new Map();
+    const earlyClientFrames = new Map();
+    const serveHandlers = new Map();
+    const serverContexts = new Map();
+    const serverCallAborts = new Map();
+    const pendingAckByConn = new Map();
+
+    function toBytes(raw) {
+      if (raw instanceof Uint8Array) return raw;
+      if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+      if (ArrayBuffer.isView(raw)) {
+        return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      }
+      if (typeof raw === 'string' && raw.length > 0) {
+        const bin = atob(raw);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+      return new Uint8Array(0);
+    }
 
     function collectTransferables(value, out) {
       if (!value || typeof value !== 'object') return;
@@ -142,34 +164,10 @@ String buildIsolatedWorkerPreludeJs() {
       }
     }
 
-    port.onmessage = function(ev) {
-      const msg = ev && ev.data;
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.event && typeof msg.event === 'string') {
-        const set = listeners.get(msg.event);
-        if (set) {
-          for (const fn of Array.from(set)) {
-            try { fn(msg.payload); } catch (_) {}
-          }
-        }
-        return;
-      }
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const entry = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.ok) {
-          entry.resolve(msg.result);
-        } else {
-          const err = new Error(
-            msg.errorMessage || msg.error || 'worker host rpc failed',
-          );
-          if (msg.errorCode) err.code = String(msg.errorCode);
-          entry.reject(err);
-        }
-      }
-    };
-    if (typeof port.start === 'function') {
-      port.start();
+    function makeErr(code, message) {
+      const err = new Error(message || 'worker host rpc failed');
+      err.code = String(code || 'Internal');
+      return err;
     }
 
     function call(method, params, options) {
@@ -190,9 +188,7 @@ String buildIsolatedWorkerPreludeJs() {
       return new Promise(function(resolve, reject) {
         const sig = options && options.signal;
         if (sig && sig.aborted) {
-          const err = new Error('operation aborted');
-          err.code = 'Cancelled';
-          reject(err);
+          reject(makeErr('Cancelled', 'operation aborted'));
           return;
         }
         let onAbort = null;
@@ -209,9 +205,7 @@ String buildIsolatedWorkerPreludeJs() {
           onAbort = function() {
             if (!pending.has(id)) return;
             pending.delete(id);
-            const err = new Error('operation aborted');
-            err.code = 'Cancelled';
-            reject(err);
+            reject(makeErr('Cancelled', 'operation aborted'));
           };
           sig.addEventListener('abort', onAbort, { once: true });
         }
@@ -223,6 +217,292 @@ String buildIsolatedWorkerPreludeJs() {
           reject(err);
         }
       });
+    }
+
+    function scheduleAck(connectionId, byteCount) {
+      const cur = pendingAckByConn.get(connectionId) || { frames: 0, bytes: 0 };
+      cur.frames += 1;
+      cur.bytes += byteCount;
+      if (cur.frames >= 16 || cur.bytes >= 256 * 1024) {
+        pendingAckByConn.delete(connectionId);
+        call('srv.ack', {
+          connectionId: connectionId,
+          frameCount: cur.frames,
+          byteCount: cur.bytes,
+        }).catch(function() {});
+      } else {
+        pendingAckByConn.set(connectionId, cur);
+      }
+    }
+
+    function normalizeReply(val) {
+      if (val === undefined || val === null) return { data: null };
+      if (typeof val === 'object' && ('data' in val || 'bytes' in val || 'handles' in val)) {
+        const r = {};
+        if ('data' in val) r.data = val.data;
+        if (val.bytes !== undefined) r.bytes = toBytes(val.bytes);
+        if (Array.isArray(val.handles)) r.handles = val.handles;
+        return r;
+      }
+      return { data: val };
+    }
+
+    function applyClientFrame(entry, kind, rawData, payload) {
+      const key = entry.connectionId + ':' + entry.callId;
+      if (kind === 'srv.chunk') {
+        entry.pushChunk({
+          data: rawData.data,
+          bytes: payload.byteLength > 0 ? payload : undefined,
+        });
+        return;
+      }
+      if (kind === 'srv.reply') {
+        activeClientStreams.delete(key);
+        entry.cleanup();
+        entry.resolveReply({
+          data: rawData.data,
+          bytes: payload.byteLength > 0 ? payload : undefined,
+          handles: Array.isArray(rawData.handles) ? rawData.handles : [],
+        });
+        return;
+      }
+      if (kind === 'srv.error') {
+        activeClientStreams.delete(key);
+        entry.cleanup();
+        entry.rejectError(makeErr(rawData.errorCode || 'Internal', rawData.message || 'service error'));
+      }
+    }
+
+    function makeServerCtx(connectionId, contract, caller) {
+      return {
+        connectionId: connectionId,
+        contract: contract,
+        caller: caller || {},
+        emit: function(eventName, data, bytes) {
+          const p = {
+            connectionId: connectionId,
+            event: String(eventName || ''),
+            data: data === undefined ? null : data,
+          };
+          if (bytes !== undefined) p.bytes = toBytes(bytes);
+          return call('srv.emit', p);
+        },
+      };
+    }
+
+    async function runServerCall(handler, ctx, callId, methodName, callParams, handles, callDepth, payload) {
+      const abortKey = ctx.connectionId + ':' + callId;
+      const ac = new AbortController();
+      serverCallAborts.set(abortKey, ac);
+      const req = Object.assign({}, ctx, {
+        callId: callId,
+        method: methodName,
+        params: callParams || {},
+        bytes: payload.byteLength > 0 ? payload : undefined,
+        handles: Array.isArray(handles) ? handles : [],
+        callDepth: typeof callDepth === 'number' ? callDepth : 1,
+        signal: ac.signal,
+      });
+      try {
+        const ret = handler.onCall(req);
+        if (ret && typeof ret === 'object' && typeof ret[Symbol.asyncIterator] === 'function') {
+          const iter = ret[Symbol.asyncIterator]();
+          let finalReply = { data: null };
+          while (true) {
+            if (ac.signal.aborted) {
+              try { if (iter.return) await iter.return(); } catch (_) {}
+              return;
+            }
+            const step = await iter.next();
+            if (ac.signal.aborted) return;
+            if (step.done) {
+              finalReply = normalizeReply(step.value);
+              break;
+            }
+            const chunk = step.value && typeof step.value === 'object' ? step.value : { data: step.value };
+            const cp = {
+              connectionId: ctx.connectionId,
+              callId: callId,
+              data: chunk.data === undefined ? null : chunk.data,
+            };
+            if (chunk.bytes !== undefined) cp.bytes = toBytes(chunk.bytes);
+            await call('srv.callChunk', cp);
+          }
+          if (ac.signal.aborted) return;
+          const rp = {
+            connectionId: ctx.connectionId,
+            callId: callId,
+            data: finalReply.data === undefined ? null : finalReply.data,
+          };
+          if (finalReply.bytes !== undefined) rp.bytes = toBytes(finalReply.bytes);
+          if (finalReply.handles && finalReply.handles.length > 0) rp.handles = finalReply.handles;
+          await call('srv.callReply', rp);
+        } else {
+          const awaited = await ret;
+          if (ac.signal.aborted) return;
+          const finalReply = normalizeReply(awaited);
+          const rp = {
+            connectionId: ctx.connectionId,
+            callId: callId,
+            data: finalReply.data === undefined ? null : finalReply.data,
+          };
+          if (finalReply.bytes !== undefined) rp.bytes = toBytes(finalReply.bytes);
+          if (finalReply.handles && finalReply.handles.length > 0) rp.handles = finalReply.handles;
+          await call('srv.callReply', rp);
+        }
+      } catch (err) {
+        if (ac.signal.aborted) return;
+        await call('srv.callError', {
+          connectionId: ctx.connectionId,
+          callId: callId,
+          errorCode: (err && err.code) ? String(err.code) : 'Internal',
+          message: (err && err.message) ? String(err.message) : String(err),
+        }).catch(function() {});
+      } finally {
+        serverCallAborts.delete(abortKey);
+      }
+    }
+
+    function handleSrvEvent(evPayload) {
+      const connectionId = typeof evPayload.connectionId === 'string' ? evPayload.connectionId : '';
+      if (!connectionId) return;
+      const serviceId = typeof evPayload.serviceId === 'string' ? evPayload.serviceId : '';
+      const rawData = evPayload.data && typeof evPayload.data === 'object' ? evPayload.data : {};
+      const payload = evPayload.payload !== undefined
+        ? toBytes(evPayload.payload)
+        : evPayload.payloadBase64 !== undefined
+          ? toBytes(evPayload.payloadBase64)
+          : new Uint8Array(0);
+      const kind = typeof rawData.kind === 'string' ? rawData.kind : '';
+
+      if (kind === 'srv.connected') {
+        const contract = typeof rawData.contract === 'string' ? rawData.contract : serviceId;
+        const ctx = makeServerCtx(connectionId, contract, rawData.caller);
+        serverContexts.set(connectionId, ctx);
+        const handler = serveHandlers.get(contract);
+        if (handler && typeof handler.onConnect === 'function') {
+          try { Promise.resolve(handler.onConnect(ctx)).catch(function() {}); } catch (_) {}
+        }
+        return;
+      }
+      if (kind === 'srv.call') {
+        scheduleAck(connectionId, payload.byteLength);
+        const handler = serveHandlers.get(serviceId);
+        const callId = typeof rawData.callId === 'string' ? rawData.callId : '';
+        const ctx = serverContexts.get(connectionId) || makeServerCtx(connectionId, serviceId, rawData.caller);
+        serverContexts.set(connectionId, ctx);
+        if (!handler) {
+          call('srv.callError', {
+            connectionId: connectionId,
+            callId: callId,
+            errorCode: 'NotFound',
+            message: 'no handler registered for ' + serviceId,
+          }).catch(function() {});
+          return;
+        }
+        void runServerCall(
+          handler,
+          ctx,
+          callId,
+          String(rawData.method || ''),
+          rawData.params || {},
+          rawData.handles || [],
+          rawData.callDepth || 1,
+          payload,
+        );
+        return;
+      }
+      if (kind === 'srv.cancel') {
+        const callId = typeof rawData.callId === 'string' ? rawData.callId : '';
+        const ac = serverCallAborts.get(connectionId + ':' + callId);
+        if (ac) ac.abort();
+        return;
+      }
+      if (kind === 'srv.chunk' || kind === 'srv.reply' || kind === 'srv.error') {
+        if (kind === 'srv.chunk') scheduleAck(connectionId, payload.byteLength);
+        const callId = typeof rawData.callId === 'string' ? rawData.callId : '';
+        const key = connectionId + ':' + callId;
+        const active = activeClientStreams.get(key);
+        if (active) {
+          applyClientFrame(active, kind, rawData, payload);
+        } else if (callId) {
+          const list = earlyClientFrames.get(key) || [];
+          list.push({ kind: kind, rawData: rawData, payload: payload });
+          earlyClientFrames.set(key, list);
+        }
+        return;
+      }
+      if (kind === 'srv.disconnected') {
+        const reason = typeof rawData.reason === 'string' ? rawData.reason : 'disconnected';
+        const prefix = connectionId + ':';
+        for (const [k, ac] of Array.from(serverCallAborts.entries())) {
+          if (k.startsWith(prefix)) {
+            ac.abort();
+            serverCallAborts.delete(k);
+          }
+        }
+        const ctx = serverContexts.get(connectionId);
+        if (ctx) {
+          serverContexts.delete(connectionId);
+          const handler = serveHandlers.get(ctx.contract);
+          if (handler && typeof handler.onDisconnect === 'function') {
+            try { Promise.resolve(handler.onDisconnect(ctx, reason)).catch(function() {}); } catch (_) {}
+          }
+        }
+        for (const [k, s] of Array.from(activeClientStreams.entries())) {
+          if (s.connectionId === connectionId) {
+            activeClientStreams.delete(k);
+            s.cleanup();
+            s.rejectError(makeErr('Cancelled', reason));
+          }
+        }
+        pendingAckByConn.delete(connectionId);
+      }
+      if (kind === 'srv.emit') {
+        scheduleAck(connectionId, payload.byteLength);
+      }
+      const set = srvEventListeners.get(connectionId);
+      if (set) {
+        const ev = {
+          connectionId: connectionId,
+          serviceId: serviceId,
+          channel: rawData.channel || rawData.event,
+          payload: payload,
+          raw: rawData,
+        };
+        for (const fn of Array.from(set)) {
+          try { fn(ev); } catch (_) {}
+        }
+      }
+    }
+
+    port.onmessage = function(ev) {
+      const msg = ev && ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.event && typeof msg.event === 'string') {
+        if (msg.event === 'srv-event') {
+          handleSrvEvent(msg.payload || msg);
+        }
+        const set = listeners.get(msg.event);
+        if (set) {
+          for (const fn of Array.from(set)) {
+            try { fn(msg.payload); } catch (_) {}
+          }
+        }
+        return;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(makeErr(msg.errorCode || 'Internal', msg.errorMessage || msg.error));
+        }
+      }
+    };
+    if (typeof port.start === 'function') {
+      port.start();
     }
 
     function on(eventName, handler) {
@@ -239,16 +519,237 @@ String buildIsolatedWorkerPreludeJs() {
       };
     }
 
+    const srvApi = Object.freeze({
+      listInstances: function(contract, opts) {
+        return call('srv.listInstances', { contract: contract }, opts);
+      },
+      connect: async function(target, opts) {
+        const normalized = typeof target === 'string'
+          ? { kind: 'contract', contract: target }
+          : target;
+        const p = { target: normalized };
+        if (opts && opts.versionRange) p.versionRange = opts.versionRange;
+        const res = await call('srv.connect', p, opts);
+        const connectionId = res.connectionId;
+        const serviceId = res.serviceId;
+        const endpointKind = res.endpointKind === 'userland' ? 'userland' : 'kernel';
+
+        function startStream(method, params, callOptions) {
+          const chunkQueue = [];
+          let chunkWaiter = null;
+          let chunkRejecter = null;
+          let done = false;
+          let terminalError = null;
+          let resolveResult, rejectResult, resolveCallId, rejectCallId;
+          const resultPromise = new Promise(function(resolve, reject) {
+            resolveResult = resolve;
+            rejectResult = reject;
+          });
+          resultPromise.catch(function() {});
+          const callIdPromise = new Promise(function(resolve, reject) {
+            resolveCallId = resolve;
+            rejectCallId = reject;
+          });
+          callIdPromise.catch(function() {});
+
+          let boundCallId = null;
+          let cancelled = false;
+          const sig = callOptions && callOptions.signal;
+          let onAbort = null;
+          function cleanup() {
+            if (sig && onAbort) {
+              try { sig.removeEventListener('abort', onAbort); } catch (_) {}
+              onAbort = null;
+            }
+          }
+          function finishErr(err) {
+            if (done) return;
+            done = true;
+            terminalError = err;
+            if (chunkRejecter) {
+              const r = chunkRejecter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              r(err);
+            }
+            rejectResult(err);
+          }
+          function finishOk(reply) {
+            if (done) return;
+            done = true;
+            if (chunkWaiter) {
+              const w = chunkWaiter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              w({ value: undefined, done: true });
+            }
+            resolveResult(reply);
+          }
+          function pushChunk(c) {
+            if (done) return;
+            if (chunkWaiter) {
+              const w = chunkWaiter;
+              chunkWaiter = null;
+              chunkRejecter = null;
+              w({ value: c, done: false });
+            } else {
+              chunkQueue.push(c);
+            }
+          }
+          async function cancelCall() {
+            if (cancelled || done) return;
+            cancelled = true;
+            cleanup();
+            if (boundCallId) {
+              activeClientStreams.delete(connectionId + ':' + boundCallId);
+              await call('srv.callCancel', { connectionId: connectionId, callId: boundCallId }).catch(function() {});
+            }
+            finishErr(makeErr('Cancelled', 'operation cancelled'));
+          }
+          if (sig && sig.aborted) {
+            void cancelCall();
+          } else if (sig && typeof sig.addEventListener === 'function') {
+            onAbort = function() { void cancelCall(); };
+            sig.addEventListener('abort', onAbort, { once: true });
+          }
+
+          if (endpointKind === 'kernel') {
+            resolveCallId('kernel');
+            const rp = Object.assign({}, params || {});
+            if (callOptions && callOptions.bytes !== undefined) rp.bytes = toBytes(callOptions.bytes);
+            call(method, rp, Object.assign({}, callOptions || {}, { connectionId: connectionId })).then(
+              function(v) { cleanup(); finishOk({ data: v, handles: [] }); },
+              function(e) { cleanup(); finishErr(e); },
+            );
+          } else {
+            const rp = { connectionId: connectionId, method: method, params: params || {} };
+            if (callOptions && Array.isArray(callOptions.handles) && callOptions.handles.length > 0) {
+              rp.handles = callOptions.handles;
+            }
+            if (callOptions && callOptions.bytes !== undefined) rp.bytes = toBytes(callOptions.bytes);
+            call('srv.call', rp, callOptions).then(
+              function(resp) {
+                const cid = resp && typeof resp.callId === 'string' ? resp.callId : '';
+                if (!cid) {
+                  cleanup();
+                  const e = makeErr('Internal', 'missing callId');
+                  rejectCallId(e);
+                  finishErr(e);
+                  return;
+                }
+                boundCallId = cid;
+                resolveCallId(cid);
+                if (cancelled) {
+                  call('srv.callCancel', { connectionId: connectionId, callId: cid }).catch(function() {});
+                  return;
+                }
+                const key = connectionId + ':' + cid;
+                const entry = {
+                  connectionId: connectionId,
+                  callId: cid,
+                  pushChunk: pushChunk,
+                  resolveReply: finishOk,
+                  rejectError: finishErr,
+                  cleanup: cleanup,
+                };
+                activeClientStreams.set(key, entry);
+                const buffered = earlyClientFrames.get(key);
+                if (buffered) {
+                  earlyClientFrames.delete(key);
+                  for (const f of buffered) applyClientFrame(entry, f.kind, f.rawData, f.payload);
+                }
+              },
+              function(e) { cleanup(); rejectCallId(e); finishErr(e); },
+            );
+          }
+
+          return {
+            callId: callIdPromise,
+            result: resultPromise,
+            cancel: cancelCall,
+            [Symbol.asyncIterator]: function() {
+              return {
+                next: function() {
+                  if (chunkQueue.length > 0) return Promise.resolve({ value: chunkQueue.shift(), done: false });
+                  if (terminalError) return Promise.reject(terminalError);
+                  if (done) return Promise.resolve({ value: undefined, done: true });
+                  return new Promise(function(resolve, reject) {
+                    chunkWaiter = resolve;
+                    chunkRejecter = reject;
+                  });
+                },
+                return: async function() {
+                  await cancelCall();
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          };
+        }
+
+        async function disconnect() {
+          srvEventListeners.delete(connectionId);
+          pendingAckByConn.delete(connectionId);
+          for (const [k, s] of Array.from(activeClientStreams.entries())) {
+            if (s.connectionId === connectionId) {
+              activeClientStreams.delete(k);
+              s.cleanup();
+              s.rejectError(makeErr('Cancelled', 'connection closed'));
+            }
+          }
+          await call('srv.disconnect', { connectionId: connectionId });
+        }
+
+        return {
+          serviceId: serviceId,
+          connectionId: connectionId,
+          endpointKind: endpointKind,
+          providerPid: res.providerPid,
+          providerAppId: res.providerAppId,
+          call: function(m, prm, o) { return startStream(m, prm, o).result; },
+          callStream: startStream,
+          onEvent: function(fn) {
+            if (typeof fn !== 'function') return function() {};
+            let set = srvEventListeners.get(connectionId);
+            if (!set) { set = new Set(); srvEventListeners.set(connectionId, set); }
+            set.add(fn);
+            return function() { set.delete(fn); };
+          },
+          disconnect: disconnect,
+          close: disconnect,
+        };
+      },
+      serve: async function(contract, handler, opts) {
+        serveHandlers.set(contract, handler);
+        try {
+          await call('srv.ready', { contracts: [contract] }, opts);
+        } catch (err) {
+          serveHandlers.delete(contract);
+          throw err;
+        }
+        return async function() {
+          serveHandlers.delete(contract);
+          await call('srv.unready', { contracts: [contract] });
+        };
+      },
+    });
+
     const sdk = Object.freeze({
       meta: Object.freeze(Object.assign({}, meta || {})),
       call: call,
       on: on,
+      srv: srvApi,
       vfs: Object.freeze({
         stat: (path) => call('vfs.stat', { path }),
         readdir: (path) => call('vfs.readdir', { path }),
         read: (path) => call('vfs.read', { path, encoding: 'utf8' }),
-        readBytes: (path) => call('vfs.read', { path, encoding: 'bytes' }),
+        readText: (path) => call('vfs.read', { path, encoding: 'utf8' }).then((r) => (r && typeof r.text === 'string' ? r.text : '')),
+        readBytes: (path) => call('vfs.read', { path, encoding: 'bytes' }).then((r) => toBytes(r && r.bytes !== undefined ? r.bytes : r)),
         write: (path, data) => call('vfs.write', { path, data }),
+        writeText: (path, text) => call('vfs.write', { path, text }),
+        writeBytes: (path, bytes) => call('vfs.write', { path, bytes: toBytes(bytes) }),
+        open: (path, opts) => call('vfs.open', { path, writable: Boolean(opts && opts.writable) }),
+        readRange: (handleId, offset, len) => call('vfs.readRange', { handleId, offset, len }),
         remove: (path) => call('vfs.remove', { path }),
         mkdir: (path) => call('vfs.mkdir', { path }),
       }),

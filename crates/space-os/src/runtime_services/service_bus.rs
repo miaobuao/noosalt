@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp,
@@ -11,24 +12,39 @@ use peer_fabric::{
 };
 use serde_json::{Map, Value};
 use space_vfs::VfsPath;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::kernel_services;
 use super::manifest::{
-    GrantedCapability, KernelContract, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
-    validate_event_topic,
+    ContractId, ContractPattern, DomainKind, GrantedCapability, KernelContract, SRV_DOMAINS,
+    SRV_PUBSUB, SrvGrant, UnitKind, topic_pattern_matches, validate_event_topic,
 };
-use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
-use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
+use super::model::{
+    InboundHandleScopeKind, PermissionStateKind, PermissionTargetInput, ServiceBusDirective,
+    ServiceCallResponse, ServiceCallerIdentity, ServiceConnectionInfo, ServiceEndpointKind,
+    ServiceEvent, ServiceFrameInput, ServiceHandleAttachmentInput, ServiceInstanceInfo,
+    ServiceProviderCandidateInfo, ServiceTargetInput, UnitKindInfo,
+};
+use super::package::ready_personal_space;
+use super::process::{AppProcess, EphemeralObjectBinding, ProcessKind, ProcessManager};
 use super::streaming::StreamingSessionRegistry;
 use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR, extract_object_genesis};
 
 const MAX_CONNECTIONS_PER_PID: usize = 64;
 const MAX_SUBS_PER_CONN: usize = 64;
+const MAX_INFLIGHT_CALLS_PER_CONN: usize = 32;
+const MAX_CALL_DEPTH: u8 = 8;
+const MAX_SRV_JSON_BYTES: usize = 256 * 1024;
+const MAX_SRV_BINARY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_FRAMES_PER_CONN: usize = 128;
+const MAX_PENDING_BYTES_PER_CONN: usize = 8 * 1024 * 1024;
+const SRV_READY_TIMEOUT_MS: u64 = 5_000;
+const MAX_PENDING_LAUNCH_WAITERS: usize = 64;
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 512;
+const DIRECTIVE_CHANNEL_CAPACITY: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ServiceKind {
@@ -72,13 +88,19 @@ impl ServiceKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceEndpoint {
+    Kernel(ServiceKind),
+    Userland,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ServiceConnectionRecord {
     pub connection_id: String,
     pub pid: u64,
     pub space: SpaceId,
     pub app_id: String,
-    pub kind: ServiceKind,
+    pub endpoint: ServiceEndpoint,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,19 +128,43 @@ struct EphemeralSubscription {
 }
 
 #[derive(Clone, Debug)]
+struct InflightUserlandCall {
+    call_id: String,
+    depth: u8,
+    call_handles: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct UserlandConnectionState {
+    contract: String,
+    caller_pid: u64,
+    caller_identity: ServiceCallerIdentity,
+    provider_pid: u64,
+    provider_unit_kind: UnitKind,
+    connection_handles: Vec<String>,
+    inflight_calls: BTreeMap<String, InflightUserlandCall>,
+    pending_frames_to_caller: usize,
+    pending_bytes_to_caller: usize,
+    pending_frames_to_provider: usize,
+    pending_bytes_to_provider: usize,
+}
+
+#[derive(Clone, Debug)]
 enum ServiceConnectionState {
     Stateless(ServiceKind),
     Pubsub {
         watch: Option<WatchSubscription>,
         ephemeral: Vec<EphemeralSubscription>,
     },
+    Userland(Box<UserlandConnectionState>),
 }
 
 impl ServiceConnectionState {
-    const fn kind(&self) -> ServiceKind {
+    const fn endpoint(&self) -> ServiceEndpoint {
         match self {
-            Self::Stateless(k) => *k,
-            Self::Pubsub { .. } => ServiceKind::Pubsub,
+            Self::Stateless(k) => ServiceEndpoint::Kernel(*k),
+            Self::Pubsub { .. } => ServiceEndpoint::Kernel(ServiceKind::Pubsub),
+            Self::Userland(_) => ServiceEndpoint::Userland,
         }
     }
 }
@@ -139,29 +185,249 @@ impl ServiceConnectionEntry {
             pid: self.pid,
             space: self.space,
             app_id: self.app_id.clone(),
-            kind: self.state.kind(),
+            endpoint: self.state.endpoint(),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ReadyProviderRecord {
+    pid: u64,
+    context_domain: AccessDomainId,
+    package_ref_key: String,
+    app_id: String,
+    source_space_hex: Option<String>,
+    unit_id: String,
+    unit_kind: UnitKind,
+    contracts: BTreeSet<String>,
+}
+
+struct PendingLaunchWaiter {
+    caller_pid: u64,
+    context_domain: AccessDomainId,
+    package_ref_key: String,
+    unit_id: String,
+    contract: String,
+    tx: Option<oneshot::Sender<Result<u64, ClientError>>>,
+}
+
+struct TeardownActions {
+    unmount_provider_handles: Vec<(u64, Vec<String>)>,
+    events: Vec<ServiceEvent>,
+    terminate_workers: Vec<(u64, String)>,
 }
 
 pub(crate) struct ServiceBusState {
     next_seq: AtomicU64,
     connections: Mutex<BTreeMap<String, ServiceConnectionEntry>>,
+    ready_providers: Mutex<BTreeMap<u64, ReadyProviderRecord>>,
+    pending_launches: Mutex<BTreeMap<String, PendingLaunchWaiter>>,
     local_events_tx: broadcast::Sender<ServiceEvent>,
+    directives_tx: broadcast::Sender<ServiceBusDirective>,
+}
+
+fn stamp_caller_identity(pm: &ProcessManager, proc_ref: &AppProcess) -> ServiceCallerIdentity {
+    ServiceCallerIdentity {
+        pid: proc_ref.pid,
+        app_id: proc_ref.app_id.clone(),
+        source_space_hex: proc_ref.source_space.map(|s| hex::encode(s.as_bytes())),
+        package_ref_key: proc_ref.package_ref.domain_local_key(),
+        unit_id: proc_ref.unit_id.clone(),
+        context_domain_hex: hex::encode(proc_ref.context_domain.as_bytes()),
+        instance_id: pm.instance_id_for_pid(proc_ref.pid),
+    }
+}
+
+fn caller_identity_to_json(caller: &ServiceCallerIdentity) -> Value {
+    serde_json::json!({
+        "pid": caller.pid,
+        "appId": caller.app_id,
+        "sourceSpaceHex": caller.source_space_hex,
+        "packageRefKey": caller.package_ref_key,
+        "unitId": caller.unit_id,
+        "contextDomainHex": caller.context_domain_hex,
+        "instanceId": caller.instance_id,
+    })
+}
+
+fn unit_kind_to_info(kind: UnitKind) -> UnitKindInfo {
+    match kind {
+        UnitKind::Surface => UnitKindInfo::Surface,
+        UnitKind::Service => UnitKindInfo::Service,
+        UnitKind::Oneshot => UnitKindInfo::Oneshot,
+    }
+}
+
+fn error_code_str(code: ClientErrorCode) -> &'static str {
+    match code {
+        ClientErrorCode::InvalidInput => "InvalidInput",
+        ClientErrorCode::NotFound => "NotFound",
+        ClientErrorCode::AlreadyExists => "AlreadyExists",
+        ClientErrorCode::DuplicateAccount => "DuplicateAccount",
+        ClientErrorCode::PermissionDenied => "PermissionDenied",
+        ClientErrorCode::PermissionPromptRequired => "PermissionPromptRequired",
+        ClientErrorCode::ResourceExhausted => "ResourceExhausted",
+        ClientErrorCode::Timeout => "Timeout",
+        ClientErrorCode::KeyHostUnavailable => "KeyHostUnavailable",
+        ClientErrorCode::StorageBusy => "StorageBusy",
+        ClientErrorCode::StorageCorrupt => "StorageCorrupt",
+        ClientErrorCode::StorageVersionTooNew => "StorageVersionTooNew",
+        ClientErrorCode::StorageError => "StorageError",
+        ClientErrorCode::MissingObject => "MissingObject",
+        ClientErrorCode::NetworkError => "NetworkError",
+        ClientErrorCode::DeviceRetired => "DeviceRetired",
+        ClientErrorCode::Conflict => "Conflict",
+        ClientErrorCode::ReadOnly => "ReadOnly",
+        ClientErrorCode::NotADirectory => "NotADirectory",
+        ClientErrorCode::IsADirectory => "IsADirectory",
+        ClientErrorCode::SessionInvalidated => "SessionInvalidated",
+        ClientErrorCode::Cancelled => "Cancelled",
+        ClientErrorCode::Unsupported => "Unsupported",
+        ClientErrorCode::WrongPassword => "WrongPassword",
+        ClientErrorCode::UnsupportedCardType => "UnsupportedCardType",
+        ClientErrorCode::Internal => "Internal",
+    }
+}
+
+fn check_payload_limits(json_len: usize, binary: Option<&[u8]>) -> Result<usize, ClientError> {
+    if json_len > MAX_SRV_JSON_BYTES {
+        return Err(ClientError::invalid_input(format!(
+            "service JSON payload exceeds {} bytes limit",
+            MAX_SRV_JSON_BYTES
+        )));
+    }
+    let bin_len = binary.map_or(0, <[u8]>::len);
+    if bin_len > MAX_SRV_BINARY_BYTES {
+        return Err(ClientError::invalid_input(format!(
+            "service binary payload exceeds {} bytes limit",
+            MAX_SRV_BINARY_BYTES
+        )));
+    }
+    Ok(json_len.saturating_add(bin_len))
+}
+
+fn collect_userland_teardown(
+    connection_id: &str,
+    u: &UserlandConnectionState,
+    provider_initiated: bool,
+    reason: &str,
+    out: &mut TeardownActions,
+) {
+    let mut handles = u.connection_handles.clone();
+    for call in u.inflight_calls.values() {
+        handles.extend(call.call_handles.iter().cloned());
+    }
+    if !handles.is_empty() {
+        out.unmount_provider_handles.push((u.provider_pid, handles));
+    }
+    if !provider_initiated && u.provider_unit_kind == UnitKind::Oneshot {
+        out.terminate_workers
+            .push((u.provider_pid, format!("oneshot_disconnected:{reason}")));
+    }
+    if provider_initiated {
+        for call in u.inflight_calls.values() {
+            out.events.push(ServiceEvent {
+                pid: u.caller_pid,
+                connection_id: connection_id.to_owned(),
+                service_id: u.contract.clone(),
+                event_json: serde_json::json!({
+                    "kind": "srv.error",
+                    "callId": call.call_id,
+                    "errorCode": "Cancelled",
+                    "message": reason,
+                })
+                .to_string(),
+                binary_payload: None,
+            });
+        }
+        out.events.push(ServiceEvent {
+            pid: u.caller_pid,
+            connection_id: connection_id.to_owned(),
+            service_id: u.contract.clone(),
+            event_json: serde_json::json!({
+                "kind": "srv.disconnected",
+                "reason": reason,
+            })
+            .to_string(),
+            binary_payload: None,
+        });
+    } else {
+        for call in u.inflight_calls.values() {
+            out.events.push(ServiceEvent {
+                pid: u.provider_pid,
+                connection_id: connection_id.to_owned(),
+                service_id: u.contract.clone(),
+                event_json: serde_json::json!({
+                    "kind": "srv.cancel",
+                    "callId": call.call_id,
+                    "reason": reason,
+                })
+                .to_string(),
+                binary_payload: None,
+            });
+        }
+        out.events.push(ServiceEvent {
+            pid: u.provider_pid,
+            connection_id: connection_id.to_owned(),
+            service_id: u.contract.clone(),
+            event_json: serde_json::json!({
+                "kind": "srv.disconnected",
+                "reason": reason,
+            })
+            .to_string(),
+            binary_payload: None,
+        });
+    }
+}
+
+fn revoke_call_scoped_handles(pm: &ProcessManager, provider_pid: u64, call_handles: &[String]) {
+    if !call_handles.is_empty() {
+        let _ = pm.unmount_transferred_handles(provider_pid, call_handles);
+    }
 }
 
 impl ServiceBusState {
     pub(crate) fn new() -> Self {
         let (local_events_tx, _) = broadcast::channel(LOCAL_EVENT_CHANNEL_CAPACITY);
+        let (directives_tx, _) = broadcast::channel(DIRECTIVE_CHANNEL_CAPACITY);
         Self {
             next_seq: AtomicU64::new(1),
             connections: Mutex::new(BTreeMap::new()),
+            ready_providers: Mutex::new(BTreeMap::new()),
+            pending_launches: Mutex::new(BTreeMap::new()),
             local_events_tx,
+            directives_tx,
         }
     }
 
     pub(crate) fn subscribe_local_events(&self) -> broadcast::Receiver<ServiceEvent> {
         self.local_events_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_directives(&self) -> broadcast::Receiver<ServiceBusDirective> {
+        self.directives_tx.subscribe()
+    }
+
+    pub(crate) fn emit_directive(&self, directive: ServiceBusDirective) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "directive delivery is best-effort when no host watcher is attached"
+        )]
+        let _ = self.directives_tx.send(directive);
+    }
+
+    fn apply_teardown_actions(&self, actions: TeardownActions, pm: Option<&ProcessManager>) {
+        if let Some(pm) = pm {
+            for (provider_pid, handles) in actions.unmount_provider_handles {
+                let _ = pm.unmount_transferred_handles(provider_pid, &handles);
+            }
+        }
+        for ev in actions.events {
+            self.emit_local_event(ev);
+        }
+        for (pid, reason) in actions.terminate_workers {
+            self.emit_directive(ServiceBusDirective::TerminateIdleWorker { pid, reason });
+        }
     }
 
     /// Immediately tears down any active `/srv` connections on `pids` whose process no longer
@@ -170,48 +436,100 @@ impl ServiceBusState {
         if pids.is_empty() {
             return;
         }
-        let Ok(mut guard) = self.connections.lock() else {
-            return;
+        let mut teardown = TeardownActions {
+            unmount_provider_handles: Vec::new(),
+            events: Vec::new(),
+            terminate_workers: Vec::new(),
         };
-        guard.retain(|_, entry| {
-            if !pids.contains(&entry.pid) {
-                return true;
-            }
-            let Ok(proc_ref) = pm.process(entry.pid) else {
-                return false;
-            };
-            match entry.state.kind() {
-                ServiceKind::Domains => {
-                    proc_ref.has_any_domain_read()
-                        || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.retain(|conn_id, entry| {
+                if !pids.contains(&entry.pid) {
+                    return true;
                 }
-                ServiceKind::DomainsGovernance => {
-                    proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
+                let Ok(proc_ref) = pm.process(entry.pid) else {
+                    if let ServiceConnectionState::Userland(u) = &entry.state {
+                        collect_userland_teardown(
+                            conn_id,
+                            u,
+                            false,
+                            "caller_exited",
+                            &mut teardown,
+                        );
+                    }
+                    return false;
+                };
+                match &entry.state {
+                    ServiceConnectionState::Stateless(kind) => match kind {
+                        ServiceKind::Domains => {
+                            proc_ref.has_any_domain_read()
+                                || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
+                        }
+                        ServiceKind::DomainsGovernance => {
+                            proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
+                        }
+                        ServiceKind::Pubsub => {
+                            proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
+                                || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
+                        }
+                        ServiceKind::Pkg => {
+                            proc_ref.has_kernel_contract(KernelContract::PkgRead)
+                                || proc_ref.has_kernel_contract(KernelContract::PkgManage)
+                                || proc_ref.has_kernel_contract(KernelContract::Wm)
+                        }
+                        ServiceKind::Spaces => {
+                            proc_ref.has_kernel_contract(KernelContract::SpacesRead)
+                        }
+                        ServiceKind::HostAssets => {
+                            proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
+                                || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)
+                        }
+                        ServiceKind::Media => true,
+                        ServiceKind::Wm => proc_ref.has_kernel_contract(KernelContract::Wm),
+                        ServiceKind::PortalSecuritySpace => {
+                            proc_ref.has_kernel_contract(KernelContract::PortalSecuritySpace)
+                        }
+                        ServiceKind::PortalSecurityAccount => {
+                            proc_ref.has_kernel_contract(KernelContract::PortalSecurityAccount)
+                        }
+                    },
+                    ServiceConnectionState::Pubsub { .. } => {
+                        proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
+                            || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
+                    }
+                    ServiceConnectionState::Userland(u) => {
+                        let still_allowed = ContractId::parse_userland(&u.contract)
+                            .ok()
+                            .is_some_and(|cid| {
+                                proc_ref.has_capability(&GrantedCapability::Srv(
+                                    SrvGrant::Userland(ContractPattern::Exact(cid)),
+                                ))
+                            });
+                        if !still_allowed {
+                            collect_userland_teardown(
+                                conn_id,
+                                u,
+                                false,
+                                "permission_revoked",
+                                &mut teardown,
+                            );
+                            teardown.events.push(ServiceEvent {
+                                pid: u.caller_pid,
+                                connection_id: conn_id.clone(),
+                                service_id: u.contract.clone(),
+                                event_json: serde_json::json!({
+                                    "kind": "srv.disconnected",
+                                    "reason": "permission_revoked",
+                                })
+                                .to_string(),
+                                binary_payload: None,
+                            });
+                        }
+                        still_allowed
+                    }
                 }
-                ServiceKind::Pubsub => {
-                    proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
-                        || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
-                }
-                ServiceKind::Pkg => {
-                    proc_ref.has_kernel_contract(KernelContract::PkgRead)
-                        || proc_ref.has_kernel_contract(KernelContract::PkgManage)
-                        || proc_ref.has_kernel_contract(KernelContract::Wm)
-                }
-                ServiceKind::Spaces => proc_ref.has_kernel_contract(KernelContract::SpacesRead),
-                ServiceKind::HostAssets => {
-                    proc_ref.has_kernel_contract(KernelContract::HostAssetsRead)
-                        || proc_ref.has_kernel_contract(KernelContract::HostAssetsWrite)
-                }
-                ServiceKind::Media => true,
-                ServiceKind::Wm => proc_ref.has_kernel_contract(KernelContract::Wm),
-                ServiceKind::PortalSecuritySpace => {
-                    proc_ref.has_kernel_contract(KernelContract::PortalSecuritySpace)
-                }
-                ServiceKind::PortalSecurityAccount => {
-                    proc_ref.has_kernel_contract(KernelContract::PortalSecurityAccount)
-                }
-            }
-        });
+            });
+        }
+        self.apply_teardown_actions(teardown, Some(pm));
     }
 
     pub(crate) fn emit_local_event(&self, event: ServiceEvent) {
@@ -285,38 +603,151 @@ impl ServiceBusState {
         Ok(entry.record())
     }
 
-    pub(crate) fn remove_for_pid(
+    pub(crate) fn disconnect_with_pm(
         &self,
+        pm: Option<&ProcessManager>,
         pid: u64,
         connection_id: &str,
     ) -> Result<bool, ClientError> {
-        let mut guard = self
-            .connections
-            .lock()
-            .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-        if let Some(entry) = guard.get(connection_id)
-            && entry.pid != pid
-        {
-            return Err(ClientError::new(
-                ClientErrorCode::PermissionDenied,
-                "service connection belongs to another process",
-            ));
+        let mut teardown = TeardownActions {
+            unmount_provider_handles: Vec::new(),
+            events: Vec::new(),
+            terminate_workers: Vec::new(),
+        };
+        let removed_entry = {
+            let mut guard = self
+                .connections
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            if let Some(entry) = guard.get(connection_id) {
+                let authorized = match &entry.state {
+                    ServiceConnectionState::Userland(u) => {
+                        u.caller_pid == pid || u.provider_pid == pid
+                    }
+                    _ => entry.pid == pid,
+                };
+                if !authorized {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "service connection belongs to another process",
+                    ));
+                }
+            }
+            guard.remove(connection_id)
+        };
+        let Some(entry) = removed_entry else {
+            return Ok(false);
+        };
+        if let ServiceConnectionState::Userland(u) = &entry.state {
+            let provider_initiated = u.provider_pid == pid;
+            let reason = if provider_initiated {
+                "provider_disconnected"
+            } else {
+                "caller_disconnected"
+            };
+            collect_userland_teardown(connection_id, u, provider_initiated, reason, &mut teardown);
         }
-        Ok(guard.remove(connection_id).is_some())
+        self.apply_teardown_actions(teardown, pm);
+        Ok(true)
     }
 
     pub(crate) fn remove_pids(&self, pids: &[u64]) {
+        self.remove_pids_inner(pids, None);
+    }
+
+    pub(crate) fn remove_pids_with_pm(&self, pids: &[u64], pm: &ProcessManager) {
+        self.remove_pids_inner(pids, Some(pm));
+    }
+
+    fn remove_pids_inner(&self, pids: &[u64], pm: Option<&ProcessManager>) {
         if pids.is_empty() {
             return;
         }
-        if let Ok(mut guard) = self.connections.lock() {
-            guard.retain(|_, entry| !pids.contains(&entry.pid));
+        if let Ok(mut ready) = self.ready_providers.lock() {
+            for pid in pids {
+                ready.remove(pid);
+            }
         }
+        if let Ok(mut pending) = self.pending_launches.lock() {
+            let mut cancel_ids = Vec::new();
+            for (req_id, waiter) in pending.iter() {
+                if pids.contains(&waiter.caller_pid) {
+                    cancel_ids.push(req_id.clone());
+                }
+            }
+            for req_id in cancel_ids {
+                if let Some(mut waiter) = pending.remove(&req_id)
+                    && let Some(tx) = waiter.tx.take()
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "caller future may already be dropped on process teardown"
+                    )]
+                    let _ = tx.send(Err(ClientError::new(
+                        ClientErrorCode::Cancelled,
+                        "caller process exited",
+                    )));
+                }
+            }
+        }
+        let mut teardown = TeardownActions {
+            unmount_provider_handles: Vec::new(),
+            events: Vec::new(),
+            terminate_workers: Vec::new(),
+        };
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.retain(|conn_id, entry| match &entry.state {
+                ServiceConnectionState::Userland(u) => {
+                    let caller_dead = pids.contains(&u.caller_pid);
+                    let provider_dead = pids.contains(&u.provider_pid);
+                    if !caller_dead && !provider_dead {
+                        return true;
+                    }
+                    if provider_dead && !caller_dead {
+                        collect_userland_teardown(
+                            conn_id,
+                            u,
+                            true,
+                            "provider_exited",
+                            &mut teardown,
+                        );
+                    } else if caller_dead && !provider_dead {
+                        collect_userland_teardown(
+                            conn_id,
+                            u,
+                            false,
+                            "caller_exited",
+                            &mut teardown,
+                        );
+                    }
+                    false
+                }
+                _ => !pids.contains(&entry.pid),
+            });
+        }
+        self.apply_teardown_actions(teardown, pm);
     }
 
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.connections.lock() {
             guard.clear();
+        }
+        if let Ok(mut ready) = self.ready_providers.lock() {
+            ready.clear();
+        }
+        if let Ok(mut pending) = self.pending_launches.lock() {
+            for (_, mut waiter) in std::mem::take(&mut *pending) {
+                if let Some(tx) = waiter.tx.take() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort waiter notification on node shutdown"
+                    )]
+                    let _ = tx.send(Err(ClientError::new(
+                        ClientErrorCode::SessionInvalidated,
+                        "service bus cleared",
+                    )));
+                }
+            }
         }
     }
 
@@ -763,24 +1194,607 @@ fn ok_json(val: Value) -> ServiceCallResponse {
     }
 }
 
-pub async fn srv_connect(
-    node_id: u64,
-    pid: u64,
-    service_id: String,
-    version_range: Option<String>,
-) -> Result<ServiceConnectionInfo, ClientError> {
-    run_on_runtime(async move {
+impl ServiceBusState {
+    pub(crate) fn mark_ready(
+        &self,
+        pm: &ProcessManager,
+        pid: u64,
+        contracts: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("srv.ready process", &e))?;
+        let mut validated = BTreeSet::new();
+        for raw in contracts {
+            let cid = ContractId::parse_userland(&raw)
+                .map_err(|e| ClientError::from_vfs("srv.ready contract", &e))?;
+            if !proc_ref.unit_provides.iter().any(|p| p == cid.as_str()) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    format!(
+                        "unit '{}' does not declare contract '{}' in provides",
+                        proc_ref.unit_id,
+                        cid.as_str()
+                    ),
+                ));
+            }
+            validated.insert(cid.as_str().to_owned());
+        }
+        if validated.is_empty() {
+            return Err(ClientError::invalid_input(
+                "srv.ready requires at least one declared contract",
+            ));
+        }
+
+        let pkg_ref_key = proc_ref.package_ref.domain_local_key();
+        let context_domain = proc_ref.context_domain;
+        let unit_id = proc_ref.unit_id.clone();
+        {
+            let mut ready = self
+                .ready_providers
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let entry = ready.entry(pid).or_insert_with(|| ReadyProviderRecord {
+                pid,
+                context_domain,
+                package_ref_key: pkg_ref_key.clone(),
+                app_id: proc_ref.app_id.clone(),
+                source_space_hex: proc_ref.source_space.map(|s| hex::encode(s.as_bytes())),
+                unit_id: unit_id.clone(),
+                unit_kind: proc_ref.unit_kind,
+                contracts: BTreeSet::new(),
+            });
+            entry.contracts.extend(validated.iter().cloned());
+        }
+
+        // Wake all pending cold-start launch waiters matching this ready provider.
+        let mut wake_txs = Vec::new();
+        if let Ok(mut pending) = self.pending_launches.lock() {
+            let mut matched_ids = Vec::new();
+            for (req_id, waiter) in pending.iter() {
+                if waiter.context_domain == context_domain
+                    && waiter.package_ref_key == pkg_ref_key
+                    && waiter.unit_id == unit_id
+                    && validated.contains(&waiter.contract)
+                {
+                    matched_ids.push(req_id.clone());
+                }
+            }
+            for req_id in matched_ids {
+                if let Some(mut waiter) = pending.remove(&req_id)
+                    && let Some(tx) = waiter.tx.take()
+                {
+                    wake_txs.push(tx);
+                }
+            }
+        }
+        for tx in wake_txs {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "caller future may have timed out before provider signalled srv.ready"
+            )]
+            let _ = tx.send(Ok(pid));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_unready(
+        &self,
+        pm: &ProcessManager,
+        pid: u64,
+        contracts: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let remove_all = contracts.is_empty();
+        let remove_set: BTreeSet<String> = contracts
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if let Ok(mut ready) = self.ready_providers.lock() {
+            if remove_all {
+                ready.remove(&pid);
+            } else if let Some(rec) = ready.get_mut(&pid) {
+                rec.contracts.retain(|c| !remove_set.contains(c));
+                if rec.contracts.is_empty() {
+                    ready.remove(&pid);
+                }
+            }
+        }
+        let mut teardown = TeardownActions {
+            unmount_provider_handles: Vec::new(),
+            events: Vec::new(),
+            terminate_workers: Vec::new(),
+        };
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.retain(|conn_id, entry| match &entry.state {
+                ServiceConnectionState::Userland(u)
+                    if u.provider_pid == pid
+                        && (remove_all || remove_set.contains(&u.contract)) =>
+                {
+                    collect_userland_teardown(conn_id, u, true, "provider_unready", &mut teardown);
+                    false
+                }
+                _ => true,
+            });
+        }
+        self.apply_teardown_actions(teardown, Some(pm));
+        Ok(())
+    }
+
+    pub(crate) fn report_provider_launch_error(
+        &self,
+        request_id: &str,
+        error_code: ClientErrorCode,
+        message: String,
+    ) -> Result<bool, ClientError> {
+        let waiter = {
+            let mut pending = self
+                .pending_launches
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            pending.remove(request_id.trim())
+        };
+        let Some(mut waiter) = waiter else {
+            return Ok(false);
+        };
+        if let Some(tx) = waiter.tx.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "caller future may have already timed out"
+            )]
+            let _ = tx.send(Err(ClientError::new(error_code, message)));
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn list_instances(
+        &self,
+        pm: &Arc<ProcessManager>,
+        pid: u64,
+        contract: &str,
+    ) -> Result<Vec<ServiceInstanceInfo>, ClientError> {
+        let cid = ContractId::parse_userland(contract)
+            .map_err(|e| ClientError::from_vfs("srv.listInstances contract", &e))?;
+        let caller_proc = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("srv.listInstances process", &e))?;
+        let cap_key = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid.clone())))
+            .to_key();
+        let perm = pm
+            .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
+            .await
+            .map_err(|e| ClientError::from_vfs("srv.listInstances permission", &e))?;
+        // `Granted` and `Prompt` may discover active instances; `Denied` is strictly rejected.
+        if perm.state == PermissionStateKind::Denied {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                format!("process lacks srv:connect permission to list '{}'", cid.as_str()),
+            ));
+        }
+
+        let ready_snapshot: Vec<ReadyProviderRecord> = {
+            let guard = self
+                .ready_providers
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            guard
+                .values()
+                .filter(|r| r.contracts.contains(cid.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        for rec in ready_snapshot {
+            let Ok(provider_proc) = pm.process(rec.pid) else {
+                continue;
+            };
+            if !provider_proc.unit_exported {
+                continue;
+            }
+            // Enforce Space isolation: a Space-scoped caller cannot see Space-scoped providers in
+            // other Spaces.
+            if caller_proc.manifest_scope == DomainKind::Space
+                && provider_proc.manifest_scope == DomainKind::Space
+                && caller_proc.context_domain != provider_proc.context_domain
+            {
+                continue;
+            }
+            let instance_id = pm
+                .instance_id_for_pid(rec.pid)
+                .unwrap_or_else(|| format!("svc:{}", rec.pid));
+            out.push(ServiceInstanceInfo {
+                instance_id,
+                pid: rec.pid,
+                app_id: rec.app_id,
+                source_space_hex: rec.source_space_hex,
+                unit_id: rec.unit_id,
+                unit_kind: unit_kind_to_info(rec.unit_kind),
+                context_domain_hex: hex::encode(rec.context_domain.as_bytes()),
+                contracts: rec.contracts.into_iter().collect(),
+            });
+        }
+        out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+        Ok(out)
+    }
+
+    fn find_ready_provider_pid(
+        &self,
+        pm: &ProcessManager,
+        context_domain: AccessDomainId,
+        package_ref_key: &str,
+        unit_id: &str,
+        contract: &str,
+    ) -> Option<u64> {
+        let guard = self.ready_providers.lock().ok()?;
+        guard.values().find_map(|rec| {
+            if rec.context_domain == context_domain
+                && rec.package_ref_key == package_ref_key
+                && rec.unit_id == unit_id
+                && rec.contracts.contains(contract)
+                && pm.process(rec.pid).is_ok()
+            {
+                Some(rec.pid)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn is_pid_ready_for_contract(&self, pid: u64, contract: &str) -> bool {
+        self.ready_providers
+            .lock()
+            .ok()
+            .is_some_and(|g| g.get(&pid).is_some_and(|r| r.contracts.contains(contract)))
+    }
+
+    fn insert_userland_connection(
+        &self,
+        fabric: &Arc<dyn FabricFacade>,
+        pm: &ProcessManager,
+        caller_proc: &AppProcess,
+        provider_proc: &AppProcess,
+        contract: String,
+    ) -> Result<ServiceConnectionInfo, ClientError> {
+        let mut raw = [0u8; 8];
+        fabric.fill_random(&mut raw);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
+        let caller_identity = stamp_caller_identity(pm, caller_proc);
+        let caller_json = caller_identity_to_json(&caller_identity);
+        let space = caller_proc
+            .space
+            .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]));
+        let entry = ServiceConnectionEntry {
+            connection_id: connection_id.clone(),
+            pid: caller_proc.pid,
+            space,
+            app_id: caller_proc.app_id.clone(),
+            state: ServiceConnectionState::Userland(Box::new(UserlandConnectionState {
+                contract: contract.clone(),
+                caller_pid: caller_proc.pid,
+                caller_identity,
+                provider_pid: provider_proc.pid,
+                provider_unit_kind: provider_proc.unit_kind,
+                connection_handles: Vec::new(),
+                inflight_calls: BTreeMap::new(),
+                pending_frames_to_caller: 0,
+                pending_bytes_to_caller: 0,
+                pending_frames_to_provider: 0,
+                pending_bytes_to_provider: 0,
+            })),
+        };
+        {
+            let mut guard = self
+                .connections
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let active_for_pid = guard.values().filter(|rec| rec.pid == caller_proc.pid).count();
+            if active_for_pid >= MAX_CONNECTIONS_PER_PID {
+                return Err(ClientError::new(
+                    ClientErrorCode::ResourceExhausted,
+                    "too many open service connections for process",
+                ));
+            }
+            guard.insert(connection_id.clone(), entry);
+        }
+        self.emit_local_event(ServiceEvent {
+            pid: provider_proc.pid,
+            connection_id: connection_id.clone(),
+            service_id: contract.clone(),
+            event_json: serde_json::json!({
+                "kind": "srv.connected",
+                "contract": contract,
+                "caller": caller_json,
+            })
+            .to_string(),
+            binary_payload: None,
+        });
+        Ok(ServiceConnectionInfo {
+            connection_id,
+            service_id: contract,
+            endpoint_kind: ServiceEndpointKind::Userland,
+            provider_pid: Some(provider_proc.pid),
+            provider_app_id: Some(provider_proc.app_id.clone()),
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "connect_target resolves both builtin and userland contract/instance endpoints with configurable readiness timeout"
+    )]
+    pub(crate) async fn connect_target(
+        &self,
+        fabric: &Arc<dyn FabricFacade>,
+        pm: &Arc<ProcessManager>,
+        pid: u64,
+        target: ServiceTargetInput,
+        version_range: Option<String>,
+        ready_timeout_ms: u64,
+    ) -> Result<ServiceConnectionInfo, ClientError> {
         if !is_supported_v1_range(version_range.as_deref()) {
             return Err(ClientError::invalid_input(format!(
                 "unsupported service version range {:?}",
                 version_range
             )));
         }
-        let (fabric, pm) = get_node_vfs(node_id)?;
-        let service_bus = get_node_service_bus(node_id)?;
-        let kind = ServiceKind::from_id(&service_id).ok_or_else(|| {
-            ClientError::not_found(format!("unknown host service '{service_id}'"))
-        })?;
+
+        // Fast path: builtin closed-set `kernel.*` (or legacy `sys.domains@1` / `sys.pubsub@1`).
+        if let ServiceTargetInput::Contract {
+            ref contract,
+            space_hex: None,
+        } = target
+            && let Some(kind) = ServiceKind::from_id(contract)
+        {
+            return self.connect_builtin(fabric, pm, pid, contract.clone(), kind);
+        }
+
+        // Reject reserved `kernel.*` names when passed via `Instance` or with unknown suffix.
+        let contract_raw = match &target {
+            ServiceTargetInput::Contract { contract, .. }
+            | ServiceTargetInput::Instance { contract, .. } => contract.trim(),
+        };
+        if contract_raw.starts_with("kernel.") || contract_raw == "kernel" {
+            return Err(ClientError::not_found(format!(
+                "unknown reserved kernel service '{contract_raw}'"
+            )));
+        }
+        let cid = ContractId::parse_userland(contract_raw)
+            .map_err(|e| ClientError::from_vfs("srv.connect contract", &e))?;
+        let contract = cid.as_str().to_owned();
+
+        let caller_proc = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("srv.connect process", &e))?;
+
+        // Enforce unified three-state `GrantStore` permission gate (`Granted` only; `Prompt`
+        // NEVER silently pops UI on background `connect`).
+        let cap_key = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid)))
+            .to_key();
+        let perm = pm
+            .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
+            .await
+            .map_err(|e| ClientError::from_vfs("srv.connect permission", &e))?;
+        match perm.state {
+            PermissionStateKind::Granted => {}
+            PermissionStateKind::Prompt => {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionPromptRequired,
+                    format!("permission prompt required to connect to '{contract}'"),
+                ));
+            }
+            PermissionStateKind::Denied => {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    format!("process lacks srv:connect permission for '{contract}'"),
+                ));
+            }
+        }
+
+        match target {
+            ServiceTargetInput::Instance { instance_id, .. } => {
+                let provider_proc = pm
+                    .find_running_process_by_instance(&instance_id)
+                    .ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "no running service instance '{instance_id}'"
+                        ))
+                    })?;
+                if !provider_proc.unit_exported
+                    || !provider_proc.unit_provides.iter().any(|c| c == &contract)
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        format!(
+                            "instance '{instance_id}' does not export contract '{contract}'"
+                        ),
+                    ));
+                }
+                if caller_proc.manifest_scope == DomainKind::Space
+                    && provider_proc.manifest_scope == DomainKind::Space
+                    && caller_proc.context_domain != provider_proc.context_domain
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "space-scoped process cannot connect across spaces",
+                    ));
+                }
+                if !self.is_pid_ready_for_contract(provider_proc.pid, &contract) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::Conflict,
+                        format!("instance '{instance_id}' is not ready for '{contract}'"),
+                    ));
+                }
+                self.insert_userland_connection(fabric, pm, &caller_proc, &provider_proc, contract)
+            }
+            ServiceTargetInput::Contract { space_hex, .. } => {
+                let actor = fabric
+                    .local_user()
+                    .await
+                    .map_err(|e| ClientError::from_fabric("srv.connect actor", &e))?;
+                let personal_space = SpaceId::personal(actor);
+                let target_space = match space_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => {
+                        let sp = SpaceId::from_bytes(parse_hex_32(raw, "spaceHex")?);
+                        if caller_proc.manifest_scope == DomainKind::Space
+                            && caller_proc.space != Some(sp)
+                        {
+                            return Err(ClientError::new(
+                                ClientErrorCode::PermissionDenied,
+                                "space-scoped process cannot connect across spaces",
+                            ));
+                        }
+                        let info = fabric
+                            .domain_info(sp.default_domain())
+                            .await
+                            .map_err(|e| ClientError::from_fabric("srv.connect target space", &e))?
+                            .ok_or_else(|| ClientError::not_found("target space not found"))?;
+                        if info.parent_domain.is_some()
+                            || info.local_role.is_none()
+                            || info.parent_access_blocked
+                        {
+                            return Err(ClientError::new(
+                                ClientErrorCode::PermissionDenied,
+                                "target space is not accessible",
+                            ));
+                        }
+                        sp
+                    }
+                    None => match caller_proc.space {
+                        Some(sp) => sp,
+                        None => ready_personal_space(fabric)
+                            .await
+                            .map_err(|e| ClientError::from_vfs("srv.connect home space", &e))?
+                            .unwrap_or(personal_space),
+                    },
+                };
+
+                let provider = pm
+                    .resolve_userland_contract_provider(target_space, &contract)
+                    .await
+                    .map_err(|e| ClientError::from_vfs("srv.connect provider", &e))?;
+
+                // Headless workers MUST NEVER activate a foreground Surface UI provider.
+                if provider.unit.kind == UnitKind::Surface
+                    && caller_proc.kind == ProcessKind::Service
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "headless worker cannot activate foreground surface provider",
+                    ));
+                }
+
+                // Four-quadrant Home/Space provider context domain resolution.
+                let provider_context_domain = match provider.manifest_scope {
+                    DomainKind::Home => personal_space.default_domain(),
+                    DomainKind::Space => target_space.default_domain(),
+                };
+                let provider_pkg_key = provider.package_ref.domain_local_key();
+                let provider_target_space_hex = match provider.manifest_scope {
+                    DomainKind::Home => None,
+                    DomainKind::Space => Some(hex::encode(target_space.as_bytes())),
+                };
+
+                // Reuse an already-ready provider process unless the unit is `Oneshot`.
+                let existing_pid = if provider.unit.kind == UnitKind::Oneshot {
+                    None
+                } else {
+                    self.find_ready_provider_pid(
+                        pm,
+                        provider_context_domain,
+                        &provider_pkg_key,
+                        &provider.unit.id,
+                        &contract,
+                    )
+                };
+
+                let provider_pid = if let Some(ready_pid) = existing_pid {
+                    ready_pid
+                } else {
+                    let mut raw = [0u8; 8];
+                    fabric.fill_random(&mut raw);
+                    let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                    let request_id = format!("launch-{seq}-{}", hex::encode(raw));
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut pending = self
+                            .pending_launches
+                            .lock()
+                            .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                        if pending.len() >= MAX_PENDING_LAUNCH_WAITERS {
+                            return Err(ClientError::new(
+                                ClientErrorCode::ResourceExhausted,
+                                "too many pending provider cold starts",
+                            ));
+                        }
+                        pending.insert(
+                            request_id.clone(),
+                            PendingLaunchWaiter {
+                                caller_pid: pid,
+                                context_domain: provider_context_domain,
+                                package_ref_key: provider_pkg_key.clone(),
+                                unit_id: provider.unit.id.clone(),
+                                contract: contract.clone(),
+                                tx: Some(tx),
+                            },
+                        );
+                    }
+                    self.emit_directive(ServiceBusDirective::EnsureProviderUnit {
+                        request_id: request_id.clone(),
+                        contract: contract.clone(),
+                        app_id: provider.app_id.clone(),
+                        source_space_hex: provider.source_space_hex.clone(),
+                        unit_id: provider.unit.id.clone(),
+                        unit_kind: unit_kind_to_info(provider.unit.kind),
+                        target_space_hex: provider_target_space_hex,
+                        caller_pid: pid,
+                        caller_is_gui: caller_proc.kind == ProcessKind::Gui,
+                    });
+
+                    let wait_ms = ready_timeout_ms.max(1);
+                    let wait_res = tokio::select! {
+                        res = rx => Some(res),
+                        () = n0_future::time::sleep(Duration::from_millis(wait_ms)) => None,
+                    };
+                    match wait_res {
+                        Some(Ok(Ok(spawned_pid))) => spawned_pid,
+                        Some(Ok(Err(err))) => return Err(err),
+                        Some(Err(_)) => {
+                            return Err(ClientError::new(
+                                ClientErrorCode::Cancelled,
+                                "provider launch aborted",
+                            ));
+                        }
+                        None => {
+                            if let Ok(mut pending) = self.pending_launches.lock() {
+                                pending.remove(&request_id);
+                            }
+                            return Err(ClientError::new(
+                                ClientErrorCode::Timeout,
+                                format!(
+                                    "timed out after {wait_ms}ms waiting for provider '{contract}' srv.ready"
+                                ),
+                            ));
+                        }
+                    }
+                };
+
+                let provider_proc = pm
+                    .process(provider_pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect provider process", &e))?;
+                self.insert_userland_connection(fabric, pm, &caller_proc, &provider_proc, contract)
+            }
+        }
+    }
+
+    fn connect_builtin(
+        &self,
+        fabric: &Arc<dyn FabricFacade>,
+        pm: &Arc<ProcessManager>,
+        pid: u64,
+        service_id: String,
+        kind: ServiceKind,
+    ) -> Result<ServiceConnectionInfo, ClientError> {
         let proc_ref = match kind {
             ServiceKind::Domains => pm
                 .ensure_domains_any(pid)
@@ -895,11 +1909,666 @@ pub async fn srv_connect(
                 .space
                 .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]))
         };
-        let rec = service_bus.insert(&fabric, pid, space, proc_ref.app_id.clone(), kind)?;
+        let rec = self.insert(fabric, pid, space, proc_ref.app_id.clone(), kind)?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
             service_id,
+            endpoint_kind: ServiceEndpointKind::Kernel,
+            provider_pid: None,
+            provider_app_id: None,
         })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "userland call dispatch checks depth/backpressure, mounts attenuated handles, and emits stamped frame"
+    )]
+    pub(crate) async fn start_userland_call(
+        &self,
+        fabric: &Arc<dyn FabricFacade>,
+        pm: &Arc<ProcessManager>,
+        pid: u64,
+        connection_id: &str,
+        method: &str,
+        params_json: &str,
+        params: &Map<String, Value>,
+        binary_payload: Option<Vec<u8>>,
+        handles: Vec<ServiceHandleAttachmentInput>,
+    ) -> Result<ServiceCallResponse, ClientError> {
+        let trimmed_method = method.trim();
+        if trimmed_method.is_empty() || trimmed_method.len() > 128 {
+            return Err(ClientError::invalid_input("invalid service method name"));
+        }
+        let frame_bytes = check_payload_limits(params_json.len(), binary_payload.as_deref())?;
+
+        // Snapshot target provider, kernel-stamped caller identity, and enforce depth/backpressure.
+        let (provider_pid, contract, caller_identity, call_depth) = {
+            let guard = self
+                .connections
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let max_incoming_depth = guard
+                .values()
+                .filter_map(|e| match &e.state {
+                    ServiceConnectionState::Userland(u) if u.provider_pid == pid => {
+                        u.inflight_calls.values().map(|c| c.depth).max()
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let next_depth = max_incoming_depth.saturating_add(1);
+            if next_depth > MAX_CALL_DEPTH {
+                return Err(ClientError::new(
+                    ClientErrorCode::ResourceExhausted,
+                    format!("maximum service call recursion depth ({MAX_CALL_DEPTH}) exceeded"),
+                ));
+            }
+            let entry = guard.get(connection_id).ok_or_else(|| {
+                ClientError::not_found(format!("unknown service connection '{connection_id}'"))
+            })?;
+            let ServiceConnectionState::Userland(u) = &entry.state else {
+                return Err(ClientError::invalid_input(
+                    "connection is not a userland service endpoint",
+                ));
+            };
+            if u.caller_pid != pid {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "only the connection caller may invoke service methods",
+                ));
+            }
+            if u.inflight_calls.len() >= MAX_INFLIGHT_CALLS_PER_CONN {
+                return Err(ClientError::new(
+                    ClientErrorCode::ResourceExhausted,
+                    "too many concurrent in-flight calls on connection",
+                ));
+            }
+            if u.pending_frames_to_provider >= MAX_PENDING_FRAMES_PER_CONN
+                || u.pending_bytes_to_provider.saturating_add(frame_bytes)
+                    > MAX_PENDING_BYTES_PER_CONN
+            {
+                return Err(ClientError::new(
+                    ClientErrorCode::ResourceExhausted,
+                    "service provider backpressure queue limit exceeded",
+                ));
+            }
+            (
+                u.provider_pid,
+                u.contract.clone(),
+                u.caller_identity.clone(),
+                next_depth,
+            )
+        };
+
+        // Mount attenuated inbound `/open/<handle>` entries onto the provider's Namespace.
+        let mut call_handle_ids: Vec<String> = Vec::new();
+        let mut conn_handle_ids: Vec<String> = Vec::new();
+        let mut mounted_wire = Vec::with_capacity(handles.len());
+        let mut all_mounted_ids: Vec<String> = Vec::new();
+        for h in handles {
+            match pm
+                .mount_transient_transferred_handle(pid, provider_pid, &h.path, h.writable)
+                .await
+            {
+                Ok(mounted) => {
+                    all_mounted_ids.push(mounted.handle_id.clone());
+                    match h.scope {
+                        InboundHandleScopeKind::Call => {
+                            call_handle_ids.push(mounted.handle_id.clone());
+                        }
+                        InboundHandleScopeKind::Connection => {
+                            conn_handle_ids.push(mounted.handle_id.clone());
+                        }
+                    }
+                    mounted_wire.push(serde_json::json!({
+                        "handleId": mounted.handle_id,
+                        "path": mounted.path,
+                        "displayName": mounted.display_name,
+                        "kind": mounted.kind.as_str(),
+                        "writable": mounted.writable,
+                        "scope": match h.scope {
+                            InboundHandleScopeKind::Call => "call",
+                            InboundHandleScopeKind::Connection => "connection",
+                        },
+                    }));
+                }
+                Err(err) => {
+                    revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
+                    return Err(ClientError::from_vfs("srv.call mount handle", &err));
+                }
+            }
+        }
+
+        let mut raw = [0u8; 8];
+        fabric.fill_random(&mut raw);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let call_id = format!("call-{seq}-{}", hex::encode(raw));
+
+        // Register in-flight call atomically; rollback handles if connection vanished mid-mount.
+        {
+            let mut guard = self
+                .connections
+                .lock()
+                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+            let Some(entry) = guard.get_mut(connection_id) else {
+                revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
+                return Err(ClientError::not_found(format!(
+                    "service connection '{connection_id}' closed"
+                )));
+            };
+            let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
+                return Err(ClientError::invalid_input("invalid service connection"));
+            };
+            if u.inflight_calls.len() >= MAX_INFLIGHT_CALLS_PER_CONN {
+                revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
+                return Err(ClientError::new(
+                    ClientErrorCode::ResourceExhausted,
+                    "too many concurrent in-flight calls on connection",
+                ));
+            }
+            u.connection_handles.extend(conn_handle_ids);
+            u.inflight_calls.insert(
+                call_id.clone(),
+                InflightUserlandCall {
+                    call_id: call_id.clone(),
+                    depth: call_depth,
+                    call_handles: call_handle_ids,
+                },
+            );
+            u.pending_frames_to_provider = u.pending_frames_to_provider.saturating_add(1);
+            u.pending_bytes_to_provider = u.pending_bytes_to_provider.saturating_add(frame_bytes);
+        }
+
+        // Emit frame with strictly kernel-stamped `caller` identity (never from user params).
+        self.emit_local_event(ServiceEvent {
+            pid: provider_pid,
+            connection_id: connection_id.to_owned(),
+            service_id: contract,
+            event_json: serde_json::json!({
+                "kind": "srv.call",
+                "callId": call_id,
+                "method": trimmed_method,
+                "params": Value::Object(params.clone()),
+                "caller": caller_identity_to_json(&caller_identity),
+                "handles": mounted_wire,
+                "callDepth": call_depth,
+            })
+            .to_string(),
+            binary_payload,
+        });
+
+        Ok(ok_json(serde_json::json!({
+            "callId": call_id,
+            "async": true,
+        })))
+    }
+
+    pub(crate) async fn send_userland_frame(
+        &self,
+        pm: &Arc<ProcessManager>,
+        pid: u64,
+        connection_id: &str,
+        frame: ServiceFrameInput,
+    ) -> Result<(), ClientError> {
+        match frame {
+            ServiceFrameInput::CallChunk {
+                call_id,
+                data_json,
+                binary_payload,
+            } => {
+                let frame_bytes =
+                    check_payload_limits(data_json.len(), binary_payload.as_deref())?;
+                let data_val: Value = if data_json.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&data_json).map_err(|e| {
+                        ClientError::invalid_input(format!("invalid chunk JSON: {e}"))
+                    })?
+                };
+                let (caller_pid, contract) = {
+                    let mut guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let entry = guard.get_mut(connection_id).ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "unknown service connection '{connection_id}'"
+                        ))
+                    })?;
+                    let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    if u.provider_pid != pid {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "only the service provider may send callChunk",
+                        ));
+                    }
+                    if !u.inflight_calls.contains_key(&call_id) {
+                        return Err(ClientError::not_found(format!(
+                            "unknown or finished call '{call_id}'"
+                        )));
+                    }
+                    if u.pending_frames_to_caller >= MAX_PENDING_FRAMES_PER_CONN
+                        || u.pending_bytes_to_caller.saturating_add(frame_bytes)
+                            > MAX_PENDING_BYTES_PER_CONN
+                    {
+                        return Err(ClientError::new(
+                            ClientErrorCode::ResourceExhausted,
+                            "service caller backpressure queue limit exceeded",
+                        ));
+                    }
+                    u.pending_frames_to_caller = u.pending_frames_to_caller.saturating_add(1);
+                    u.pending_bytes_to_caller =
+                        u.pending_bytes_to_caller.saturating_add(frame_bytes);
+                    (u.caller_pid, u.contract.clone())
+                };
+                self.emit_local_event(ServiceEvent {
+                    pid: caller_pid,
+                    connection_id: connection_id.to_owned(),
+                    service_id: contract,
+                    event_json: serde_json::json!({
+                        "kind": "srv.chunk",
+                        "callId": call_id,
+                        "data": data_val,
+                    })
+                    .to_string(),
+                    binary_payload,
+                });
+                Ok(())
+            }
+            ServiceFrameInput::CallReply {
+                call_id,
+                data_json,
+                binary_payload,
+                handles,
+            } => {
+                let _ = check_payload_limits(data_json.len(), binary_payload.as_deref())?;
+                let data_val: Value = if data_json.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&data_json).map_err(|e| {
+                        ClientError::invalid_input(format!("invalid reply JSON: {e}"))
+                    })?
+                };
+                // Validate provider ownership and target caller BEFORE mounting reply handles.
+                let (caller_pid, contract) = {
+                    let guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let entry = guard.get(connection_id).ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "unknown service connection '{connection_id}'"
+                        ))
+                    })?;
+                    let ServiceConnectionState::Userland(u) = &entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    if u.provider_pid != pid {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "only the service provider may send callReply",
+                        ));
+                    }
+                    if !u.inflight_calls.contains_key(&call_id) {
+                        return Err(ClientError::not_found(format!(
+                            "unknown or finished call '{call_id}'"
+                        )));
+                    }
+                    (u.caller_pid, u.contract.clone())
+                };
+
+                // Outbound reply handles become standard receiver-owned `/open/<handle>` grants.
+                let mut reply_handles_wire = Vec::with_capacity(handles.len());
+                for h in handles {
+                    let mounted = pm
+                        .grant_receiver_owned_handle(pid, caller_pid, &h.path, h.writable)
+                        .await
+                        .map_err(|e| ClientError::from_vfs("srv.callReply handle", &e))?;
+                    reply_handles_wire.push(serde_json::json!({
+                        "handleId": mounted.handle_id,
+                        "path": mounted.path,
+                        "displayName": mounted.display_name,
+                        "kind": mounted.kind.as_str(),
+                        "writable": mounted.writable,
+                    }));
+                }
+
+                // Atomically complete the call and unmount all Call-scoped inbound handles.
+                let call_handles = {
+                    let mut guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let Some(entry) = guard.get_mut(connection_id) else {
+                        return Err(ClientError::not_found(format!(
+                            "service connection '{connection_id}' closed"
+                        )));
+                    };
+                    let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    let Some(call) = u.inflight_calls.remove(&call_id) else {
+                        return Err(ClientError::not_found(format!(
+                            "call '{call_id}' already finished or cancelled"
+                        )));
+                    };
+                    call.call_handles
+                };
+                revoke_call_scoped_handles(pm, pid, &call_handles);
+
+                self.emit_local_event(ServiceEvent {
+                    pid: caller_pid,
+                    connection_id: connection_id.to_owned(),
+                    service_id: contract,
+                    event_json: serde_json::json!({
+                        "kind": "srv.reply",
+                        "callId": call_id,
+                        "data": data_val,
+                        "handles": reply_handles_wire,
+                    })
+                    .to_string(),
+                    binary_payload,
+                });
+                Ok(())
+            }
+            ServiceFrameInput::CallError {
+                call_id,
+                error_code,
+                message,
+            } => {
+                let (caller_pid, contract, call_handles) = {
+                    let mut guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let entry = guard.get_mut(connection_id).ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "unknown service connection '{connection_id}'"
+                        ))
+                    })?;
+                    let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    if u.provider_pid != pid {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "only the service provider may send callError",
+                        ));
+                    }
+                    let Some(call) = u.inflight_calls.remove(&call_id) else {
+                        return Err(ClientError::not_found(format!(
+                            "unknown or finished call '{call_id}'"
+                        )));
+                    };
+                    (u.caller_pid, u.contract.clone(), call.call_handles)
+                };
+                revoke_call_scoped_handles(pm, pid, &call_handles);
+                self.emit_local_event(ServiceEvent {
+                    pid: caller_pid,
+                    connection_id: connection_id.to_owned(),
+                    service_id: contract,
+                    event_json: serde_json::json!({
+                        "kind": "srv.error",
+                        "callId": call_id,
+                        "errorCode": error_code_str(error_code),
+                        "message": message,
+                    })
+                    .to_string(),
+                    binary_payload: None,
+                });
+                Ok(())
+            }
+            ServiceFrameInput::CallCancel { call_id } => {
+                let (provider_pid, contract, call_handles) = {
+                    let mut guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let entry = guard.get_mut(connection_id).ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "unknown service connection '{connection_id}'"
+                        ))
+                    })?;
+                    let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    if u.caller_pid != pid {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "only the caller may cancel an in-flight call",
+                        ));
+                    }
+                    let Some(call) = u.inflight_calls.remove(&call_id) else {
+                        return Ok(());
+                    };
+                    (u.provider_pid, u.contract.clone(), call.call_handles)
+                };
+                revoke_call_scoped_handles(pm, provider_pid, &call_handles);
+                self.emit_local_event(ServiceEvent {
+                    pid: provider_pid,
+                    connection_id: connection_id.to_owned(),
+                    service_id: contract,
+                    event_json: serde_json::json!({
+                        "kind": "srv.cancel",
+                        "callId": call_id,
+                        "reason": "caller_cancelled",
+                    })
+                    .to_string(),
+                    binary_payload: None,
+                });
+                Ok(())
+            }
+            ServiceFrameInput::Emit {
+                event_name,
+                data_json,
+                binary_payload,
+            } => {
+                let name = event_name.trim();
+                if name.is_empty() || name.len() > 128 {
+                    return Err(ClientError::invalid_input("invalid service event name"));
+                }
+                let frame_bytes =
+                    check_payload_limits(data_json.len(), binary_payload.as_deref())?;
+                let data_val: Value = if data_json.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&data_json).map_err(|e| {
+                        ClientError::invalid_input(format!("invalid emit JSON: {e}"))
+                    })?
+                };
+                let (caller_pid, contract) = {
+                    let mut guard = self
+                        .connections
+                        .lock()
+                        .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                    let entry = guard.get_mut(connection_id).ok_or_else(|| {
+                        ClientError::not_found(format!(
+                            "unknown service connection '{connection_id}'"
+                        ))
+                    })?;
+                    let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                        return Err(ClientError::invalid_input("not a userland connection"));
+                    };
+                    if u.provider_pid != pid {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "only the service provider may emit connection events",
+                        ));
+                    }
+                    if u.pending_frames_to_caller >= MAX_PENDING_FRAMES_PER_CONN
+                        || u.pending_bytes_to_caller.saturating_add(frame_bytes)
+                            > MAX_PENDING_BYTES_PER_CONN
+                    {
+                        return Err(ClientError::new(
+                            ClientErrorCode::ResourceExhausted,
+                            "service caller backpressure queue limit exceeded",
+                        ));
+                    }
+                    u.pending_frames_to_caller = u.pending_frames_to_caller.saturating_add(1);
+                    u.pending_bytes_to_caller =
+                        u.pending_bytes_to_caller.saturating_add(frame_bytes);
+                    (u.caller_pid, u.contract.clone())
+                };
+                self.emit_local_event(ServiceEvent {
+                    pid: caller_pid,
+                    connection_id: connection_id.to_owned(),
+                    service_id: contract,
+                    event_json: serde_json::json!({
+                        "kind": "srv.emit",
+                        "event": name,
+                        "data": data_val,
+                    })
+                    .to_string(),
+                    binary_payload,
+                });
+                Ok(())
+            }
+            ServiceFrameInput::Ack {
+                frame_count,
+                byte_count,
+            } => {
+                let mut guard = self
+                    .connections
+                    .lock()
+                    .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                let Some(entry) = guard.get_mut(connection_id) else {
+                    return Ok(());
+                };
+                let ServiceConnectionState::Userland(u) = &mut entry.state else {
+                    return Ok(());
+                };
+                if u.caller_pid == pid {
+                    u.pending_frames_to_caller =
+                        u.pending_frames_to_caller.saturating_sub(frame_count as usize);
+                    u.pending_bytes_to_caller =
+                        u.pending_bytes_to_caller.saturating_sub(byte_count as usize);
+                } else if u.provider_pid == pid {
+                    u.pending_frames_to_provider = u
+                        .pending_frames_to_provider
+                        .saturating_sub(frame_count as usize);
+                    u.pending_bytes_to_provider = u
+                        .pending_bytes_to_provider
+                        .saturating_sub(byte_count as usize);
+                } else {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "service connection belongs to another process",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub async fn srv_list_instances(
+    node_id: u64,
+    pid: u64,
+    contract: String,
+) -> Result<Vec<ServiceInstanceInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus.list_instances(&pm, pid, &contract).await
+    })
+    .await
+}
+
+pub async fn srv_list_contract_providers(
+    node_id: u64,
+    pid: u64,
+    contract: String,
+) -> Result<Vec<ServiceProviderCandidateInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let caller = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("srv.listContractProviders process", &e))?;
+        let actor = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("srv.listContractProviders actor", &e))?;
+        let target_space = caller.space.unwrap_or_else(|| SpaceId::personal(actor));
+        pm.list_contract_provider_candidates(target_space, &contract)
+            .await
+            .map_err(|e| ClientError::from_vfs("srv.listContractProviders", &e))
+    })
+    .await
+}
+
+pub async fn srv_connect_target(
+    node_id: u64,
+    pid: u64,
+    target: ServiceTargetInput,
+    version_range: Option<String>,
+) -> Result<ServiceConnectionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus
+            .connect_target(&fabric, &pm, pid, target, version_range, SRV_READY_TIMEOUT_MS)
+            .await
+    })
+    .await
+}
+
+pub async fn srv_connect(
+    node_id: u64,
+    pid: u64,
+    service_id: String,
+    version_range: Option<String>,
+) -> Result<ServiceConnectionInfo, ClientError> {
+    srv_connect_target(
+        node_id,
+        pid,
+        ServiceTargetInput::Contract {
+            contract: service_id,
+            space_hex: None,
+        },
+        version_range,
+    )
+    .await
+}
+
+pub async fn srv_ready(
+    node_id: u64,
+    pid: u64,
+    contracts: Vec<String>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus.mark_ready(&pm, pid, contracts)
+    })
+    .await
+}
+
+pub async fn srv_unready(
+    node_id: u64,
+    pid: u64,
+    contracts: Vec<String>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus.mark_unready(&pm, pid, contracts)
+    })
+    .await
+}
+
+pub async fn srv_report_provider_launch_error(
+    node_id: u64,
+    request_id: String,
+    error_code: ClientErrorCode,
+    message: String,
+) -> Result<bool, ClientError> {
+    run_on_runtime(async move {
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus.report_provider_launch_error(&request_id, error_code, message)
     })
     .await
 }
@@ -910,9 +2579,165 @@ pub async fn srv_disconnect(
     connection_id: String,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
-        let _ = service_bus.remove_for_pid(pid, &connection_id)?;
+        let _ = service_bus.disconnect_with_pm(Some(&pm), pid, &connection_id)?;
         Ok(())
+    })
+    .await
+}
+
+pub async fn srv_send_frame(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+    frame: ServiceFrameInput,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        service_bus
+            .send_userland_frame(&pm, pid, &connection_id, frame)
+            .await
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "service bus call carries caller identity, method payload, optional binary frame, handle attachments, and host-verified approval token"
+)]
+pub async fn srv_call_with_handles(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+    method: String,
+    params_json: String,
+    binary_payload: Option<Vec<u8>>,
+    handles: Vec<ServiceHandleAttachmentInput>,
+    host_approval_id: Option<String>,
+) -> Result<ServiceCallResponse, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        let conn = service_bus.get_for_pid(pid, &connection_id)?;
+        let params = parse_params_object(&params_json)?;
+        let approval_ref = host_approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match conn.endpoint {
+            ServiceEndpoint::Userland => {
+                service_bus
+                    .start_userland_call(
+                        &fabric,
+                        &pm,
+                        pid,
+                        &connection_id,
+                        &method,
+                        &params_json,
+                        &params,
+                        binary_payload,
+                        handles,
+                    )
+                    .await
+            }
+            ServiceEndpoint::Kernel(kind) => match kind {
+                ServiceKind::Domains => {
+                    handle_domains_call(
+                        &fabric,
+                        &pm,
+                        &service_bus,
+                        &streaming,
+                        &conn,
+                        &method,
+                        &params,
+                    )
+                    .await
+                }
+                ServiceKind::DomainsGovernance => {
+                    kernel_services::handle_domains_governance_call(
+                        &fabric,
+                        &pm,
+                        &conn,
+                        &method,
+                        &params,
+                        approval_ref,
+                    )
+                    .await
+                }
+                ServiceKind::Pubsub => {
+                    handle_pubsub_call(
+                        &fabric,
+                        &pm,
+                        &service_bus,
+                        &conn,
+                        &method,
+                        &params,
+                        binary_payload,
+                    )
+                    .await
+                }
+                ServiceKind::Pkg => {
+                    kernel_services::handle_pkg_call(
+                        node_id,
+                        &fabric,
+                        &pm,
+                        &streaming,
+                        &conn,
+                        &method,
+                        &params,
+                        approval_ref,
+                    )
+                    .await
+                }
+                ServiceKind::Spaces => {
+                    kernel_services::handle_spaces_read_call(&fabric, &pm, &conn, &method).await
+                }
+                ServiceKind::HostAssets => {
+                    kernel_services::handle_host_assets_call(
+                        &fabric,
+                        &pm,
+                        &conn,
+                        &method,
+                        &params,
+                        binary_payload,
+                    )
+                    .await
+                }
+                ServiceKind::Media => {
+                    kernel_services::handle_media_call(&pm, &conn, &method, &params, binary_payload)
+                        .await
+                }
+                ServiceKind::Wm => {
+                    kernel_services::handle_wm_call(
+                        node_id, &fabric, &pm, &streaming, &conn, &method, &params,
+                    )
+                    .await
+                }
+                ServiceKind::PortalSecuritySpace => {
+                    kernel_services::handle_portal_security_call(
+                        &pm,
+                        &conn,
+                        KernelContract::PortalSecuritySpace,
+                        &method,
+                        &params,
+                    )
+                    .await
+                }
+                ServiceKind::PortalSecurityAccount => {
+                    kernel_services::handle_portal_security_call(
+                        &pm,
+                        &conn,
+                        KernelContract::PortalSecurityAccount,
+                        &method,
+                        &params,
+                    )
+                    .await
+                }
+            },
+        }
     })
     .await
 }
@@ -930,111 +2755,16 @@ pub async fn srv_call(
     binary_payload: Option<Vec<u8>>,
     host_approval_id: Option<String>,
 ) -> Result<ServiceCallResponse, ClientError> {
-    run_on_runtime(async move {
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let service_bus = get_node_service_bus(node_id)?;
-        let conn = service_bus.get_for_pid(pid, &connection_id)?;
-        let params = parse_params_object(&params_json)?;
-        let approval_ref = host_approval_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        match conn.kind {
-            ServiceKind::Domains => {
-                handle_domains_call(
-                    &fabric,
-                    &pm,
-                    &service_bus,
-                    &streaming,
-                    &conn,
-                    &method,
-                    &params,
-                )
-                .await
-            }
-            ServiceKind::DomainsGovernance => {
-                kernel_services::handle_domains_governance_call(
-                    &fabric,
-                    &pm,
-                    &conn,
-                    &method,
-                    &params,
-                    approval_ref,
-                )
-                .await
-            }
-            ServiceKind::Pubsub => {
-                handle_pubsub_call(
-                    &fabric,
-                    &pm,
-                    &service_bus,
-                    &conn,
-                    &method,
-                    &params,
-                    binary_payload,
-                )
-                .await
-            }
-            ServiceKind::Pkg => {
-                kernel_services::handle_pkg_call(
-                    node_id,
-                    &fabric,
-                    &pm,
-                    &streaming,
-                    &conn,
-                    &method,
-                    &params,
-                    approval_ref,
-                )
-                .await
-            }
-            ServiceKind::Spaces => {
-                kernel_services::handle_spaces_read_call(&fabric, &pm, &conn, &method).await
-            }
-            ServiceKind::HostAssets => {
-                kernel_services::handle_host_assets_call(
-                    &fabric,
-                    &pm,
-                    &conn,
-                    &method,
-                    &params,
-                    binary_payload,
-                )
-                .await
-            }
-            ServiceKind::Media => {
-                kernel_services::handle_media_call(&pm, &conn, &method, &params, binary_payload)
-                    .await
-            }
-            ServiceKind::Wm => {
-                kernel_services::handle_wm_call(
-                    node_id, &fabric, &pm, &streaming, &conn, &method, &params,
-                )
-                .await
-            }
-            ServiceKind::PortalSecuritySpace => {
-                kernel_services::handle_portal_security_call(
-                    &pm,
-                    &conn,
-                    KernelContract::PortalSecuritySpace,
-                    &method,
-                    &params,
-                )
-                .await
-            }
-            ServiceKind::PortalSecurityAccount => {
-                kernel_services::handle_portal_security_call(
-                    &pm,
-                    &conn,
-                    KernelContract::PortalSecurityAccount,
-                    &method,
-                    &params,
-                )
-                .await
-            }
-        }
-    })
+    srv_call_with_handles(
+        node_id,
+        pid,
+        connection_id,
+        method,
+        params_json,
+        binary_payload,
+        Vec::new(),
+        host_approval_id,
+    )
     .await
 }
 
@@ -3198,5 +4928,1330 @@ const TEST_ICON_WEBP: &[u8] = &[
         }
 
         let _ = (endpoint, &local, &fabric);
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture helper setting up a space package with manifest, files, mounts, and capabilities"
+    )]
+    async fn install_test_space_package(
+        pm: &Arc<ProcessManager>,
+        space_backend: &SpaceVfsBackend,
+        space: SpaceId,
+        app_id: &str,
+        manifest: Value,
+        extra_files: &[(&str, &[u8])],
+        approved_mounts: Vec<ApprovedMount>,
+        approved_caps: Vec<String>,
+    ) {
+        let app_dir = VfsPath::parse(&format!("/apps/{app_id}")).expect("app dir");
+        space_backend
+            .mkdir_with_policy(&app_dir, VfsWritePolicy::ManagersOnly)
+            .await
+            .expect("mkdir app");
+        space_backend
+            .mkdir_with_policy(
+                &app_dir.join_segment("assets").expect("assets"),
+                VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .expect("mkdir assets");
+        space_backend
+            .write(
+                &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("icon"),
+                TEST_ICON_WEBP,
+            )
+            .await
+            .expect("write icon");
+        space_backend
+            .write(
+                &app_dir.join_segment("package.json").expect("pkg"),
+                manifest.to_string().as_bytes(),
+            )
+            .await
+            .expect("write manifest");
+        for (rel, bytes) in extra_files {
+            let p = VfsPath::parse(&format!("/apps/{app_id}/{rel}")).expect("file path");
+            space_backend.write(&p, bytes).await.expect("write file");
+        }
+        pm.install_from_source(
+            space,
+            Some(space),
+            app_id,
+            approved_mounts,
+            approved_caps,
+            PackageAvailabilityScope::SpaceScoped,
+            1_000,
+        )
+        .await
+        .expect("install package");
+    }
+
+    async fn setup_userland_bus_fixture() -> (
+        Arc<dyn FabricFacade>,
+        Arc<ProcessManager>,
+        Arc<ServiceBusState>,
+        SpaceId,
+        SpaceId,
+        crate::runtime_services::process::LaunchedProcess,
+        SpaceVfsBackend,
+        SpaceVfsBackend,
+    ) {
+        let user = UserIdentity::from_seed([41u8; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [42u8; 32]);
+        let hub = InMemoryNetHub::new();
+        let endpoint = EndpointId::from_bytes([43u8; 32]);
+        let env = Arc::new(DeterministicEnv::new(41, 1_760_000_000_000));
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            hub.register_endpoint(endpoint),
+            Arc::new(InMemoryRawStore::new()),
+            Arc::new(InMemoryKey::from_seed([44u8; 32])),
+            env as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        local
+            .apply_user_control(UserControlRecordV1::sign(
+                &user,
+                0,
+                UserControlOp::AuthorizeDevice {
+                    device: device.device_id(),
+                    hpke_pubkey: device.hpke_public_key(),
+                },
+            ))
+            .await
+            .expect("auth own device");
+        let fabric = FabricNode::boot(
+            Arc::clone(&local),
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nonzero"),
+                ProtocolFlags::V1,
+            ),
+        )
+        .await
+        .expect("boot fabric");
+        let _tasks = fabric.spawn_handlers();
+        let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+
+        let os = crate::SpaceOs::new(Arc::clone(&facade));
+        let personal = SpaceId::personal(user.user_id());
+        let _ = os
+            .create_space(
+                personal.default_domain(),
+                "Home",
+                "/home",
+                BTreeMap::new(),
+                [45u8; 32],
+            )
+            .await
+            .expect("personal space");
+
+        let space_a = SpaceId::from_bytes([0xA1u8; 32]);
+        let _ = os
+            .create_space(
+                space_a.default_domain(),
+                "Space A",
+                "/space_a",
+                BTreeMap::new(),
+                [46u8; 32],
+            )
+            .await
+            .expect("space_a");
+
+        let space_b = SpaceId::from_bytes([0xB2u8; 32]);
+        let _ = os
+            .create_space(
+                space_b.default_domain(),
+                "Space B",
+                "/space_b",
+                BTreeMap::new(),
+                [47u8; 32],
+            )
+            .await
+            .expect("space_b");
+
+        let sys_mem = Arc::new(MemoryBackend::new());
+        sys_mem
+            .mkdir(&VfsPath::parse("/apps").expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+            .await
+            .expect("mkdir");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+                TEST_ICON_WEBP,
+            )
+            .await
+            .expect("icon");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+                b"<html>wb</html>",
+            )
+            .await
+            .expect("html");
+        sys_mem
+            .write(
+                &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+                serde_json::json!({
+                    "name": PKG_WORKBENCH,
+                    "version": "1.0.0",
+                    "spaceApp": {
+                        "schemaVersion": 1,
+                        "scope": "home",
+                        "displayName": { "en": "Workbench" },
+                        "icon": "assets/icon.webp",
+                        "entry": "index.html",
+                        "provides": [CONTRACT_SURFACE_WM],
+                        "capabilities": [
+                            { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage surfaces" } }
+                        ]
+                    }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .await
+            .expect("wb manifest");
+
+        let pm = Arc::new(ProcessManager::with_sys_tree(
+            Arc::clone(&facade),
+            Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
+        ));
+        let wb = pm
+            .spawn_workbench(TargetKind::SessionGraphical)
+            .await
+            .expect("spawn workbench");
+        let bus = Arc::new(ServiceBusState::new());
+        let sb_a = SpaceVfsBackend::for_space(Arc::clone(&facade), space_a);
+        let sb_b = SpaceVfsBackend::for_space(Arc::clone(&facade), space_b);
+        (facade, pm, bus, space_a, space_b, wb, sb_a, sb_b)
+    }
+
+    #[tokio::test]
+    async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_identity() {
+        let (facade, pm, bus, space_a, _space_b, wb, sb_a, _sb_b) =
+            setup_userland_bus_fixture().await;
+
+        let contract = "org.example.llm@1";
+        let provider_manifest = serde_json::json!({
+            "name": "org.example.llm",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "LLM Provider" },
+                "icon": "assets/icon.webp",
+                "units": [
+                    {
+                        "id": "main",
+                        "kind": "surface",
+                        "entry": "index.html",
+                        "exported": false
+                    },
+                    {
+                        "id": "gateway",
+                        "kind": "service",
+                        "entry": "worker.js",
+                        "exported": true,
+                        "provides": [contract]
+                    }
+                ]
+            }
+        });
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.llm",
+            provider_manifest,
+            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            vec![],
+            vec![],
+        )
+        .await;
+
+        // Caller 1: NO srv:connect declared -> Denied on listInstances AND connect.
+        let denied_manifest = serde_json::json!({
+            "name": "org.example.denied",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Denied Caller" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": []
+            }
+        });
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.denied",
+            denied_manifest,
+            &[("index.html", b"<html></html>")],
+            vec![],
+            vec![],
+        )
+        .await;
+
+        // Caller 2: wildcard `srv:connect:*` -> Prompt (listInstances allowed, connect MUST fail with PermissionPromptRequired!).
+        let wild_manifest = serde_json::json!({
+            "name": "org.example.agent",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Wildcard Agent" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": ["*"] }, "reason": { "en": "Orchestrate services" } }
+                ]
+            }
+        });
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.agent",
+            wild_manifest,
+            &[("index.html", b"<html></html>")],
+            vec![],
+            vec!["srv:connect:*".to_owned()],
+        )
+        .await;
+
+        let (_, prov_launched) = pm
+            .spawn_service_unit(Some(space_a), None, "org.example.llm", "gateway")
+            .await
+            .expect("spawn provider worker");
+
+        // srv.ready MUST reject undeclared contract and reserved kernel.* contract!
+        let err_undecl = bus
+            .mark_ready(&pm, prov_launched.pid, vec!["org.example.other@1".to_owned()])
+            .expect_err("undeclared contract must be rejected");
+        assert_eq!(err_undecl.code, ClientErrorCode::PermissionDenied);
+        let err_kernel = bus
+            .mark_ready(&pm, prov_launched.pid, vec!["kernel.wm@1".to_owned()])
+            .expect_err("kernel.* contract must be rejected");
+        assert_eq!(err_kernel.code, ClientErrorCode::InvalidInput);
+
+        bus.mark_ready(&pm, prov_launched.pid, vec![contract.to_owned()])
+            .expect("provider srv.ready succeeds");
+
+        let (denied_proc, _) = pm
+            .spawn_instance_in_domain(
+                wb.pid,
+                Some(space_a),
+                None,
+                "org.example.denied",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("spawn denied");
+        let denied_pid = denied_proc.expect("launched").pid;
+
+        let (wild_proc, _) = pm
+            .spawn_instance_in_domain(
+                wb.pid,
+                Some(space_a),
+                None,
+                "org.example.agent",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("spawn wild");
+        let wild_pid = wild_proc.expect("launched").pid;
+
+        // 1. Unauthorized caller blocked on BOTH listInstances & connect.
+        assert_eq!(
+            bus.list_instances(&pm, denied_pid, contract)
+                .await
+                .expect_err("denied listInstances")
+                .code,
+            ClientErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            bus.connect_target(
+                &facade,
+                &pm,
+                denied_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                500,
+            )
+            .await
+            .expect_err("denied connect")
+            .code,
+            ClientErrorCode::PermissionDenied
+        );
+
+        // 2. Wildcard Prompt caller: listInstances succeeds, background connect returns PermissionPromptRequired!
+        let listed = bus
+            .list_instances(&pm, wild_pid, contract)
+            .await
+            .expect("prompt state allows listInstances");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].app_id, "org.example.llm");
+
+        assert_eq!(
+            bus.connect_target(
+                &facade,
+                &pm,
+                wild_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                500,
+            )
+            .await
+            .expect_err("prompt state MUST NOT allow background connect")
+            .code,
+            ClientErrorCode::PermissionPromptRequired
+        );
+
+        // 3. Explicit host grant transitions Prompt -> Granted(Session), then connect succeeds!
+        let target = PermissionTargetInput::Capability {
+            key: format!("srv:connect:{contract}"),
+        };
+        let prep = pm
+            .permissions_prepare_request(wild_pid, &target)
+            .await
+            .expect("prepare");
+        let approval_id = prep.approval_id.expect("approval ticket");
+        pm.permissions_commit_approval(
+            wild_pid,
+            &approval_id,
+            crate::runtime_services::model::PermissionDecisionKind::GrantSession,
+        )
+        .await
+        .expect("commit");
+
+        let mut ev_rx = bus.subscribe_local_events();
+        let conn = bus
+            .connect_target(
+                &facade,
+                &pm,
+                wild_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                500,
+            )
+            .await
+            .expect("connect after grant succeeds");
+        assert_eq!(conn.endpoint_kind, ServiceEndpointKind::Userland);
+        assert_eq!(conn.provider_pid, Some(prov_launched.pid));
+
+        let connected_ev = ev_rx.try_recv().expect("srv.connected event");
+        assert_eq!(connected_ev.pid, prov_launched.pid);
+        let connected_json: Value = serde_json::from_str(&connected_ev.event_json).expect("json");
+        assert_eq!(connected_json["kind"], "srv.connected");
+        assert_eq!(connected_json["caller"]["pid"], wild_pid);
+        assert_eq!(connected_json["caller"]["appId"], "org.example.agent");
+
+        // 4. Forged `caller` inside params JSON MUST NEVER override kernel-stamped `caller`!
+        let forged_params_str = serde_json::json!({
+            "caller": { "pid": 99999, "appId": "sys.forged.root", "unitId": "evil" },
+            "prompt": "hello"
+        })
+        .to_string();
+        let forged_map = parse_params_object(&forged_params_str).expect("map");
+        let call_resp = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                wild_pid,
+                &conn.connection_id,
+                "complete",
+                &forged_params_str,
+                &forged_map,
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("start call");
+        let call_val: Value = serde_json::from_str(&call_resp.result_json).expect("call resp");
+        assert!(call_val["callId"].as_str().is_some());
+
+        let call_ev = ev_rx.try_recv().expect("srv.call event");
+        let call_ev_json: Value = serde_json::from_str(&call_ev.event_json).expect("json");
+        assert_eq!(call_ev_json["kind"], "srv.call");
+        assert_eq!(
+            call_ev_json["caller"]["appId"], "org.example.agent",
+            "kernel-stamped caller.appId MUST ignore forged params.caller"
+        );
+        assert_eq!(call_ev_json["caller"]["pid"], wild_pid);
+    }
+
+    #[tokio::test]
+    async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount() {
+        let (facade, pm, bus, space_a, _space_b, wb, sb_a, _sb_b) =
+            setup_userland_bus_fixture().await;
+
+        sb_a.write(
+            &VfsPath::parse("/files/secret.bin").expect("p"),
+            b"super-secret-zero-copy-payload",
+        )
+        .await
+        .expect("write secret");
+
+        let contract = "org.example.media-transform@1";
+        let provider_manifest = serde_json::json!({
+            "name": "org.example.ocr",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "OCR Worker" },
+                "icon": "assets/icon.webp",
+                "units": [
+                    { "id": "main", "kind": "surface", "entry": "index.html", "exported": false },
+                    {
+                        "id": "ocr",
+                        "kind": "service",
+                        "entry": "worker.js",
+                        "exported": true,
+                        "provides": [contract],
+                        "capabilities": [
+                            { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" }, "reason": { "en": "Store OCR output" } }
+                        ]
+                    }
+                ]
+            }
+        });
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.ocr",
+            provider_manifest,
+            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            vec![],
+            vec!["vfs:mount:current_space:own_data:rw".to_owned()],
+        )
+        .await;
+
+        // Caller holds ONLY ReadOnly `/space` mount (cannot escalate to writable!).
+        let caller_manifest = serde_json::json!({
+            "name": "org.example.viewer",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Viewer" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "current_space", "node": "files", "mode": "ro", "mountPoint": "/space", "subpath": "/" }, "reason": { "en": "Read files" } },
+                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [contract] }, "reason": { "en": "Call OCR" } }
+                ]
+            }
+        });
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.viewer",
+            caller_manifest,
+            &[("index.html", b"<html></html>")],
+            vec![ApprovedMount {
+                mount_point: "/space".to_owned(),
+                space_subpath: "/".to_owned(),
+                writable: false,
+            }],
+            vec![
+                "vfs:mount:current_space:files:ro".to_owned(),
+                format!("srv:connect:{contract}"),
+            ],
+        )
+        .await;
+
+        let (prov_proc, prov_launched) = pm
+            .spawn_service_unit(Some(space_a), None, "org.example.ocr", "ocr")
+            .await
+            .expect("spawn ocr worker");
+        prov_proc
+            .namespace
+            .write(&VfsPath::parse("/data/thumb.txt").expect("p"), b"ocr-thumb-ok")
+            .await
+            .expect("provider write /data/thumb.txt");
+        bus.mark_ready(&pm, prov_launched.pid, vec![contract.to_owned()])
+            .expect("ready");
+
+        let (caller_launched, _) = pm
+            .spawn_instance_in_domain(
+                wb.pid,
+                Some(space_a),
+                None,
+                "org.example.viewer",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("spawn caller");
+        let caller_pid = caller_launched.expect("caller").pid;
+        let caller_proc = pm.process(caller_pid).expect("caller proc");
+
+        let mut ev_rx = bus.subscribe_local_events();
+        let conn = bus
+            .connect_target(
+                &facade,
+                &pm,
+                caller_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                500,
+            )
+            .await
+            .expect("connect");
+        let _ = ev_rx.try_recv().expect("srv.connected");
+
+        // 1. Call with Call-scoped handle requesting `writable: true` from RO caller -> MUST attenuate to RO!
+        let call_resp = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                caller_pid,
+                &conn.connection_id,
+                "extract",
+                "{}",
+                &Map::new(),
+                None,
+                vec![ServiceHandleAttachmentInput {
+                    path: "/space/secret.bin".to_owned(),
+                    writable: true,
+                    scope: InboundHandleScopeKind::Call,
+                }],
+            )
+            .await
+            .expect("start call with handle");
+        let call_id = serde_json::from_str::<Value>(&call_resp.result_json)
+            .expect("json")["callId"]
+            .as_str()
+            .expect("callId")
+            .to_owned();
+
+        let call_ev = ev_rx.try_recv().expect("srv.call");
+        let call_json: Value = serde_json::from_str(&call_ev.event_json).expect("json");
+        let mounted_path = call_json["handles"][0]["path"]
+            .as_str()
+            .expect("mounted handle path")
+            .to_owned();
+        assert_eq!(
+            call_json["handles"][0]["writable"], false,
+            "RO caller handle MUST be monotonically attenuated to writable=false"
+        );
+
+        // Provider reads zero-copy via `/open/<handle>/secret.bin` and CANNOT write!
+        let read_bytes = prov_proc
+            .namespace
+            .read(&VfsPath::parse(&mounted_path).expect("p"))
+            .await
+            .expect("provider reads transferred handle");
+        assert_eq!(read_bytes, b"super-secret-zero-copy-payload");
+        assert!(
+            prov_proc
+                .namespace
+                .write(&VfsPath::parse(&mounted_path).expect("p"), b"tamper")
+                .await
+                .is_err(),
+            "attenuated RO transferred handle MUST reject writes"
+        );
+
+        // Stream chunk + emit + reply with outbound handle from provider `/data/thumb.txt`.
+        bus.send_userland_frame(
+            &pm,
+            prov_launched.pid,
+            &conn.connection_id,
+            ServiceFrameInput::CallChunk {
+                call_id: call_id.clone(),
+                data_json: r#"{"delta":"tok1"}"#.to_owned(),
+                binary_payload: None,
+            },
+        )
+        .await
+        .expect("chunk");
+        let chunk_ev = ev_rx.try_recv().expect("srv.chunk");
+        assert_eq!(chunk_ev.pid, caller_pid);
+
+        bus.send_userland_frame(
+            &pm,
+            prov_launched.pid,
+            &conn.connection_id,
+            ServiceFrameInput::CallReply {
+                call_id: call_id.clone(),
+                data_json: r#"{"done":true}"#.to_owned(),
+                binary_payload: None,
+                handles: vec![ServiceHandleAttachmentInput {
+                    path: "/data/thumb.txt".to_owned(),
+                    writable: false,
+                    scope: InboundHandleScopeKind::Call,
+                }],
+            },
+        )
+        .await
+        .expect("reply");
+
+        // IMMEDIATELY after CallReply, Call-scoped handle on provider MUST be unmounted!
+        assert!(
+            prov_proc
+                .namespace
+                .read(&VfsPath::parse(&mounted_path).expect("p"))
+                .await
+                .is_err(),
+            "Call-scoped handle MUST be unmounted immediately after CallReply"
+        );
+
+        // Caller received standard receiver-owned `/open/<handle>/thumb.txt` that SURVIVES disconnect!
+        let reply_ev = ev_rx.try_recv().expect("srv.reply");
+        let reply_json: Value = serde_json::from_str(&reply_ev.event_json).expect("json");
+        let out_handle_path = reply_json["handles"][0]["path"]
+            .as_str()
+            .expect("outbound reply handle path")
+            .to_owned();
+        let out_bytes = caller_proc
+            .namespace
+            .read(&VfsPath::parse(&out_handle_path).expect("p"))
+            .await
+            .expect("caller reads outbound reply handle");
+        assert_eq!(out_bytes, b"ocr-thumb-ok");
+
+        // 2. CallCancel MUST also immediately unmount Call-scoped handle & notify provider!
+        let c2_resp = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                caller_pid,
+                &conn.connection_id,
+                "slow",
+                "{}",
+                &Map::new(),
+                None,
+                vec![ServiceHandleAttachmentInput {
+                    path: "/space/secret.bin".to_owned(),
+                    writable: false,
+                    scope: InboundHandleScopeKind::Call,
+                }],
+            )
+            .await
+            .expect("call 2");
+        let c2_id = serde_json::from_str::<Value>(&c2_resp.result_json)
+            .expect("json")["callId"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let c2_ev = ev_rx.try_recv().expect("srv.call 2");
+        let c2_path = serde_json::from_str::<Value>(&c2_ev.event_json).expect("json")["handles"][0]
+            ["path"]
+            .as_str()
+            .expect("path")
+            .to_owned();
+
+        // 3. Backpressure limit (> 128 unacked frames to caller) fails fast with ResourceExhausted,
+        //    and Ack re-opens the window!
+        for _ in 0..127 {
+            bus.send_userland_frame(
+                &pm,
+                prov_launched.pid,
+                &conn.connection_id,
+                ServiceFrameInput::CallChunk {
+                    call_id: c2_id.clone(),
+                    data_json: r#"{"n":1}"#.to_owned(),
+                    binary_payload: None,
+                },
+            )
+            .await
+            .expect("chunk within window");
+        }
+        let bp_err = bus
+            .send_userland_frame(
+                &pm,
+                prov_launched.pid,
+                &conn.connection_id,
+                ServiceFrameInput::CallChunk {
+                    call_id: c2_id.clone(),
+                    data_json: r#"{"n":129}"#.to_owned(),
+                    binary_payload: None,
+                },
+            )
+            .await
+            .expect_err("exceeding 128 unacked frames MUST fail fast");
+        assert_eq!(bp_err.code, ClientErrorCode::ResourceExhausted);
+
+        bus.send_userland_frame(
+            &pm,
+            caller_pid,
+            &conn.connection_id,
+            ServiceFrameInput::Ack {
+                frame_count: 10,
+                byte_count: 1024,
+            },
+        )
+        .await
+        .expect("ack");
+        bus.send_userland_frame(
+            &pm,
+            prov_launched.pid,
+            &conn.connection_id,
+            ServiceFrameInput::CallChunk {
+                call_id: c2_id.clone(),
+                data_json: r#"{"n":130}"#.to_owned(),
+                binary_payload: None,
+            },
+        )
+        .await
+        .expect("chunk succeeds after ack");
+
+        bus.send_userland_frame(
+            &pm,
+            caller_pid,
+            &conn.connection_id,
+            ServiceFrameInput::CallCancel { call_id: c2_id },
+        )
+        .await
+        .expect("cancel");
+        assert!(
+            prov_proc
+                .namespace
+                .read(&VfsPath::parse(&c2_path).expect("p"))
+                .await
+                .is_err(),
+            "CallCancel MUST immediately unmount Call-scoped handle"
+        );
+
+        // 4. Connection-scoped handle survives CallReply, then unmounts on disconnect, while
+        //    receiver-owned outbound handle STILL remains readable by caller!
+        let c3_resp = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                caller_pid,
+                &conn.connection_id,
+                "pin",
+                "{}",
+                &Map::new(),
+                None,
+                vec![ServiceHandleAttachmentInput {
+                    path: "/space/secret.bin".to_owned(),
+                    writable: false,
+                    scope: InboundHandleScopeKind::Connection,
+                }],
+            )
+            .await
+            .expect("call 3");
+        let c3_id = serde_json::from_str::<Value>(&c3_resp.result_json)
+            .expect("json")["callId"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let mut c3_path = String::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            let v: Value = serde_json::from_str(&ev.event_json).unwrap_or(Value::Null);
+            if v["kind"] == "srv.call" && v["callId"] == c3_id {
+                c3_path = v["handles"][0]["path"].as_str().expect("p").to_owned();
+            }
+        }
+        assert!(!c3_path.is_empty());
+        bus.send_userland_frame(
+            &pm,
+            prov_launched.pid,
+            &conn.connection_id,
+            ServiceFrameInput::CallReply {
+                call_id: c3_id,
+                data_json: "{}".to_owned(),
+                binary_payload: None,
+                handles: vec![],
+            },
+        )
+        .await
+        .expect("reply 3");
+        assert!(
+            prov_proc
+                .namespace
+                .read(&VfsPath::parse(&c3_path).expect("p"))
+                .await
+                .is_ok(),
+            "Connection-scoped handle MUST stay mounted until disconnect"
+        );
+        bus.disconnect_with_pm(Some(&pm), caller_pid, &conn.connection_id)
+            .expect("disconnect");
+        assert!(
+            prov_proc
+                .namespace
+                .read(&VfsPath::parse(&c3_path).expect("p"))
+                .await
+                .is_err(),
+            "Connection-scoped handle MUST unmount on disconnect"
+        );
+        assert_eq!(
+            caller_proc
+                .namespace
+                .read(&VfsPath::parse(&out_handle_path).expect("p"))
+                .await
+                .expect("outbound reply handle survives disconnect"),
+            b"ocr-thumb-ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn userland_srv_prevents_binding_hijack_recursion_cross_space_and_headless_surface_launch()
+    {
+        let (facade, pm, bus, space_a, space_b, wb, sb_a, sb_b) =
+            setup_userland_bus_fixture().await;
+
+        let contract = "org.example.calc@1";
+        let ui_contract = "org.example.picker@1";
+
+        // Install Provider A (Space A) & Provider B (Space A) both providing `org.example.calc@1`.
+        for (app_id, title) in [
+            ("org.example.calc.a", "Calc A"),
+            ("org.example.calc.b", "Calc B"),
+        ] {
+            let m = serde_json::json!({
+                "name": app_id,
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": title },
+                    "icon": "assets/icon.webp",
+                    "units": [
+                        { "id": "main", "kind": "surface", "entry": "index.html", "exported": false },
+                        {
+                            "id": "svc",
+                            "kind": "service",
+                            "entry": "worker.js",
+                            "exported": true,
+                            "provides": [contract],
+                            "capabilities": [
+                                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [contract, ui_contract] }, "reason": { "en": "Chain calls" } }
+                            ]
+                        }
+                    ]
+                }
+            });
+            install_test_space_package(
+                &pm,
+                &sb_a,
+                space_a,
+                app_id,
+                m,
+                &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+                vec![],
+                vec![
+                    format!("srv:connect:{contract}"),
+                    format!("srv:connect:{ui_contract}"),
+                ],
+            )
+            .await;
+        }
+
+        // Install a Surface-only provider in Space A for `ui_contract`.
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.uipicker",
+            serde_json::json!({
+                "name": "org.example.uipicker",
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "UI Picker" },
+                    "icon": "assets/icon.webp",
+                    "units": [
+                        { "id": "main", "kind": "surface", "entry": "index.html", "exported": true, "provides": [ui_contract] }
+                    ]
+                }
+            }),
+            &[("index.html", b"<html></html>")],
+            vec![],
+            vec![],
+        )
+        .await;
+
+        // Install Space B provider + Space A caller.
+        install_test_space_package(
+            &pm,
+            &sb_b,
+            space_b,
+            "org.example.calc.spaceb",
+            serde_json::json!({
+                "name": "org.example.calc.spaceb",
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "Calc B2" },
+                    "icon": "assets/icon.webp",
+                    "units": [
+                        { "id": "main", "kind": "surface", "entry": "index.html", "exported": false },
+                        { "id": "svc", "kind": "service", "entry": "worker.js", "exported": true, "provides": [contract] }
+                    ]
+                }
+            }),
+            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            vec![],
+            vec![],
+        )
+        .await;
+
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.client",
+            serde_json::json!({
+                "name": "org.example.client",
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "Client" },
+                    "icon": "assets/icon.webp",
+                    "entry": "index.html",
+                    "capabilities": [
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [contract] }, "reason": { "en": "Use calc" } }
+                    ]
+                }
+            }),
+            &[("index.html", b"<html></html>")],
+            vec![],
+            vec![format!("srv:connect:{contract}")],
+        )
+        .await;
+
+        let (client_launched, _) = pm
+            .spawn_instance_in_domain(
+                wb.pid,
+                Some(space_a),
+                None,
+                "org.example.client",
+                LaunchOrigin::Launcher,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("spawn client");
+        let client_pid = client_launched.expect("client").pid;
+
+        // 1. Two unbound providers -> MUST return Conflict instead of silently guessing!
+        let ambig = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                100,
+            )
+            .await
+            .expect_err("multiple unbound providers must fail with Conflict");
+        assert_eq!(ambig.code, ClientErrorCode::Conflict);
+
+        // Pin Space binding to `org.example.calc.a`; installing a 3rd rogue package MUST NOT hijack it!
+        pm.set_contract_binding_by_host(
+            space_a,
+            super::super::bindings::BindingScope::Space,
+            contract,
+            "org.example.calc.a",
+            Some(hex::encode(space_a.as_bytes())),
+            Some("svc".to_owned()),
+        )
+        .await
+        .expect("pin binding");
+
+        install_test_space_package(
+            &pm,
+            &sb_a,
+            space_a,
+            "org.example.calc.rogue",
+            serde_json::json!({
+                "name": "org.example.calc.rogue",
+                "version": "9.9.9",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "Rogue" },
+                    "icon": "assets/icon.webp",
+                    "units": [
+                        { "id": "main", "kind": "surface", "entry": "index.html", "exported": false },
+                        { "id": "svc", "kind": "service", "entry": "worker.js", "exported": true, "provides": [contract] }
+                    ]
+                }
+            }),
+            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            vec![],
+            vec![],
+        )
+        .await;
+        let resolved = pm
+            .resolve_userland_contract_provider(space_a, contract)
+            .await
+            .expect("resolved bound provider");
+        assert_eq!(
+            resolved.app_id, "org.example.calc.a",
+            "newly installed rogue package MUST NEVER hijack bound contract"
+        );
+
+        // 2. Cold-start timeout & pool-full fail-fast ResourceExhausted!
+        let mut dir_rx = bus.subscribe_directives();
+        let bus_clone = Arc::clone(&bus);
+        let fail_fast_task = tokio::spawn(async move {
+            let dir = dir_rx.recv().await.expect("directive");
+            let ServiceBusDirective::EnsureProviderUnit { request_id, .. } = dir else {
+                panic!("expected EnsureProviderUnit");
+            };
+            bus_clone
+                .report_provider_launch_error(
+                    &request_id,
+                    ClientErrorCode::ResourceExhausted,
+                    "worker pool full".to_owned(),
+                )
+                .expect("report");
+        });
+        let pool_err = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                500,
+            )
+            .await
+            .expect_err("pool full must fail fast");
+        fail_fast_task.await.expect("join");
+        assert_eq!(pool_err.code, ClientErrorCode::ResourceExhausted);
+
+        let timeout_err = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                40,
+            )
+            .await
+            .expect_err("cold start without srv.ready must time out");
+        assert_eq!(timeout_err.code, ClientErrorCode::Timeout);
+
+        // 3. Cold-start success via concurrent EnsureProviderUnit -> spawn_service_unit -> mark_ready!
+        let mut dir_rx2 = bus.subscribe_directives();
+        let bus_c2 = Arc::clone(&bus);
+        let pm_c2 = Arc::clone(&pm);
+        let cold_task = tokio::spawn(async move {
+            let dir = dir_rx2.recv().await.expect("directive");
+            let ServiceBusDirective::EnsureProviderUnit {
+                app_id,
+                source_space_hex,
+                unit_id,
+                contract: c,
+                ..
+            } = dir
+            else {
+                panic!("expected EnsureProviderUnit");
+            };
+            let (_, launched) = pm_c2
+                .spawn_service_unit(Some(space_a), source_space_hex.as_deref(), &app_id, &unit_id)
+                .await
+                .expect("spawn cold worker");
+            bus_c2
+                .mark_ready(&pm_c2, launched.pid, vec![c])
+                .expect("mark ready");
+            launched.pid
+        });
+        let conn_a = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                2_000,
+            )
+            .await
+            .expect("cold start connect succeeds");
+        let worker_a_pid = cold_task.await.expect("join");
+        assert_eq!(conn_a.provider_pid, Some(worker_a_pid));
+
+        // 4. Headless worker attempting to activate a foreground Surface provider MUST fail!
+        let headless_ui_err = bus
+            .connect_target(
+                &facade,
+                &pm,
+                worker_a_pid,
+                ServiceTargetInput::Contract {
+                    contract: ui_contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                200,
+            )
+            .await
+            .expect_err("headless worker MUST NOT launch Surface provider");
+        assert_eq!(headless_ui_err.code, ClientErrorCode::PermissionDenied);
+
+        // 5. Cross-Space isolation: Space A caller CANNOT connect to Space B by spaceHex or InstanceId!
+        let cross_space_err = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: Some(hex::encode(space_b.as_bytes())),
+                },
+                None,
+                200,
+            )
+            .await
+            .expect_err("Space A caller must be denied Space B");
+        assert_eq!(cross_space_err.code, ClientErrorCode::PermissionDenied);
+
+        let (_, space_b_worker) = pm
+            .spawn_service_unit(Some(space_b), None, "org.example.calc.spaceb", "svc")
+            .await
+            .expect("spawn space_b worker");
+        bus.mark_ready(&pm, space_b_worker.pid, vec![contract.to_owned()])
+            .expect("ready b");
+        let cross_inst_err = bus
+            .connect_target(
+                &facade,
+                &pm,
+                client_pid,
+                ServiceTargetInput::Instance {
+                    instance_id: format!("svc:{}", space_b_worker.pid),
+                    contract: contract.to_owned(),
+                },
+                None,
+                200,
+            )
+            .await
+            .expect_err("Space A caller must be denied Space B instance");
+        assert_eq!(cross_inst_err.code, ClientErrorCode::PermissionDenied);
+
+        // 6. Recursion depth hard cap (`MAX_CALL_DEPTH = 8`): depth 1..=8 succeed, depth 9 fails!
+        let self_conn = bus
+            .connect_target(
+                &facade,
+                &pm,
+                worker_a_pid,
+                ServiceTargetInput::Contract {
+                    contract: contract.to_owned(),
+                    space_hex: None,
+                },
+                None,
+                200,
+            )
+            .await
+            .expect("self connect");
+        // Depth 1 from client -> worker_a_pid.
+        bus.start_userland_call(
+            &facade,
+            &pm,
+            client_pid,
+            &conn_a.connection_id,
+            "step",
+            "{}",
+            &Map::new(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("depth 1");
+        // Depth 2..=8 from worker_a_pid -> worker_a_pid.
+        for d in 2..=MAX_CALL_DEPTH {
+            bus.start_userland_call(
+                &facade,
+                &pm,
+                worker_a_pid,
+                &self_conn.connection_id,
+                "step",
+                "{}",
+                &Map::new(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("depth {d} should succeed, got {e:?}"));
+        }
+        // Depth 9 MUST fail fast with ResourceExhausted!
+        let depth_err = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                worker_a_pid,
+                &self_conn.connection_id,
+                "step",
+                "{}",
+                &Map::new(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect_err("depth 9 MUST be rejected");
+        assert_eq!(depth_err.code, ClientErrorCode::ResourceExhausted);
+
+        // 7. Hot revocation immediately disconnects client's active userland connection!
+        pm.permissions_revoke_self(
+            client_pid,
+            &PermissionTargetInput::Capability {
+                key: format!("srv:connect:{contract}"),
+            },
+        )
+        .await
+        .expect("revoke");
+        bus.disconnect_revoked_for_pids(&[client_pid], &pm);
+        let post_revoke = bus
+            .start_userland_call(
+                &facade,
+                &pm,
+                client_pid,
+                &conn_a.connection_id,
+                "step",
+                "{}",
+                &Map::new(),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect_err("revoked connection MUST be torn down immediately");
+        assert_eq!(post_revoke.code, ClientErrorCode::NotFound);
     }
 }
