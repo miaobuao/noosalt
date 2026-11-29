@@ -26,7 +26,6 @@ import type { SpaceKernelApi } from "@spacekernel/sdk";
 export const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const MODELS_DEV_LOGO_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const MODELS_DEV_BASE_URL = "https://models.dev";
-export const MODELS_DEV_API_URL = `${MODELS_DEV_BASE_URL}/api.json`;
 
 export interface ModelsDevEntry {
   id: string;

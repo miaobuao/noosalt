@@ -50,17 +50,6 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     _safeNotify();
   }
 
-  Future<void> selectSpace(SpaceSummaryDto space) async {
-    final session = activeAccount;
-    if (session == null) {
-      return;
-    }
-    session.pendingAutoSelectDomainHex = null;
-    session.error = null;
-    session.selectedSpace = space;
-    _safeNotify();
-  }
-
   Future<void> createSpace(String name) async {
     final session = activeAccount;
     final id = session?.nodeId;

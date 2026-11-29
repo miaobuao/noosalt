@@ -837,28 +837,6 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
     .await
 }
 
-pub async fn lock_node(node_id: u64) -> Result<LockState, ClientError> {
-    run_on_runtime(async move {
-        stop_enrollee_pairing_poller(node_id)?;
-        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        streaming.abort_all(&fabric).await;
-        fabric
-            .lock()
-            .await
-            .map_err(|e| ClientError::from_fabric("lock node", &e))?;
-        pm.invalidate_all();
-        if let Ok(service_bus) = get_node_service_bus(node_id) {
-            service_bus.clear();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(shell_state) = get_node_shell_state(node_id) {
-            shell_state.clear().await;
-        }
-        Ok(LockState::Locked)
-    })
-    .await
-}
-
 pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;

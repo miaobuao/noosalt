@@ -14,11 +14,6 @@
 /// - 30-second DE crash-loop circuit breaker (`>= 2` abnormal exits -> `SessionRescue`).
 library;
 
-enum SurfaceRole {
-  toplevel,
-  layer,
-}
-
 enum KeyboardInteractivity {
   none,
   onDemand,
@@ -298,10 +293,6 @@ class CompositorStateMachine {
     _deCrashTimestampsMs.removeWhere((t) => nowMs - t > crashLoopWindowMs);
     _deCrashTimestampsMs.add(nowMs);
     return _deCrashTimestampsMs.length >= crashLoopThreshold;
-  }
-
-  void clearCrashHistory() {
-    _deCrashTimestampsMs.clear();
   }
 
   int bumpViewportRevision() {
@@ -860,17 +851,6 @@ class CompositorStateMachine {
 
   void setWmCanHandleBack(bool canHandle) {
     _wmCanHandleBack = canHandle;
-  }
-
-  bool get effectiveCanInterceptBack {
-    if (_hostModalActive) return true;
-    if (_overlaySession != null) return true;
-    if (_seatTarget != seatWm &&
-        _seatTarget != seatHost &&
-        _appCanGoBack[_seatTarget] == true) {
-      return true;
-    }
-    return _wmCanHandleBack;
   }
 
   /// Two-level vertical back arbitration: Focused App -> Session WM -> OS.

@@ -23,8 +23,6 @@ export type ConflictResolution =
   | "skip_all"
   | "cancel";
 
-export type UploadTaskKind = "file" | "dir";
-
 export type UploadTaskStatus =
   | "queued"
   | "uploading"
@@ -138,11 +136,6 @@ export function joinVfsPath(base: string, rel: string): string {
   const cleanRel = rel.replace(/^\/+/, "");
   if (!cleanRel) return cleanBase || "/";
   return `${cleanBase}/${cleanRel}`;
-}
-
-export function parentVfsDir(fullPath: string): string {
-  const idx = fullPath.lastIndexOf("/");
-  return idx <= 0 ? "/" : fullPath.slice(0, idx);
 }
 
 function baseName(relOrPath: string): string {

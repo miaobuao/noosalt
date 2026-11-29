@@ -349,10 +349,6 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
     } catch (_) {}
   }
 
-  Future<void> disposeNode() async {
-    await closeAccountsWorkspace();
-  }
-
   Future<PreparedEncryptedRecoveryCardDto?> prepareEncryptedRecoveryCard({
     required String password,
     String? hint,

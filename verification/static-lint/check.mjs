@@ -45,8 +45,6 @@ export const WORKSPACE_LAYER_DAG = {
   ],
   // Thin Flutter Rust Bridge
   'gui-bridge': ['node-bootstrap', 'space-os'],
-  // Test-only harness (dev-dependencies ONLY; never allowed as a production dep)
-  'test-harness': ['node-substrate', 'peer-fabric'],
 };
 
 const PURE_DETERMINISTIC_CRATES = [
@@ -259,10 +257,6 @@ export function checkWorkspaceDag(packages) {
     for (const dep of pkg.dependencies) {
       if (!wsNames.has(dep.name)) continue;
       if (dep.kind === 'dev') continue;
-      if (dep.name === 'test-harness') {
-        errors.push(`Production dependency on test-only crate 'test-harness' is forbidden: ${pkg.name} -> test-harness`);
-        continue;
-      }
       if (!allowedSet.has(dep.name)) {
         errors.push(`Disallowed layer dependency: ${pkg.name} -> ${dep.name}`);
       }

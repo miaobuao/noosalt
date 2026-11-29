@@ -145,19 +145,6 @@ class AccountSession {
       .where((p) => p.phase == ApproverPairingPhaseDto.verified)
       .length;
 
-  SpaceSummaryDto? get effectiveSelectedSpace {
-    final current = selectedSpace;
-    if (current == null) {
-      return null;
-    }
-    for (final space in spaces) {
-      if (space.spaceHex == current.spaceHex) {
-        return space;
-      }
-    }
-    return null;
-  }
-
   bool get isManagementHost {
     final devHex = effectiveDeviceHex;
     return devices.any(

@@ -146,19 +146,6 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-export function base64ToUint8Array(base64: string): Uint8Array {
-  if (!base64) return new Uint8Array(0);
-  if (typeof Buffer !== "undefined") {
-    return new Uint8Array(Buffer.from(base64, "base64"));
-  }
-  const binary = atob(base64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
 function sanitizeMarkdownLabel(raw: string): string {
   return raw.replace(/[[\]\r\n]/g, " ").trim() || "attachment";
 }
@@ -348,12 +335,6 @@ export function parseUserMessageSegments(text: string): UserBubbleSegment[] {
  * Strips raw base64 ImageContent blocks before persisting JSONL so /data/sessions/*.jsonl
  * stays lightweight while preserving the Markdown path reference in the text block.
  */
-export function stripImagesFromUserMessageForPersistence(
-  msg: AgentMessage,
-): AgentMessage {
-  return stripImagesForPersistence(msg);
-}
-
 export function stripImagesForPersistence(msg: AgentMessage): AgentMessage {
   if (
     (msg.role !== "user" && msg.role !== "toolResult") ||

@@ -201,48 +201,6 @@ Map<String, String> buildDesignTokens(
   };
 }
 
-Map<String, Object?> buildAppEnv(
-  BuildContext context, {
-  required SpaceSummaryDto space,
-  String? userHex,
-  ClientUiScaleModeDto uiScaleMode = ClientUiScaleModeDto.auto,
-  int uiScalePct = kDefaultUiScalePct,
-  double? effectiveUiScale,
-}) {
-  final theme = Theme.of(context);
-  final locale = Localizations.localeOf(context).languageCode;
-  final isDark = theme.brightness == Brightness.dark;
-  final coarse = _isCoarsePointer(defaultTargetPlatform);
-  final viewportSize = MediaQuery.sizeOf(context);
-  final compactHost = viewportSize.width < 640;
-  final scale =
-      effectiveUiScale ??
-      resolveEffectiveUiScale(
-        mode: uiScaleMode,
-        manualPct: uiScalePct,
-        viewportSize: viewportSize,
-      );
-
-  return <String, Object?>{
-    'locale': locale,
-    'isDark': isDark,
-    'pointer': coarse ? 'coarse' : 'fine',
-    'compactHost': compactHost,
-    'uiScale': scale,
-    'uiScaleMode': _scaleModeWire(uiScaleMode),
-    'uiScalePct': uiScalePct.clamp(kMinUiScalePct, kMaxUiScalePct),
-    'viewportWidth': viewportSize.width.round(),
-    'viewportHeight': viewportSize.height.round(),
-    'spaceHex': space.spaceHex,
-    'spaceName': space.name,
-    'spaceRole': _roleWire(space.role),
-    'canWriteSpace': _canWriteRole(space.role),
-    'isPersonalSpace': space.isPersonal,
-    'memberCount': space.memberCount.toInt(),
-    'userHex': userHex,
-  };
-}
-
 Map<String, Object?> buildStandaloneAppEnv(
   BuildContext context, {
   SpaceSummaryDto? activeSpace,

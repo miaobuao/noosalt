@@ -37,7 +37,6 @@ exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "sys-apps" },
   { allow = ["AGPL-3.0-only"], crate = "node-bootstrap" },
   { allow = ["AGPL-3.0-only"], crate = "gui-bridge" },
-  { allow = ["AGPL-3.0-only"], crate = "test-harness" },
 ]
 confidence-threshold = 0.8
 

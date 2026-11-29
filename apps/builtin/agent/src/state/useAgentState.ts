@@ -8,7 +8,7 @@ import {
   type VfsMountInfo,
 } from "@spacekernel/sdk";
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
-import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   extractImageContentsFromAttachments,
   inferMimeType,
@@ -3089,15 +3089,3 @@ export function useAgentState() {
 }
 
 export type AgentStateContext = ReturnType<typeof useAgentState>;
-
-export function extractUserText(msg: { content: unknown }): string {
-  if (typeof msg.content === "string") return msg.content;
-  if (!Array.isArray(msg.content)) return "";
-  return msg.content
-    .filter(
-      (b): b is TextContent =>
-        Boolean(b && typeof b === "object" && (b as TextContent).type === "text"),
-    )
-    .map((b) => b.text)
-    .join("\n");
-}

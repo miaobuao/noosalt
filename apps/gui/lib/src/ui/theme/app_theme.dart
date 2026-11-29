@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 
 const double kPaneHeaderHeight = 44.0;
@@ -166,14 +164,3 @@ ThemeData buildExpressiveTheme(Brightness brightness) {
 Color emeraldAccent(ColorScheme cs) => cs.brightness == Brightness.dark
     ? const Color(0xFF4ADE80)
     : const Color(0xFF16A34A);
-
-String? tryDecodeUtf8(List<int> bytes) {
-  if (bytes.contains(0)) {
-    return null;
-  }
-  try {
-    return utf8.decode(bytes);
-  } on FormatException {
-    return null;
-  }
-}

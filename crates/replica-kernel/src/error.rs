@@ -30,7 +30,6 @@ pub enum KernelError {
     MissingPayloadRetentionRef,
     CompressionForbiddenForObject,
     PayloadTooLarge,
-    RetainedRefsLimitExceeded,
     CrossDomainBlobForbidden,
     ContentRootMismatch,
     InvalidBlobRange,

@@ -23,8 +23,8 @@ import {
   stripRustTestsAndComments,
 } from './check.mjs';
 
-test('checkWorkspaceDag accepts registered 15-crate acyclic graph and rejects upward or un-gated wasm shell dependency', () => {
-  assert.equal(Object.keys(WORKSPACE_LAYER_DAG).length, 15);
+test('checkWorkspaceDag accepts registered 14-crate acyclic graph and rejects upward or un-gated wasm shell dependency', () => {
+  assert.equal(Object.keys(WORKSPACE_LAYER_DAG).length, 14);
   const valid = Object.entries(WORKSPACE_LAYER_DAG).map(([name, deps]) => ({
     name,
     dependencies: deps.map((d) => ({
