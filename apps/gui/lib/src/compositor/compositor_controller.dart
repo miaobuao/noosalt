@@ -3,6 +3,7 @@ import 'dart:async';
 import '../host/trusted_host_gateway.dart';
 import 'compositor_state.dart';
 import 'surface_frame_spec.dart';
+import 'worker_pool_runtime.dart';
 
 const String _capWm = 'srv:connect:kernel.wm@1';
 const String _capSpacesRead = 'srv:connect:kernel.spaces.read@1';
@@ -13,7 +14,7 @@ const String _capHostAssetWrite = 'srv:connect:kernel.host.assets.write@1';
 /// Platform-agnostic Stage transport hooks implemented by
 /// `compositor_stage_io.dart` (single native WebView + per-PID loopback origins)
 /// and `compositor_stage_web.dart` (flat opaque `srcdoc` iframes + upward MessageChannel).
-abstract interface class CompositorStageBackend {
+abstract interface class CompositorStageBackend implements WorkerPoolBackend {
   Future<void> mountSurface({
     required String surfaceId,
     required HostLaunchedProcess process,
@@ -89,6 +90,13 @@ class CompositorController {
   final TrustedHostGateway gateway;
   final CompositorStageBackend backend;
   final CompositorStateMachine state = CompositorStateMachine();
+  late final WorkerPoolRuntime workerPool = WorkerPoolRuntime(
+    backend: backend,
+    onWorkerTerminated: (pid, _) {
+      _processesByPid.remove(pid);
+      unawaited(gateway.killProcess(pid: pid).catchError((_) => const <int>[]));
+    },
+  );
   final void Function(bool safeMode)? onSafeModeChanged;
 
   static const Set<String> _foregroundHostOpMethods = <String>{
@@ -1461,6 +1469,7 @@ class CompositorController {
       await sub.cancel();
     }
     _subs.clear();
+    await workerPool.dispose();
     for (final entry in List<MapEntry<int, String>>.of(_surfaceIdByPid.entries)) {
       await backend.unmountSurface(surfaceId: entry.value, pid: entry.key);
       try {

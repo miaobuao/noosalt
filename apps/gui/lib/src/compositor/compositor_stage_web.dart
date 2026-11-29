@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 
 import '../host/trusted_host_gateway.dart';
 import '../runtime/app_web_surface_driver.dart';
+import '../runtime/worker_sandbox.dart';
 import '../ui/theme/design_tokens.dart';
 import 'compositor_controller.dart';
 import 'compositor_state.dart';
@@ -69,6 +70,25 @@ class _WebMountedSurface {
   });
 }
 
+class _WebMountedWorker {
+  final String workerId;
+  final int pid;
+  final HostLaunchedProcess process;
+  final JSObject iframe;
+  final String attachNonce;
+  int loadCount = 0;
+  JSObject? controlPort;
+  JSObject? rpcPort;
+
+  _WebMountedWorker({
+    required this.workerId,
+    required this.pid,
+    required this.process,
+    required this.iframe,
+    required this.attachNonce,
+  });
+}
+
 /// Web Flat Compositor Stage:
 /// - Single `HtmlElementView` holding flat sibling `<iframe sandbox="allow-scripts" srcdoc="...">`
 /// - NEVER enables `allow-same-origin` and NEVER calls `document.write()`
@@ -117,6 +137,11 @@ class _CompositorStageWebState extends State<CompositorStage>
       <int, _WebMountedSurface>{};
   final Map<String, _WebMountedSurface> _pendingByNonce =
       <String, _WebMountedSurface>{};
+  final Map<String, _WebMountedWorker> _workersById =
+      <String, _WebMountedWorker>{};
+  final Map<int, _WebMountedWorker> _workersByPid = <int, _WebMountedWorker>{};
+  final Map<String, _WebMountedWorker> _pendingWorkersByNonce =
+      <String, _WebMountedWorker>{};
   final WebStageSceneRuntime _scene = WebStageSceneRuntime();
   List<Map<String, Object?>> _registeredShortcuts = const [];
 
@@ -364,6 +389,10 @@ class _CompositorStageWebState extends State<CompositorStage>
     if (dataJs == null || !dataJs.typeofEquals('object')) return;
     final typeJs = dataJs['type'];
     final type = typeJs.isA<JSString>() ? (typeJs as JSString).toDart : null;
+    if (type == 'spacekernel:worker-attach') {
+      _handleWorkerAttachMessage(ev, dataJs);
+      return;
+    }
     if (type != 'spacekernel:stage-attach') return;
 
     final nonceJs = dataJs['attachNonce'];
@@ -786,6 +815,236 @@ class _CompositorStageWebState extends State<CompositorStage>
     }
   }
 
+  void _handleWorkerAttachMessage(JSObject ev, JSObject dataJs) {
+    final nonceJs = dataJs['attachNonce'];
+    final nonce =
+        nonceJs.isA<JSString>() ? (nonceJs as JSString).toDart : null;
+    if (nonce == null || nonce.isEmpty) return;
+
+    final pending = _pendingWorkersByNonce[nonce];
+    if (pending == null) return;
+
+    // Strict external channel binding: ev.source MUST equal exact bootstrap iframe.contentWindow!
+    final evSource = ev['source'];
+    final expectedWindow = pending.iframe['contentWindow'];
+    if (evSource == null ||
+        expectedWindow == null ||
+        !_jsStrictEquals(evSource, expectedWindow)) {
+      return;
+    }
+
+    final portsJs = ev['ports'];
+    if (portsJs == null || portsJs.isUndefined || portsJs.isNull) return;
+    final portsObj = portsJs as JSObject;
+    final portsLen = (portsObj['length'] as JSNumber?)?.toDartInt ?? 0;
+    if (portsLen <= 0) return;
+    final ctrlPort = portsObj['0'] as JSObject?;
+    if (ctrlPort == null) return;
+
+    // One-time nonce consumption!
+    _pendingWorkersByNonce.remove(nonce);
+    pending.controlPort = ctrlPort;
+
+    final chCtor = globalContext['MessageChannel'] as JSFunction;
+    final rpcCh = chCtor.callAsConstructor<JSObject>();
+    final hostRpcPort = rpcCh['port1'] as JSObject;
+    final workerRpcPort = rpcCh['port2'] as JSObject;
+    pending.rpcPort = hostRpcPort;
+
+    hostRpcPort['onmessage'] = ((JSObject portEv) {
+      unawaited(_onPortRpcMessage(hostRpcPort, pending.pid, portEv));
+    }).toJS;
+    hostRpcPort.callMethod<JSAny?>('start'.toJS);
+
+    ctrlPort['onmessage'] = ((JSObject ctrlEv) {
+      if (_disposed) return;
+      final msg = ctrlEv['data'] as JSObject?;
+      if (msg == null || !msg.typeofEquals('object')) return;
+      final msgType = (msg['type'] as JSString?)?.toDart ?? '';
+      if (msgType == 'spacekernel:worker-error') {
+        unawaited(
+          _controller.workerPool.terminateWorker(
+            pending.pid,
+            reason: 'worker_runtime_error',
+          ),
+        );
+      }
+    }).toJS;
+    ctrlPort.callMethod<JSAny?>('start'.toJS);
+
+    final entryRel = pending.process.entryPath
+        .replaceFirst(RegExp(r'^/+'), '')
+        .replaceFirst(RegExp(r'^app/'), '');
+    final filesPayload = <Map<String, Object?>>[
+      for (final f in pending.process.appFiles)
+        <String, Object?>{
+          'path': f.path,
+          'mime': f.mime,
+          'base64': base64Encode(f.bytes),
+        },
+    ];
+    final startMsg = <String, Object?>{
+      'type': 'spacekernel:worker-start',
+      'meta': _controller.buildSessionMeta(pending.process),
+      'entryPath': entryRel,
+      'entryCode': pending.process.entryHtml,
+      'files': filesPayload,
+    }.jsify() as JSObject;
+    startMsg['rpcPort'] = workerRpcPort;
+    final transfers = <JSAny>[workerRpcPort].toJS;
+    ctrlPort.callMethod<JSAny?>('postMessage'.toJS, startMsg, transfers);
+  }
+
+  @override
+  Future<void> mountWorker({
+    required String workerId,
+    required HostLaunchedProcess process,
+  }) async {
+    final stageRoot = _stageRoot;
+    if (_disposed || stageRoot == null) return;
+
+    final existing = _workersById[workerId];
+    if (existing != null) {
+      await terminateWorker(workerId: workerId, pid: existing.pid);
+    }
+
+    final bootNonce = _mintNonceHex();
+    final attachNonce = _mintNonceHex();
+    final bootstrapHtml = buildWebWorkerBootstrapHtml(
+      bootNonce: bootNonce,
+      attachNonce: attachNonce,
+      workerId: workerId,
+    );
+
+    final doc = globalContext['document'] as JSObject;
+    final iframe = doc.callMethod<JSObject>(
+      'createElement'.toJS,
+      'iframe'.toJS,
+    );
+    iframe['className'] = 'ns-worker-frame'.toJS;
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'data-worker-id'.toJS,
+      workerId.toJS,
+    );
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'data-pid'.toJS,
+      process.pid.toString().toJS,
+    );
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'data-role'.toJS,
+      'worker'.toJS,
+    );
+    // Strictly opaque sandbox: NEVER enable allow-same-origin!
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'sandbox'.toJS,
+      'allow-scripts'.toJS,
+    );
+    iframe.callMethod<JSAny?>(
+      'setAttribute'.toJS,
+      'referrerpolicy'.toJS,
+      'no-referrer'.toJS,
+    );
+    final style = iframe['style'] as JSObject;
+    style['position'] = 'absolute'.toJS;
+    style['left'] = '0px'.toJS;
+    style['top'] = '0px'.toJS;
+    style['width'] = '0px'.toJS;
+    style['height'] = '0px'.toJS;
+    style['border'] = '0'.toJS;
+    style['display'] = 'none'.toJS;
+    iframe['inert'] = true.toJS;
+
+    final entry = _WebMountedWorker(
+      workerId: workerId,
+      pid: process.pid,
+      process: process,
+      iframe: iframe,
+      attachNonce: attachNonce,
+    );
+    _workersById[workerId] = entry;
+    _workersByPid[process.pid] = entry;
+    _pendingWorkersByNonce[attachNonce] = entry;
+
+    iframe.callMethod<JSAny?>(
+      'addEventListener'.toJS,
+      'load'.toJS,
+      ((JSObject _) {
+        if (_disposed) return;
+        final cur = _workersById[workerId];
+        if (cur == null || !_jsStrictEquals(cur.iframe, iframe)) return;
+        cur.loadCount += 1;
+        var nestedLen = 0;
+        try {
+          final cw = iframe['contentWindow'] as JSObject?;
+          nestedLen = (cw?['length'] as JSNumber?)?.toDartInt ?? 0;
+        } catch (_) {}
+        if (cur.loadCount >= 2 || nestedLen > 0) {
+          unawaited(
+            _controller.workerPool.terminateWorker(
+              process.pid,
+              reason: cur.loadCount >= 2
+                  ? 'unexpected_reload_or_navigation'
+                  : 'nested_subframe_detected',
+            ),
+          );
+        }
+      }).toJS,
+    );
+
+    iframe['srcdoc'] = bootstrapHtml.toJS;
+    stageRoot.callMethod<JSAny?>('appendChild'.toJS, iframe);
+  }
+
+  @override
+  Future<void> terminateWorker({
+    required String workerId,
+    required int pid,
+  }) async {
+    final entry = _workersById.remove(workerId) ?? _workersByPid.remove(pid);
+    _workersByPid.remove(pid);
+    if (entry != null) {
+      _pendingWorkersByNonce.remove(entry.attachNonce);
+      try {
+        entry.controlPort?.callMethod<JSAny?>(
+          'postMessage'.toJS,
+          <String, Object?>{'type': 'spacekernel:worker-terminate'}.jsify(),
+        );
+      } catch (_) {}
+      try {
+        entry.controlPort?.callMethod<JSAny?>('close'.toJS);
+      } catch (_) {}
+      try {
+        entry.rpcPort?.callMethod<JSAny?>('close'.toJS);
+      } catch (_) {}
+      try {
+        entry.iframe['inert'] = true.toJS;
+        entry.iframe['srcdoc'] = ''.toJS;
+        entry.iframe.callMethod<JSAny?>('remove'.toJS);
+      } catch (_) {}
+    }
+  }
+
+  @override
+  void pushWorkerEvent(
+    int pid,
+    String eventName,
+    Map<String, Object?> payload,
+  ) {
+    if (_disposed) return;
+    final port = _workersByPid[pid]?.rpcPort;
+    if (port == null) return;
+    try {
+      port.callMethod<JSAny?>(
+        'postMessage'.toJS,
+        <String, Object?>{'event': eventName, ...payload}.jsify(),
+      );
+    } catch (_) {}
+  }
+
   @override
   void applyFrame({
     required String shellLayer,
@@ -837,8 +1096,7 @@ class _CompositorStageWebState extends State<CompositorStage>
     Map<String, Object?> payload,
   ) {
     if (_disposed) return;
-    final entry = _surfacesByPid[pid];
-    final port = entry?.port;
+    final port = _surfacesByPid[pid]?.port ?? _workersByPid[pid]?.rpcPort;
     if (port == null) return;
     try {
       port.callMethod<JSAny?>(

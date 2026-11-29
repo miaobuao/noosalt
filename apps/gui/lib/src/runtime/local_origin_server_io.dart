@@ -9,6 +9,7 @@ import '../rust/api/dto.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 import 'host_http_proxy_stub.dart';
+import 'worker_sandbox.dart';
 
 const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
 const String _capNetHttpPrefix = 'io:http:';
@@ -17,6 +18,8 @@ const String _capHostAssetWrite = 'srv:connect:kernel.host.assets.write@1';
 const int _hostAssetHttpChunkBytes = 1024 * 1024;
 const String _hostAssetRoutePrefix = '/_spacekernel/host-asset/';
 const String _bootEntryPrefix = '/_spacekernel_boot_';
+const String _workerBootRoutePrefix = '/_spacekernel/worker-boot/';
+const String _workerEntryRoutePrefix = '/_spacekernel/worker-entry/';
 
 typedef LocalOriginRpcHandler = Future<Object?> Function(
   BigInt pid,
@@ -33,6 +36,18 @@ final class ChildOriginRole extends LocalOriginRole {
   final int? desktopPort;
 
   const ChildOriginRole({this.desktopPort});
+}
+
+final class WorkerOriginRole extends LocalOriginRole {
+  final int stagePort;
+  final String workerId;
+  final String terminateToken;
+
+  const WorkerOriginRole({
+    required this.stagePort,
+    required this.workerId,
+    required this.terminateToken,
+  });
 }
 
 enum _BootPhase { awaitingEntry, awaitingSdk, ready }
@@ -263,6 +278,7 @@ class LocalOriginServer {
   late final Set<String> _allowedHosts;
   late final Set<String> _allowedOrigins;
   late final String _cspHeaderValue;
+  final String _workerScriptNonce = _mintRandom256BitHex();
 
   LocalOriginServer._({
     required this.pid,
@@ -311,6 +327,15 @@ class LocalOriginServer {
             "frame-ancestors $ancestor; "
             "frame-src 'none'; "
             "object-src 'none';";
+      case WorkerOriginRole(:final stagePort):
+        _cspHeaderValue =
+            "default-src 'none'; base-uri 'none'; form-action 'none'; "
+            "script-src 'nonce-$_workerScriptNonce'; "
+            "worker-src 'self'; child-src 'self'; "
+            "connect-src 'self' ws://localhost:$port; "
+            "frame-ancestors http://localhost:$stagePort; "
+            "frame-src 'none'; "
+            "object-src 'none';";
     }
 
     final entryDir = _dirOf(_normalizeRel(process.entryPath));
@@ -325,6 +350,57 @@ class LocalOriginServer {
 
     _v4Server.listen(_handleRequest, onError: (_) {});
     _v6Server?.listen(_handleRequest, onError: (_) {});
+  }
+
+  /// Starts a per-worker loopback origin server serving an isolated zero-app-code
+  /// bootstrap document (`/_spacekernel/worker-boot/<secret>`) and strict CSP
+  /// worker script endpoint (`/_spacekernel/worker-entry/<secret>`).
+  static Future<LocalOriginServer> startForWorkerHostProcess({
+    required HostLaunchedProcess process,
+    required int stagePort,
+    required String workerId,
+    required Map<String, Object?> Function() sessionMetaBuilder,
+    required LocalOriginRpcHandler onRpc,
+    required LocalOriginErrorEncoder encodeError,
+    HostHttpTargetPolicy? httpTargetPolicy,
+  }) {
+    final dto = LaunchedProcessDto(
+      pid: BigInt.from(process.pid),
+      ppid: process.ppid != null ? BigInt.from(process.ppid!) : null,
+      kind: ProcessKindDto.service,
+      appId: process.appId,
+      sourceSpaceHex: process.sourceSpaceHex,
+      name: process.name,
+      iconDataUrl: process.iconDataUrl,
+      scope: process.scope == 'home' ? DomainKindDto.home : DomainKindDto.space,
+      uiKit: false,
+      launchType: LaunchTypeDto.singleton,
+      treeHashHex: process.treeHashHex,
+      entryPath: process.entryPath,
+      entryHtml: process.entryHtml,
+      appFiles: [
+        for (final f in process.appFiles)
+          AppBundleFileDto(path: f.path, mime: f.mime, bytes: f.bytes),
+      ],
+      mounts: const [],
+      capabilities: process.capabilities,
+      httpHosts: process.httpHosts,
+    );
+    return start(
+      process: dto,
+      role: WorkerOriginRole(
+        stagePort: stagePort,
+        workerId: workerId,
+        terminateToken: _mintRandom256BitHex(),
+      ),
+      sdkJsBytes: Uint8List(0),
+      tokens: const <String, String>{},
+      isDark: false,
+      sessionMetaBuilder: sessionMetaBuilder,
+      onRpc: onRpc,
+      encodeError: encodeError,
+      httpTargetPolicy: httpTargetPolicy,
+    );
   }
 
   /// Starts a per-process loopback server from the pure host boundary
@@ -461,7 +537,17 @@ class LocalOriginServer {
   // Root-level single-use boot route so relative asset links in entry HTML
   // (e.g. `./assets/style.css`) resolve to `/assets/...` during HTML preload
   // scanning before `spacekernel.js` runs `history.replaceState(..., "/")`.
-  String get launchUrl => 'http://localhost:$port$_bootEntryPrefix$bootSecret';
+  // Worker servers instead expose `/_spacekernel/worker-boot/<bootSecret>`.
+  String get launchUrl => switch (role) {
+    ChildOriginRole() => 'http://localhost:$port$_bootEntryPrefix$bootSecret',
+    WorkerOriginRole() =>
+      'http://localhost:$port$_workerBootRoutePrefix$bootSecret',
+  };
+
+  String? get workerTerminateToken => switch (role) {
+    WorkerOriginRole(:final terminateToken) => terminateToken,
+    ChildOriginRole() => null,
+  };
 
   String get cspHeaderValue => _cspHeaderValue;
 
@@ -630,6 +716,16 @@ class LocalOriginServer {
         return;
       }
 
+      if (path.startsWith(_workerBootRoutePrefix)) {
+        await _handleWorkerBootDocument(req, path);
+        return;
+      }
+
+      if (path.startsWith(_workerEntryRoutePrefix)) {
+        await _handleWorkerEntryScript(req, path);
+        return;
+      }
+
       if (path.startsWith(_bootEntryPrefix)) {
         await _handleBootDocument(req, path);
         return;
@@ -657,7 +753,89 @@ class LocalOriginServer {
     }
   }
 
+  Future<void> _handleWorkerBootDocument(HttpRequest req, String path) async {
+    final workerRole = role;
+    if (workerRole is! WorkerOriginRole) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'not found');
+      return;
+    }
+    if (req.method != 'GET') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
+    final providedSecret = path.substring(_workerBootRoutePrefix.length);
+    if (providedSecret.isEmpty ||
+        providedSecret.contains('/') ||
+        _bootPhase != _BootPhase.awaitingEntry ||
+        !_constantTimeEquals(providedSecret, bootSecret)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+      return;
+    }
+    _bootPhase = _BootPhase.awaitingSdk;
+    final entryRel = _normalizeRel(process.entryPath);
+    final html = buildNativeWorkerBootstrapHtml(
+      scriptNonce: _workerScriptNonce,
+      workerEntryUrl: '$_workerEntryRoutePrefix$sdkBootSecret',
+      appEntryUrl: '/$entryRel',
+      workerId: workerRole.workerId,
+      stagePort: workerRole.stagePort,
+      ownPort: port,
+      rpcToken: rpcToken,
+      terminateToken: workerRole.terminateToken,
+      meta: _sessionMetaBuilder(),
+    );
+    _applySecurityHeaders(req.response);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'text/html; charset=utf-8',
+    );
+    req.response.add(utf8.encode(html));
+    await req.response.close();
+  }
+
+  Future<void> _handleWorkerEntryScript(HttpRequest req, String path) async {
+    if (role is! WorkerOriginRole) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'not found');
+      return;
+    }
+    if (req.method != 'GET') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
+    final providedSecret = path.substring(_workerEntryRoutePrefix.length);
+    if (providedSecret.isEmpty ||
+        providedSecret.contains('/') ||
+        _bootPhase != _BootPhase.awaitingSdk ||
+        !_constantTimeEquals(providedSecret, sdkBootSecret)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+      return;
+    }
+    _bootPhase = _BootPhase.ready;
+    _applySecurityHeaders(req.response);
+    req.response.headers.set('Content-Security-Policy', kNativeWorkerScriptCsp);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'text/javascript; charset=utf-8',
+    );
+    req.response.add(utf8.encode(buildIsolatedWorkerPreludeJs()));
+    await req.response.close();
+  }
+
   Future<void> _handleBootDocument(HttpRequest req, String path) async {
+    if (role is WorkerOriginRole) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'not found');
+      return;
+    }
     if (req.method != 'GET') {
       await _sendStatus(
         req.response,
@@ -774,7 +952,10 @@ class LocalOriginServer {
       return;
     }
     _applySecurityHeaders(req.response);
-    if (lowerMime.startsWith('image/svg+xml') || rel.toLowerCase().endsWith('.svg')) {
+    if (role is WorkerOriginRole) {
+      req.response.headers.set('Content-Security-Policy', kNativeWorkerScriptCsp);
+    } else if (lowerMime.startsWith('image/svg+xml') ||
+        rel.toLowerCase().endsWith('.svg')) {
       req.response.headers.set(
         'Content-Security-Policy',
         "default-src 'none'; style-src 'unsafe-inline'; sandbox",

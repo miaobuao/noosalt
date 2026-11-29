@@ -56,6 +56,35 @@ class _FakeStageBackend implements CompositorStageBackend {
     unmounted.add((surfaceId: surfaceId, pid: pid));
   }
 
+  final List<({String workerId, int pid, HostLaunchedProcess process})>
+  mountedWorkers = [];
+  final List<({String workerId, int pid})> terminatedWorkers = [];
+
+  @override
+  Future<void> mountWorker({
+    required String workerId,
+    required HostLaunchedProcess process,
+  }) async {
+    mountedWorkers.add((workerId: workerId, pid: process.pid, process: process));
+  }
+
+  @override
+  Future<void> terminateWorker({
+    required String workerId,
+    required int pid,
+  }) async {
+    terminatedWorkers.add((workerId: workerId, pid: pid));
+  }
+
+  @override
+  void pushWorkerEvent(
+    int pid,
+    String eventName,
+    Map<String, Object?> payload,
+  ) {
+    events.add((pid: pid, eventName: eventName, payload: payload));
+  }
+
   @override
   void applyFrame({
     required String shellLayer,

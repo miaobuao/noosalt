@@ -372,6 +372,82 @@ class _CompositorStageIoState extends State<CompositorStage>
   }
 
   @override
+  Future<void> mountWorker({
+    required String workerId,
+    required HostLaunchedProcess process,
+  }) async {
+    final stage = _stageServer;
+    if (_disposed || stage == null) return;
+
+    final prev = _processServers.remove(process.pid);
+    if (prev != null) {
+      await prev.close();
+    }
+
+    final server = await LocalOriginServer.startForWorkerHostProcess(
+      process: process,
+      stagePort: stage.port,
+      workerId: workerId,
+      sessionMetaBuilder: () => _controller.buildSessionMeta(process),
+      onRpc: (pid, method, params, {connectionId}) => _controller.dispatchRpc(
+        pid.toInt(),
+        method,
+        params,
+        connectionId: connectionId,
+      ),
+      encodeError: _controller.encodeError,
+      httpTargetPolicy: widget.gateway.httpTargetPolicyForPid(process.pid),
+    );
+    if (_disposed) {
+      await server.close();
+      return;
+    }
+
+    _processServers[process.pid] = server;
+    await _syncAllowedPorts();
+    if (_driverActive) {
+      await _driver.clearOriginData(viewId: _viewId, origin: server.origin);
+    }
+
+    stage.sendControl(<String, Object?>{
+      'type': 'mount_worker',
+      'workerId': workerId,
+      'pid': process.pid,
+      'launchUrl': server.launchUrl,
+      'origin': server.origin,
+      'terminateToken': server.workerTerminateToken ?? '',
+    });
+  }
+
+  @override
+  Future<void> terminateWorker({
+    required String workerId,
+    required int pid,
+  }) async {
+    _stageServer?.sendControl(<String, Object?>{
+      'type': 'unmount_worker',
+      'workerId': workerId,
+      'pid': pid,
+    });
+    final server = _processServers.remove(pid);
+    if (server != null) {
+      final origin = server.origin;
+      await server.close();
+      if (_driverActive) {
+        await _driver.clearOriginData(viewId: _viewId, origin: origin);
+      }
+      await _syncAllowedPorts();
+    }
+  }
+
+  @override
+  void pushWorkerEvent(
+    int pid,
+    String eventName,
+    Map<String, Object?> payload,
+  ) => pushProcessEvent(pid, eventName, payload);
+
+  @override
   void applyFrame({
     required String shellLayer,
     required List<Map<String, Object?>> surfaces,
