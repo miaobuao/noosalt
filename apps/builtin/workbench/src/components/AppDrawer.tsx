@@ -75,6 +75,9 @@ function spaceMonogram(name: string): string {
 function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): boolean {
   if (pkg.provides.includes(CONTRACT_SURFACE_WM)) return false;
   if (pkg.scope === "home") return false;
+  if (Array.isArray(pkg.units) && pkg.units.length > 0) {
+    if (!pkg.units.some((u) => u.kind === "Surface")) return false;
+  }
   if (
     space.isPersonal &&
     (pkg.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||

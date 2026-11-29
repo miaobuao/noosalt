@@ -73,11 +73,70 @@
             }
           },
           {
+            "id": "vfs:mount",
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "rw"
+            },
+            "reason": {
+              "en": "Store your private contact aliases in your personal encrypted app data",
+              "zh": "在个人加密应用数据中保存你的私密联系人备注名"
+            }
+          },
+          {
             "id": "srv:connect",
             "arguments": {
               "contracts": [
                 "kernel.portal.pick@1"
               ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "directory",
+        "kind": "service",
+        "entry": "directory-worker.js",
+        "exported": true,
+        "provides": [
+          "std.members.directory@1"
+        ],
+        "capabilities": [
+          {
+            "id": "srv:connect",
+            "arguments": {
+              "contracts": [
+                "kernel.domains.all.read@1"
+              ]
+            },
+            "reason": {
+              "en": "Serve read-only Space member rosters to authorized apps over /srv",
+              "zh": "通过 /srv 向已授权应用提供只读空间成员名册查询"
+            }
+          },
+          {
+            "id": "vfs:mount",
+            "arguments": {
+              "scope": "all_spaces",
+              "node": "members",
+              "mode": "ro"
+            },
+            "reason": {
+              "en": "Read member profiles across joined Spaces for read-only directory queries",
+              "zh": "只读查询已加入空间中的成员公开资料"
+            }
+          },
+          {
+            "id": "vfs:mount",
+            "arguments": {
+              "scope": "current_space",
+              "node": "own_data",
+              "mode": "ro"
+            },
+            "reason": {
+              "en": "Apply your private contact aliases to read-only member directory responses",
+              "zh": "在只读成员目录查询结果中应用你的私密联系人备注"
             }
           }
         ]

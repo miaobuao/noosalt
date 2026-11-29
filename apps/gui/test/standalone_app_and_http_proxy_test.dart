@@ -100,12 +100,6 @@ class _NoopUiDelegate implements HostUiDelegate {
   final List<String> openedSecurityActions = [];
 
   @override
-  Future<bool> showSetHostAssetConfirm({
-    required String appName,
-    required HostAssetSourceInfoDto source,
-  }) async => false;
-
-  @override
   Future<bool> confirmRevokeGrant({
     required String spaceName,
     required String grantIdHex,

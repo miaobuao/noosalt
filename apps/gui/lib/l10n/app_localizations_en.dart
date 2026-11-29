@@ -857,33 +857,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'This removes the Space from your list, deletes all local Space data and cache on this device, and disconnects from other members so you will no longer receive updates. It does not affect other members or rotate Space keys. To rejoin later, you will need a new invitation or another signed-in device.';
 
   @override
-  String get capSysSetHostAsset =>
-      'Request setting a media file as a device-local host asset';
-
-  @override
-  String get setHostAssetConfirmTitle => 'Set device media asset?';
-
-  @override
-  String setHostAssetConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-    String slot,
-  ) {
-    return '$app wants to set \"$fileName\" ($kind, $size) for slot \"$slot\" on this device.';
-  }
-
-  @override
-  String get setWallpaperKindImage => 'Image';
-
-  @override
-  String get setWallpaperKindVideo => 'Video';
-
-  @override
-  String get setHostAssetConfirmAction => 'Apply asset';
-
-  @override
   String get confirmRevokeGrantTitle => 'Revoke invitation?';
 
   @override
@@ -1057,4 +1030,12 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get portalPickerReadOnlyRoleNote =>
       'You have read-only access in this Space';
+
+  @override
+  String get capSrvConnectAny => 'Connect to approved app services';
+
+  @override
+  String capSrvConnectContract(String contract) {
+    return 'Connect to $contract';
+  }
 }

@@ -195,19 +195,6 @@ class _StubUiDelegate implements HostUiDelegate {
     onConfirm,
   }) async => null;
 
-  bool confirmHostAssetResult = true;
-  final List<(String appName, HostAssetSourceInfoDto source)>
-      hostAssetConfirmCalls = [];
-
-  @override
-  Future<bool> showSetHostAssetConfirm({
-    required String appName,
-    required HostAssetSourceInfoDto source,
-  }) async {
-    hostAssetConfirmCalls.add((appName, source));
-    return confirmHostAssetResult;
-  }
-
   @override
   Future<bool> confirmRevokeGrant({
     required String spaceName,
@@ -477,7 +464,6 @@ class _RpcTestGateway implements ClientGateway {
         capIntentOpen,
         capIntentSaveAs,
         capIntentPickFiles,
-        capIntentSetHostAsset,
         capShellExec,
       ],
     );
@@ -699,64 +685,6 @@ class _RpcTestGateway implements ClientGateway {
       creatorUserHex: _ownerHex,
     ),
   ];
-
-  String _computeSourcePin(String path, Uint8List data) =>
-      'pin:$path:${data.length}:${data.isEmpty ? 0 : data.first}:${data.isEmpty ? 0 : data.last}';
-
-  @override
-  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-  }) async {
-    final data = files[path] ?? Uint8List(0);
-    final name = path.split('/').last;
-    final isVideo = name.endsWith('.mp4') || name.endsWith('.webm');
-    return HostAssetSourceInfoDto(
-      slot: slot,
-      fileName: name,
-      mime: isVideo ? 'video/mp4' : 'image/png',
-      kind: isVideo ? HostAssetMediaKindDto.video : HostAssetMediaKindDto.image,
-      sizeBytes: BigInt.from(data.length),
-      sourcePin: _computeSourcePin(path, data),
-    );
-  }
-
-  @override
-  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-    required String expectedSourcePin,
-  }) async {
-    seenSourcePins.add(expectedSourcePin);
-    final src = await sysInspectHostAssetSource(
-      nodeId: nodeId,
-      callerPid: callerPid,
-      slot: slot,
-      path: path,
-    );
-    if (src.sourcePin != expectedSourcePin) {
-      throw const ClientErrorDto(
-        code: ClientErrorCodeDto.conflict,
-        message: 'host asset source changed during confirmation',
-      );
-    }
-    _hostAssetRev++;
-    hostAssetBytes[slot] = Uint8List.fromList(files[path] ?? const <int>[]);
-    final info = HostAssetInfoDto(
-      slot: slot,
-      revision: BigInt.from(_hostAssetRev),
-      fileName: src.fileName,
-      mime: src.mime,
-      kind: src.kind,
-      sizeBytes: src.sizeBytes,
-    );
-    hostAssets[slot] = info;
-    return info;
-  }
 
   @override
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) async =>
@@ -1034,6 +962,40 @@ class _RpcTestGateway implements ClientGateway {
         _hostAssetRev++;
         final fileName = decoded['fileName']?.toString() ?? 'asset.bin';
         final bytes = binaryPayload ?? Uint8List(0);
+        final isVideo =
+            fileName.endsWith('.mp4') || fileName.endsWith('.webm');
+        hostAssetBytes[slot] = Uint8List.fromList(bytes);
+        final info = HostAssetInfoDto(
+          slot: slot,
+          revision: BigInt.from(_hostAssetRev),
+          fileName: fileName,
+          mime: isVideo ? 'video/mp4' : 'image/png',
+          kind: isVideo
+              ? HostAssetMediaKindDto.video
+              : HostAssetMediaKindDto.image,
+          sizeBytes: BigInt.from(bytes.length),
+        );
+        hostAssets[slot] = info;
+        return ServiceCallResponseDto(
+          resultJson: jsonEncode(<String, Object?>{
+            'asset': <String, Object?>{
+              'slot': info.slot,
+              'revision': info.revision.toInt(),
+              'fileName': info.fileName,
+              'mime': info.mime,
+              'kind': info.kind == HostAssetMediaKindDto.video
+                  ? 'video'
+                  : 'image',
+              'sizeBytes': info.sizeBytes.toInt(),
+            },
+          }),
+        );
+      }
+      if (method == 'commitFromVfs') {
+        _hostAssetRev++;
+        final path = decoded['path']?.toString() ?? '';
+        final bytes = files[path] ?? Uint8List(0);
+        final fileName = path.split('/').last;
         final isVideo =
             fileName.endsWith('.mp4') || fileName.endsWith('.webm');
         hostAssetBytes[slot] = Uint8List.fromList(bytes);
@@ -2823,13 +2785,13 @@ void main() {
   );
 
   test(
-    'host asset portal sys.setHostAsset confirmation, fail-closed sourcePin, and LocalOriginServer HTTP 206 Range streaming',
+    'host.commitAssetFromVfs streams media from transferred VFS path and LocalOriginServer serves HTTP 206 Range',
     () async {
       final gateway = _RpcTestGateway();
       final videoPayload = Uint8List.fromList(
         List<int>.generate(1024, (i) => i & 0xff),
       );
-      gateway.files['/space/loop.mp4'] = videoPayload;
+      gateway.files['/open/h_backdrop_1'] = videoPayload;
 
       final controller = WorkspaceController(
         gateway: gateway,
@@ -2863,7 +2825,7 @@ void main() {
         entryHtml: '<html></html>',
         appFiles: const [],
         mounts: const [],
-        capabilities: const [capWm, capHostAssetRead],
+        capabilities: const [capWm, capHostAssetRead, capHostAssetWrite],
         httpHosts: const [],
       );
       dispatcher.registerDesktop(desktopProc);
@@ -2895,33 +2857,31 @@ void main() {
         controller.dispose();
       });
 
-      // 1. User cancels portal confirmation -> no host asset committed.
-      uiDelegate.confirmHostAssetResult = false;
-      final cancelled = await dispatcher.dispatch(
-        filesPid,
-        'sys.setHostAsset',
-        {'slot': testBackdropSlot, 'path': '/space/loop.mp4'},
+      // 1. Unauthorized child lacking kernel.host.assets.write@1 is rejected.
+      await expectLater(
+        dispatcher.dispatch(filesPid, 'host.commitAssetFromVfs', {
+          'slot': testBackdropSlot,
+          'path': '/open/h_backdrop_1',
+        }),
+        throwsA(isA<HostRpcException>()),
       );
-      expect((cancelled as Map)['status'], 'cancelled');
       expect(controller.cachedHostAsset(testBackdropSlot), isNull);
-      expect(uiDelegate.hostAssetConfirmCalls.length, 1);
 
-      // 2. User approves portal confirmation -> host asset committed with sourcePin & cached on controller.
-      uiDelegate.confirmHostAssetResult = true;
+      // 2. Workbench (holding kernel.host.assets.write@1) commits from transferred /open/<handle> path.
+      gateway.files['/open/h_backdrop_1/loop.mp4'] = videoPayload;
       final applied = await dispatcher.dispatch(
-        filesPid,
-        'sys.setHostAsset',
-        {'slot': testBackdropSlot, 'path': '/space/loop.mp4'},
+        desktopProc.pid,
+        'host.commitAssetFromVfs',
+        {'slot': testBackdropSlot, 'path': '/open/h_backdrop_1/loop.mp4'},
       );
-      expect((applied as Map)['status'], 'applied');
-      expect(gateway.seenSourcePins, hasLength(1));
+      expect(((applied as Map)['asset'] as Map)['fileName'], 'loop.mp4');
       expect(controller.cachedHostAsset(testBackdropSlot)?.fileName, 'loop.mp4');
       expect(
         controller.cachedHostAsset(testBackdropSlot)?.kind,
         HostAssetMediaKindDto.video,
       );
 
-      // 3. Workbench server (with sys:host:asset_read) serves HTTP 206 Partial Content Range streaming.
+      // 3. Workbench server (with kernel.host.assets.read@1) serves HTTP 206 Partial Content Range streaming.
       final rev = controller.cachedHostAsset(testBackdropSlot)!.revision;
       final assetUri = Uri.parse(
         'http://localhost:${desktopServer.port}/_spacekernel/host-asset/$testBackdropSlot/$rev',
@@ -2939,7 +2899,7 @@ void main() {
       );
       expect(body, videoPayload.sublist(100, 200));
 
-      // 4. Unauthorized child process (without sys:host:asset_read / sys:host:asset_write) gets 403.
+      // 4. Unauthorized child process (without kernel.host.assets.read@1 / write@1) gets 403.
       final deniedReq = await client.getUrl(
         Uri.parse(
           'http://localhost:${filesServer.port}/_spacekernel/host-asset/$testBackdropSlot/$rev',

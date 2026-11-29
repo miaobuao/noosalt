@@ -408,24 +408,20 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
     session.devices = nextDevices;
 
     if (session.label == null) {
-      try {
-        final profile = await gateway.getSelfProfile(nodeId: id);
-        final syncedName = profile.defaultDisplayName?.trim();
-        if (syncedName != null &&
-            syncedName.isNotEmpty &&
-            !_disposed &&
-            !session.disposed &&
-            session.nodeId == id &&
-            session.label == null) {
+      final syncedName = session.status?.defaultDisplayName?.trim();
+      if (syncedName != null && syncedName.isNotEmpty) {
+        try {
           final normalized = await gateway.renameAccount(
             rootDir: dataDir,
             accountId: session.accountId,
             label: syncedName,
           );
-          session.label = normalized;
+          if (!_disposed && !session.disposed && session.nodeId == id) {
+            session.label = normalized;
+          }
+        } catch (_) {
+          // Local account label update is best-effort.
         }
-      } catch (_) {
-        // Personal Space may not have synced member profile yet.
       }
     }
 

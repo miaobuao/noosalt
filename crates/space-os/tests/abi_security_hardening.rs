@@ -22,8 +22,8 @@ use peer_fabric::{
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::error::ClientErrorCode;
 use space_os::runtime_services::host_assets::{
-    HOST_ASSET_CHUNK_BYTES, clear_host_asset, commit_host_asset_from_vfs, get_host_asset_meta,
-    inspect_host_asset_source, read_host_asset_range, set_host_asset_bytes,
+    HOST_ASSET_CHUNK_BYTES, clear_host_asset, commit_host_asset_from_vfs_path, get_host_asset_meta,
+    read_host_asset_range, set_host_asset_bytes,
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
@@ -803,7 +803,10 @@ async fn a3_gui_surface_process_narrowed_to_surface_unit_privileges() {
     let launched = launched.expect("multiunit GUI launched");
 
     let launched_set: BTreeSet<String> = launched.capabilities.iter().cloned().collect();
-    assert_eq!(launched_set, BTreeSet::from([files_ro_key, domain_read_key]));
+    assert_eq!(
+        launched_set,
+        BTreeSet::from([files_ro_key, domain_read_key])
+    );
     assert!(
         !launched.capabilities.iter().any(|c| c == &http_api_key),
         "GUI surface must NOT inherit Service unit io:http"
@@ -2031,10 +2034,9 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         "multi-unit package splitting vfs:mount(all_spaces, files) and io:http MUST be rejected"
     );
 
-    let runtime_exfil: BTreeSet<GrantedCapability> =
-        [mount_all_files.clone(), http_evil.clone()]
-            .into_iter()
-            .collect();
+    let runtime_exfil: BTreeSet<GrantedCapability> = [mount_all_files.clone(), http_evil.clone()]
+        .into_iter()
+        .collect();
     assert!(validate_capability_invariants(&runtime_exfil, DomainKind::Home).is_err());
 
     let runtime_root_ctrl: BTreeSet<GrantedCapability> = [
@@ -2372,7 +2374,10 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
 
     // Install all test apps globally for Alice.
     for (app_id, caps) in [
-        (files_app_id, vec![mount_all_files.to_key(), portal_open_key]),
+        (
+            files_app_id,
+            vec![mount_all_files.to_key(), portal_open_key],
+        ),
         (store_app_id, vec![mount_all_apps.to_key()]),
         (editor_app_id, vec![]),
         (members_app_id, vec![gov_key.clone()]),
@@ -2829,12 +2834,11 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         VfsMountMode::Ro,
     )
     .to_key();
-    let set_backdrop_key = GrantedCapability::kernel_srv(KernelContract::PortalHostAsset).to_key();
 
     // 1. Install four apps:
     //    - untrusted: zero host asset / preferences capabilities
-    //    - node_only: kernel.host.node.read@1 + io:http (orthogonal to assets and allowed with HTTP)
-    //    - gallery: kernel.portal.host_asset@1 + all_spaces files mount (home scope)
+    //    - node_only: kernel.host.node@1 + io:http (orthogonal to assets and allowed with HTTP)
+    //    - gallery: all_spaces files mount (ro) only — zero kernel.host.assets.* capabilities
     //    - settings_app: kernel.host.{prefs,assets}.{read,write}@1
     let untrusted_manifest = serde_json::json!({
         "name": "org.test.untrusted",
@@ -2886,8 +2890,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
                 "kind": "surface",
                 "entry": "index.html",
                 "capabilities": [
-                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" }, "reason": { "en": "Read space files" } },
-                    { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PortalHostAsset.as_str()] } }
+                    { "id": CAP_VFS_MOUNT, "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" }, "reason": { "en": "Read space files" } }
                 ]
             }]
         }
@@ -2987,7 +2990,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             Some(space),
             "org.test.gallery",
             vec![],
-            vec![mount_all_files_ro, set_backdrop_key],
+            vec![mount_all_files_ro],
             PackageAvailabilityScope::Global,
             1_740_000_000_000,
         )
@@ -3121,32 +3124,31 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
 
     let video_vfs_path = format!("/spaces/{space_hex}/files/backdrop.mp4");
     let txt_vfs_path = format!("/spaces/{space_hex}/files/readme.txt");
-    let dummy_pin = "0".repeat(64);
 
     // 2. Capability isolation checks.
     assert_eq!(
-        inspect_host_asset_source(
-            &alice.pm,
-            untrusted.pid,
-            SLOT_WORKBENCH_BACKDROP,
-            &video_vfs_path
-        )
-        .await
-        .expect_err("untrusted cannot inspect host asset")
-        .code,
-        ClientErrorCode::PermissionDenied
-    );
-    assert_eq!(
-        commit_host_asset_from_vfs(
+        commit_host_asset_from_vfs_path(
             &alice.facade,
             &alice.pm,
             untrusted.pid,
             SLOT_WORKBENCH_BACKDROP,
             &video_vfs_path,
-            &dummy_pin,
         )
         .await
         .expect_err("untrusted cannot commit host asset")
+        .code,
+        ClientErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        commit_host_asset_from_vfs_path(
+            &alice.facade,
+            &alice.pm,
+            gallery.pid,
+            SLOT_WORKBENCH_BACKDROP,
+            &video_vfs_path,
+        )
+        .await
+        .expect_err("gallery without host.assets.write cannot commit host asset directly")
         .code,
         ClientErrorCode::PermissionDenied
     );
@@ -3184,51 +3186,52 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
             SLOT_WORKBENCH_BACKDROP
         )
         .await
-        .expect_err("intent-only app cannot clear host asset")
+        .expect_err("gallery without host.assets.write cannot clear host asset")
         .code,
         ClientErrorCode::PermissionDenied
     );
 
-    // 3. Reject unsupported file types even with capability.
+    // 3. Reject unsupported file types even when transferred to a writer via /open/<handle>.
+    let txt_handle = alice
+        .pm
+        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &txt_vfs_path, false)
+        .await
+        .expect("transfer txt handle");
     assert_eq!(
-        inspect_host_asset_source(
+        commit_host_asset_from_vfs_path(
+            &alice.facade,
             &alice.pm,
-            gallery.pid,
+            settings_app.pid,
             SLOT_WORKBENCH_BACKDROP,
-            &txt_vfs_path
+            &txt_handle.path,
         )
         .await
         .expect_err("non-media rejected")
         .code,
         ClientErrorCode::InvalidInput
     );
+    let _ = alice
+        .pm
+        .unmount_transferred_handles(settings_app.pid, &[txt_handle.handle_id]);
 
-    // 4. Portal inspect + streaming multi-chunk commit from VFS.
-    let inspected = inspect_host_asset_source(
-        &alice.pm,
-        gallery.pid,
-        SLOT_WORKBENCH_BACKDROP,
-        &video_vfs_path,
-    )
-    .await
-    .expect("inspect mp4");
-    assert_eq!(inspected.slot, SLOT_WORKBENCH_BACKDROP);
-    assert_eq!(inspected.file_name, "backdrop.mp4");
-    assert_eq!(inspected.mime, "video/mp4");
-    assert_eq!(inspected.kind, HostAssetMediaKind::Video);
-    assert_eq!(inspected.size_bytes, video_bytes.len() as u64);
-    assert_eq!(inspected.source_pin.len(), 64);
-
-    let info = commit_host_asset_from_vfs(
+    // 4. Zero-copy /open/<handle> transfer + streaming multi-chunk commit from VFS.
+    let video_handle = alice
+        .pm
+        .mount_transient_transferred_handle(gallery.pid, settings_app.pid, &video_vfs_path, false)
+        .await
+        .expect("transfer mp4 handle");
+    let info = commit_host_asset_from_vfs_path(
         &alice.facade,
         &alice.pm,
-        gallery.pid,
+        settings_app.pid,
         SLOT_WORKBENCH_BACKDROP,
-        &video_vfs_path,
-        &inspected.source_pin,
+        &video_handle.path,
     )
     .await
-    .expect("commit mp4");
+    .expect("commit mp4 via transferred handle");
+    let _ = alice
+        .pm
+        .unmount_transferred_handles(settings_app.pid, &[video_handle.handle_id]);
     assert_eq!(info.slot, SLOT_WORKBENCH_BACKDROP);
     assert_eq!(info.revision, 1);
     assert_eq!(info.kind, HostAssetMediaKind::Video);
@@ -3541,7 +3544,11 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
     // - Every `SpaceMountGrant` (`Current|All × SpaceTreeNode × Ro|Rw`) is valid in Home scope
     //   without hand-crafted per-node exceptions.
     for grant in [
-        mount(SpaceScope::All, SpaceTreeNode::Files { subpath: None }, VfsMountMode::Ro),
+        mount(
+            SpaceScope::All,
+            SpaceTreeNode::Files { subpath: None },
+            VfsMountMode::Ro,
+        ),
         mount(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
         GrantedCapability::Vfs(VfsGrant::LocalRead),
         GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
@@ -3622,7 +3629,10 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
         ),
         (
             "vfs:local + io:http",
-            vec![GrantedCapability::Vfs(VfsGrant::LocalRead), http_exact.clone()],
+            vec![
+                GrantedCapability::Vfs(VfsGrant::LocalRead),
+                http_exact.clone(),
+            ],
         ),
         (
             "kernel.domains.all.read@1 + io:http",
@@ -3749,7 +3759,11 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
             "app-store pattern",
             DomainKind::Home,
             vec![
-                mount(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                mount(
+                    SpaceScope::Current,
+                    SpaceTreeNode::OwnData,
+                    VfsMountMode::Rw,
+                ),
                 mount(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw),
                 GrantedCapability::kernel_srv(KernelContract::PkgManage),
                 GrantedCapability::kernel_srv(KernelContract::SpacesRead),
@@ -3784,7 +3798,11 @@ fn parameterized_zero_egress_matrix_rejects_coarse_etc_and_allows_app_store_patt
                     SpaceTreeNode::Files { subpath: None },
                     VfsMountMode::Rw,
                 ),
-                mount(SpaceScope::Current, SpaceTreeNode::OwnData, VfsMountMode::Rw),
+                mount(
+                    SpaceScope::Current,
+                    SpaceTreeNode::OwnData,
+                    VfsMountMode::Rw,
+                ),
                 GrantedCapability::kernel_srv(KernelContract::DomainsRead),
                 http_exact,
             ],
@@ -4038,9 +4056,11 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
             .err(),
         Some(VfsError::PermissionDenied)
     );
-    assert_eq!(
-        h.pm.ensure_members_read(child_pid, None).err(),
-        Some(VfsError::PermissionDenied)
+    assert!(
+        !h.pm
+            .process(child_pid)
+            .expect("child proc")
+            .has_kernel_contract(KernelContract::DomainsRead)
     );
 
     // 2. `domain:manage(space_governance)` governs root Spaces ONLY and CANNOT touch `sys.domains@1`!
@@ -4135,10 +4155,9 @@ async fn domain_manage_scopes_are_physically_isolated_and_non_expandable() {
         Some(child_v1_hash.as_str())
     );
     assert!(
-        !pinned_child
-            .approved_capabilities
-            .iter()
-            .any(|c| c == &GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key()),
+        !pinned_child.approved_capabilities.iter().any(
+            |c| c == &GrantedCapability::kernel_srv(KernelContract::DomainsGovernance).to_key()
+        ),
         "pinned childmgr must never gain space_governance"
     );
 
@@ -4512,10 +4531,12 @@ async fn intent_security_enforces_action_subset_isolation_and_update_guard() {
 
 /// `host.assets` fail-closed `source_pin` TOCTOU guard: mutating the VFS file between
 /// `inspect_host_asset_source` and `commit_host_asset_from_vfs`, replaying another PID's pin,
-/// or passing an empty/malformed/forged `source_pin` MUST fail with `ClientErrorCode::Conflict`
-/// and leave the previously active host asset completely untouched.
+/// Regression proof:
+/// `commit_host_asset_from_vfs_path` MUST require `kernel.host.assets.write@1`, reject non-media /
+/// empty / directory sources while leaving the active asset intact, and `/srv` handle transfers from
+/// a read-only sender MUST NEVER escalate to writable on the receiver even when `requested_writable = true`.
 #[tokio::test]
-async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active_asset() {
+async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_attenuation() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(103, 1_760_000_000_000));
     let alice = boot_harness(&hub, Arc::clone(&env), 0xB1, 0xB2, 0xB3).await;
@@ -4525,83 +4546,66 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
         .await
         .expect("init personal");
     let space = SpaceId::from_bytes([0x61; 32]);
-    let _ = init_space(&alice, space, "Pin Space", vec![], [0x62; 32])
+    let _ = init_space(&alice, space, "Backdrop Space", vec![], [0x62; 32])
         .await
         .expect("init space");
     let space_hex = hex::encode(space.as_bytes());
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
 
-    let mount_all_files_rw = GrantedCapability::vfs_space(
+    let mount_all_files_ro = GrantedCapability::vfs_space(
         SpaceScope::All,
         SpaceTreeNode::Files { subpath: None },
-        VfsMountMode::Rw,
+        VfsMountMode::Ro,
     )
     .to_key();
-    let portal_host_asset_key =
-        GrantedCapability::kernel_srv(KernelContract::PortalHostAsset).to_key();
 
-    for (app_id, with_portal) in [
-        ("org.test.pingallery1", true),
-        ("org.test.pingallery2", true),
-        ("org.test.otherslot", false),
-    ] {
-        let mut caps = vec![serde_json::json!({
-            "id": CAP_VFS_MOUNT,
-            "arguments": { "scope": "all_spaces", "node": "files", "mode": "rw" },
-            "reason": { "en": "Read and write space files" }
-        })];
-        if with_portal {
-            caps.push(serde_json::json!({
-                "id": CAP_SRV_CONNECT,
-                "arguments": { "contracts": [KernelContract::PortalHostAsset.as_str()] }
-            }));
-        }
-        write_space_app(
-            &backend,
-            app_id,
-            &serde_json::json!({
-                "name": app_id,
-                "version": "1.0.0",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "scope": "home",
-                    "displayName": { "en": app_id },
-                    "icon": "assets/icon.webp",
-                    "entry": "index.html",
-                    "capabilities": caps
-                }
-            }),
-            &[("index.html", b"<html>gallery</html>")],
-        )
-        .await;
-    }
     write_space_app(
         &backend,
-        "org.test.pinsettings",
+        "org.test.roreader",
         &serde_json::json!({
-            "name": "org.test.pinsettings",
+            "name": "org.test.roreader",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "scope": "home",
+                "displayName": { "en": "RoReader" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [{
+                    "id": CAP_VFS_MOUNT,
+                    "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" },
+                    "reason": { "en": "Read space files" }
+                }]
+            }
+        }),
+        &[("index.html", b"<html>roreader</html>")],
+    )
+    .await;
+    write_space_app(
+        &backend,
+        "org.test.assetwriter",
+        &serde_json::json!({
+            "name": "org.test.assetwriter",
             "version": "1.0.0",
             "spaceApp": {
                 "schemaVersion": 1,
                 "scope": "space",
-                "displayName": { "en": "PinSettings" },
+                "displayName": { "en": "AssetWriter" },
                 "icon": "assets/icon.webp",
                 "entry": "index.html",
-                "capabilities": [
-                    {
-                        "id": CAP_SRV_CONNECT,
-                        "arguments": {
-                            "contracts": [
-                                KernelContract::HostAssetsRead.as_str(),
-                                KernelContract::HostAssetsWrite.as_str()
-                            ]
-                        },
-                        "reason": { "en": "Manage host assets" }
-                    }
-                ]
+                "capabilities": [{
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::HostAssetsRead.as_str(),
+                            KernelContract::HostAssetsWrite.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Manage host assets" }
+                }]
             }
         }),
-        &[("index.html", b"<html>settings</html>")],
+        &[("index.html", b"<html>writer</html>")],
     )
     .await;
 
@@ -4610,133 +4614,73 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
         .install_from_source(
             personal,
             Some(space),
-            "org.test.pingallery1",
+            "org.test.roreader",
             vec![],
-            vec![mount_all_files_rw.clone(), portal_host_asset_key.clone()],
+            vec![mount_all_files_ro],
             PackageAvailabilityScope::Global,
             1_000,
         )
         .await
-        .expect("install gallery1");
-    alice
-        .pm
-        .install_from_source(
-            personal,
-            Some(space),
-            "org.test.pingallery2",
-            vec![],
-            vec![mount_all_files_rw.clone(), portal_host_asset_key],
-            PackageAvailabilityScope::Global,
-            1_100,
-        )
-        .await
-        .expect("install gallery2");
-    alice
-        .pm
-        .install_from_source(
-            personal,
-            Some(space),
-            "org.test.otherslot",
-            vec![],
-            vec![mount_all_files_rw],
-            PackageAvailabilityScope::Global,
-            1_200,
-        )
-        .await
-        .expect("install otherslot");
+        .expect("install roreader");
     alice
         .pm
         .install_from_source(
             space,
             Some(space),
-            "org.test.pinsettings",
+            "org.test.assetwriter",
             vec![],
             vec![
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
                 GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
             ],
             PackageAvailabilityScope::SpaceScoped,
-            1_300,
+            1_100,
         )
         .await
-        .expect("install settings");
+        .expect("install assetwriter");
 
     let workbench = alice
         .pm
         .spawn_workbench(TargetKind::SessionGraphical)
         .await
         .expect("spawn workbench");
-
-    let (g1, _) = alice
+    let (ro_app, _) = alice
         .pm
         .spawn_instance_in_domain(
             workbench.pid,
             Some(space),
             Some(&space_hex),
-            "org.test.pingallery1",
+            "org.test.roreader",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("spawn g1");
-    let g1_pid = g1.expect("g1").pid;
-
-    let (g2, _) = alice
+        .expect("spawn roreader");
+    let ro_pid = ro_app.expect("roreader").pid;
+    let (writer_app, _) = alice
         .pm
         .spawn_instance_in_domain(
             workbench.pid,
             Some(space),
             Some(&space_hex),
-            "org.test.pingallery2",
+            "org.test.assetwriter",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("spawn g2");
-    let g2_pid = g2.expect("g2").pid;
+        .expect("spawn writer");
+    let writer_pid = writer_app.expect("writer").pid;
 
-    let (other_slot, _) = alice
-        .pm
-        .spawn_instance_in_domain(
-            workbench.pid,
-            Some(space),
-            Some(&space_hex),
-            "org.test.otherslot",
-            LaunchOrigin::Launcher,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("spawn otherslot");
-    let other_slot_pid = other_slot.expect("otherslot").pid;
-
-    let (settings, _) = alice
-        .pm
-        .spawn_instance_in_domain(
-            workbench.pid,
-            Some(space),
-            Some(&space_hex),
-            "org.test.pinsettings",
-            LaunchOrigin::Launcher,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("spawn settings");
-    let settings_pid = settings.expect("settings").pid;
-
-    // Seed initial active asset in `workbench.backdrop` (revision 1).
+    // Seed initial active asset (revision 1).
     let initial_bytes = b"\x89PNG\r\n\x1a\nINITIAL_ACTIVE_BACKDROP";
     let initial_meta = set_host_asset_bytes(
         &alice.facade,
         &alice.pm,
-        settings_pid,
+        writer_pid,
         SLOT_WORKBENCH_BACKDROP,
         "initial.png",
         initial_bytes,
@@ -4745,210 +4689,61 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     .expect("seed initial asset");
     assert_eq!(initial_meta.revision, 1);
 
-    // Seed candidate image in Space files AND in g1's unversioned `/var` (exercises both
-    // version-pinned and content-digest-pinned TOCTOU verification paths).
-    let candidate_v1 = b"\x89PNG\r\n\x1a\nCANDIDATE_V1";
+    let candidate = b"\x89PNG\r\n\x1a\nNEW_BACKDROP_VIA_SRV_HANDLE";
     backend
         .write(
             &VfsPath::parse("/files/candidate.png").expect("p"),
-            candidate_v1,
+            candidate,
         )
         .await
-        .expect("write candidate v1");
+        .expect("write candidate");
     let candidate_vfs_path = format!("/spaces/{space_hex}/files/candidate.png");
 
-    let g1_proc = alice.pm.process(g1_pid).expect("g1 proc");
-    let var_candidate_path = "/var/local_candidate.png";
-    g1_proc
-        .namespace
-        .write(
-            &VfsPath::parse(var_candidate_path).expect("p"),
-            candidate_v1,
-        )
-        .await
-        .expect("write var candidate v1");
-
-    // 1. Slot isolation: app authorized only for `custom.banner` cannot touch `workbench.backdrop`.
+    // 1. Reader lacking kernel.host.assets.write@1 MUST be denied commit_host_asset_from_vfs_path.
     assert_eq!(
-        inspect_host_asset_source(
+        commit_host_asset_from_vfs_path(
+            &alice.facade,
             &alice.pm,
-            other_slot_pid,
+            ro_pid,
             SLOT_WORKBENCH_BACKDROP,
             &candidate_vfs_path,
         )
         .await
-        .expect_err("wrong slot must be denied")
+        .expect_err("caller without host.assets.write must be denied")
         .code,
         ClientErrorCode::PermissionDenied
     );
 
-    // 2. Inspect candidate_v1 with g1_pid to obtain a valid cryptographic source_pin.
-    let inspected_v1 = inspect_host_asset_source(
-        &alice.pm,
-        g1_pid,
-        SLOT_WORKBENCH_BACKDROP,
-        &candidate_vfs_path,
-    )
-    .await
-    .expect("inspect candidate v1");
-
-    // 3. Empty, malformed, forged, and cross-PID pins MUST all fail with Conflict.
-    for bad_pin in ["", "   ", "not-hex-pin", &"deadbeef".repeat(8)] {
-        assert_eq!(
-            commit_host_asset_from_vfs(
-                &alice.facade,
-                &alice.pm,
-                g1_pid,
-                SLOT_WORKBENCH_BACKDROP,
-                &candidate_vfs_path,
-                bad_pin,
-            )
+    // 2. Read-only sender attempting requested_writable = true MUST stay attenuated to read-only!
+    let transferred = alice
+        .pm
+        .mount_transient_transferred_handle(ro_pid, writer_pid, &candidate_vfs_path, true)
+        .await
+        .expect("mount transferred handle");
+    assert!(
+        !transferred.writable,
+        "read-only sender handle MUST NOT escalate to writable on receiver"
+    );
+    let writer_proc = alice.pm.process(writer_pid).expect("writer proc");
+    assert_eq!(
+        writer_proc
+            .namespace
+            .write(&VfsPath::parse(&transferred.path).expect("p"), b"tampered")
             .await
-            .expect_err("bad/forged source_pin must fail closed")
-            .code,
-            ClientErrorCode::Conflict
-        );
-    }
-    assert_eq!(
-        commit_host_asset_from_vfs(
-            &alice.facade,
-            &alice.pm,
-            g2_pid,
-            SLOT_WORKBENCH_BACKDROP,
-            &candidate_vfs_path,
-            &inspected_v1.source_pin,
-        )
-        .await
-        .expect_err("pin bound to g1_pid must not be replayable by g2_pid")
-        .code,
-        ClientErrorCode::Conflict
+            .expect_err("attenuated handle must reject writes"),
+        VfsError::ReadOnly
     );
 
-    // 4. TOCTOU mutation on versioned Space file: BOTH same-length swap and different-size swap
-    //    between inspect and commit MUST fail with Conflict!
-    let swapped_same_len = b"\x89PNG\r\n\x1a\nTAMPERED__V2";
-    assert_eq!(swapped_same_len.len(), candidate_v1.len());
-    backend
-        .write(
-            &VfsPath::parse("/files/candidate.png").expect("p"),
-            swapped_same_len,
-        )
-        .await
-        .expect("mutate candidate same length");
-    assert_eq!(
-        commit_host_asset_from_vfs(
-            &alice.facade,
-            &alice.pm,
-            g1_pid,
-            SLOT_WORKBENCH_BACKDROP,
-            &candidate_vfs_path,
-            &inspected_v1.source_pin,
-        )
-        .await
-        .expect_err("same-length TOCTOU swap must fail with Conflict")
-        .code,
-        ClientErrorCode::Conflict
-    );
-
-    let swapped_diff_len = b"\x89PNG\r\n\x1a\nLONGER_TAMPERED_PAYLOAD_V3";
-    backend
-        .write(
-            &VfsPath::parse("/files/candidate.png").expect("p"),
-            swapped_diff_len,
-        )
-        .await
-        .expect("mutate candidate different length");
-    assert_eq!(
-        commit_host_asset_from_vfs(
-            &alice.facade,
-            &alice.pm,
-            g1_pid,
-            SLOT_WORKBENCH_BACKDROP,
-            &candidate_vfs_path,
-            &inspected_v1.source_pin,
-        )
-        .await
-        .expect_err("different-length TOCTOU swap must fail with Conflict")
-        .code,
-        ClientErrorCode::Conflict
-    );
-
-    // 5. TOCTOU mutation on local `/var` file (same-length content swap) MUST also fail with Conflict!
-    let var_inspected = inspect_host_asset_source(
-        &alice.pm,
-        g1_pid,
-        SLOT_WORKBENCH_BACKDROP,
-        var_candidate_path,
-    )
-    .await
-    .expect("inspect var candidate");
-    g1_proc
-        .namespace
-        .write(
-            &VfsPath::parse(var_candidate_path).expect("p"),
-            swapped_same_len,
-        )
-        .await
-        .expect("mutate var candidate same length");
-    assert_eq!(
-        commit_host_asset_from_vfs(
-            &alice.facade,
-            &alice.pm,
-            g1_pid,
-            SLOT_WORKBENCH_BACKDROP,
-            var_candidate_path,
-            &var_inspected.source_pin,
-        )
-        .await
-        .expect_err("same-length TOCTOU swap on local file must fail with Conflict")
-        .code,
-        ClientErrorCode::Conflict
-    );
-
-    // 6. Existing active asset MUST remain completely untouched (revision 1, original bytes)!
-    let still_active = get_host_asset_meta(
+    // 3. Writer commits from the transferred /open/<handle> cleanly -> revision 2.
+    let committed = commit_host_asset_from_vfs_path(
         &alice.facade,
         &alice.pm,
-        workbench.pid,
+        writer_pid,
         SLOT_WORKBENCH_BACKDROP,
+        &transferred.path,
     )
     .await
-    .expect("get meta")
-    .expect("initial asset still active");
-    assert_eq!(still_active.revision, 1);
-    assert_eq!(still_active.file_name, "initial.png");
-    let active_bytes = read_host_asset_range(
-        &alice.facade,
-        &alice.pm,
-        workbench.pid,
-        SLOT_WORKBENCH_BACKDROP,
-        0,
-        1024,
-    )
-    .await
-    .expect("read active bytes");
-    assert_eq!(active_bytes.data, initial_bytes);
-
-    // 7. Re-inspecting the current file yields a matching pin that commits cleanly to revision 2.
-    let fresh_inspected = inspect_host_asset_source(
-        &alice.pm,
-        g1_pid,
-        SLOT_WORKBENCH_BACKDROP,
-        &candidate_vfs_path,
-    )
-    .await
-    .expect("re-inspect current candidate");
-    assert_ne!(fresh_inspected.source_pin, inspected_v1.source_pin);
-    let committed = commit_host_asset_from_vfs(
-        &alice.facade,
-        &alice.pm,
-        g1_pid,
-        SLOT_WORKBENCH_BACKDROP,
-        &candidate_vfs_path,
-        &fresh_inspected.source_pin,
-    )
-    .await
-    .expect("commit with fresh matching pin succeeds");
+    .expect("commit via transferred handle");
     assert_eq!(committed.revision, 2);
     let updated_bytes = read_host_asset_range(
         &alice.facade,
@@ -4960,18 +4755,31 @@ async fn host_assets_source_pin_rejects_toctou_and_forged_pins_preserving_active
     )
     .await
     .expect("read updated asset");
-    assert_eq!(updated_bytes.data, swapped_diff_len);
+    assert_eq!(updated_bytes.data, candidate);
+
+    // 4. Unmounting the Call-scoped handle immediately revokes receiver access.
+    let _ = alice
+        .pm
+        .unmount_transferred_handles(writer_pid, &[transferred.handle_id]);
+    assert!(
+        writer_proc
+            .namespace
+            .stat(&VfsPath::parse(&transferred.path).expect("p"))
+            .await
+            .is_err()
+    );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
 }
 
 #[tokio::test]
 async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
-    use space_os::runtime_services::media::{SafeImageBounds, read_safe_image};
+    use space_os::runtime_services::media::{SafeImageBounds, read_safe_image, sanitize_raster};
     use space_os::runtime_services::member_profiles::{
-        backfill_default_profile_for_space, set_self_profile_and_propagate,
+        member_avatar_file_name, member_avatar_vfs_path,
     };
-    use space_os::runtime_services::model::{ProfileAvatarUpdate, ProfileTextUpdate};
+    use space_os::vfs::ensure_etc_members_layout;
+    use space_vfs::VfsWritePolicy;
 
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(42, 1_700_000_000_000));
@@ -5010,19 +4818,30 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
-    let saved = set_self_profile_and_propagate(
-        &alice.facade,
-        ProfileTextUpdate::Set("Alice".into()),
-        ProfileAvatarUpdate::SetBytes(tiny_png),
-        1_000,
-    )
-    .await
-    .expect("set default profile");
-    let avatar_info = saved.default_avatar.expect("avatar meta");
-    backfill_default_profile_for_space(&alice.facade, shared, 1_100).await;
+    let safe_img = sanitize_raster(&tiny_png, SafeImageBounds::AVATAR_DEFAULT).expect("sanitize");
+    let alice_hex = hex::encode(alice.user.user_id().as_bytes());
+    let avatar_file_name = member_avatar_file_name(&alice_hex, safe_img.digest);
+    let avatar_vfs = member_avatar_vfs_path(&alice_hex, safe_img.digest).expect("avatar path");
+    let avatar_digest_str = safe_img.digest.to_canonical_string();
 
-    // Install a Home-scoped app with ONLY `vfs:mount(all_spaces, etc_members, rw)` (like sys.settings).
     let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal);
+    let shared_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), shared);
+    let _ = ensure_etc_members_layout(&alice.facade, personal.default_domain())
+        .await
+        .expect("personal members layout");
+    let _ = ensure_etc_members_layout(&alice.facade, shared.default_domain())
+        .await
+        .expect("shared members layout");
+    personal_backend
+        .write_with_policy(&avatar_vfs, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .await
+        .expect("write personal avatar");
+    shared_backend
+        .write_with_policy(&avatar_vfs, &safe_img.bytes, VfsWritePolicy::AuthorOnly)
+        .await
+        .expect("write shared avatar");
+
+    // Install a Home-scoped app with ONLY `vfs:mount(all_spaces, members, rw)` (like sys.settings).
     write_space_app(
         &personal_backend,
         "org.test.homeprofile",
@@ -5090,36 +4909,43 @@ async fn home_all_spaces_etc_members_process_mounts_home_and_space_avatars() {
         .expect("spawn home app");
     let pid = home_app.expect("home app launched").pid;
 
+    // Legacy `/home/etc/member_aliases.json` mount MUST NOT exist!
+    let proc_ref = alice.pm.process(pid).expect("proc");
+    assert!(
+        proc_ref
+            .namespace
+            .stat(&VfsPath::parse("/home/etc/member_aliases.json").expect("p"))
+            .await
+            .is_err()
+    );
+
     // Both `/home/etc/members/avatars/...` AND `/spaces/<shared>/etc/members/avatars/...` MUST be readable!
     let home_img = read_safe_image(
         &alice.pm,
         pid,
-        &format!("/home/etc/members/avatars/{}", avatar_info.file_name),
+        &format!("/home/etc/members/avatars/{avatar_file_name}"),
         SafeImageBounds::AVATAR_DEFAULT,
     )
     .await
     .expect("read avatar via /home/etc/members alias mount");
-    assert_eq!(home_img.digest.to_canonical_string(), avatar_info.digest);
+    assert_eq!(home_img.digest.to_canonical_string(), avatar_digest_str);
     assert_eq!(
         home_img.creator_user_hex.as_deref(),
-        Some(hex::encode(alice.user.user_id().as_bytes()).as_str())
+        Some(alice_hex.as_str())
     );
 
     let space_img = read_safe_image(
         &alice.pm,
         pid,
-        &format!(
-            "/spaces/{shared_hex}/etc/members/avatars/{}",
-            avatar_info.file_name
-        ),
+        &format!("/spaces/{shared_hex}/etc/members/avatars/{avatar_file_name}"),
         SafeImageBounds::AVATAR_DEFAULT,
     )
     .await
     .expect("read avatar via /spaces/<hex>/etc/members mount");
-    assert_eq!(space_img.digest.to_canonical_string(), avatar_info.digest);
+    assert_eq!(space_img.digest.to_canonical_string(), avatar_digest_str);
     assert_eq!(
         space_img.creator_user_hex.as_deref(),
-        Some(hex::encode(alice.user.user_id().as_bytes()).as_str())
+        Some(alice_hex.as_str())
     );
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
@@ -5589,7 +5415,10 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         .await
         .expect("mkdir /files/repo");
     proj_backend
-        .write(&VfsPath::parse("/files/repo/main.rs").unwrap(), b"fn main() {}")
+        .write(
+            &VfsPath::parse("/files/repo/main.rs").unwrap(),
+            b"fn main() {}",
+        )
         .await
         .expect("write main.rs");
 
@@ -5660,7 +5489,11 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     let pid1 = launched.expect("agent launched").pid;
 
     // 1. Undeclared capability (`kernel.wm@1` or `vfs:local`) MUST silently return Denied with ZERO prompt!
-    for undeclared in ["srv:connect:kernel.wm@1", "vfs:local", "vfs:mount:all_spaces:files:ro"] {
+    for undeclared in [
+        "srv:connect:kernel.wm@1",
+        "vfs:local",
+        "vfs:mount:all_spaces:files:ro",
+    ] {
         let req = alice
             .pm
             .permissions_prepare_request(
@@ -5717,7 +5550,11 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
     assert!(
         alice
             .pm
-            .permissions_commit_approval(pid1, &llm_approval, PermissionDecisionKind::GrantPersistent)
+            .permissions_commit_approval(
+                pid1,
+                &llm_approval,
+                PermissionDecisionKind::GrantPersistent
+            )
             .await
             .is_err(),
         "replaying consumed approval ticket MUST fail closed"

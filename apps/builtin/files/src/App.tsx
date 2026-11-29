@@ -3,6 +3,7 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   SLOT_WORKBENCH_BACKDROP,
   localizeError,
+  setHostBackdropViaService,
   spacekernel,
   type SpaceStatusSummary,
   type VfsDirEntry,
@@ -818,9 +819,10 @@ export function App() {
 
   async function setFileAsWallpaper(fullPath: string) {
     try {
-      const res = await spacekernel.sys.setHostAsset(
-        SLOT_WORKBENCH_BACKDROP,
+      const res = await setHostBackdropViaService(
+        spacekernel,
         fullPath,
+        SLOT_WORKBENCH_BACKDROP,
       );
       if (res.status === "applied") {
         setTransferStatus(dict().wallpaperUpdated);

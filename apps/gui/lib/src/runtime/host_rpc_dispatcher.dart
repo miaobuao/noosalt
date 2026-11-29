@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../bridge/gateway.dart' show HostAssetInfoDto, HostAssetMediaKindDto;
 import '../bridge/web_shell_service.dart';
 import '../rust/api/dto.dart';
 import '../state/workspace_controller.dart';
@@ -17,7 +18,6 @@ const String capPkgManage = 'srv:connect:kernel.pkg.manage@1';
 const String capIntentOpen = 'srv:connect:kernel.portal.open@1';
 const String capIntentSaveAs = 'srv:connect:kernel.portal.save_as@1';
 const String capIntentPickFiles = 'srv:connect:kernel.portal.pick@1';
-const String capIntentSetHostAsset = 'srv:connect:kernel.portal.host_asset@1';
 const String capIntentSecuritySpaceLifecycle =
     'srv:connect:kernel.portal.security.space@1';
 const String capIntentSecurityAccountAndDevice =
@@ -190,11 +190,6 @@ abstract interface class HostUiDelegate {
       BigInt? expiresAtUnixSecs,
     )
     onConfirm,
-  });
-
-  Future<bool> showSetHostAssetConfirm({
-    required String appName,
-    required HostAssetSourceInfoDto source,
   });
 
   Future<bool> confirmRevokeGrant({
@@ -786,13 +781,6 @@ class HostRpcDispatcher {
     VfsNodeKindDto.appendLog => 'AppendLog',
   };
 
-  String _memberRoleWire(MemberRoleDto r) => switch (r) {
-    MemberRoleDto.owner => 'Owner',
-    MemberRoleDto.manager => 'Manager',
-    MemberRoleDto.editor => 'Editor',
-    MemberRoleDto.viewer => 'Viewer',
-  };
-
   String _grantableRoleWire(GrantableRoleDto r) => switch (r) {
     GrantableRoleDto.manager => 'Manager',
     GrantableRoleDto.editor => 'Editor',
@@ -1143,29 +1131,6 @@ class HostRpcDispatcher {
     'hasConflict': ev.hasConflict,
   };
 
-  Map<String, Object?>? _memberAvatarToMap(MemberAvatarDto? avatar) {
-    if (avatar == null) return null;
-    return <String, Object?>{
-      'digest': avatar.digest,
-      'fileName': avatar.fileName,
-      'mime': avatar.mime,
-      'width': avatar.width,
-      'height': avatar.height,
-      'sizeBytes': avatar.sizeBytes.toInt(),
-      'animated': avatar.animated,
-    };
-  }
-
-  Map<String, Object?> _selfProfileToMap(SelfProfileDto profile) =>
-      <String, Object?>{
-        'defaultDisplayName': profile.defaultDisplayName,
-        'defaultAvatar': _memberAvatarToMap(profile.defaultAvatar),
-        'spaceDisplayName': profile.spaceDisplayName,
-        'spaceAvatar': _memberAvatarToMap(profile.spaceAvatar),
-        'hasSpaceNameOverride': profile.hasSpaceNameOverride,
-        'hasSpaceAvatarOverride': profile.hasSpaceAvatarOverride,
-      };
-
   Map<String, Object?>? _parseOptionalImageBoundsMap(Object? raw) {
     if (raw == null) return null;
     if (raw is! Map) {
@@ -1189,63 +1154,6 @@ class HostRpcDispatcher {
       'maxFrames': ?maxFrames,
       if (maxTotalPixels != null) 'maxTotalPixels': maxTotalPixels.toInt(),
     };
-  }
-
-  ProfileTextUpdateDto _parseProfileTextUpdate(Map<String, dynamic> params) {
-    if (params['clearDisplayName'] == true) {
-      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
-    }
-    if (!params.containsKey('displayName')) {
-      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.keep);
-    }
-    final raw = params['displayName'];
-    if (raw == null) {
-      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
-    }
-    final text = raw.toString().trim();
-    if (text.isEmpty) {
-      return const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear);
-    }
-    return ProfileTextUpdateDto(
-      kind: ProfileTextUpdateKindDto.set_,
-      value: text,
-    );
-  }
-
-  ProfileAvatarUpdateDto _parseProfileAvatarUpdate(
-    Map<String, dynamic> params,
-  ) {
-    if (params['clearAvatar'] == true) {
-      return const ProfileAvatarUpdateDto(
-        kind: ProfileAvatarUpdateKindDto.clear,
-      );
-    }
-    final hasRawBytes =
-        params.containsKey('bytes') || params.containsKey('avatarBytes');
-    if (!hasRawBytes) {
-      return const ProfileAvatarUpdateDto(
-        kind: ProfileAvatarUpdateKindDto.keep,
-      );
-    }
-    final raw = params['bytes'] ?? params['avatarBytes'];
-    if (raw == null) {
-      return const ProfileAvatarUpdateDto(
-        kind: ProfileAvatarUpdateKindDto.clear,
-      );
-    }
-    final bytes = _extractBytesParam(
-      params,
-      primaryKey: params.containsKey('bytes') ? 'bytes' : 'avatarBytes',
-    );
-    if (bytes.isEmpty) {
-      return const ProfileAvatarUpdateDto(
-        kind: ProfileAvatarUpdateKindDto.clear,
-      );
-    }
-    return ProfileAvatarUpdateDto(
-      kind: ProfileAvatarUpdateKindDto.setBytes,
-      bytes: bytes,
-    );
   }
 
   SpaceSummaryDto _resolveGovernableSpace(
@@ -2341,46 +2249,6 @@ class HostRpcDispatcher {
         );
         return null;
 
-      case 'sys.setHostAsset':
-        final assetSlot = _requireNonEmptyString(params, 'slot');
-        if (!targetApp.capabilities.contains(capIntentSetHostAsset) &&
-            !targetApp.capabilities.contains(capHostAssetWrite)) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'permission denied: $capIntentSetHostAsset required',
-          );
-        }
-        _assertCanOpenHostModal(
-          pid,
-          desk.pid,
-          actionDescription: 'trigger host asset portal',
-        );
-        final assetPath = _requireNonEmptyString(params, 'path');
-        final assetSource = await controller.sysInspectHostAssetSource(
-          callerPid: pid,
-          slot: assetSlot,
-          path: assetPath,
-          nodeId: nodeId,
-        );
-        final confirmed = await uiDelegate.showSetHostAssetConfirm(
-          appName: _resolveAppLabel(targetApp.name, targetApp.appId),
-          source: assetSource,
-        );
-        if (!confirmed) {
-          return const <String, Object?>{'status': 'cancelled'};
-        }
-        final applied = await controller.sysCommitHostAssetFromVfs(
-          callerPid: pid,
-          slot: assetSlot,
-          path: assetPath,
-          expectedSourcePin: assetSource.sourcePin,
-          nodeId: nodeId,
-        );
-        return <String, Object?>{
-          'status': 'applied',
-          'asset': hostAssetInfoToWireMap(applied),
-        };
-
       case 'media.sanitizeRaster':
         final rawImgBytes = _extractBytesParam(params);
         final bounds = _parseOptionalImageBoundsMap(params['bounds']);
@@ -2545,8 +2413,7 @@ class HostRpcDispatcher {
                   contract,
                   nodeId: nodeId,
                 );
-                if (srvCandidates.length > 1 &&
-                    !srvCandidates.any((c) => c.isBound)) {
+                if (srvCandidates.length > 1) {
                   sheetProviders = <CapabilityProviderCandidate>[
                     for (final c in srvCandidates)
                       CapabilityProviderCandidate(
@@ -2999,7 +2866,19 @@ class HostRpcDispatcher {
       case 'vfs.write':
         final path = _requirePathParam(params);
         final data = _extractBytesParam(params);
-        await controller.vfsWrite(pid, path, data, nodeId: nodeId);
+        final rawWritePolicy = params['writePolicy'];
+        if (rawWritePolicy != null && rawWritePolicy.toString().trim().isNotEmpty) {
+          final parsedPolicy = parseVfsWritePolicy(rawWritePolicy.toString().trim());
+          await controller.vfsWriteWithPolicy(
+            pid,
+            path,
+            data,
+            parsedPolicy,
+            nodeId: nodeId,
+          );
+        } else {
+          await controller.vfsWrite(pid, path, data, nodeId: nodeId);
+        }
         return null;
 
       case 'vfs.open':
@@ -3512,90 +3391,6 @@ class HostRpcDispatcher {
           _httpStreams.abortStream(pid, abortStreamId);
         }
         return null;
-
-      case 'members.list':
-        final rawListSpaceHex = params['spaceHex']?.toString().trim();
-        final listSpaceHex =
-            (rawListSpaceHex != null && rawListSpaceHex.isNotEmpty)
-            ? rawListSpaceHex
-            : null;
-        final list = await controller.membersList(
-          pid,
-          spaceHex: listSpaceHex,
-          nodeId: nodeId,
-        );
-        return list
-            .map(
-              (m) => <String, Object?>{
-                'userHex': m.userHex,
-                'role': _memberRoleWire(m.role),
-                if (m.displayName != null) 'displayName': m.displayName,
-                if (m.profileName != null) 'profileName': m.profileName,
-                if (m.localAlias != null) 'localAlias': m.localAlias,
-                if (m.avatar != null) 'avatar': _memberAvatarToMap(m.avatar),
-                'hasSpaceNameOverride': m.hasSpaceNameOverride,
-                'hasSpaceAvatarOverride': m.hasSpaceAvatarOverride,
-              },
-            )
-            .toList();
-
-      case 'members.getSelfProfile':
-        final rawSelfSpaceHex = params['spaceHex']?.toString().trim();
-        final selfSpaceHex =
-            (rawSelfSpaceHex != null && rawSelfSpaceHex.isNotEmpty)
-            ? rawSelfSpaceHex
-            : null;
-        final profile = await controller.membersGetSelfProfile(
-          pid,
-          spaceHex: selfSpaceHex,
-          nodeId: nodeId,
-        );
-        return _selfProfileToMap(profile);
-
-      case 'members.setSelfProfile':
-        final updatedDefault = await controller.membersSetSelfProfile(
-          pid,
-          nameUpdate: _parseProfileTextUpdate(params),
-          avatarUpdate: _parseProfileAvatarUpdate(params),
-          nodeId: nodeId,
-        );
-        return _selfProfileToMap(updatedDefault);
-
-      case 'members.setSpaceProfile':
-        final rawSetSpaceHex = params['spaceHex']?.toString().trim();
-        final setSpaceHex =
-            (rawSetSpaceHex != null && rawSetSpaceHex.isNotEmpty)
-            ? rawSetSpaceHex
-            : null;
-        final updatedSpace = await controller.membersSetSpaceProfile(
-          pid,
-          spaceHex: setSpaceHex,
-          nameUpdate: _parseProfileTextUpdate(params),
-          avatarUpdate: _parseProfileAvatarUpdate(params),
-          nodeId: nodeId,
-        );
-        return _selfProfileToMap(updatedSpace);
-
-      case 'members.setAlias':
-        _requireCapability(targetApp, capVfsMountAllMembersRw);
-        if (targetApp.scope != DomainKindDto.home) {
-          throw const HostRpcException(
-            ClientErrorCodeDto.permissionDenied,
-            'only home-scoped apps may modify private member aliases',
-          );
-        }
-        final targetUserHex = params['targetUserHex']?.toString().trim() ?? '';
-        if (targetUserHex.isEmpty) {
-          throw ArgumentError('targetUserHex is required');
-        }
-        final nextAlias = params['alias']?.toString();
-        final savedAlias = await controller.membersSetAlias(
-          pid,
-          targetUserHex: targetUserHex,
-          alias: nextAlias,
-          nodeId: nodeId,
-        );
-        return <String, Object?>{'alias': savedAlias};
 
       case 'members.createInvite':
         _requireCapability(targetApp, capDomainManageSpaceGovernance);
@@ -4200,6 +3995,30 @@ class HostRpcDispatcher {
           'asset': setBody['asset'],
           'mediaUrl': (!useWebShell && savedAsset != null)
               ? _hostAssetMediaUrl(savedAsset)
+              : null,
+        };
+
+      case 'host.commitAssetFromVfs':
+        _requireCapability(targetApp, capHostAssetWrite);
+        final commitSlot = _requireNonEmptyString(params, 'slot');
+        final commitPath = _requireNonEmptyString(params, 'path');
+        final commitResp = await _callKernelSrv(
+          pid,
+          'kernel.host.assets.write@1',
+          'commitFromVfs',
+          <String, Object?>{'slot': commitSlot, 'path': commitPath},
+        );
+        final commitBody = Map<String, dynamic>.from(
+          jsonDecode(commitResp.resultJson) as Map,
+        );
+        final committedAsset = _hostAssetFromJson(commitBody['asset']);
+        if (committedAsset != null) {
+          controller.updateCachedHostAsset(commitSlot, committedAsset);
+        }
+        return <String, Object?>{
+          'asset': commitBody['asset'],
+          'mediaUrl': (!useWebShell && committedAsset != null)
+              ? _hostAssetMediaUrl(committedAsset)
               : null,
         };
 

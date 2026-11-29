@@ -2,6 +2,7 @@ import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from
 import {
   SLOT_WORKBENCH_BACKDROP,
   localizeError,
+  setHostBackdropViaService,
   spacekernel,
   type OpenTarget,
 } from "@spacekernel/sdk";
@@ -204,9 +205,10 @@ export function App() {
     if (!t || wallpaperBusy()) return;
     setWallpaperBusy(true);
     try {
-      const res = await spacekernel.sys.setHostAsset(
-        SLOT_WORKBENCH_BACKDROP,
+      const res = await setHostBackdropViaService(
+        spacekernel,
         t.path,
+        SLOT_WORKBENCH_BACKDROP,
       );
       if (res.status === "applied") {
         setWallpaperApplied(true);

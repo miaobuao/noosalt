@@ -17,6 +17,10 @@ import {
 } from "./plugins/features/codemode/codemodePlugin.ts";
 import { createMcpPlugin } from "./plugins/features/mcp/mcpPlugin.ts";
 import { createPlanPlugin } from "./plugins/features/plan/planPlugin.ts";
+import {
+  createSpaceServicesPlugin,
+  type SpaceServicesApiSubset,
+} from "./plugins/features/services/spaceServicesPlugin.ts";
 import { createSkillsPlugin } from "./plugins/features/skills/skillsPlugin.ts";
 import { createTokenSpeedPlugin } from "./plugins/features/tokenSpeedPlugin.ts";
 import {
@@ -30,7 +34,7 @@ import { createShellToolsPlugin } from "./plugins/tools/workspace/shell/shellToo
 import { createLiveStreamPlugin } from "./runtime/liveStreamHub.ts";
 
 export interface BootstrapAgentOptions {
-  api: Pick<SpaceKernelApi, "vfs" | "http" | "shell">;
+  api: Pick<SpaceKernelApi, "vfs" | "http" | "shell"> & SpaceServicesApiSubset;
   initialStorageMode?: SessionStorageMode;
   initialCodemodeMode?: CodemodeMode;
   maxConcurrentBackground?: number;
@@ -71,6 +75,7 @@ export async function bootstrapAgentKernel(opts: BootstrapAgentOptions): Promise
   await kernel.use(createPlanPlugin(opts.api.vfs));
   await kernel.use(threadToolsPlugin);
   await kernel.use(createMcpPlugin(opts.api.http));
+  await kernel.use(createSpaceServicesPlugin(opts.api));
   await kernel.use(createTokenSpeedPlugin());
   await kernel.use(createSkillsPlugin(opts.api.vfs, { onUpdate: opts.onSkillsChange }));
   await kernel.use(

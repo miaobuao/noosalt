@@ -462,7 +462,8 @@ impl ServiceBusState {
                     ServiceConnectionState::Stateless(kind) => match kind {
                         ServiceKind::Domains => {
                             proc_ref.has_any_domain_read()
-                                || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage)
+                                || proc_ref
+                                    .has_kernel_contract(KernelContract::DomainsChildrenManage)
                         }
                         ServiceKind::DomainsGovernance => {
                             proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
@@ -1358,8 +1359,9 @@ impl ServiceBusState {
         let caller_proc = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("srv.listInstances process", &e))?;
-        let cap_key = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid.clone())))
-            .to_key();
+        let cap_key =
+            GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid.clone())))
+                .to_key();
         let perm = pm
             .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
             .await
@@ -1368,7 +1370,10 @@ impl ServiceBusState {
         if perm.state == PermissionStateKind::Denied {
             return Err(ClientError::new(
                 ClientErrorCode::PermissionDenied,
-                format!("process lacks srv:connect permission to list '{}'", cid.as_str()),
+                format!(
+                    "process lacks srv:connect permission to list '{}'",
+                    cid.as_str()
+                ),
             ));
         }
 
@@ -1489,7 +1494,10 @@ impl ServiceBusState {
                 .connections
                 .lock()
                 .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-            let active_for_pid = guard.values().filter(|rec| rec.pid == caller_proc.pid).count();
+            let active_for_pid = guard
+                .values()
+                .filter(|rec| rec.pid == caller_proc.pid)
+                .count();
             if active_for_pid >= MAX_CONNECTIONS_PER_PID {
                 return Err(ClientError::new(
                     ClientErrorCode::ResourceExhausted,
@@ -1569,8 +1577,8 @@ impl ServiceBusState {
 
         // Enforce unified three-state `GrantStore` permission gate (`Granted` only; `Prompt`
         // NEVER silently pops UI on background `connect`).
-        let cap_key = GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid)))
-            .to_key();
+        let cap_key =
+            GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Exact(cid))).to_key();
         let perm = pm
             .permissions_query(pid, &PermissionTargetInput::Capability { key: cap_key })
             .await
@@ -1605,9 +1613,7 @@ impl ServiceBusState {
                 {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
-                        format!(
-                            "instance '{instance_id}' does not export contract '{contract}'"
-                        ),
+                        format!("instance '{instance_id}' does not export contract '{contract}'"),
                     ));
                 }
                 if caller_proc.manifest_scope == DomainKind::Space
@@ -1633,7 +1639,11 @@ impl ServiceBusState {
                     .await
                     .map_err(|e| ClientError::from_fabric("srv.connect actor", &e))?;
                 let personal_space = SpaceId::personal(actor);
-                let target_space = match space_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let target_space = match space_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(raw) => {
                         let sp = SpaceId::from_bytes(parse_hex_32(raw, "spaceHex")?);
                         if caller_proc.manifest_scope == DomainKind::Space
@@ -2118,8 +2128,7 @@ impl ServiceBusState {
                 data_json,
                 binary_payload,
             } => {
-                let frame_bytes =
-                    check_payload_limits(data_json.len(), binary_payload.as_deref())?;
+                let frame_bytes = check_payload_limits(data_json.len(), binary_payload.as_deref())?;
                 let data_val: Value = if data_json.trim().is_empty() {
                     Value::Null
                 } else {
@@ -2371,8 +2380,7 @@ impl ServiceBusState {
                 if name.is_empty() || name.len() > 128 {
                     return Err(ClientError::invalid_input("invalid service event name"));
                 }
-                let frame_bytes =
-                    check_payload_limits(data_json.len(), binary_payload.as_deref())?;
+                let frame_bytes = check_payload_limits(data_json.len(), binary_payload.as_deref())?;
                 let data_val: Value = if data_json.trim().is_empty() {
                     Value::Null
                 } else {
@@ -2442,10 +2450,12 @@ impl ServiceBusState {
                     return Ok(());
                 };
                 if u.caller_pid == pid {
-                    u.pending_frames_to_caller =
-                        u.pending_frames_to_caller.saturating_sub(frame_count as usize);
-                    u.pending_bytes_to_caller =
-                        u.pending_bytes_to_caller.saturating_sub(byte_count as usize);
+                    u.pending_frames_to_caller = u
+                        .pending_frames_to_caller
+                        .saturating_sub(frame_count as usize);
+                    u.pending_bytes_to_caller = u
+                        .pending_bytes_to_caller
+                        .saturating_sub(byte_count as usize);
                 } else if u.provider_pid == pid {
                     u.pending_frames_to_provider = u
                         .pending_frames_to_provider
@@ -2510,7 +2520,14 @@ pub async fn srv_connect_target(
         let (fabric, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         service_bus
-            .connect_target(&fabric, &pm, pid, target, version_range, SRV_READY_TIMEOUT_MS)
+            .connect_target(
+                &fabric,
+                &pm,
+                pid,
+                target,
+                version_range,
+                SRV_READY_TIMEOUT_MS,
+            )
             .await
     })
     .await
@@ -2534,11 +2551,7 @@ pub async fn srv_connect(
     .await
 }
 
-pub async fn srv_ready(
-    node_id: u64,
-    pid: u64,
-    contracts: Vec<String>,
-) -> Result<(), ClientError> {
+pub async fn srv_ready(node_id: u64, pid: u64, contracts: Vec<String>) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
@@ -2807,6 +2820,48 @@ async fn handle_domains_call(
 ) -> Result<ServiceCallResponse, ClientError> {
     let parent_domain = resolve_domains_parent(pm, conn, params)?;
     match method {
+        "listMembers" => {
+            let proc_ref = pm
+                .process(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.listMembers", &e))?;
+            if !proc_ref.has_kernel_contract(KernelContract::DomainsRead) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "kernel.domains.read@1 or kernel.domains.all.read@1 is required",
+                ));
+            }
+            let info = fabric
+                .domain_info(parent_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.listMembers", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown space domain"))?;
+            if info.local_role.is_none() || info.parent_access_blocked {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "local user is not an active member of this space",
+                ));
+            }
+            let members: Vec<Value> = info
+                .members
+                .into_iter()
+                .map(|(user, role)| {
+                    let role_str = match role {
+                        peer_fabric::Role::Owner => "Owner",
+                        peer_fabric::Role::Manager => "Manager",
+                        peer_fabric::Role::Editor => "Editor",
+                        peer_fabric::Role::Viewer => "Viewer",
+                    };
+                    serde_json::json!({
+                        "userHex": hex::encode(user.as_bytes()),
+                        "role": role_str,
+                    })
+                })
+                .collect();
+            Ok(ok_json(serde_json::json!({
+                "domainHex": hex::encode(parent_domain.as_bytes()),
+                "members": members,
+            })))
+        }
         "listChildren" => {
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
@@ -3614,7 +3669,7 @@ mod tests {
     /// with `CAP_PUBSUB_EPHEMERAL` MUST receive domain-wide `Presence` (`object: None`) ONLY and
     /// NEVER `EditDelta` or object-bound payloads; object-bound subscriptions MUST stop receiving
     /// immediately once the mount is revoked (epoch bumps).
-const TEST_ICON_WEBP: &[u8] = &[
+    const TEST_ICON_WEBP: &[u8] = &[
         82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0,
         7, 208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
     ];
@@ -3743,7 +3798,10 @@ const TEST_ICON_WEBP: &[u8] = &[
 
         for (app_id, contracts) in [
             ("org.example.watchonly", vec![KernelContract::PubsubWatch]),
-            ("org.example.ephemeral", vec![KernelContract::PubsubEphemeral]),
+            (
+                "org.example.ephemeral",
+                vec![KernelContract::PubsubEphemeral],
+            ),
         ] {
             let root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
             space_backend
@@ -5173,7 +5231,10 @@ const TEST_ICON_WEBP: &[u8] = &[
             space_a,
             "org.example.llm",
             provider_manifest,
-            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            &[
+                ("index.html", b"<html></html>"),
+                ("worker.js", b"export {};"),
+            ],
             vec![],
             vec![],
         )
@@ -5236,7 +5297,11 @@ const TEST_ICON_WEBP: &[u8] = &[
 
         // srv.ready MUST reject undeclared contract and reserved kernel.* contract!
         let err_undecl = bus
-            .mark_ready(&pm, prov_launched.pid, vec!["org.example.other@1".to_owned()])
+            .mark_ready(
+                &pm,
+                prov_launched.pid,
+                vec!["org.example.other@1".to_owned()],
+            )
             .expect_err("undeclared contract must be rejected");
         assert_eq!(err_undecl.code, ClientErrorCode::PermissionDenied);
         let err_kernel = bus
@@ -5446,7 +5511,10 @@ const TEST_ICON_WEBP: &[u8] = &[
             space_a,
             "org.example.ocr",
             provider_manifest,
-            &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+            &[
+                ("index.html", b"<html></html>"),
+                ("worker.js", b"export {};"),
+            ],
             vec![],
             vec!["vfs:mount:current_space:own_data:rw".to_owned()],
         )
@@ -5492,7 +5560,10 @@ const TEST_ICON_WEBP: &[u8] = &[
             .expect("spawn ocr worker");
         prov_proc
             .namespace
-            .write(&VfsPath::parse("/data/thumb.txt").expect("p"), b"ocr-thumb-ok")
+            .write(
+                &VfsPath::parse("/data/thumb.txt").expect("p"),
+                b"ocr-thumb-ok",
+            )
             .await
             .expect("provider write /data/thumb.txt");
         bus.mark_ready(&pm, prov_launched.pid, vec![contract.to_owned()])
@@ -5550,11 +5621,11 @@ const TEST_ICON_WEBP: &[u8] = &[
             )
             .await
             .expect("start call with handle");
-        let call_id = serde_json::from_str::<Value>(&call_resp.result_json)
-            .expect("json")["callId"]
-            .as_str()
-            .expect("callId")
-            .to_owned();
+        let call_id =
+            serde_json::from_str::<Value>(&call_resp.result_json).expect("json")["callId"]
+                .as_str()
+                .expect("callId")
+                .to_owned();
 
         let call_ev = ev_rx.try_recv().expect("srv.call");
         let call_json: Value = serde_json::from_str(&call_ev.event_json).expect("json");
@@ -5660,8 +5731,7 @@ const TEST_ICON_WEBP: &[u8] = &[
             )
             .await
             .expect("call 2");
-        let c2_id = serde_json::from_str::<Value>(&c2_resp.result_json)
-            .expect("json")["callId"]
+        let c2_id = serde_json::from_str::<Value>(&c2_resp.result_json).expect("json")["callId"]
             .as_str()
             .expect("id")
             .to_owned();
@@ -5764,8 +5834,7 @@ const TEST_ICON_WEBP: &[u8] = &[
             )
             .await
             .expect("call 3");
-        let c3_id = serde_json::from_str::<Value>(&c3_resp.result_json)
-            .expect("json")["callId"]
+        let c3_id = serde_json::from_str::<Value>(&c3_resp.result_json).expect("json")["callId"]
             .as_str()
             .expect("id")
             .to_owned();
@@ -5820,7 +5889,7 @@ const TEST_ICON_WEBP: &[u8] = &[
 
     #[tokio::test]
     async fn userland_srv_prevents_binding_hijack_recursion_cross_space_and_headless_surface_launch()
-    {
+     {
         let (facade, pm, bus, space_a, space_b, wb, sb_a, sb_b) =
             setup_userland_bus_fixture().await;
 
@@ -5860,7 +5929,10 @@ const TEST_ICON_WEBP: &[u8] = &[
                 space_a,
                 app_id,
                 m,
-                &[("index.html", b"<html></html>"), ("worker.js", b"export {};")],
+                &[
+                    ("index.html", b"<html></html>"),
+                    ("worker.js", b"export {};"),
+                ],
                 vec![],
                 vec![
                     format!("srv:connect:{contract}"),
@@ -6085,7 +6157,12 @@ const TEST_ICON_WEBP: &[u8] = &[
                 panic!("expected EnsureProviderUnit");
             };
             let (_, launched) = pm_c2
-                .spawn_service_unit(Some(space_a), source_space_hex.as_deref(), &app_id, &unit_id)
+                .spawn_service_unit(
+                    Some(space_a),
+                    source_space_hex.as_deref(),
+                    &app_id,
+                    &unit_id,
+                )
                 .await
                 .expect("spawn cold worker");
             bus_c2

@@ -1280,10 +1280,12 @@ async fn package_json_validation_and_permission_hash_expansion_guard() {
             Some(team),
             app_id,
             vec![],
-            vec![GrantedCapability::Io(IoGrant::Http(
-                HttpHostPattern::parse("api.example.com").expect("host"),
-            ))
-            .to_key()],
+            vec![
+                GrantedCapability::Io(IoGrant::Http(
+                    HttpHostPattern::parse("api.example.com").expect("host"),
+                ))
+                .to_key(),
+            ],
             PackageAvailabilityScope::SpaceScoped,
             1_000,
         )

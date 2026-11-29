@@ -17,6 +17,7 @@ export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";
 export * from "./avatarLoader.ts";
+export * from "./memberProfiles.ts";
 
 export const CONTRACT_SURFACE_WM = "sys.surface.wm@1" as const;
 export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
@@ -65,7 +66,6 @@ export const CAP_SRV_PUBSUB_EPHEMERAL = "srv:connect:kernel.pubsub.ephemeral@1" 
 export const CAP_SRV_PORTAL_OPEN = "srv:connect:kernel.portal.open@1" as const;
 export const CAP_SRV_PORTAL_PICK = "srv:connect:kernel.portal.pick@1" as const;
 export const CAP_SRV_PORTAL_SAVE_AS = "srv:connect:kernel.portal.save_as@1" as const;
-export const CAP_SRV_PORTAL_HOST_ASSET = "srv:connect:kernel.portal.host_asset@1" as const;
 export const CAP_SRV_PORTAL_SECURITY_SPACE =
   "srv:connect:kernel.portal.security.space@1" as const;
 export const CAP_SRV_PORTAL_SECURITY_ACCOUNT =

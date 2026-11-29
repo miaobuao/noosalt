@@ -7,6 +7,7 @@ import {
   extractRequestBinaryParam,
   installSpaceKernelRuntime,
 } from "../src/runtime.ts";
+import { setHostBackdropViaService } from "../src/hostAssets.ts";
 import { formatMemberDisplayParts } from "../src/memberDisplay.ts";
 import { collectTransferables } from "../src/transferables.ts";
 import {
@@ -1207,7 +1208,7 @@ test("stageAttachNonce posts upward MessageChannel to window.parent and wires co
   await secP;
 });
 
-test("formatMemberDisplayParts always appends short fingerprint and members profile RPCs strip AbortSignal", async () => {
+test("formatMemberDisplayParts always appends short fingerprint, governance/media/host asset RPCs strip AbortSignal, and setHostBackdropViaService uses /srv handle passing", async () => {
   const bobHex = "b1c2d3" + "00".repeat(26) + "f9e8d7";
   assert.deepEqual(
     formatMemberDisplayParts(bobHex, {
@@ -1236,78 +1237,22 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
   });
   await api.ready();
 
+  // Governance + safe media + host.commitAssetFromVfs + vfs.writeBytes writePolicy
   const ac = new AbortController();
-  const setSpaceP = api.members.setSpaceProfile(
-    { displayName: "Alice Ops", avatarBytes: new Uint8Array([1, 2, 3]) },
-    {
-      spaceHex: "11".repeat(32),
-      signal: ac.signal,
-    },
-  );
-  await Promise.resolve();
-  assert.equal(port.sent[0].payload.method, "members.setSpaceProfile");
-  assert.equal(port.sent[0].payload.params.displayName, "Alice Ops");
-  assert.equal(port.sent[0].payload.params.spaceHex, "11".repeat(32));
-  assert.deepEqual(Array.from(port.sent[0].payload.params.bytes), [1, 2, 3]);
-  assert.equal("signal" in port.sent[0].payload.params, false);
-  port.respond({
-    id: port.sent[0].payload.id,
-    ok: true,
-    result: {
-      defaultDisplayName: "Alice",
-      defaultAvatar: null,
-      spaceDisplayName: "Alice Ops",
-      spaceAvatar: null,
-      hasSpaceNameOverride: true,
-      hasSpaceAvatarOverride: true,
-    },
+  const roleP = api.members.setRole(bobHex, "Manager", {
+    spaceHex: "11".repeat(32),
+    signal: ac.signal,
   });
-  const prof = await setSpaceP;
-  assert.equal(prof.hasSpaceNameOverride, true);
-  assert.equal(prof.hasSpaceAvatarOverride, true);
-
-  const clearSelfP = api.members.setSelfProfile({ displayName: null, avatarBytes: null });
   await Promise.resolve();
-  assert.equal(port.sent[1].payload.method, "members.setSelfProfile");
-  assert.deepEqual(port.sent[1].payload.params, {
-    clearDisplayName: true,
-    clearAvatar: true,
-  });
-  port.respond({
-    id: port.sent[1].payload.id,
-    ok: true,
-    result: {
-      defaultDisplayName: null,
-      defaultAvatar: null,
-      spaceDisplayName: null,
-      spaceAvatar: null,
-      hasSpaceNameOverride: false,
-      hasSpaceAvatarOverride: false,
-    },
-  });
-  await clearSelfP;
-
-  const aliasP = api.members.setAlias(bobHex, "Bobby");
-  await Promise.resolve();
-  assert.equal(port.sent[2].payload.method, "members.setAlias");
-  assert.deepEqual(port.sent[2].payload.params, {
-    targetUserHex: bobHex,
-    alias: "Bobby",
-  });
-  port.respond({ id: port.sent[2].payload.id, ok: true, result: { alias: "Bobby" } });
-  assert.deepEqual(await aliasP, { alias: "Bobby" });
-
-  // Governance + safe media + host asset RPCs
-  const roleP = api.members.setRole(bobHex, "Manager", { spaceHex: "11".repeat(32) });
-  await Promise.resolve();
-  assert.equal(port.sent[3].payload.method, "members.setRole");
-  assert.deepEqual(port.sent[3].payload.params, {
+  assert.equal(port.sent[0].payload.method, "members.setRole");
+  assert.deepEqual(port.sent[0].payload.params, {
     userHex: bobHex,
     role: "Manager",
     spaceHex: "11".repeat(32),
   });
+  assert.equal("signal" in port.sent[0].payload.params, false);
   port.respond({
-    id: port.sent[3].payload.id,
+    id: port.sent[0].payload.id,
     ok: true,
     result: { status: "updated", controlHex: "cc".repeat(32) },
   });
@@ -1315,9 +1260,9 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
 
   const removeP = api.members.removeMember(bobHex, { spaceHex: "11".repeat(32) });
   await Promise.resolve();
-  assert.equal(port.sent[4].payload.method, "members.removeMember");
+  assert.equal(port.sent[1].payload.method, "members.removeMember");
   port.respond({
-    id: port.sent[4].payload.id,
+    id: port.sent[1].payload.id,
     ok: true,
     result: { status: "cancelled" },
   });
@@ -1325,13 +1270,13 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
 
   const xferP = api.members.transferOwnership(bobHex, { spaceHex: "11".repeat(32) });
   await Promise.resolve();
-  assert.equal(port.sent[5].payload.method, "members.transferOwnership");
-  assert.deepEqual(port.sent[5].payload.params, {
+  assert.equal(port.sent[2].payload.method, "members.transferOwnership");
+  assert.deepEqual(port.sent[2].payload.params, {
     newOwnerHex: bobHex,
     spaceHex: "11".repeat(32),
   });
   port.respond({
-    id: port.sent[5].payload.id,
+    id: port.sent[2].payload.id,
     ok: true,
     result: { status: "transferred", controlHex: "dd".repeat(32) },
   });
@@ -1341,10 +1286,10 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
     maxBytes: 512 * 1024,
   });
   await Promise.resolve();
-  assert.equal(port.sent[6].payload.method, "media.sanitizeRaster");
-  assert.deepEqual(Array.from(port.sent[6].payload.params.bytes), [137, 80, 78, 71]);
+  assert.equal(port.sent[3].payload.method, "media.sanitizeRaster");
+  assert.deepEqual(Array.from(port.sent[3].payload.params.bytes), [137, 80, 78, 71]);
   port.respond({
-    id: port.sent[6].payload.id,
+    id: port.sent[3].payload.id,
     ok: true,
     result: {
       bytes: new Uint8Array([137, 80, 78, 71]),
@@ -1362,19 +1307,75 @@ test("formatMemberDisplayParts always appends short fingerprint and members prof
   assert.equal(sanitized.mime, "image/png");
   assert.equal(sanitized.creatorUserHex, null);
 
-  const assetP = api.sys.setHostAsset("workbench.backdrop", "/spaces/11/files/bg.png");
+  const commitP = api.host.commitAssetFromVfs("workbench.backdrop", "/open/h1/bg.png");
   await Promise.resolve();
-  assert.equal(port.sent[7].payload.method, "sys.setHostAsset");
-  assert.deepEqual(port.sent[7].payload.params, {
+  assert.equal(port.sent[4].payload.method, "host.commitAssetFromVfs");
+  assert.deepEqual(port.sent[4].payload.params, {
     slot: "workbench.backdrop",
-    path: "/spaces/11/files/bg.png",
+    path: "/open/h1/bg.png",
   });
   port.respond({
-    id: port.sent[7].payload.id,
+    id: port.sent[4].payload.id,
     ok: true,
-    result: { status: "cancelled" },
+    result: { asset: null, mediaUrl: null },
   });
-  assert.deepEqual(await assetP, { status: "cancelled" });
+  assert.deepEqual(await commitP, { asset: null, mediaUrl: null });
+
+  const writePolP = api.vfs.writeBytes("/home/etc/members/avatars/a", new Uint8Array([1, 2]), {
+    writePolicy: "author_only",
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[5].payload.method, "vfs.write");
+  assert.equal(port.sent[5].payload.params.writePolicy, "author_only");
+  port.respond({ id: port.sent[5].payload.id, ok: true, result: null });
+  await writePolP;
+
+  // setHostBackdropViaService queries/requests permission and passes read-only call-scoped handle
+  const srvCalls = [];
+  const mockBackdropApi = {
+    permissions: {
+      async query(target) {
+        srvCalls.push(["query", target]);
+        return { state: "prompt", persistence: null };
+      },
+      async request(target) {
+        srvCalls.push(["request", target]);
+        return { state: "granted", persistence: "session" };
+      },
+    },
+    srv: {
+      async connect(target) {
+        srvCalls.push(["connect", target]);
+        return {
+          async call(method, params, opts) {
+            srvCalls.push(["call", method, params, opts?.handles]);
+            return { data: { status: "applied" }, handles: [] };
+          },
+          async close() {
+            srvCalls.push(["close"]);
+          },
+        };
+      },
+    },
+  };
+  const backdropRes = await setHostBackdropViaService(
+    mockBackdropApi,
+    "/spaces/11/files/bg.png",
+    "workbench.backdrop",
+  );
+  assert.equal(backdropRes.status, "applied");
+  assert.deepEqual(srvCalls, [
+    ["query", { kind: "capability", key: "srv:connect:std.host.backdrop@1" }],
+    ["request", { kind: "capability", key: "srv:connect:std.host.backdrop@1" }],
+    ["connect", { kind: "contract", contract: "std.host.backdrop@1" }],
+    [
+      "call",
+      "setBackdrop",
+      { slot: "workbench.backdrop" },
+      [{ path: "/spaces/11/files/bg.png", writable: false, scope: "call" }],
+    ],
+    ["close"],
+  ]);
 });
 
 test("createAvatarLoader verifies digest, size cap, authoritative MIME, creator binding, reduced motion, and LRU eviction", async () => {

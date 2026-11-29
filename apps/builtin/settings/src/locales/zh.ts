@@ -191,4 +191,6 @@ export const settingsZh: SettingsDict = {
   permCapDomains: "管理子空间与频道",
   permCapRealtime: "实时消息与在线状态",
   permCapSecurityDialogs: "打开账号与安全管理窗口",
+  permCapSrvAny: "按需连接已授权的应用服务",
+  permCapSrvContract: (contract: string) => `连接应用服务：${contract}`,
 };

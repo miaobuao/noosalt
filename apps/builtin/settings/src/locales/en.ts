@@ -201,6 +201,8 @@ export const settingsEn = {
   permCapDomains: "Manage sub-spaces & channels",
   permCapRealtime: "Live updates & presence",
   permCapSecurityDialogs: "Security & account dialogs",
+  permCapSrvAny: "Connect to approved app services",
+  permCapSrvContract: (contract: string) => `Connect to ${contract}`,
 };
 
 export type SettingsDict = typeof settingsEn;

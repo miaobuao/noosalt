@@ -1,7 +1,9 @@
 import { Show, batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
+  CONTRACT_HOST_BACKDROP,
   CONTRACT_SURFACE_WM,
   SLOT_WORKBENCH_BACKDROP,
+  SpaceKernelError,
   createAvatarLoader,
   getSpaceKernel,
   homeAvatarPath,
@@ -115,7 +117,11 @@ function defaultViewport(): CompositorViewportInfo {
 }
 
 function isLaunchableApp(pkg: PackageSummary): boolean {
-  return !pkg.provides.includes(CONTRACT_SURFACE_WM);
+  if (pkg.provides.includes(CONTRACT_SURFACE_WM)) return false;
+  if (Array.isArray(pkg.units) && pkg.units.length > 0) {
+    return pkg.units.some((u) => u.kind === "Surface");
+  }
+  return true;
 }
 
 export default function App() {
@@ -183,6 +189,7 @@ export default function App() {
   );
   const [netRect, setNetRect] = createSignal<Rect>({ x: 0, y: 0, width: 1024, height: 720 });
   const [wallpaperMedia, setWallpaperMedia] = createSignal<ResolvedHostAssetMedia | null>(null);
+  const [wallpaperRefreshTick, setWallpaperRefreshTick] = createSignal(0);
   const [selfProfile, setSelfProfile] = createSignal<SelfProfileInfo | null>(null);
   const [selfAvatarUrl, setSelfAvatarUrl] = createSignal<string | null>(null);
   const [visibleSurfaceRects, setVisibleSurfaceRects] = createSignal<Rect[]>([]);
@@ -1483,7 +1490,13 @@ export default function App() {
     });
     if (workspaceCanvasEl) resizeObserver.observe(workspaceCanvasEl);
 
+    let stopBackdropService: (() => Promise<void>) | null = null;
+    let unmounted = false;
+
     onCleanup(() => {
+      unmounted = true;
+      void stopBackdropService?.().catch(() => {});
+      stopBackdropService = null;
       offWm();
       offComp();
       offSpaces();
@@ -1510,6 +1523,76 @@ export default function App() {
 
     await api.ready();
     setSdkReady(true);
+
+    const backdropDescribe = {
+      contract: CONTRACT_HOST_BACKDROP,
+      version: 1,
+      description:
+        "Manage the device-local workbench backdrop asset slot using zero-copy read-only /open/<handle> transfers.",
+      methods: {
+        "meta.describe": {
+          description: "Return machine-readable metadata for this service contract.",
+          params: {},
+        },
+        setBackdrop: {
+          description:
+            "Apply a caller-provided read-only file handle as the device-local workbench backdrop.",
+          params: {
+            slot: "Optional asset slot name (defaults to 'workbench.backdrop').",
+          },
+          handles: "Requires 1 read-only call-scoped file handle.",
+        },
+        clearBackdrop: {
+          description: "Clear the device-local workbench backdrop slot.",
+          params: {
+            slot: "Optional asset slot name (defaults to 'workbench.backdrop').",
+          },
+        },
+      },
+    };
+    try {
+      const stop = await api.srv.serve(CONTRACT_HOST_BACKDROP, {
+        async onCall(req) {
+          if (req.method === "meta.describe") {
+            return { data: backdropDescribe };
+          }
+          const rawSlot = typeof req.params.slot === "string" ? req.params.slot.trim() : "";
+          const slot = rawSlot.length > 0 ? rawSlot : SLOT_WORKBENCH_BACKDROP;
+          if (req.method === "setBackdrop") {
+            const handle = req.handles[0];
+            if (!handle || handle.kind !== "file" || !handle.path) {
+              throw new SpaceKernelError(
+                "InvalidInput",
+                "setBackdrop requires a readable file handle",
+              );
+            }
+            const snap = await api.host.commitAssetFromVfs(slot, handle.path, {
+              signal: req.signal,
+            });
+            loadedWallpaperRevision = null;
+            setWallpaperRefreshTick((n) => n + 1);
+            return { data: { status: "applied", asset: snap.asset ?? null } };
+          }
+          if (req.method === "clearBackdrop") {
+            await api.host.clearAsset(slot, { signal: req.signal });
+            loadedWallpaperRevision = null;
+            setWallpaperRefreshTick((n) => n + 1);
+            return { data: { status: "cleared" } };
+          }
+          throw new SpaceKernelError(
+            "NotFound",
+            `unknown method '${req.method}' on ${CONTRACT_HOST_BACKDROP}`,
+          );
+        },
+      });
+      if (unmounted) {
+        void stop().catch(() => {});
+      } else {
+        stopBackdropService = stop;
+      }
+    } catch (err) {
+      console.warn("[workbench] failed to serve std.host.backdrop@1", err);
+    }
 
     try {
       const vp = await api.compositor.getViewport();
@@ -1677,13 +1760,18 @@ export default function App() {
   let backdropPrimed = false;
   createEffect(() => {
     if (!sdkReady()) return;
+    const _tick = wallpaperRefreshTick();
     if (!backdropPrimed) {
       backdropPrimed = true;
       void api.host.getAssetMeta(SLOT_WORKBENCH_BACKDROP).catch(() => {});
     }
     const meta = env().hostAssets?.[SLOT_WORKBENCH_BACKDROP] ?? null;
     const rev = meta ? meta.revision : null;
-    if (rev === loadedWallpaperRevision && (rev === null || wallpaperMedia() !== null)) {
+    if (
+      _tick === 0 &&
+      rev === loadedWallpaperRevision &&
+      (rev === null || wallpaperMedia() !== null)
+    ) {
       return;
     }
     wallpaperAbort?.abort();

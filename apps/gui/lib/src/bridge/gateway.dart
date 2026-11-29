@@ -3,6 +3,47 @@ import 'dart:typed_data';
 import '../rust/api.dart' as frb;
 import '../rust/api/dto.dart';
 
+enum HostAssetMediaKindDto { image, video }
+
+class HostAssetInfoDto {
+  final String slot;
+  final BigInt revision;
+  final String fileName;
+  final String mime;
+  final HostAssetMediaKindDto kind;
+  final BigInt sizeBytes;
+
+  const HostAssetInfoDto({
+    required this.slot,
+    required this.revision,
+    required this.fileName,
+    required this.mime,
+    required this.kind,
+    required this.sizeBytes,
+  });
+
+  @override
+  int get hashCode =>
+      slot.hashCode ^
+      revision.hashCode ^
+      fileName.hashCode ^
+      mime.hashCode ^
+      kind.hashCode ^
+      sizeBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostAssetInfoDto &&
+          runtimeType == other.runtimeType &&
+          slot == other.slot &&
+          revision == other.revision &&
+          fileName == other.fileName &&
+          mime == other.mime &&
+          kind == other.kind &&
+          sizeBytes == other.sizeBytes;
+}
+
 abstract interface class ClientGateway {
   Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
     required String password,
@@ -269,21 +310,6 @@ abstract interface class ClientGateway {
     required String sessionId,
   });
 
-  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-  });
-
-  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-    required String expectedSourcePin,
-  });
-
   Future<VfsStatDto> vfsStat({
     required BigInt nodeId,
     required BigInt pid,
@@ -507,52 +533,7 @@ abstract interface class ClientGateway {
     required BigInt pid,
   });
 
-  Future<List<MemberDto>> membersList({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  });
-
-  Future<SelfProfileDto> getSelfProfile({
-    required BigInt nodeId,
-    String? spaceHex,
-  });
-
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId});
-
-  Future<SelfProfileDto> setSelfProfile({
-    required BigInt nodeId,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  });
-
-  Future<SelfProfileDto> membersGetSelfProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  });
-
-  Future<SelfProfileDto> membersSetSelfProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  });
-
-  Future<SelfProfileDto> membersSetSpaceProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  });
-
-  Future<String?> membersSetAlias({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String targetUserHex,
-    String? alias,
-  });
 
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
@@ -1215,36 +1196,6 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
-  Future<HostAssetSourceInfoDto> sysInspectHostAssetSource({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-  }) =>
-      frb.sysInspectHostAssetSource(
-        nodeId: nodeId,
-        callerPid: callerPid,
-        slot: slot,
-        path: path,
-      );
-
-  @override
-  Future<HostAssetInfoDto> sysCommitHostAssetFromVfs({
-    required BigInt nodeId,
-    required BigInt callerPid,
-    required String slot,
-    required String path,
-    required String expectedSourcePin,
-  }) =>
-      frb.sysCommitHostAssetFromVfs(
-        nodeId: nodeId,
-        callerPid: callerPid,
-        slot: slot,
-        path: path,
-        expectedSourcePin: expectedSourcePin,
-      );
-
-  @override
   Future<VfsStatDto> vfsStat({
     required BigInt nodeId,
     required BigInt pid,
@@ -1620,81 +1571,8 @@ class FrbClientGateway implements ClientGateway {
   }) => frb.shellReset(nodeId: nodeId, pid: pid);
 
   @override
-  Future<List<MemberDto>> membersList({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  }) =>
-      frb.membersList(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
-
-  @override
-  Future<SelfProfileDto> getSelfProfile({
-    required BigInt nodeId,
-    String? spaceHex,
-  }) => frb.getSelfProfile(nodeId: nodeId, spaceHex: spaceHex);
-
-  @override
   Future<SafeRasterImageDto?> getSelfAvatarBytes({required BigInt nodeId}) =>
       frb.getSelfAvatarBytes(nodeId: nodeId);
-
-  @override
-  Future<SelfProfileDto> setSelfProfile({
-    required BigInt nodeId,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  }) => frb.setSelfProfile(
-    nodeId: nodeId,
-    nameUpdate: nameUpdate,
-    avatarUpdate: avatarUpdate,
-  );
-
-  @override
-  Future<SelfProfileDto> membersGetSelfProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-  }) => frb.membersGetSelfProfile(nodeId: nodeId, pid: pid, spaceHex: spaceHex);
-
-  @override
-  Future<SelfProfileDto> membersSetSelfProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  }) => frb.membersSetSelfProfile(
-    nodeId: nodeId,
-    pid: pid,
-    nameUpdate: nameUpdate,
-    avatarUpdate: avatarUpdate,
-  );
-
-  @override
-  Future<SelfProfileDto> membersSetSpaceProfile({
-    required BigInt nodeId,
-    required BigInt pid,
-    String? spaceHex,
-    required ProfileTextUpdateDto nameUpdate,
-    required ProfileAvatarUpdateDto avatarUpdate,
-  }) => frb.membersSetSpaceProfile(
-    nodeId: nodeId,
-    pid: pid,
-    spaceHex: spaceHex,
-    nameUpdate: nameUpdate,
-    avatarUpdate: avatarUpdate,
-  );
-
-  @override
-  Future<String?> membersSetAlias({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String targetUserHex,
-    String? alias,
-  }) => frb.membersSetAlias(
-    nodeId: nodeId,
-    pid: pid,
-    targetUserHex: targetUserHex,
-    alias: alias,
-  );
 
   @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({

@@ -55,7 +55,6 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'srv:connect:kernel.portal.open@1' => l10n.capSysOpen,
     'srv:connect:kernel.portal.save_as@1' => l10n.capSysSaveAs,
     'srv:connect:kernel.portal.pick@1' => l10n.capHostPickFiles,
-    'srv:connect:kernel.portal.host_asset@1' => l10n.capSysSetHostAsset,
     'srv:connect:kernel.portal.security.space@1' =>
       l10n.capHostSecuritySpaceLifecycle,
     'srv:connect:kernel.portal.security.account@1' =>
@@ -87,6 +86,10 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'vfs:mount:all_spaces:members:ro' => l10n.capVfsMountMembersRead,
     'vfs:mount:current_space:members:rw' ||
     'vfs:mount:all_spaces:members:rw' => l10n.capVfsMountMembersWrite,
+    'srv:connect:*' => l10n.capSrvConnectAny,
+    _ when capability.startsWith('srv:connect:') => l10n.capSrvConnectContract(
+      capability.substring('srv:connect:'.length),
+    ),
     _ => capability,
   };
 }

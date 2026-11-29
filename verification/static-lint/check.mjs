@@ -1124,6 +1124,21 @@ export function checkCapabilityAndBoundaryInvariants({
     'host_read_asset_range',
     'host_set_asset_bytes',
     'host_clear_asset',
+    'PortalHostAsset',
+    'CAP_INTENT_SET_HOST_ASSET',
+    'HostAssetSourceInfo',
+    'sys_inspect_host_asset_source',
+    'sys_commit_host_asset_from_vfs',
+    'MEMBER_ALIASES_PATH',
+    'MemberAliasesFile',
+    'members_list',
+    'get_self_profile',
+    'set_self_profile',
+    'members_get_self_profile',
+    'members_set_self_profile',
+    'members_set_space_profile',
+    'members_set_alias',
+    'backfill_default_profile_for_space',
   ];
   for (const { relPath, text } of rustFiles) {
     const code = stripRustTestsAndComments(text);

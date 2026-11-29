@@ -798,32 +798,6 @@ class AppLocalizationsZh extends AppLocalizations {
       '此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。';
 
   @override
-  String get capSysSetHostAsset => '请求将媒体文件设为本机宿主资源';
-
-  @override
-  String get setHostAssetConfirmTitle => '设为本机媒体资源？';
-
-  @override
-  String setHostAssetConfirmBody(
-    String app,
-    String fileName,
-    String kind,
-    String size,
-    String slot,
-  ) {
-    return '「$app」请求将「$fileName」（$kind，$size）设为当前设备槽位「$slot」的媒体资源。';
-  }
-
-  @override
-  String get setWallpaperKindImage => '图片';
-
-  @override
-  String get setWallpaperKindVideo => '视频';
-
-  @override
-  String get setHostAssetConfirmAction => '确认应用';
-
-  @override
   String get confirmRevokeGrantTitle => '撤销空间邀请？';
 
   @override
@@ -993,4 +967,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get portalPickerReadOnlyRoleNote => '你在此空间仅具只读权限';
+
+  @override
+  String get capSrvConnectAny => '按需连接已授权的应用服务';
+
+  @override
+  String capSrvConnectContract(String contract) {
+    return '连接应用服务：$contract';
+  }
 }

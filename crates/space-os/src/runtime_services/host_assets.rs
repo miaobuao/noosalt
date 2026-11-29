@@ -1,10 +1,10 @@
-//! Device-local encrypted host asset store & portal primitives (`host.assets`).
+//! Device-local encrypted host asset store (`host.assets`).
 //!
 //! All supported media types (images and videos alike) are stored uniformly in fixed-size
 //! 2 MiB chunks inside the node's AEAD-sealed device-local KV (`NS_SEALED_LOCAL_KV`), keyed
 //! by validated slot identifier (e.g. `"workbench.backdrop"`), giving identical behavior
-//! across Native and Web/WASM32, constant-memory streaming ingest, O(1) byte-range reads for
-//! HTTP 206 playback, and fail-closed digest-pinned portal commits with zero global state.
+//! across Native and Web/WASM32, constant-memory streaming ingest from VFS handles or raw
+//! bytes, and O(1) byte-range reads for HTTP 206 playback.
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, OnceLock};
@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{VfsError, VfsNodeKind, VfsPath};
 use tokio::sync::Mutex;
 
-use super::content_type::{has_known_extension, sniff_content_type};
+use super::content_type::sniff_content_type;
 use super::error::{ClientError, ClientErrorCode};
 use super::manifest::{GrantedCapability, KernelContract, validate_host_asset_slot};
-use super::model::{HostAssetInfo, HostAssetMediaKind, HostAssetSourceInfo, VfsReadChunkInfo};
+use super::model::{HostAssetInfo, HostAssetMediaKind, VfsReadChunkInfo};
 use super::process::ProcessManager;
 use super::streaming::STREAMING_MAX_CHUNK_BYTES;
 use crate::vfs::VersionedJson;
@@ -186,9 +186,11 @@ fn ensure_can_read_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErro
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("host asset read pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsRead))
-        || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite))
-    {
+    if proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::HostAssetsRead,
+    )) || proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::HostAssetsWrite,
+    )) {
         Ok(())
     } else {
         Err(ClientError::new(
@@ -202,7 +204,9 @@ fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErr
     let proc_ref = pm
         .process(pid)
         .map_err(|e| ClientError::from_vfs("host asset write pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite)) {
+    if proc_ref.has_capability(&GrantedCapability::kernel_srv(
+        KernelContract::HostAssetsWrite,
+    )) {
         Ok(())
     } else {
         Err(ClientError::new(
@@ -212,158 +216,18 @@ fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErr
     }
 }
 
-fn ensure_can_submit_asset_intent(
-    pm: &ProcessManager,
-    pid: u64,
-    slot: &HostAssetSlot,
-) -> Result<(), ClientError> {
-    let proc_ref = pm
-        .process(pid)
-        .map_err(|e| ClientError::from_vfs("host asset intent pid", &e))?;
-    if proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::PortalHostAsset))
-        || proc_ref.has_capability(&GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite))
-    {
-        let _ = slot;
-        Ok(())
-    } else {
-        Err(ClientError::new(
-            ClientErrorCode::PermissionDenied,
-            format!(
-                "permission denied: kernel.portal.host_asset@1 required for '{}'",
-                slot.as_str()
-            ),
-        ))
-    }
-}
-
-fn compute_source_pin(
-    caller_pid: u64,
-    slot: &HostAssetSlot,
-    vfs_path: &VfsPath,
-    size: u64,
-    version_or_digest: &str,
-) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"spacekernel/host-asset-pin/v1\0");
-    hasher.update(&caller_pid.to_be_bytes());
-    hasher.update(b"\0");
-    hasher.update(slot.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(vfs_path.as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(&size.to_be_bytes());
-    hasher.update(b"\0");
-    hasher.update(version_or_digest.as_bytes());
-    hex::encode(hasher.finalize().as_bytes())
-}
-
-async fn resolve_version_or_content_digest(
-    caller: &super::process::AppProcess,
-    vfs_path: &VfsPath,
-    version_hex: Option<&str>,
-) -> Result<String, ClientError> {
-    if let Some(ver) = version_hex.filter(|s| !s.is_empty()) {
-        return Ok(format!("ver:{ver}"));
-    }
-    let mut hasher = blake3::Hasher::new();
-    let mut offset: u64 = 0;
-    loop {
-        let chunk = caller
-            .namespace
-            .read_range(vfs_path, offset, HOST_ASSET_CHUNK_BYTES as u64)
-            .await
-            .map_err(|e| ClientError::from_vfs("host asset digest read", &e))?;
-        let eof = chunk.eof();
-        let data = chunk.into_data();
-        if !data.is_empty() {
-            hasher.update(&data);
-            offset = offset.saturating_add(data.len() as u64);
-        }
-        if eof || data.is_empty() {
-            break;
-        }
-    }
-    Ok(format!(
-        "blake3:{}",
-        hex::encode(hasher.finalize().as_bytes())
-    ))
-}
-
-/// Inspects a VFS path strictly within `caller_pid`'s namespace before presenting the
-/// trusted host asset confirmation portal, returning a fail-closed cryptographic `source_pin`
-/// bound to `(caller_pid, slot, path, size, version_or_digest)`.
-pub async fn inspect_host_asset_source(
-    pm: &ProcessManager,
-    caller_pid: u64,
-    raw_slot: &str,
-    raw_path: &str,
-) -> Result<HostAssetSourceInfo, ClientError> {
-    let slot = HostAssetSlot::parse(raw_slot)?;
-    ensure_can_submit_asset_intent(pm, caller_pid, &slot)?;
-    let caller = pm
-        .process(caller_pid)
-        .map_err(|e| ClientError::from_vfs("inspect host asset pid", &e))?;
-    let vfs_path = VfsPath::parse(raw_path)
-        .map_err(|e| ClientError::from_vfs("inspect host asset path", &e))?;
-    let st = caller
-        .namespace
-        .stat(&vfs_path)
-        .await
-        .map_err(|e| ClientError::from_vfs("inspect host asset stat", &e))?;
-    if st.kind == VfsNodeKind::Directory {
-        return Err(ClientError::new(
-            ClientErrorCode::IsADirectory,
-            "cannot use a directory as a host asset",
-        ));
-    }
-    if st.size == 0 {
-        return Err(ClientError::invalid_input("host asset file is empty"));
-    }
-    let file_name = sanitize_file_name(vfs_path.file_name().unwrap_or("asset"));
-    let prefix = if has_known_extension(&file_name) {
-        Vec::new()
-    } else {
-        caller
-            .namespace
-            .read_range(&vfs_path, 0, 4096)
-            .await
-            .map_err(|e| ClientError::from_vfs("inspect host asset sniff", &e))?
-            .into_data()
-    };
-    let (mime, kind) = classify_asset_media(&file_name, &prefix)?;
-    let ver_or_digest =
-        resolve_version_or_content_digest(&caller, &vfs_path, st.version_hex.as_deref()).await?;
-    let source_pin = compute_source_pin(caller_pid, &slot, &vfs_path, st.size, &ver_or_digest);
-    Ok(HostAssetSourceInfo {
-        slot: slot.as_str().to_owned(),
-        file_name,
-        mime,
-        kind,
-        size_bytes: st.size,
-        source_pin,
-    })
-}
-
-/// Streams a verified media file from `caller_pid`'s namespace into encrypted device-local
-/// fixed-size chunks for `slot`, failing closed if `expected_source_pin` does not match the
-/// live file's `(caller_pid, slot, path, size, version_or_digest)`.
-pub async fn commit_host_asset_from_vfs(
+/// Streams a verified media file from `caller_pid`'s VFS namespace (including `/open/<handle>`
+/// mounts passed over userland `/srv`) into encrypted device-local 2 MiB chunks for `slot`.
+/// Strictly gated by `kernel.host.assets.write@1` with constant-memory streaming ingest.
+pub async fn commit_host_asset_from_vfs_path(
     fabric: &Arc<dyn FabricFacade>,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,
     raw_path: &str,
-    expected_source_pin: &str,
 ) -> Result<HostAssetInfo, ClientError> {
     let slot = HostAssetSlot::parse(raw_slot)?;
-    ensure_can_submit_asset_intent(pm, caller_pid, &slot)?;
-    let trimmed_pin = expected_source_pin.trim();
-    if trimmed_pin.len() != 64 || !trimmed_pin.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ClientError::new(
-            ClientErrorCode::Conflict,
-            "missing or invalid host asset source pin; inspect source before committing",
-        ));
-    }
+    ensure_can_write_asset(pm, caller_pid)?;
     let caller = pm
         .process(caller_pid)
         .map_err(|e| ClientError::from_vfs("commit host asset pid", &e))?;
@@ -380,16 +244,8 @@ pub async fn commit_host_asset_from_vfs(
             "cannot use a directory as a host asset",
         ));
     }
-    let has_version_pin = st.version_hex.as_deref().is_some_and(|s| !s.is_empty());
-    if has_version_pin {
-        let ver_or_digest = format!("ver:{}", st.version_hex.as_deref().unwrap_or_default());
-        let live_pin = compute_source_pin(caller_pid, &slot, &vfs_path, st.size, &ver_or_digest);
-        if live_pin != trimmed_pin {
-            return Err(ClientError::new(
-                ClientErrorCode::Conflict,
-                "host asset source file changed between confirmation and commit",
-            ));
-        }
+    if st.size == 0 {
+        return Err(ClientError::invalid_input("host asset file is empty"));
     }
     let file_name = sanitize_file_name(vfs_path.file_name().unwrap_or("asset"));
 
@@ -406,7 +262,6 @@ pub async fn commit_host_asset_from_vfs(
     let mut chunk_idx: u32 = 0;
     let mut buf: Vec<u8> = Vec::new();
     let mut header_sample: Vec<u8> = Vec::new();
-    let mut content_hasher = blake3::Hasher::new();
 
     let ingest_res: Result<(String, HostAssetMediaKind), ClientError> = async {
         loop {
@@ -423,7 +278,6 @@ pub async fn commit_host_asset_from_vfs(
                 header_sample.extend_from_slice(&part[..take]);
             }
             if !part.is_empty() {
-                content_hasher.update(&part);
                 offset = offset.saturating_add(part.len() as u64);
                 total_written = total_written.saturating_add(part.len() as u64);
                 buf.extend_from_slice(&part);
@@ -447,39 +301,6 @@ pub async fn commit_host_asset_from_vfs(
         }
         if total_written == 0 {
             return Err(ClientError::invalid_input("host asset file is empty"));
-        }
-        // Fail-closed verification against TOCTOU mutation during streaming read:
-        if total_written != st.size {
-            return Err(ClientError::new(
-                ClientErrorCode::Conflict,
-                "host asset source size changed during commit",
-            ));
-        }
-        if has_version_pin {
-            let post_st = caller
-                .namespace
-                .stat(&vfs_path)
-                .await
-                .map_err(|e| ClientError::from_vfs("commit host asset post-stat", &e))?;
-            if post_st.version_hex != st.version_hex || post_st.size != st.size {
-                return Err(ClientError::new(
-                    ClientErrorCode::Conflict,
-                    "host asset source changed during commit",
-                ));
-            }
-        } else {
-            let digest_token = format!(
-                "blake3:{}",
-                hex::encode(content_hasher.finalize().as_bytes())
-            );
-            let streamed_pin =
-                compute_source_pin(caller_pid, &slot, &vfs_path, total_written, &digest_token);
-            if streamed_pin != trimmed_pin {
-                return Err(ClientError::new(
-                    ClientErrorCode::Conflict,
-                    "host asset source content changed between confirmation and commit",
-                ));
-            }
         }
         let classified = classify_asset_media(&file_name, &header_sample)?;
         if !buf.is_empty() {
@@ -764,18 +585,5 @@ mod tests {
         assert_eq!(sanitize_file_name("/spaces/abc/files/bg.webp"), "bg.webp");
         assert_eq!(sanitize_file_name("..\\evil\nname.mp4"), "evilname.mp4");
         assert_eq!(sanitize_file_name("   "), "asset");
-    }
-
-    #[test]
-    fn source_pin_changes_when_any_component_differs() {
-        let slot = HostAssetSlot::parse("test.backdrop").unwrap();
-        let path = VfsPath::parse("/space/bg.png").unwrap();
-        let p1 = compute_source_pin(1, &slot, &path, 128, "ver:aa");
-        let p2 = compute_source_pin(2, &slot, &path, 128, "ver:aa");
-        let p3 = compute_source_pin(1, &slot, &path, 129, "ver:aa");
-        let p4 = compute_source_pin(1, &slot, &path, 128, "ver:bb");
-        assert_ne!(p1, p2);
-        assert_ne!(p1, p3);
-        assert_ne!(p1, p4);
     }
 }

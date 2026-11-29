@@ -3,10 +3,14 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_SRV_DOMAINS_GOVERNANCE,
   CAP_VFS_MOUNT_ALL_MEMBERS_RW,
+  CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
+  readMemberAliasesFile,
+  resolveSpaceMembersFromVfs,
   spacekernel,
+  writeMemberAliasFile,
   type GrantAudienceInput,
   type GrantableRole,
   type MemberInfo,
@@ -194,7 +198,7 @@ export function App() {
     meta().capabilities.includes(CAP_VFS_MOUNT_ALL_MEMBERS_RW),
   );
   const canEditAliases = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_MEMBERS_RW),
+    meta().capabilities.includes(CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW),
   );
   const canInvite = createMemo(
     () => activeSpace() !== null && allowedRoles().length > 0 && canGovern(),
@@ -360,8 +364,11 @@ export function App() {
       return;
     }
     try {
+      const aliases = await readMemberAliasesFile(spacekernel.vfs).catch(
+        () => ({} as Record<string, string>),
+      );
       const [list, profile] = await Promise.all([
-        spacekernel.members.list({ spaceHex: spHex }),
+        resolveSpaceMembersFromVfs(spacekernel, { spaceHex: spHex, aliases }),
         spacekernel.members
           .getSelfProfile({ spaceHex: spHex })
           .catch(() => null as SelfProfileInfo | null),
@@ -587,7 +594,7 @@ export function App() {
     setErrorMsg(null);
     try {
       const trimmed = value === null ? null : value.trim() || null;
-      await spacekernel.members.setAlias(cur.targetUserHex, trimmed);
+      await writeMemberAliasFile(spacekernel.vfs, selfHex(), cur.targetUserHex, trimmed);
       setEditModal({ kind: "none" });
       await refreshMembers(spHex);
     } catch (err) {

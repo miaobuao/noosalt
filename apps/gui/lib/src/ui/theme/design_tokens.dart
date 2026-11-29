@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
+import '../../bridge/gateway.dart' show HostAssetInfoDto, HostAssetMediaKindDto;
 import '../../rust/api/dto.dart';
 import 'app_theme.dart';
 

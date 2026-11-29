@@ -231,33 +231,11 @@ mixin _WorkspaceControllerAccounts on _WorkspaceControllerBase {
         accountId: accountId,
         label: label,
       );
-      AccountSession? target;
       for (final s in _sessions) {
         if (s.accountId == accountId) {
           s.label = normalized;
-          target = s;
           break;
         }
-      }
-      final targetNodeId = target?.nodeId;
-      if (target != null &&
-          targetNodeId != null &&
-          target.status?.identityState == NodeIdentityStateDto.unlocked) {
-        try {
-          await gateway.setSelfProfile(
-            nodeId: targetNodeId,
-            nameUpdate: normalized == null
-                ? const ProfileTextUpdateDto(kind: ProfileTextUpdateKindDto.clear)
-                : ProfileTextUpdateDto(
-                    kind: ProfileTextUpdateKindDto.set_,
-                    value: normalized,
-                  ),
-            avatarUpdate: const ProfileAvatarUpdateDto(
-              kind: ProfileAvatarUpdateKindDto.keep,
-            ),
-          );
-          target.spaceEventSeq++;
-        } catch (_) {}
       }
       return normalized;
     });

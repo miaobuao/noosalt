@@ -46,7 +46,6 @@ export type KernelContract =
   | "kernel.portal.open@1"
   | "kernel.portal.pick@1"
   | "kernel.portal.save_as@1"
-  | "kernel.portal.host_asset@1"
   | "kernel.portal.security.space@1"
   | "kernel.portal.security.account@1";
 
@@ -547,10 +546,6 @@ export interface HostAssetSnapshot {
   mediaUrl: string | null;
 }
 
-export type SysSetHostAssetResult =
-  | { status: "applied"; asset: HostAssetInfo }
-  | { status: "cancelled" };
-
 export interface SafeImageBounds {
   maxBytes: number;
   maxWidth: number;
@@ -924,6 +919,10 @@ export type VfsWritePolicy =
   | `group:${string}`;
 
 export interface VfsMkdirOptions extends CallOptions {
+  writePolicy?: VfsWritePolicy;
+}
+
+export interface VfsWriteOptions extends CallOptions {
   writePolicy?: VfsWritePolicy;
 }
 
@@ -1568,11 +1567,11 @@ export interface SpaceKernelApi {
     readdir: (path: string, opts?: CallOptions) => Promise<VfsDirEntry[]>;
     readText: (path: string, opts?: CallOptions) => Promise<string>;
     readBytes: (path: string, opts?: CallOptions) => Promise<Uint8Array>;
-    writeText: (path: string, text: string, opts?: CallOptions) => Promise<void>;
+    writeText: (path: string, text: string, opts?: VfsWriteOptions) => Promise<void>;
     writeBytes: (
       path: string,
       bytes: Uint8Array,
-      opts?: CallOptions,
+      opts?: VfsWriteOptions,
     ) => Promise<void>;
     open: (
       path: string,
@@ -1660,11 +1659,6 @@ export interface SpaceKernelApi {
     ) => Promise<VfsWriteChunkAck>;
     commitSaveAsStream: (sessionId: string, opts?: CallOptions) => Promise<OpenTarget>;
     abortSaveAs: (sessionId: string, opts?: CallOptions) => Promise<void>;
-    setHostAsset: (
-      slot: string,
-      path: string,
-      opts?: CallOptions,
-    ) => Promise<SysSetHostAssetResult>;
     launchTarget: () => OpenTarget | null;
   };
   portal: {
@@ -1799,6 +1793,11 @@ export interface SpaceKernelApi {
       bytes: Uint8Array,
       opts?: CallOptions,
     ) => Promise<HostAssetSnapshot>;
+    commitAssetFromVfs: (
+      slot: string,
+      path: string,
+      opts?: CallOptions,
+    ) => Promise<HostAssetSnapshot>;
     clearAsset: (slot: string, opts?: CallOptions) => Promise<void>;
   };
   shell: {
@@ -1862,11 +1861,6 @@ export interface SpaceKernelApi {
       patch: ProfilePatch,
       opts?: CallOptions & { spaceHex?: string },
     ) => Promise<SelfProfileInfo>;
-    setAlias: (
-      targetUserHex: string,
-      alias: string | null,
-      opts?: CallOptions,
-    ) => Promise<{ alias: string | null }>;
     createInvite: (opts: {
       role: GrantableRole;
       audience: GrantAudienceInput;

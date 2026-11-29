@@ -36,7 +36,8 @@
         "launchType": "singleton",
         "exported": true,
         "provides": [
-          "sys.surface.wm@1"
+          "sys.surface.wm@1",
+          "std.host.backdrop@1"
         ],
         "capabilities": [
           {
@@ -76,12 +77,13 @@
             "arguments": {
               "contracts": [
                 "kernel.host.prefs.read@1",
-                "kernel.host.assets.read@1"
+                "kernel.host.assets.read@1",
+                "kernel.host.assets.write@1"
               ]
             },
             "reason": {
-              "en": "Read display preferences and render the device-local workbench backdrop",
-              "zh": "读取显示偏好并渲染设备本地工作台背景"
+              "en": "Read display preferences, render the device-local workbench backdrop, and commit backdrop assets received over /srv",
+              "zh": "读取显示偏好、渲染设备本地工作台背景，并接收 /srv 传入的背景媒体句柄"
             }
           },
           {

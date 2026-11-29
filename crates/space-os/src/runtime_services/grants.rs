@@ -275,7 +275,9 @@ pub struct SubjectGrantSnapshot {
 pub enum PendingApprovalKind {
     Capability(GrantedCapability),
     HttpEndpoint(HttpEndpointGrant),
-    HandleRegrant { handle_id: String },
+    HandleRegrant {
+        handle_id: String,
+    },
     KernelWrite {
         contract: String,
         operation: String,
@@ -347,7 +349,10 @@ pub fn sanitize_handle_display_name(raw: &str, kind: HandleResourceKind) -> Stri
         .take(MAX_DISPLAY_NAME_BYTES)
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || VfsSegment::parse(trimmed).is_err()
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || VfsSegment::parse(trimmed).is_err()
     {
         match kind {
             HandleResourceKind::File => "file".to_owned(),
@@ -367,9 +372,7 @@ pub fn validate_handle_id(raw: &str) -> Result<String, VfsError> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
-        return Err(VfsError::InvalidInput(format!(
-            "invalid handle id '{raw}'"
-        )));
+        return Err(VfsError::InvalidInput(format!("invalid handle id '{raw}'")));
     }
     let _ = VfsSegment::parse(trimmed)?;
     Ok(trimmed.to_owned())
@@ -504,7 +507,8 @@ impl PersistedGrantMap {
                         cap_wire.capability
                     ))
                 })?;
-                snap.capabilities.insert(cap, cap_wire.state.to_grant_state());
+                snap.capabilities
+                    .insert(cap, cap_wire.state.to_grant_state());
             }
             for ep_wire in entry.http_endpoints {
                 let scheme = HttpEndpointScheme::parse(&ep_wire.scheme)?;
@@ -987,7 +991,10 @@ impl GrantStore {
                 let _lock = self.io_lock.lock().await;
                 let mut map = self.load_persisted_unlocked().await?;
                 let entry = map.subjects.entry(subject.clone()).or_default();
-                if matches!(decision, HostGrantDecision::Deny | HostGrantDecision::Prompt) {
+                if matches!(
+                    decision,
+                    HostGrantDecision::Deny | HostGrantDecision::Prompt
+                ) {
                     entry.http_endpoints.remove(&endpoint);
                 } else {
                     entry.http_endpoints.insert(endpoint, state);
@@ -1117,7 +1124,11 @@ impl GrantStore {
     }
 
     /// Purges all persisted and session grants for an uninstalled package.
-    pub async fn purge_for_package(&self, actor: UserId, package_ref: &PackageRef) -> Result<(), VfsError> {
+    pub async fn purge_for_package(
+        &self,
+        actor: UserId,
+        package_ref: &PackageRef,
+    ) -> Result<(), VfsError> {
         let actor_hex = hex::encode(actor.as_bytes());
         let pkg_key = package_ref.domain_local_key();
         {
@@ -1360,7 +1371,10 @@ mod tests {
             .await
             .expect("persist handle");
         store.clear_pid(99);
-        let snap = store.snapshot_for_subject(&subject, None).await.expect("snap");
+        let snap = store
+            .snapshot_for_subject(&subject, None)
+            .await
+            .expect("snap");
         assert_eq!(
             snap.handles.get(&handle_id),
             Some(&(

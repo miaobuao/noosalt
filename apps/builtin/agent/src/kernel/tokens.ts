@@ -11,6 +11,7 @@ import type { WorkspaceService } from "../plugins/core/workspacePlugin.ts";
 import type { CodemodeService } from "../plugins/features/codemode/codemodePlugin.ts";
 import type { McpService } from "../plugins/features/mcp/mcpPlugin.ts";
 import type { PlanService } from "../plugins/features/plan/planPlugin.ts";
+import type { SpaceServicesService } from "../plugins/features/services/spaceServicesPlugin.ts";
 import type { SkillsService } from "../plugins/features/skills/skillsPlugin.ts";
 import type { TokenSpeedService } from "../plugins/features/tokenSpeedPlugin.ts";
 import type { UserExtensionsService } from "../plugins/features/userExtensionsPlugin.ts";
@@ -38,6 +39,7 @@ export const TOKENS = {
   tokenSpeed: createToken<TokenSpeedService>("feature:tokenSpeed"),
   skills: createToken<SkillsService>("feature:skills"),
   mcp: createToken<McpService>("feature:mcp"),
+  spaceServices: createToken<SpaceServicesService>("feature:spaceServices"),
   codemode: createToken<CodemodeService>("feature:codemode"),
   userExtensions: createToken<UserExtensionsService>("feature:userExtensions"),
   uiBridge: createToken<UiBridgeService>("app:uiBridge"),

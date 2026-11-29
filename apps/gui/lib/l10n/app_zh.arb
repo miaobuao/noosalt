@@ -321,31 +321,6 @@
     }
   },
   "removeSpaceConfirmBody": "此操作会将该空间从你的列表中移除，清除本设备上该空间的本地缓存与数据，并断开与空间其他成员的同步连接（不再接收该空间消息）。这不会影响空间中的其他成员或触发密钥轮换；如需再次加入，需要通过新的邀请或另一台已登录设备重新加入。",
-  "capSysSetHostAsset": "请求将媒体文件设为本机宿主资源",
-  "setHostAssetConfirmTitle": "设为本机媒体资源？",
-  "setHostAssetConfirmBody": "「{app}」请求将「{fileName}」（{kind}，{size}）设为当前设备槽位「{slot}」的媒体资源。",
-  "@setHostAssetConfirmBody": {
-    "placeholders": {
-      "app": {
-        "type": "String"
-      },
-      "fileName": {
-        "type": "String"
-      },
-      "kind": {
-        "type": "String"
-      },
-      "size": {
-        "type": "String"
-      },
-      "slot": {
-        "type": "String"
-      }
-    }
-  },
-  "setWallpaperKindImage": "图片",
-  "setWallpaperKindVideo": "视频",
-  "setHostAssetConfirmAction": "确认应用",
   "confirmRevokeGrantTitle": "撤销空间邀请？",
   "confirmRevokeGrantBody": "确定要撤销空间「{spaceName}」中的邀请 #{grantShort} 吗？撤销后未领取该邀请码的用户将无法加入。",
   "@confirmRevokeGrantBody": {
@@ -490,5 +465,14 @@
   "portalPickerChooseThisFolder": "选择当前文件夹",
   "portalPickerChooseFile": "选择文件",
   "portalPickerNoSpaces": "当前没有可访问的空间。",
-  "portalPickerReadOnlyRoleNote": "你在此空间仅具只读权限"
+  "portalPickerReadOnlyRoleNote": "你在此空间仅具只读权限",
+  "capSrvConnectAny": "按需连接已授权的应用服务",
+  "capSrvConnectContract": "连接应用服务：{contract}",
+  "@capSrvConnectContract": {
+    "placeholders": {
+      "contract": {
+        "type": "String"
+      }
+    }
+  }
 }
