@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { test } from "@playwright/test";
+import {
+  bootApp,
+  createIdentity,
+  getBaseUrl,
+  getWorkbenchFrame,
+  launchApp,
+} from "../helpers.mjs";
+
+test("sandbox isolation, forged stage-attach nonce, capability denial, and nested iframe kill", async ({
+  page,
+}) => {
+  const baseUrl = getBaseUrl();
+  await bootApp(page, `${baseUrl}/?profile=pw-sandbox`);
+  await createIdentity(page);
+
+  const { workbenchFrame } = await getWorkbenchFrame(page);
+  const { appFrame: termFrame } = await launchApp(page, workbenchFrame, "sys.terminal");
+  await termFrame.locator("#terminalStage").waitFor({ state: "visible", timeout: 20000 });
+
+  const forgedAttachIgnored = await page.evaluate(() => {
+    const ch = new MessageChannel();
+    let gotInit = false;
+    ch.port1.onmessage = () => {
+      gotInit = true;
+    };
+    ch.port1.start();
+    window.postMessage(
+      { type: "spacekernel:stage-attach", attachNonce: "0000000000000000" },
+      "*",
+      [ch.port2],
+    );
+    return new Promise((resolve) => setTimeout(() => resolve(!gotInit), 120));
+  });
+  assert(forgedAttachIgnored, "Stage MUST reject forged stage-attach nonce / wrong ev.source");
+
+  const probe = await termFrame.locator("body").evaluate(async () => {
+    const result = {
+      origin: window.origin,
+      parentDomBlocked: false,
+      storageBlocked: false,
+      procSpawnDenied: false,
+      membersDenied: false,
+    };
+    try {
+      void window.top?.document?.title;
+    } catch {
+      result.parentDomBlocked = true;
+    }
+    try {
+      window.localStorage.setItem("__noosalt_probe", "1");
+    } catch {
+      result.storageBlocked = true;
+    }
+    if (globalThis.spacekernel && typeof globalThis.spacekernel.call === "function") {
+      try {
+        await globalThis.spacekernel.call("proc.spawn", { appId: "sys.files" });
+      } catch {
+        result.procSpawnDenied = true;
+      }
+      try {
+        await globalThis.spacekernel.call("members.list", {});
+      } catch {
+        result.membersDenied = true;
+      }
+    } else {
+      result.procSpawnDenied = true;
+      result.membersDenied = true;
+    }
+    return result;
+  });
+  assert(
+    probe.origin === "null" && probe.parentDomBlocked && probe.storageBlocked,
+    `Child iframe broke opaque sandbox isolation: ${JSON.stringify(probe)}`,
+  );
+  assert(
+    probe.procSpawnDenied && probe.membersDenied,
+    `Child iframe bypassed kernel capability denial: ${JSON.stringify(probe)}`,
+  );
+
+  // Inject nested <iframe> inside Terminal -> Stage MUST detect contentWindow.length > 0 and destroy+kill the offending iframe!
+  await termFrame.locator("body").evaluate(() => {
+    const f = document.createElement("iframe");
+    f.srcdoc = "<!doctype html><html><body>nested</body></html>";
+    document.body.appendChild(f);
+  });
+  await page
+    .locator('iframe[data-role="window"][data-app-id="sys.terminal"]')
+    .waitFor({ state: "detached", timeout: 5000 });
+});
