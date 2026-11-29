@@ -11,7 +11,6 @@ String localizePackageInstallStatus(
   PackageInstallStatusDto status,
 ) {
   return switch (status) {
-    PackageInstallStatusDto.builtIn => l10n.installStatusBuiltIn,
     PackageInstallStatusDto.notInstalled => l10n.installStatusNotInstalled,
     PackageInstallStatusDto.installed => l10n.installStatusInstalled,
     PackageInstallStatusDto.updateAvailable =>
@@ -33,10 +32,6 @@ final class PackageApproved extends PackageApprovalResult {
     this.capabilities = const [],
     this.availability = PackageAvailabilityDto.spaceScoped,
   });
-}
-
-final class PackageUseBuiltInFallback extends PackageApprovalResult {
-  const PackageUseBuiltInFallback();
 }
 
 String localizeAppCapability(AppLocalizations l10n, String capability) {
@@ -147,7 +142,6 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
   BuildContext context,
   PackageSummaryDto summary, {
   bool isUpdate = false,
-  bool allowBuiltInFallback = false,
   String? currentSpaceHex,
   Map<String, String> spaceNames = const {},
 }) {
@@ -158,7 +152,6 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
       summary: summary,
       isUpdate: isUpdate ||
           summary.installStatus == PackageInstallStatusDto.updateAvailable,
-      allowBuiltInFallback: allowBuiltInFallback,
       currentSpaceHex: currentSpaceHex,
       spaceNames: spaceNames,
     ),
@@ -168,14 +161,12 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
 class _PackageApprovalDialog extends StatefulWidget {
   final PackageSummaryDto summary;
   final bool isUpdate;
-  final bool allowBuiltInFallback;
   final String? currentSpaceHex;
   final Map<String, String> spaceNames;
 
   const _PackageApprovalDialog({
     required this.summary,
     required this.isUpdate,
-    required this.allowBuiltInFallback,
     this.currentSpaceHex,
     this.spaceNames = const {},
   });
@@ -350,36 +341,33 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                     ),
                   ],
                 ),
-                if (!widget.summary.builtIn &&
-                    !widget.allowBuiltInFallback) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    l10n.packageAvailabilityLabel,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurfaceVariant,
+                const SizedBox(height: 16),
+                Text(
+                  l10n.packageAvailabilityLabel,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SegmentedButton<PackageAvailabilityDto>(
+                  key: const ValueKey('pkg_availability_selector'),
+                  showSelectedIcon: false,
+                  segments: [
+                    ButtonSegment<PackageAvailabilityDto>(
+                      value: PackageAvailabilityDto.spaceScoped,
+                      label: Text(l10n.packageAvailabilitySpaceScoped),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  SegmentedButton<PackageAvailabilityDto>(
-                    key: const ValueKey('pkg_availability_selector'),
-                    showSelectedIcon: false,
-                    segments: [
-                      ButtonSegment<PackageAvailabilityDto>(
-                        value: PackageAvailabilityDto.spaceScoped,
-                        label: Text(l10n.packageAvailabilitySpaceScoped),
-                      ),
-                      ButtonSegment<PackageAvailabilityDto>(
-                        value: PackageAvailabilityDto.global,
-                        label: Text(l10n.packageAvailabilityGlobal),
-                      ),
-                    ],
-                    selected: {_availability},
-                    onSelectionChanged: (s) =>
-                        setState(() => _availability = s.first),
-                  ),
-                ],
+                    ButtonSegment<PackageAvailabilityDto>(
+                      value: PackageAvailabilityDto.global,
+                      label: Text(l10n.packageAvailabilityGlobal),
+                    ),
+                  ],
+                  selected: {_availability},
+                  onSelectionChanged: (s) =>
+                      setState(() => _availability = s.first),
+                ),
                 if (widget.summary.requestedMounts.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Text(
@@ -660,20 +648,11 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                   spacing: 8,
                   overflowSpacing: 8,
                   children: [
-                    if (widget.allowBuiltInFallback)
-                      TextButton(
-                        key: const ValueKey('pkg_approval_fallback'),
-                        onPressed: () => Navigator.of(context).pop(
-                          const PackageUseBuiltInFallback(),
-                        ),
-                        child: Text(l10n.useBuiltInDesktop),
-                      )
-                    else
-                      TextButton(
-                        key: const ValueKey('pkg_approval_cancel'),
-                        onPressed: () => Navigator.of(context).pop(null),
-                        child: Text(l10n.cancel),
-                      ),
+                    TextButton(
+                      key: const ValueKey('pkg_approval_cancel'),
+                      onPressed: () => Navigator.of(context).pop(null),
+                      child: Text(l10n.cancel),
+                    ),
                     FilledButton(
                       key: const ValueKey('pkg_approval_confirm'),
                       onPressed: () {

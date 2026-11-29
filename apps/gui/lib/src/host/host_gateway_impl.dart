@@ -155,23 +155,42 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     _spacesCtrl.add(_mapSpaces(controller.spaces));
   }
 
+  @visibleForTesting
+  static HostSpaceSummary mapSpaceSummary(
+    SpaceSummaryDto summary,
+    DomainSyncProgressDto? progress,
+  ) {
+    final syncState = switch (progress?.phase) {
+      DomainSyncPhaseDto.connecting ||
+      DomainSyncPhaseDto.syncingMetadata ||
+      DomainSyncPhaseDto.syncingBodies => 'syncing',
+      DomainSyncPhaseDto.waitingPeer ||
+      DomainSyncPhaseDto.waitingHost => 'offline',
+      DomainSyncPhaseDto.idle || null =>
+        summary.cryptoReady ? 'synced' : 'syncing',
+    };
+    return HostSpaceSummary(
+      spaceHex: summary.spaceHex,
+      name: summary.name,
+      role: switch (summary.role) {
+        MemberRoleDto.owner => 'Owner',
+        MemberRoleDto.manager => 'Manager',
+        MemberRoleDto.editor => 'Editor',
+        MemberRoleDto.viewer || null => 'Viewer',
+      },
+      canWrite: summary.role != null && summary.role != MemberRoleDto.viewer,
+      isPersonal: summary.isPersonal,
+      memberCount: summary.memberCount.toInt(),
+      syncState: syncState,
+    );
+  }
+
   List<HostSpaceSummary> _mapSpaces(List<SpaceSummaryDto> list) {
+    final progressByDomain =
+        controller.sessionForNode(nodeId)?.domainSyncProgress ??
+        const <String, DomainSyncProgressDto>{};
     return [
-      for (final s in list)
-        HostSpaceSummary(
-          spaceHex: s.spaceHex,
-          name: s.name,
-          role: switch (s.role) {
-            MemberRoleDto.owner => 'Owner',
-            MemberRoleDto.manager => 'Manager',
-            MemberRoleDto.editor => 'Editor',
-            MemberRoleDto.viewer || null => 'Viewer',
-          },
-          canWrite: s.role != null && s.role != MemberRoleDto.viewer,
-          isPersonal: s.isPersonal,
-          memberCount: 1,
-          syncState: 'synced',
-        ),
+      for (final s in list) mapSpaceSummary(s, progressByDomain[s.domainHex]),
     ];
   }
 
@@ -190,7 +209,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
         LaunchTypeDto.specified => 'specified',
         LaunchTypeDto.multiton => 'multiton',
       },
-      builtIn: dto.builtIn,
       treeHashHex: dto.treeHashHex,
       entryPath: dto.entryPath,
       entryHtml: dto.entryHtml,
@@ -393,10 +411,8 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
             LaunchTypeDto.specified => 'specified',
             LaunchTypeDto.multiton => 'multiton',
           },
-          'builtIn': p.builtIn,
           'sourcePath': p.sourcePath,
           'installStatus': switch (p.installStatus) {
-            PackageInstallStatusDto.builtIn => 'BuiltIn',
             PackageInstallStatusDto.notInstalled => 'NotInstalled',
             PackageInstallStatusDto.installed => 'Installed',
             PackageInstallStatusDto.updateAvailable => 'UpdateAvailable',

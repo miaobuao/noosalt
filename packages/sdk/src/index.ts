@@ -17,18 +17,6 @@ export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";
 export * from "./avatarLoader.ts";
 
-export const PKG_WORKBENCH = "sys.workbench" as const;
-export const PKG_FILES = "sys.files" as const;
-export const PKG_MARKDOWN = "sys.markdown" as const;
-export const PKG_TEXT_EDITOR = "sys.text-editor" as const;
-export const PKG_MEDIA_VIEWER = "sys.media-viewer" as const;
-export const PKG_MEMBERS = "sys.members" as const;
-export const PKG_APP_STORE = "sys.app-store" as const;
-export const PKG_TERMINAL = "sys.terminal" as const;
-export const PKG_AGENT = "sys.agent" as const;
-export const PKG_CHAT = "sys.chat" as const;
-export const PKG_SETTINGS = "sys.settings" as const;
-
 export const CONTRACT_SURFACE_WM = "sys.surface.wm@1" as const;
 export const CONTRACT_SURFACE_FILES = "sys.surface.files@1" as const;
 export const CONTRACT_BUILDER_STATIC = "sys.builder.static@1" as const;

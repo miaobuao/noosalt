@@ -1,5 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
+  CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE,
+  CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
   type InstanceRecord,
@@ -135,9 +137,11 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
       const seen = new Set<string>();
       for (const app of props.spaceAppsByDomain[space.spaceHex] ?? []) {
         if (
-          app.appId === "sys.workbench" ||
+          app.provides.includes(CONTRACT_SURFACE_WM) ||
           app.scope === "home" ||
-          (space.isPersonal && app.appId === "sys.members") ||
+          (space.isPersonal &&
+            (app.requestedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE) ||
+              app.approvedCapabilities.includes(CAP_DOMAIN_MANAGE_SPACE_GOVERNANCE))) ||
           seen.has(app.appId)
         ) {
           continue;

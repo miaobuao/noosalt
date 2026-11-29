@@ -293,7 +293,6 @@ class LaunchedProcessDto {
   final DomainKindDto scope;
   final bool uiKit;
   final LaunchTypeDto launchType;
-  final bool builtIn;
   final String treeHashHex;
   final String entryPath;
   final String entryHtml;
@@ -313,7 +312,6 @@ class LaunchedProcessDto {
     required this.scope,
     required this.uiKit,
     required this.launchType,
-    required this.builtIn,
     required this.treeHashHex,
     required this.entryPath,
     required this.entryHtml,
@@ -335,7 +333,6 @@ class LaunchedProcessDto {
       scope.hashCode ^
       uiKit.hashCode ^
       launchType.hashCode ^
-      builtIn.hashCode ^
       treeHashHex.hashCode ^
       entryPath.hashCode ^
       entryHtml.hashCode ^
@@ -359,7 +356,6 @@ class LaunchedProcessDto {
           scope == other.scope &&
           uiKit == other.uiKit &&
           launchType == other.launchType &&
-          builtIn == other.builtIn &&
           treeHashHex == other.treeHashHex &&
           entryPath == other.entryPath &&
           entryHtml == other.entryHtml &&
@@ -376,7 +372,6 @@ class OpenHandlerCandidateDto {
   final String? sourceSpaceHex;
   final Map<String, String> name;
   final String? iconDataUrl;
-  final bool builtIn;
   final String handlerId;
   final OpenHandlerMatchTierDto tier;
   final String matchReason;
@@ -386,7 +381,6 @@ class OpenHandlerCandidateDto {
     this.sourceSpaceHex,
     required this.name,
     this.iconDataUrl,
-    required this.builtIn,
     required this.handlerId,
     required this.tier,
     required this.matchReason,
@@ -398,7 +392,6 @@ class OpenHandlerCandidateDto {
       sourceSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
-      builtIn.hashCode ^
       handlerId.hashCode ^
       tier.hashCode ^
       matchReason.hashCode;
@@ -412,7 +405,6 @@ class OpenHandlerCandidateDto {
           sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
-          builtIn == other.builtIn &&
           handlerId == other.handlerId &&
           tier == other.tier &&
           matchReason == other.matchReason;
@@ -547,12 +539,7 @@ class PackageInstallOutcomeDto {
           killedPids == other.killedPids;
 }
 
-enum PackageInstallStatusDto {
-  builtIn,
-  notInstalled,
-  installed,
-  updateAvailable,
-}
+enum PackageInstallStatusDto { notInstalled, installed, updateAvailable }
 
 class PackageSummaryDto {
   final String appId;
@@ -565,7 +552,6 @@ class PackageSummaryDto {
   final Map<String, String>? description;
   final bool uiKit;
   final LaunchTypeDto launchType;
-  final bool builtIn;
   final PackageAvailabilityDto availability;
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
@@ -595,7 +581,6 @@ class PackageSummaryDto {
     this.description,
     required this.uiKit,
     required this.launchType,
-    required this.builtIn,
     required this.availability,
     required this.sourcePath,
     required this.installStatus,
@@ -627,7 +612,6 @@ class PackageSummaryDto {
       description.hashCode ^
       uiKit.hashCode ^
       launchType.hashCode ^
-      builtIn.hashCode ^
       availability.hashCode ^
       sourcePath.hashCode ^
       installStatus.hashCode ^
@@ -661,7 +645,6 @@ class PackageSummaryDto {
           description == other.description &&
           uiKit == other.uiKit &&
           launchType == other.launchType &&
-          builtIn == other.builtIn &&
           availability == other.availability &&
           sourcePath == other.sourcePath &&
           installStatus == other.installStatus &&

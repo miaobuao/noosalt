@@ -6,7 +6,6 @@ use space_vfs::{VfsBackend, VfsNodeKind, VfsPath};
 
 use super::error::ClientError;
 use super::host::{build_space_info, get_node, get_node_with_icon_cache, run_on_runtime};
-use super::manifest::PackageRef;
 use super::model::{
     LargeFileInfo, SpaceStorageInfo, StorageItemCategory, StorageOverview, StorageReclaimResult,
 };
@@ -155,7 +154,6 @@ async fn compute_storage_overview(
             .push(entry.clone());
     }
 
-    let chat_app_key = PackageRef::built_in("sys.chat").domain_local_key();
     let local_user = fabric.local_user().await.ok();
     let all_domains = fabric
         .list_domains()
@@ -166,7 +164,7 @@ async fn compute_storage_overview(
     let mut global_files: Vec<LargeFileInfo> = Vec::new();
     let mut any_truncated = acct.truncated;
     let mut total_files_bytes: u64 = 0;
-    let mut total_chat_media_bytes: u64 = 0;
+    let mut total_app_data_bytes: u64 = 0;
     let mut total_other_bytes: u64 = 0;
 
     for domain in all_domains {
@@ -181,8 +179,8 @@ async fn compute_storage_overview(
         let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space_id);
 
         let mut space_files_bytes: u64 = 0;
-        let mut space_chat_media_bytes: u64 = 0;
-        let mut space_root_chat_data_bytes: u64 = 0;
+        let mut space_app_data_bytes: u64 = 0;
+        let mut space_root_app_data_bytes: u64 = 0;
         let mut space_largest_files: Vec<LargeFileInfo> = Vec::new();
 
         if info.crypto_ready && !info.domain_roots.is_empty() {
@@ -201,34 +199,31 @@ async fn compute_storage_overview(
                 space_largest_files.extend(walk.files);
             }
 
-            if let Ok(chat_data_root) = VfsPath::parse(&format!("/data/{chat_app_key}")) {
+            if let Ok(data_root) = VfsPath::parse("/data") {
                 let walk = walk_vfs_files_metadata(
                     &backend,
-                    &chat_data_root,
-                    &format!("/data/{chat_app_key}"),
+                    &data_root,
+                    "/data",
                     &sp_info.space_hex,
                     &sp_info.name,
-                    StorageItemCategory::ChatMedia,
+                    StorageItemCategory::AppData,
                 )
                 .await;
-                space_root_chat_data_bytes = walk.total_file_bytes;
-                space_chat_media_bytes =
-                    space_chat_media_bytes.saturating_add(walk.total_file_bytes);
+                space_root_app_data_bytes = walk.total_file_bytes;
+                space_app_data_bytes = space_app_data_bytes.saturating_add(walk.total_file_bytes);
                 any_truncated |= walk.truncated;
                 space_largest_files.extend(walk.files);
             }
         }
 
-        let mut non_chat_domain_blob_bytes: u64 = 0;
-        let mut chat_child_blob_bytes: u64 = 0;
-        let mut chat_child_walk_bytes: u64 = 0;
+        let mut root_domain_blob_bytes: u64 = 0;
+        let mut child_domain_blob_bytes: u64 = 0;
+        let mut child_domain_walk_bytes: u64 = 0;
         if let Some(group) = children_by_root.get(&domain) {
             for dom in group {
-                let is_chat_child =
-                    dom.domain != domain && dom.app_tag.as_deref() == Some(chat_app_key.as_str());
-                if is_chat_child {
-                    chat_child_blob_bytes =
-                        chat_child_blob_bytes.saturating_add(dom.live_blob_bytes);
+                if dom.domain != domain {
+                    child_domain_blob_bytes =
+                        child_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
                     let child_backend = SpaceVfsBackend::for_domain(Arc::clone(fabric), dom.domain);
                     if let Ok(root) = VfsPath::parse("/") {
                         let walk = walk_vfs_files_metadata(
@@ -237,27 +232,27 @@ async fn compute_storage_overview(
                             "",
                             &sp_info.space_hex,
                             &sp_info.name,
-                            StorageItemCategory::ChatMedia,
+                            StorageItemCategory::AppData,
                         )
                         .await;
-                        chat_child_walk_bytes =
-                            chat_child_walk_bytes.saturating_add(walk.total_file_bytes);
+                        child_domain_walk_bytes =
+                            child_domain_walk_bytes.saturating_add(walk.total_file_bytes);
                         any_truncated |= walk.truncated;
                         space_largest_files.extend(walk.files);
                     }
                 } else {
-                    non_chat_domain_blob_bytes =
-                        non_chat_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
+                    root_domain_blob_bytes =
+                        root_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
                 }
             }
         }
-        space_chat_media_bytes =
-            space_chat_media_bytes.saturating_add(chat_child_walk_bytes.max(chat_child_blob_bytes));
+        space_app_data_bytes = space_app_data_bytes
+            .saturating_add(child_domain_walk_bytes.max(child_domain_blob_bytes));
 
-        let accounted_root_bytes = space_files_bytes.saturating_add(space_root_chat_data_bytes);
-        let space_other_bytes = non_chat_domain_blob_bytes.saturating_sub(accounted_root_bytes);
+        let accounted_root_bytes = space_files_bytes.saturating_add(space_root_app_data_bytes);
+        let space_other_bytes = root_domain_blob_bytes.saturating_sub(accounted_root_bytes);
         let space_total_bytes = space_files_bytes
-            .saturating_add(space_chat_media_bytes)
+            .saturating_add(space_app_data_bytes)
             .saturating_add(space_other_bytes);
 
         sort_large_files_desc(&mut space_largest_files);
@@ -265,7 +260,7 @@ async fn compute_storage_overview(
         space_largest_files.truncate(MAX_SPACE_LARGEST_FILES);
 
         total_files_bytes = total_files_bytes.saturating_add(space_files_bytes);
-        total_chat_media_bytes = total_chat_media_bytes.saturating_add(space_chat_media_bytes);
+        total_app_data_bytes = total_app_data_bytes.saturating_add(space_app_data_bytes);
         total_other_bytes = total_other_bytes.saturating_add(space_other_bytes);
 
         spaces_out.push(SpaceStorageInfo {
@@ -276,7 +271,7 @@ async fn compute_storage_overview(
             icon_data_url: sp_info.icon_data_url,
             total_bytes: space_total_bytes,
             files_bytes: space_files_bytes,
-            chat_media_bytes: space_chat_media_bytes,
+            app_data_bytes: space_app_data_bytes,
             other_bytes: space_other_bytes,
             largest_files: space_largest_files,
         });
@@ -294,7 +289,7 @@ async fn compute_storage_overview(
 
     total_other_bytes = total_other_bytes.saturating_add(acct.protected_other_blob_bytes);
     let total_used_bytes = total_files_bytes
-        .saturating_add(total_chat_media_bytes)
+        .saturating_add(total_app_data_bytes)
         .saturating_add(acct.history_blob_bytes)
         .saturating_add(acct.reclaimable_blob_bytes)
         .saturating_add(total_other_bytes);
@@ -305,7 +300,7 @@ async fn compute_storage_overview(
         quota_bytes: acct.quota_bytes,
         available_disk_bytes: acct.available_disk_bytes,
         files_bytes: total_files_bytes,
-        chat_media_bytes: total_chat_media_bytes,
+        app_data_bytes: total_app_data_bytes,
         history_bytes: acct.history_blob_bytes,
         reclaimable_bytes: acct.reclaimable_blob_bytes,
         other_bytes: total_other_bytes,
@@ -462,18 +457,22 @@ mod tests {
             .await
             .expect("write note");
 
-        // Write a Chat attachment under Design Studio's chat data partition.
-        let chat_key = PackageRef::built_in("sys.chat").domain_local_key();
-        let _ = ensure_app_data_dir(&fabric, studio_space.default_domain(), &chat_key)
+        // Write application data for a user-authored Space app under Design Studio's /data partition.
+        let app_key = crate::runtime_services::manifest::PackageRef::domain(
+            studio_space.default_domain(),
+            "com.example.messenger",
+        )
+        .domain_local_key();
+        let _ = ensure_app_data_dir(&fabric, studio_space.default_domain(), &app_key)
             .await
-            .expect("ensure chat dir");
+            .expect("ensure app data dir");
         studio_backend
-            .mkdir(&VfsPath::parse(&format!("/data/{chat_key}/attachments")).expect("p"))
+            .mkdir(&VfsPath::parse(&format!("/data/{app_key}/attachments")).expect("p"))
             .await
             .expect("mkdir attachments");
         studio_backend
             .write(
-                &VfsPath::parse(&format!("/data/{chat_key}/attachments/voice.wav")).expect("p"),
+                &VfsPath::parse(&format!("/data/{app_key}/attachments/voice.wav")).expect("p"),
                 &vec![0x77u8; 12_345],
             )
             .await
@@ -491,12 +490,12 @@ mod tests {
 
         assert_eq!(overview.quota_bytes, Some(10 * 1024 * 1024 * 1024));
         assert_eq!(overview.files_bytes, 96_000 + 13);
-        assert_eq!(overview.chat_media_bytes, 12_345);
+        assert_eq!(overview.app_data_bytes, 12_345);
         assert!(overview.reclaimable_bytes > 0);
         assert_eq!(
             overview.total_used_bytes,
             overview.files_bytes
-                + overview.chat_media_bytes
+                + overview.app_data_bytes
                 + overview.history_bytes
                 + overview.reclaimable_bytes
                 + overview.other_bytes
@@ -507,7 +506,7 @@ mod tests {
         assert_eq!(overview.spaces[0].name, "Design Studio");
         assert!(overview.spaces[0].can_remove);
         assert_eq!(overview.spaces[0].files_bytes, 96_000);
-        assert_eq!(overview.spaces[0].chat_media_bytes, 12_345);
+        assert_eq!(overview.spaces[0].app_data_bytes, 12_345);
         assert_eq!(overview.spaces[1].name, "Personal");
         assert!(!overview.spaces[1].can_remove);
         assert_eq!(overview.spaces[1].files_bytes, 13);
@@ -519,7 +518,7 @@ mod tests {
         assert_eq!(overview.largest_files[1].file_name, "voice.wav");
         assert_eq!(
             overview.largest_files[1].category,
-            StorageItemCategory::ChatMedia
+            StorageItemCategory::AppData
         );
 
         // Reclaim cache frees the exact reclaimable bytes while preserving live files.
@@ -530,6 +529,6 @@ mod tests {
             .expect("overview after reclaim");
         assert_eq!(after.reclaimable_bytes, 0);
         assert_eq!(after.files_bytes, 96_000 + 13);
-        assert_eq!(after.chat_media_bytes, 12_345);
+        assert_eq!(after.app_data_bytes, 12_345);
     }
 }

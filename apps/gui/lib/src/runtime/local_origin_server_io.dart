@@ -356,7 +356,6 @@ class LocalOriginServer {
         'multiton' => LaunchTypeDto.multiton,
         _ => LaunchTypeDto.singleton,
       },
-      builtIn: process.builtIn,
       treeHashHex: process.treeHashHex,
       entryPath: process.entryPath,
       entryHtml: process.entryHtml,

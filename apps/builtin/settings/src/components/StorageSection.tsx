@@ -16,9 +16,9 @@ import {
   FileTypeIcon,
   HardDriveIcon,
   LockIcon,
-  MessageSquareIcon,
   NsButton,
   NsSelect,
+  PackageIcon,
   RefreshCwIcon,
   SparklesIcon,
   UsersIcon,
@@ -204,14 +204,14 @@ function SpaceAvatar(props: { space: HostSpaceStorage; size?: "sm" | "md" }) {
 }
 
 function LargeItemRow(props: { item: HostLargeFile; showSpaceBadge?: boolean }) {
-  const isChat = () => props.item.category === "chat_media";
+  const isAppData = () => props.item.category === "app_data";
   return (
     <div class="flex items-center justify-between gap-3 px-4 py-3">
       <div class="flex min-w-0 flex-1 items-center gap-3">
         <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-ui-surface-container/85 text-ui-muted">
           <Show
-            when={!isChat()}
-            fallback={<MessageSquareIcon size={15} class="text-emerald-600 dark:text-emerald-400" />}
+            when={!isAppData()}
+            fallback={<PackageIcon size={15} class="text-emerald-600 dark:text-emerald-400" />}
           >
             <FileTypeIcon name={props.item.fileName} isDir={false} size={18} />
           </Show>
@@ -335,9 +335,9 @@ export function StorageSection(props: StorageSectionProps) {
         colorClass: "bg-blue-500 dark:bg-blue-400",
       },
       {
-        key: "chat",
-        label: props.dict.storageCatChatMedia,
-        bytes: o.chatMediaBytes,
+        key: "app_data",
+        label: props.dict.storageCatAppData,
+        bytes: o.appDataBytes,
         colorClass: "bg-emerald-500 dark:bg-emerald-400",
       },
       {
@@ -671,9 +671,9 @@ export function StorageSection(props: StorageSectionProps) {
                     colorClass: "bg-blue-500 dark:bg-blue-400",
                   },
                   {
-                    key: "chat",
-                    label: props.dict.storageCatChatMedia,
-                    bytes: sp().chatMediaBytes,
+                    key: "app_data",
+                    label: props.dict.storageCatAppData,
+                    bytes: sp().appDataBytes,
                     colorClass: "bg-emerald-500 dark:bg-emerald-400",
                   },
                 ];
@@ -745,7 +745,7 @@ export function StorageSection(props: StorageSectionProps) {
                       {props.dict.storageLargestItemsHeading}
                     </h3>
                     <Show
-                      when={sp().largestFiles.length > 0 || sp().chatMediaBytes > 0}
+                      when={sp().largestFiles.length > 0 || sp().appDataBytes > 0}
                       fallback={
                         <div class="rounded-2xl border border-ui-border bg-ui-surface-low/50 px-4 py-6 text-center text-xs text-ui-muted">
                           {props.dict.storageSpaceEmpty}
@@ -758,26 +758,26 @@ export function StorageSection(props: StorageSectionProps) {
                         </For>
                         <Show
                           when={
-                            sp().chatMediaBytes > 0 &&
-                            !sp().largestFiles.some((f) => f.category === "chat_media")
+                            sp().appDataBytes > 0 &&
+                            !sp().largestFiles.some((f) => f.category === "app_data")
                           }
                         >
                           <div class="flex items-center justify-between gap-3 px-4 py-3">
                             <div class="flex min-w-0 items-center gap-3">
                               <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-ui-surface-container/85 text-emerald-600 dark:text-emerald-400">
-                                <MessageSquareIcon size={15} />
+                                <PackageIcon size={15} />
                               </div>
                               <div class="min-w-0">
                                 <div class="text-[0.8438rem] font-semibold text-ui-ink">
-                                  {props.dict.storageCatChatMedia}
+                                  {props.dict.storageCatAppData}
                                 </div>
                                 <div class="mt-0.5 text-[0.75rem] text-ui-muted">
-                                  {props.dict.storageChatMediaDesc}
+                                  {props.dict.storageAppDataDesc}
                                 </div>
                               </div>
                             </div>
                             <span class="shrink-0 text-[0.8125rem] font-semibold text-ui-ink tabular-nums">
-                              {formatStorageBytes(sp().chatMediaBytes)}
+                              {formatStorageBytes(sp().appDataBytes)}
                             </span>
                           </div>
                         </Show>

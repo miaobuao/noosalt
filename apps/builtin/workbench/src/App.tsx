@@ -115,10 +115,7 @@ function defaultViewport(): CompositorViewportInfo {
 }
 
 function isLaunchableApp(pkg: PackageSummary): boolean {
-  return (
-    pkg.appId !== "sys.workbench" &&
-    !pkg.provides.includes(CONTRACT_SURFACE_WM)
-  );
+  return !pkg.provides.includes(CONTRACT_SURFACE_WM);
 }
 
 export default function App() {
@@ -145,11 +142,31 @@ export default function App() {
     }
     return set;
   });
-  const effectiveDockPins = createMemo(() => resolveEffectiveDockPins(workbenchPrefs()));
-
   const [spaceAppsByDomain, setSpaceAppsByDomain] = createSignal<
     Record<string, PackageSummary[]>
   >({});
+  const defaultDockPins = createMemo<DockPinSpec[]>(() => {
+    const seen = new Set<string>();
+    const out: DockPinSpec[] = [];
+    const byDomain = spaceAppsByDomain();
+    const order = [
+      ...(spaces().find((s) => s.isPersonal)?.spaceHex
+        ? [spaces().find((s) => s.isPersonal)!.spaceHex]
+        : []),
+      ...Object.keys(byDomain),
+    ];
+    for (const hex of order) {
+      for (const pkg of byDomain[hex] ?? []) {
+        if (!isLaunchableApp(pkg) || seen.has(pkg.appId)) continue;
+        seen.add(pkg.appId);
+        out.push({ appId: pkg.appId, spaceHex: null });
+      }
+    }
+    return out;
+  });
+  const effectiveDockPins = createMemo(() =>
+    resolveEffectiveDockPins(workbenchPrefs(), defaultDockPins()),
+  );
   const [instancesById, setInstancesById] = createSignal<Map<string, InstanceRecord>>(new Map());
   const [workspace, setWorkspace] = createSignal<SpaceWorkspaceState>(
     createEmptySpaceState(GLOBAL_WORKSPACE_ID),
@@ -818,15 +835,18 @@ export default function App() {
   }
 
   function handlePinToDock(pin: DockPinSpec): void {
-    enqueuePrefsMutation((cur) => pinToDockInPrefs(cur, pin));
+    const defaults = defaultDockPins();
+    enqueuePrefsMutation((cur) => pinToDockInPrefs(cur, pin, Date.now(), defaults));
   }
 
   function handleUnpinFromDock(pin: DockPinSpec): void {
-    enqueuePrefsMutation((cur) => unpinFromDockInPrefs(cur, pin));
+    const defaults = defaultDockPins();
+    enqueuePrefsMutation((cur) => unpinFromDockInPrefs(cur, pin, Date.now(), defaults));
   }
 
   function handleMoveDockPin(pin: DockPinSpec, delta: -1 | 1): void {
-    enqueuePrefsMutation((cur) => moveDockPinInPrefs(cur, pin, delta));
+    const defaults = defaultDockPins();
+    enqueuePrefsMutation((cur) => moveDockPinInPrefs(cur, pin, delta, Date.now(), defaults));
   }
 
   function handleToggleDockPin(pin: DockPinSpec): void {
@@ -1376,7 +1396,9 @@ export default function App() {
   }
 
   function handleHostAction(action: HostSecurityAction): void {
-    api.host.openSecurityAction(action).catch(() => {});
+    api.host.openSecurityAction(action).catch((err) => {
+      console.warn("[workbench] host action failed", action, err);
+    });
   }
 
   function handleSetSplitRatio(splitId: SplitId, ratio: number): void {

@@ -551,7 +551,6 @@ fn map_process_kind(k: ProcessKind) -> ProcessKindInfo {
 
 fn map_install_status(s: PackageInstallStatus) -> PackageInstallStatusKind {
     match s {
-        PackageInstallStatus::BuiltIn => PackageInstallStatusKind::BuiltIn,
         PackageInstallStatus::NotInstalled => PackageInstallStatusKind::NotInstalled,
         PackageInstallStatus::Installed => PackageInstallStatusKind::Installed,
         PackageInstallStatus::UpdateAvailable => PackageInstallStatusKind::UpdateAvailable,
@@ -653,7 +652,6 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
         description: p.description,
         ui_kit: p.ui_kit,
         launch_type: map_launch_type(p.launch_type),
-        built_in: p.built_in,
         availability: map_package_availability(p.availability),
         source_path: p.source_path,
         install_status: map_install_status(p.install_status),
@@ -734,7 +732,6 @@ fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
         scope: map_domain_kind(l.scope),
         ui_kit: l.ui_kit,
         launch_type: map_launch_type(l.launch_type),
-        built_in: l.built_in,
         tree_hash_hex: l.tree_hash_hex,
         entry_path: l.entry_path,
         entry_html: l.entry_html,
@@ -2950,7 +2947,6 @@ pub async fn sys_resolve_open(
                     source_space_hex: c.source_space_hex,
                     name: c.name,
                     icon_data_url: c.icon_data_url,
-                    built_in: c.built_in,
                     handler_id: c.handler_id,
                     tier: match c.tier {
                         MatchTier::Exact => OpenHandlerMatchTierKind::Exact,

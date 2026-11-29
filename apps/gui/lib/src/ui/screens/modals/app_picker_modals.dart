@@ -233,9 +233,7 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                                   child: Text(
                                     _isCrossSpaceCandidate(c)
                                         ? _sourceLabel(l10n, c.sourceSpaceHex!)
-                                        : (c.builtIn
-                                            ? l10n.installStatusBuiltIn
-                                            : l10n.installStatusInstalled),
+                                        : l10n.installStatusInstalled,
                                     style: TextStyle(
                                       fontSize: 11,
                                       fontWeight: FontWeight.w600,

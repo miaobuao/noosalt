@@ -8,7 +8,6 @@ import {
 } from "solid-js";
 import {
   CONTRACT_SURFACE_WM,
-  PKG_WORKBENCH,
   allLocalizedTextValues,
   localizeError,
   spacekernel,
@@ -56,7 +55,7 @@ import {
   recordUninstalledInDoc,
 } from "./storage/storeSync";
 
-type StoreFilter = "all" | "updates" | "space" | "installed" | "builtin";
+type StoreFilter = "all" | "updates" | "available" | "installed";
 
 interface RankedPackage {
   pkg: PackageSummary;
@@ -166,28 +165,39 @@ export function App() {
     );
   }
 
-  const spacePkgs = createMemo(() => catalog().filter((p) => !p.builtIn));
-  const sysPkgs = createMemo(() => catalog().filter((p) => p.builtIn));
   const updatePkgs = createMemo(() =>
     catalog().filter((p) => p.installStatus === "UpdateAvailable"),
   );
-  const featuredSpacePkgs = createMemo(() => {
+  const availablePkgs = createMemo(() =>
+    catalog().filter((p) => p.installStatus === "NotInstalled"),
+  );
+  const installedPkgs = createMemo(() =>
+    catalog().filter(
+      (p) =>
+        p.installStatus === "Installed" ||
+        p.installStatus === "UpdateAvailable",
+    ),
+  );
+  const discoverPkgs = createMemo(() => {
     const priority: Record<string, number> = {
       UpdateAvailable: 0,
       NotInstalled: 1,
-      Installed: 2,
-      BuiltIn: 3,
     };
-    return [...spacePkgs()]
+    return catalog()
+      .filter(
+        (p) =>
+          p.installStatus === "UpdateAvailable" ||
+          p.installStatus === "NotInstalled",
+      )
       .sort(
         (a, b) =>
           (priority[a.installStatus] ?? 9) - (priority[b.installStatus] ?? 9),
-      )
-      .slice(0, 2);
+      );
   });
-  const moreSpacePkgs = createMemo(() => {
-    const featuredIds = new Set(featuredSpacePkgs().map((p) => packageKey(p)));
-    return spacePkgs().filter((p) => !featuredIds.has(packageKey(p)));
+  const featuredDiscoverPkgs = createMemo(() => discoverPkgs().slice(0, 2));
+  const moreDiscoverPkgs = createMemo(() => {
+    const featuredIds = new Set(featuredDiscoverPkgs().map((p) => packageKey(p)));
+    return discoverPkgs().filter((p) => !featuredIds.has(packageKey(p)));
   });
 
   const trimmedQuery = createMemo(() => query().trim());
@@ -208,18 +218,9 @@ export function App() {
   const filteredPkgs = createMemo(() => {
     const f = filter();
     const list = catalog();
-    if (f === "updates") {
-      return list.filter((p) => p.installStatus === "UpdateAvailable");
-    }
-    if (f === "space") return spacePkgs();
-    if (f === "installed") {
-      return list.filter(
-        (p) =>
-          p.installStatus === "Installed" ||
-          p.installStatus === "UpdateAvailable",
-      );
-    }
-    if (f === "builtin") return sysPkgs();
+    if (f === "updates") return updatePkgs();
+    if (f === "available") return availablePkgs();
+    if (f === "installed") return installedPkgs();
     return list;
   });
 
@@ -239,9 +240,16 @@ export function App() {
       null
     );
   });
-  const activeDesktopPackageId = createMemo(
-    () => desktopBinding()?.targetPackageId || PKG_WORKBENCH,
-  );
+  const activeDesktopPackageId = createMemo(() => {
+    const bound = desktopBinding()?.targetPackageId;
+    if (bound) return bound;
+    const provider = installedPkgs().find(
+      (p) =>
+        (p.provides || []).includes(CONTRACT_SURFACE_WM) ||
+        (p.units || []).some((u) => (u.provides || []).includes(CONTRACT_SURFACE_WM)),
+    );
+    return provider?.appId ?? null;
+  });
   const activeDesktopSourceSpaceHex = createMemo(
     () => desktopBinding()?.targetSourceSpaceHex ?? null,
   );
@@ -277,6 +285,21 @@ export function App() {
         } catch {
           // Ignore non-package or invalid directories under /spaces/<spaceHex>/apps.
         }
+      }
+    }
+    let bundledEntries: VfsDirEntry[] = [];
+    try {
+      bundledEntries = await spacekernel.vfs.readdir("/sys/apps");
+    } catch {
+      bundledEntries = [];
+    }
+    for (const entry of bundledEntries) {
+      if (entry.kind !== "Directory") continue;
+      try {
+        const summary = await spacekernel.pkg.inspectSource(`/sys/apps/${entry.name}`);
+        discovered.push(summary);
+      } catch {
+        // Ignore non-package entries under /sys/apps.
       }
     }
     return { discovered, writableHexes };
@@ -399,13 +422,17 @@ export function App() {
     }
   }
 
+  function packageSourceLocator(appId: string, sourceSpaceHex: string | null): string {
+    return sourceSpaceHex ? appId : `/sys/apps/${appId}`;
+  }
+
   async function handleUpdateAll() {
     const pending = updatePkgs();
     if (pending.length === 0 || busy()) return;
     await runAction(async () => {
       for (const pkg of pending) {
         await spacekernel.pkg.updateIfNotExpanded(
-          pkg.appId,
+          packageSourceLocator(pkg.appId, pkg.sourceSpaceHex ?? null),
           pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
         );
       }
@@ -488,7 +515,7 @@ export function App() {
           (p) => p.appId === id && (p.sourceSpaceHex ?? null) === sourceSpaceHex,
         );
         await spacekernel.pkg.installFromSource(
-          id,
+          packageSourceLocator(id, sourceSpaceHex),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
         await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
@@ -506,7 +533,7 @@ export function App() {
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
       void runAction(() =>
         spacekernel.pkg.updateIfNotExpanded(
-          id,
+          packageSourceLocator(id, sourceSpaceHex),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         ),
       );
@@ -552,9 +579,8 @@ export function App() {
         label: dict().filterUpdates,
         count: updatePkgs().length,
       },
-      { id: "space", label: dict().filterSpace },
+      { id: "available", label: dict().filterAvailable },
       { id: "installed", label: dict().filterInstalled },
-      { id: "builtin", label: dict().filterBuiltIn },
     ],
   );
 
@@ -796,14 +822,14 @@ export function App() {
                 </section>
               }
             >
-              {/* Space Spotlight */}
+              {/* Discoverable / Pending Updates Spotlight */}
               <section class="flex flex-col gap-3">
                 <h2 class="m-0 text-[1.125rem] font-bold tracking-[-0.02em] text-ui-ink">
                   {dict().featuredTitle}
                 </h2>
 
                 <Show
-                  when={featuredSpacePkgs().length > 0}
+                  when={featuredDiscoverPkgs().length > 0}
                   fallback={
                     <div class="flex items-center gap-3 rounded-[16px] border border-dashed border-ui-outline-variant bg-ui-surface-low/60 px-4 py-4">
                       <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-ui-primary-container text-ui-primary">
@@ -819,7 +845,7 @@ export function App() {
                   }
                 >
                   <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    <For each={featuredSpacePkgs()}>
+                    <For each={featuredDiscoverPkgs()}>
                       {(pkg) => (
                         <PackageCard
                           variant="hero"
@@ -835,22 +861,22 @@ export function App() {
                 </Show>
               </section>
 
-              {/* More Space Apps when > 2 */}
-              <Show when={moreSpacePkgs().length > 0}>
+              {/* More Available Apps when > 2 */}
+              <Show when={moreDiscoverPkgs().length > 0}>
                 <section class="flex flex-col gap-2.5">
                   <h2 class="m-0 text-[1rem] font-bold tracking-[-0.015em] text-ui-ink">
-                    {dict().moreSpaceApps}
+                    {dict().moreAvailableApps}
                   </h2>
-                  {renderShelfGrid(moreSpacePkgs().map((pkg) => ({ pkg })))}
+                  {renderShelfGrid(moreDiscoverPkgs().map((pkg) => ({ pkg })))}
                 </section>
               </Show>
 
-              {/* System Apps Shelf */}
+              {/* Unified Installed Apps Shelf */}
               <section class="flex flex-col gap-2.5 border-t border-ui-border/80 pt-5">
                 <h2 class="m-0 text-[1.0625rem] font-bold tracking-[-0.015em] text-ui-ink">
-                  {dict().systemPackages}
+                  {dict().installedPackages}
                 </h2>
-                {renderShelfGrid(sysPkgs().map((pkg) => ({ pkg })))}
+                {renderShelfGrid(installedPkgs().map((pkg) => ({ pkg })))}
               </section>
             </Show>
           </Show>

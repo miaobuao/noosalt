@@ -578,12 +578,6 @@ abstract class AppLocalizations {
   /// **'Unexpected workspace error.'**
   String get errInternal;
 
-  /// No description provided for @installStatusBuiltIn.
-  ///
-  /// In en, this message translates to:
-  /// **'Built-in'**
-  String get installStatusBuiltIn;
-
   /// No description provided for @installStatusNotInstalled.
   ///
   /// In en, this message translates to:
@@ -721,12 +715,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Run background services'**
   String get capServiceBackground;
-
-  /// No description provided for @useBuiltInDesktop.
-  ///
-  /// In en, this message translates to:
-  /// **'Use Built-in Desktop'**
-  String get useBuiltInDesktop;
 
   /// No description provided for @writableMount.
   ///

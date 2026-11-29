@@ -1621,8 +1621,9 @@ mod tests {
     use crate::runtime_services::instances::LaunchOrigin;
     use crate::runtime_services::manifest::{
         ApprovedMount, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SYS_WM, CAP_VFS_MOUNT,
-        CONTRACT_SURFACE_WM, PKG_WORKBENCH,
+        CONTRACT_SURFACE_WM,
     };
+    const PKG_WORKBENCH: &str = "sys.workbench";
     use crate::runtime_services::package::PackageAvailabilityScope;
     use crate::runtime_services::process::TargetKind;
     use crate::runtime_services::sys_tree::SysTree;
@@ -2443,8 +2444,9 @@ mod tests {
 
         use crate::SpaceOs;
         use crate::runtime_services::manifest::{
-            CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_SYS_WM, CONTRACT_SURFACE_WM, PKG_WORKBENCH,
+            CAP_DOMAIN_MANAGE, CAP_DOMAIN_READ, CAP_SYS_WM, CONTRACT_SURFACE_WM,
         };
+        const PKG_WORKBENCH: &str = "sys.workbench";
         use crate::runtime_services::package::PackageAvailabilityScope;
         use crate::runtime_services::process::TargetKind;
         use crate::runtime_services::sys_tree::SysTree;

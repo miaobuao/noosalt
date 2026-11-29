@@ -378,7 +378,7 @@ proptest! {
             }
         }
         let _ = SpaceManifest::parse_validated(&icon_bytes);
-        let _ = AppManifest::parse_validated(&icon_bytes, "org.example.prop", false);
+        let _ = AppManifest::parse_validated(&icon_bytes, "org.example.prop");
     }
 
     #[test]

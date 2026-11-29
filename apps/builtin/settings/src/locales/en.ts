@@ -123,7 +123,7 @@ export const settingsEn = {
   storageClearPausedSync: "Sync in progress — cache cleanup is paused.",
   storageActionFailed: "Unable to complete storage action. Please try again.",
   storageCatFiles: "Files",
-  storageCatChatMedia: "Chat Media",
+  storageCatAppData: "App Data",
   storageCatHistory: "History",
   storageCatCache: "Cache",
   storageCatOther: "Other",
@@ -143,7 +143,7 @@ export const settingsEn = {
     "Local data directory, device ID, and network addresses",
   storageLargestItemsHeading: "Largest Items",
   storageSpaceEmpty: "No files stored in this Space yet.",
-  storageChatMediaDesc: "Photos, voice messages, and shared attachments",
+  storageAppDataDesc: "Private data, media, and cached attachments stored by apps",
   storageLocalCleanupHeading: "Local Cleanup",
   storageClearLocalCacheTitle: "Clear Local Cache",
   storageClearLocalCacheDesc:

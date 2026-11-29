@@ -270,9 +270,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get errInternal => 'Unexpected workspace error.';
 
   @override
-  String get installStatusBuiltIn => 'Built-in';
-
-  @override
   String get installStatusNotInstalled => 'Not Installed';
 
   @override
@@ -342,9 +339,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get capServiceBackground => 'Run background services';
-
-  @override
-  String get useBuiltInDesktop => 'Use Built-in Desktop';
 
   @override
   String get writableMount => 'Read & Write';

@@ -56,7 +56,7 @@ class SpaceStorageDto {
   final String? iconDataUrl;
   final BigInt totalBytes;
   final BigInt filesBytes;
-  final BigInt chatMediaBytes;
+  final BigInt appDataBytes;
   final BigInt otherBytes;
   final List<LargeFileDto> largestFiles;
 
@@ -68,7 +68,7 @@ class SpaceStorageDto {
     this.iconDataUrl,
     required this.totalBytes,
     required this.filesBytes,
-    required this.chatMediaBytes,
+    required this.appDataBytes,
     required this.otherBytes,
     required this.largestFiles,
   });
@@ -82,7 +82,7 @@ class SpaceStorageDto {
       iconDataUrl.hashCode ^
       totalBytes.hashCode ^
       filesBytes.hashCode ^
-      chatMediaBytes.hashCode ^
+      appDataBytes.hashCode ^
       otherBytes.hashCode ^
       largestFiles.hashCode;
 
@@ -98,12 +98,12 @@ class SpaceStorageDto {
           iconDataUrl == other.iconDataUrl &&
           totalBytes == other.totalBytes &&
           filesBytes == other.filesBytes &&
-          chatMediaBytes == other.chatMediaBytes &&
+          appDataBytes == other.appDataBytes &&
           otherBytes == other.otherBytes &&
           largestFiles == other.largestFiles;
 }
 
-enum StorageItemCategoryDto { file, chatMedia }
+enum StorageItemCategoryDto { file, appData }
 
 class StorageOverviewDto {
   final BigInt totalUsedBytes;
@@ -111,7 +111,7 @@ class StorageOverviewDto {
   final BigInt? quotaBytes;
   final BigInt? availableDiskBytes;
   final BigInt filesBytes;
-  final BigInt chatMediaBytes;
+  final BigInt appDataBytes;
   final BigInt historyBytes;
   final BigInt reclaimableBytes;
   final BigInt otherBytes;
@@ -128,7 +128,7 @@ class StorageOverviewDto {
     this.quotaBytes,
     this.availableDiskBytes,
     required this.filesBytes,
-    required this.chatMediaBytes,
+    required this.appDataBytes,
     required this.historyBytes,
     required this.reclaimableBytes,
     required this.otherBytes,
@@ -147,7 +147,7 @@ class StorageOverviewDto {
       quotaBytes.hashCode ^
       availableDiskBytes.hashCode ^
       filesBytes.hashCode ^
-      chatMediaBytes.hashCode ^
+      appDataBytes.hashCode ^
       historyBytes.hashCode ^
       reclaimableBytes.hashCode ^
       otherBytes.hashCode ^
@@ -168,7 +168,7 @@ class StorageOverviewDto {
           quotaBytes == other.quotaBytes &&
           availableDiskBytes == other.availableDiskBytes &&
           filesBytes == other.filesBytes &&
-          chatMediaBytes == other.chatMediaBytes &&
+          appDataBytes == other.appDataBytes &&
           historyBytes == other.historyBytes &&
           reclaimableBytes == other.reclaimableBytes &&
           otherBytes == other.otherBytes &&

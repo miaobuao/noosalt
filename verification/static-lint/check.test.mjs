@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  checkApplicationParity,
   checkAuthzNoWildcardAllow,
   checkBoundedDecoderAllocations,
   checkBrandDecoupling,
@@ -162,19 +163,21 @@ test('checkI18nAndFlutterText enforces ARB placeholder symmetry, TS locale keys,
   assert.equal(fail.length, 4);
 });
 
-test('checkWebSandbox catches allow-same-origin regressions', () => {
+test('checkWebSandbox catches allow-same-origin and web _headers regressions', () => {
   assert.deepEqual(
     checkWebSandbox(
       "iframe.setAttribute('sandbox', 'allow-scripts');",
       "const csp = \"frame-src 'none';\";",
+      "/*\n  Content-Security-Policy: frame-src 'none'; frame-ancestors 'none'\n  X-Content-Type-Options: nosniff\n",
     ),
     [],
   );
   const errs = checkWebSandbox(
     "iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin'); document.write('x');",
     "const csp = \"child-src 'none';\";",
+    "/*\n  Content-Security-Policy: child-src 'none'\n",
   );
-  assert.equal(errs.length, 5);
+  assert.equal(errs.length, 9);
 });
 
 test('checkGeneratedDrift detects missing FRB exports and missing dist bundles', () => {
@@ -559,4 +562,47 @@ test('checkBrandDecoupling allows generated BrandConfig and catches commercial b
   assert.ok(leaks.some((e) => e.includes('crates/protocol-core/src/crypto.rs')));
   assert.ok(leaks.some((e) => e.includes('apps/gui/lib/src/app.dart')));
   assert.ok(leaks.some((e) => e.includes('packages/sdk/src/index.ts')));
+});
+
+test('checkApplicationParity rejects builtIn/BuiltIn flags, hardcoded bundled app IDs, and chatMedia branches across layers', () => {
+  assert.deepEqual(
+    checkApplicationParity({
+      rustFiles: [
+        { relPath: 'crates/space-os/src/runtime_services/package.rs', text: 'pub enum PackageRef { Bundled { id: String } }' },
+        { relPath: 'crates/gui-bridge/src/frb_generated.rs', text: 'const built_in: bool = true;' },
+      ],
+      dartFiles: [
+        { relPath: 'apps/gui/lib/src/runtime/host_rpc_dispatcher.dart', text: "const cat = 'app_data';" },
+      ],
+      frontendFiles: [
+        { relPath: 'packages/sdk/src/index.ts', text: 'export const CONTRACT_SURFACE_WM = "sys.surface.wm@1";' },
+        { relPath: 'apps/builtin/chat/src/chatStore.ts', text: 'export const CHAT_APP_TAG = "sys.chat";' },
+      ],
+    }),
+    [],
+  );
+
+  const violations = checkApplicationParity({
+    rustFiles: [
+      { relPath: 'crates/space-os/src/runtime_services/process.rs', text: 'if pkg.built_in && pkg.app_id == "sys.workbench" {}' },
+      { relPath: 'crates/space-os/src/runtime_services/storage.rs', text: 'let x = StorageItemCategory::ChatMedia;' },
+    ],
+    dartFiles: [
+      { relPath: 'apps/gui/lib/src/host/host_gateway_impl.dart', text: "if (p.builtIn || p.appId == 'sys.files') {}" },
+    ],
+    frontendFiles: [
+      { relPath: 'packages/sdk/src/index.ts', text: 'export const PKG_WORKBENCH = "sys.workbench";' },
+      { relPath: 'packages/ui/src/AppIcon.tsx', text: 'const BUILTIN_ACCENTS = {};' },
+      { relPath: 'apps/builtin/app-store/src/App.tsx', text: 'const s = pkg.installStatus === "BuiltIn";' },
+      { relPath: 'apps/builtin/settings/src/components/StorageSection.tsx', text: 'const n = o.chatMediaBytes;' },
+    ],
+  });
+  assert.ok(violations.some((e) => e.includes('process.rs') && e.includes('built_in')));
+  assert.ok(violations.some((e) => e.includes('process.rs') && e.includes('hardcoded bundled app ID')));
+  assert.ok(violations.some((e) => e.includes('storage.rs') && e.includes('ChatMedia')));
+  assert.ok(violations.some((e) => e.includes('host_gateway_impl.dart') && e.includes('builtIn')));
+  assert.ok(violations.some((e) => e.includes('packages/sdk/src/index.ts') && e.includes('PKG_*')));
+  assert.ok(violations.some((e) => e.includes('AppIcon.tsx') && e.includes('icon/accent')));
+  assert.ok(violations.some((e) => e.includes('app-store/src/App.tsx') && e.includes('BuiltIn')));
+  assert.ok(violations.some((e) => e.includes('StorageSection.tsx') && e.includes('chatMedia')));
 });

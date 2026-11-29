@@ -950,7 +950,7 @@ mod tests {
     use super::*;
 
     fn pkg() -> PackageRef {
-        PackageRef::built_in("sys.markdown")
+        PackageRef::bundled("sys.markdown")
     }
 
     fn spawn_one(reg: &mut InstanceRegistry, pid: u64, launch_type: LaunchType) -> InstanceMeta {

@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
 
     // 2. Raw manifest parsing on arbitrary bytes.
     let _ = SpaceManifest::parse_validated(data);
-    let _ = AppManifest::parse_validated(data, "org.example.fuzzed", false);
+    let _ = AppManifest::parse_validated(data, "org.example.fuzzed");
 
     // 3. Direct fuzzing of pure manifest & routing validators.
     if let Ok(text) = std::str::from_utf8(data) {
@@ -100,7 +100,7 @@ fuzz_target!(|data: &[u8]| {
         let app_json = format!(
             r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}],"mounts":[{{"mountPoint":"{mount_esc}","kind":"space_files"}}],"events":{{"subscribe":["{topic_esc}"]}}}}}}"#
         );
-        let parsed = AppManifest::parse_validated(app_json.as_bytes(), &pkg, false);
+        let parsed = AppManifest::parse_validated(app_json.as_bytes(), &pkg);
         if with_http && with_files {
             assert!(
                 parsed.is_err(),

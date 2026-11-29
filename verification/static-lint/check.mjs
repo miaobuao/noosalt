@@ -556,7 +556,7 @@ function validateLocalizedTextObj(value, fieldLabel, relPath, errors, requireEnZ
   }
   if (requireEnZh) {
     if (!seenLower.has('en') || !seenLower.has('zh')) {
-      errors.push(`${relPath}: built-in manifest ${fieldLabel} must provide both 'en' and 'zh' entries`);
+      errors.push(`${relPath}: shipped manifest ${fieldLabel} must provide both 'en' and 'zh' entries`);
     }
   }
 }
@@ -617,18 +617,18 @@ export function checkSchemaVersion(manifests, rustFiles) {
       errors.push(`${relPath}: package.json missing 'spaceApp' metadata block`);
       continue;
     }
-    const isBuiltIn = typeof parsed.name === 'string' && parsed.name.startsWith('sys.');
+    const requireShippedI18n = relPath.startsWith('apps/builtin/');
     if (spaceApp.schemaVersion !== 1) {
       errors.push(`${relPath}: package.json spaceApp.schemaVersion must be 1, got ${JSON.stringify(spaceApp.schemaVersion)}`);
     }
     if (Object.prototype.hasOwnProperty.call(spaceApp, 'accent')) {
       errors.push(`${relPath}: deprecated spaceApp.accent field is forbidden`);
     }
-    validateLocalizedTextObj(spaceApp.displayName, 'spaceApp.displayName', relPath, errors, isBuiltIn);
+    validateLocalizedTextObj(spaceApp.displayName, 'spaceApp.displayName', relPath, errors, requireShippedI18n);
     if (Object.prototype.hasOwnProperty.call(spaceApp, 'description')) {
-      validateLocalizedTextObj(spaceApp.description, 'spaceApp.description', relPath, errors, isBuiltIn);
-    } else if (isBuiltIn) {
-      errors.push(`${relPath}: built-in manifest must declare localized spaceApp.description`);
+      validateLocalizedTextObj(spaceApp.description, 'spaceApp.description', relPath, errors, requireShippedI18n);
+    } else if (requireShippedI18n) {
+      errors.push(`${relPath}: shipped distribution manifest must declare localized spaceApp.description`);
     }
     if (typeof spaceApp.icon !== 'string' || !spaceApp.icon.trim() || spaceApp.icon.includes('..') || spaceApp.icon.startsWith('/')) {
       errors.push(`${relPath}: package.json spaceApp.icon must be a safe relative asset path`);
@@ -646,16 +646,16 @@ export function checkSchemaVersion(manifests, rustFiles) {
         for (const cap of u.capabilities) {
           if (!cap || typeof cap !== 'object') continue;
           if (isTier2ManifestCapability(cap)) {
-            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
+            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, requireShippedI18n);
           } else if (Object.prototype.hasOwnProperty.call(cap, 'reason')) {
-            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, isBuiltIn);
+            validateLocalizedTextObj(cap.reason, `capability '${cap.id}'.reason`, relPath, errors, requireShippedI18n);
           }
         }
       }
       if (Array.isArray(u.actions)) {
         for (const act of u.actions) {
           if (act && typeof act === 'object') {
-            validateLocalizedTextObj(act.description, `action '${act.id ?? ''}'.description`, relPath, errors, isBuiltIn);
+            validateLocalizedTextObj(act.description, `action '${act.id ?? ''}'.description`, relPath, errors, requireShippedI18n);
           }
         }
       }
@@ -1199,7 +1199,7 @@ export function checkCapabilityAndBoundaryInvariants({
   return errors;
 }
 
-export function checkWebSandbox(stageWebText, stagePageText) {
+export function checkWebSandbox(stageWebText, stagePageText, webHeadersText = null) {
   const errors = [];
   const webCode = stripDartComments(stageWebText);
   const pageCode = stripDartComments(stagePageText);
@@ -1217,6 +1217,24 @@ export function checkWebSandbox(stageWebText, stagePageText) {
   }
   if (pageCode.includes("child-src 'none'")) {
     errors.push("stage_page.dart must NOT set child-src 'none' in Web child CSP");
+  }
+  if (webHeadersText !== null) {
+    const headerLines = webHeadersText
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    if (!headerLines.includes("frame-src 'none'")) {
+      errors.push("apps/gui/web/_headers must enforce frame-src 'none' in host CSP");
+    }
+    if (headerLines.includes("child-src 'none'")) {
+      errors.push("apps/gui/web/_headers must NOT set child-src 'none' in host CSP");
+    }
+    if (!headerLines.includes("frame-ancestors 'none'")) {
+      errors.push("apps/gui/web/_headers must enforce frame-ancestors 'none' in host CSP");
+    }
+    if (!headerLines.includes('X-Content-Type-Options: nosniff')) {
+      errors.push('apps/gui/web/_headers must set X-Content-Type-Options: nosniff');
+    }
   }
   return errors;
 }
@@ -1295,6 +1313,89 @@ export function checkBrandDecoupling({ brandJsonText, rustFiles, dartFiles, fron
       errors.push(`${relPath}: SDK and built-in app code must remain brand-neutral (use spacekernel / sys.* instead)`);
     }
   }
+  return errors;
+}
+
+export function checkApplicationParity({ rustFiles, dartFiles, frontendFiles }) {
+  const errors = [];
+  const bundledAppIdRe = /['"]sys\.(?:workbench|files|chat|members|app-store|terminal|markdown|text-editor|media-viewer|agent|settings)['"]/;
+
+  const rustParityRules = [
+    { re: /\bbuilt_in\b|\bis_built_in\b/, msg: 'dual-track built_in privilege flag is forbidden' },
+    { re: /\bis_reserved_system_package\b/, msg: 'reserved system package prefix check is forbidden' },
+    { re: /PackageInstallStatus(?:Kind|Dto)?::BuiltIn\b/, msg: 'PackageInstallStatus::BuiltIn privilege variant is forbidden' },
+    { re: /PackageRef::BuiltIn\b/, msg: 'PackageRef::BuiltIn is forbidden; use PackageRef::Bundled provenance' },
+    { re: /StorageItemCategory(?:Dto)?::ChatMedia\b|\bchat_media_bytes\b/, msg: 'app-specific ChatMedia storage category is forbidden; use AppData' },
+    { re: bundledAppIdRe, msg: 'hardcoded bundled app ID is forbidden in kernel/bridge/shell production code' },
+  ];
+  for (const { relPath, text } of rustFiles) {
+    if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;
+    if (
+      !relPath.startsWith('crates/space-os/src/') &&
+      !relPath.startsWith('crates/gui-bridge/src/') &&
+      !relPath.startsWith('crates/space-shell/src/')
+    ) {
+      continue;
+    }
+    const clean = stripRustTestsAndComments(text);
+    for (const rule of rustParityRules) {
+      if (rule.re.test(clean)) {
+        errors.push(`${relPath}: application parity violation (${rule.msg})`);
+      }
+    }
+  }
+
+  const dartParityRules = [
+    { re: /\bbuiltIn\b/, msg: 'dual-track builtIn privilege flag is forbidden' },
+    { re: /PackageInstallStatusDto\.builtIn\b/, msg: 'PackageInstallStatusDto.builtIn privilege variant is forbidden' },
+    { re: /\bPackageUseBuiltInFallback\b/, msg: 'PackageUseBuiltInFallback special path is forbidden' },
+    { re: /StorageItemCategoryDto\.chatMedia\b|\bchatMediaBytes\b/, msg: 'app-specific chatMedia storage category is forbidden; use appData' },
+    { re: bundledAppIdRe, msg: 'hardcoded bundled app ID is forbidden in host/compositor Dart code' },
+  ];
+  for (const { relPath, text } of dartFiles) {
+    if (!relPath.startsWith('apps/gui/lib/src/') || relPath.startsWith('apps/gui/lib/src/rust/')) {
+      continue;
+    }
+    const clean = stripDartComments(text);
+    for (const rule of dartParityRules) {
+      if (rule.re.test(clean)) {
+        errors.push(`${relPath}: application parity violation (${rule.msg})`);
+      }
+    }
+  }
+
+  const feParityRules = [
+    {
+      re: /\bPKG_(?:WORKBENCH|FILES|CHAT|MEMBERS|APP_STORE|TERMINAL|MARKDOWN|TEXT_EDITOR|MEDIA_VIEWER|AGENT|SETTINGS)\b/,
+      msg: 'hardcoded bundled PKG_* constant is forbidden',
+    },
+    { re: /\bBUILTIN_ACCENTS\b|\bBuiltinFallbackGlyph\b/, msg: 'built-in icon/accent lookup table is forbidden' },
+    { re: /\bbuiltIn\b|['"]BuiltIn['"]|['"]builtin['"]/, msg: 'dual-track builtIn/BuiltIn/builtin privilege branch is forbidden' },
+    { re: /\bchatMediaBytes\b|['"]chat_media['"]/, msg: 'app-specific chatMedia storage category is forbidden; use appData' },
+  ];
+  const feNoBundledIdPrefixes = [
+    'packages/sdk/src/',
+    'packages/ui/src/',
+    'apps/builtin/app-store/src/',
+    'apps/builtin/workbench/src/',
+  ];
+  const feParityPrefixes = [
+    ...feNoBundledIdPrefixes,
+    'apps/builtin/settings/src/',
+  ];
+  for (const { relPath, text } of frontendFiles) {
+    if (!feParityPrefixes.some((p) => relPath.startsWith(p))) continue;
+    const clean = stripDartComments(text);
+    for (const rule of feParityRules) {
+      if (rule.re.test(clean)) {
+        errors.push(`${relPath}: application parity violation (${rule.msg})`);
+      }
+    }
+    if (feNoBundledIdPrefixes.some((p) => relPath.startsWith(p)) && bundledAppIdRe.test(clean)) {
+      errors.push(`${relPath}: application parity violation (hardcoded bundled app ID is forbidden in SDK/UI/Workbench/App Store)`);
+    }
+  }
+
   return errors;
 }
 
@@ -1453,8 +1554,15 @@ export function runAllStaticLintChecks(repoRoot = root) {
       dartFiles,
       forbiddenExistingPaths: forbiddenLegacyFiles,
     }),
-    ...checkWebSandbox(stageWebText, stagePageText),
+    ...checkWebSandbox(
+      stageWebText,
+      stagePageText,
+      existsSync(join(repoRoot, 'apps/gui/web/_headers'))
+        ? readFileSync(join(repoRoot, 'apps/gui/web/_headers'), 'utf8')
+        : '',
+    ),
     ...checkBrandDecoupling({ brandJsonText, rustFiles, dartFiles, frontendFiles }),
+    ...checkApplicationParity({ rustFiles, dartFiles, frontendFiles }),
     ...checkGeneratedDrift({
       rustApiTexts,
       frbGeneratedRustText,

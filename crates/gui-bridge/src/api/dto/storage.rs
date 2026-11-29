@@ -3,14 +3,14 @@ use space_os::runtime_services::model;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageItemCategoryDto {
     File,
-    ChatMedia,
+    AppData,
 }
 
 impl From<model::StorageItemCategory> for StorageItemCategoryDto {
     fn from(v: model::StorageItemCategory) -> Self {
         match v {
             model::StorageItemCategory::File => Self::File,
-            model::StorageItemCategory::ChatMedia => Self::ChatMedia,
+            model::StorageItemCategory::AppData => Self::AppData,
         }
     }
 }
@@ -47,7 +47,7 @@ pub struct SpaceStorageDto {
     pub icon_data_url: Option<String>,
     pub total_bytes: u64,
     pub files_bytes: u64,
-    pub chat_media_bytes: u64,
+    pub app_data_bytes: u64,
     pub other_bytes: u64,
     pub largest_files: Vec<LargeFileDto>,
 }
@@ -62,7 +62,7 @@ impl From<model::SpaceStorageInfo> for SpaceStorageDto {
             icon_data_url: v.icon_data_url,
             total_bytes: v.total_bytes,
             files_bytes: v.files_bytes,
-            chat_media_bytes: v.chat_media_bytes,
+            app_data_bytes: v.app_data_bytes,
             other_bytes: v.other_bytes,
             largest_files: v.largest_files.into_iter().map(Into::into).collect(),
         }
@@ -76,7 +76,7 @@ pub struct StorageOverviewDto {
     pub quota_bytes: Option<u64>,
     pub available_disk_bytes: Option<u64>,
     pub files_bytes: u64,
-    pub chat_media_bytes: u64,
+    pub app_data_bytes: u64,
     pub history_bytes: u64,
     pub reclaimable_bytes: u64,
     pub other_bytes: u64,
@@ -96,7 +96,7 @@ impl From<model::StorageOverview> for StorageOverviewDto {
             quota_bytes: v.quota_bytes,
             available_disk_bytes: v.available_disk_bytes,
             files_bytes: v.files_bytes,
-            chat_media_bytes: v.chat_media_bytes,
+            app_data_bytes: v.app_data_bytes,
             history_bytes: v.history_bytes,
             reclaimable_bytes: v.reclaimable_bytes,
             other_bytes: v.other_bytes,

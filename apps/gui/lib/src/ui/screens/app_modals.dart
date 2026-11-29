@@ -4,7 +4,6 @@ export 'modals/app_package_modals.dart'
         HttpHostApprovalResult,
         PackageApprovalResult,
         PackageApproved,
-        PackageUseBuiltInFallback,
         localizeAppCapability,
         localizePackageInstallStatus,
         showHttpHostApprovalModal,

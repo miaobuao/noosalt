@@ -6820,7 +6820,6 @@ impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
         let mut var_uiKit = <bool>::sse_decode(deserializer);
         let mut var_launchType =
             <crate::api::dto::runtime::LaunchTypeDto>::sse_decode(deserializer);
-        let mut var_builtIn = <bool>::sse_decode(deserializer);
         let mut var_treeHashHex = <String>::sse_decode(deserializer);
         let mut var_entryPath = <String>::sse_decode(deserializer);
         let mut var_entryHtml = <String>::sse_decode(deserializer);
@@ -6840,7 +6839,6 @@ impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
             scope: var_scope,
             ui_kit: var_uiKit,
             launch_type: var_launchType,
-            built_in: var_builtIn,
             tree_hash_hex: var_treeHashHex,
             entry_path: var_entryPath,
             entry_html: var_entryHtml,
@@ -7435,7 +7433,6 @@ impl SseDecode for crate::api::dto::runtime::OpenHandlerCandidateDto {
         let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_name = <std::collections::HashMap<String, String>>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
-        let mut var_builtIn = <bool>::sse_decode(deserializer);
         let mut var_handlerId = <String>::sse_decode(deserializer);
         let mut var_tier =
             <crate::api::dto::runtime::OpenHandlerMatchTierDto>::sse_decode(deserializer);
@@ -7445,7 +7442,6 @@ impl SseDecode for crate::api::dto::runtime::OpenHandlerCandidateDto {
             source_space_hex: var_sourceSpaceHex,
             name: var_name,
             icon_data_url: var_iconDataUrl,
-            built_in: var_builtIn,
             handler_id: var_handlerId,
             tier: var_tier,
             match_reason: var_matchReason,
@@ -7824,10 +7820,9 @@ impl SseDecode for crate::api::dto::runtime::PackageInstallStatusDto {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <i32>::sse_decode(deserializer);
         return match inner {
-            0 => crate::api::dto::runtime::PackageInstallStatusDto::BuiltIn,
-            1 => crate::api::dto::runtime::PackageInstallStatusDto::NotInstalled,
-            2 => crate::api::dto::runtime::PackageInstallStatusDto::Installed,
-            3 => crate::api::dto::runtime::PackageInstallStatusDto::UpdateAvailable,
+            0 => crate::api::dto::runtime::PackageInstallStatusDto::NotInstalled,
+            1 => crate::api::dto::runtime::PackageInstallStatusDto::Installed,
+            2 => crate::api::dto::runtime::PackageInstallStatusDto::UpdateAvailable,
             _ => unreachable!("Invalid variant for PackageInstallStatusDto: {}", inner),
         };
     }
@@ -7848,7 +7843,6 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
         let mut var_uiKit = <bool>::sse_decode(deserializer);
         let mut var_launchType =
             <crate::api::dto::runtime::LaunchTypeDto>::sse_decode(deserializer);
-        let mut var_builtIn = <bool>::sse_decode(deserializer);
         let mut var_availability =
             <crate::api::dto::runtime::PackageAvailabilityDto>::sse_decode(deserializer);
         let mut var_sourcePath = <String>::sse_decode(deserializer);
@@ -7890,7 +7884,6 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
             description: var_description,
             ui_kit: var_uiKit,
             launch_type: var_launchType,
-            built_in: var_builtIn,
             availability: var_availability,
             source_path: var_sourcePath,
             install_status: var_installStatus,
@@ -8399,7 +8392,7 @@ impl SseDecode for crate::api::dto::storage::SpaceStorageDto {
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_totalBytes = <u64>::sse_decode(deserializer);
         let mut var_filesBytes = <u64>::sse_decode(deserializer);
-        let mut var_chatMediaBytes = <u64>::sse_decode(deserializer);
+        let mut var_appDataBytes = <u64>::sse_decode(deserializer);
         let mut var_otherBytes = <u64>::sse_decode(deserializer);
         let mut var_largestFiles =
             <Vec<crate::api::dto::storage::LargeFileDto>>::sse_decode(deserializer);
@@ -8411,7 +8404,7 @@ impl SseDecode for crate::api::dto::storage::SpaceStorageDto {
             icon_data_url: var_iconDataUrl,
             total_bytes: var_totalBytes,
             files_bytes: var_filesBytes,
-            chat_media_bytes: var_chatMediaBytes,
+            app_data_bytes: var_appDataBytes,
             other_bytes: var_otherBytes,
             largest_files: var_largestFiles,
         };
@@ -8453,7 +8446,7 @@ impl SseDecode for crate::api::dto::storage::StorageItemCategoryDto {
         let mut inner = <i32>::sse_decode(deserializer);
         return match inner {
             0 => crate::api::dto::storage::StorageItemCategoryDto::File,
-            1 => crate::api::dto::storage::StorageItemCategoryDto::ChatMedia,
+            1 => crate::api::dto::storage::StorageItemCategoryDto::AppData,
             _ => unreachable!("Invalid variant for StorageItemCategoryDto: {}", inner),
         };
     }
@@ -8467,7 +8460,7 @@ impl SseDecode for crate::api::dto::storage::StorageOverviewDto {
         let mut var_quotaBytes = <Option<u64>>::sse_decode(deserializer);
         let mut var_availableDiskBytes = <Option<u64>>::sse_decode(deserializer);
         let mut var_filesBytes = <u64>::sse_decode(deserializer);
-        let mut var_chatMediaBytes = <u64>::sse_decode(deserializer);
+        let mut var_appDataBytes = <u64>::sse_decode(deserializer);
         let mut var_historyBytes = <u64>::sse_decode(deserializer);
         let mut var_reclaimableBytes = <u64>::sse_decode(deserializer);
         let mut var_otherBytes = <u64>::sse_decode(deserializer);
@@ -8485,7 +8478,7 @@ impl SseDecode for crate::api::dto::storage::StorageOverviewDto {
             quota_bytes: var_quotaBytes,
             available_disk_bytes: var_availableDiskBytes,
             files_bytes: var_filesBytes,
-            chat_media_bytes: var_chatMediaBytes,
+            app_data_bytes: var_appDataBytes,
             history_bytes: var_historyBytes,
             reclaimable_bytes: var_reclaimableBytes,
             other_bytes: var_otherBytes,
@@ -10231,7 +10224,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::LaunchedProcess
             self.scope.into_into_dart().into_dart(),
             self.ui_kit.into_into_dart().into_dart(),
             self.launch_type.into_into_dart().into_dart(),
-            self.built_in.into_into_dart().into_dart(),
             self.tree_hash_hex.into_into_dart().into_dart(),
             self.entry_path.into_into_dart().into_dart(),
             self.entry_html.into_into_dart().into_dart(),
@@ -10449,7 +10441,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::OpenHandlerCand
             self.source_space_hex.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.icon_data_url.into_into_dart().into_dart(),
-            self.built_in.into_into_dart().into_dart(),
             self.handler_id.into_into_dart().into_dart(),
             self.tier.into_into_dart().into_dart(),
             self.match_reason.into_into_dart().into_dart(),
@@ -10591,10 +10582,9 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::PackageInstallO
 impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageInstallStatusDto {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
-            Self::BuiltIn => 0.into_dart(),
-            Self::NotInstalled => 1.into_dart(),
-            Self::Installed => 2.into_dart(),
-            Self::UpdateAvailable => 3.into_dart(),
+            Self::NotInstalled => 0.into_dart(),
+            Self::Installed => 1.into_dart(),
+            Self::UpdateAvailable => 2.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -10624,7 +10614,6 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageSummaryD
             self.description.into_into_dart().into_dart(),
             self.ui_kit.into_into_dart().into_dart(),
             self.launch_type.into_into_dart().into_dart(),
-            self.built_in.into_into_dart().into_dart(),
             self.availability.into_into_dart().into_dart(),
             self.source_path.into_into_dart().into_dart(),
             self.install_status.into_into_dart().into_dart(),
@@ -11329,7 +11318,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::storage::SpaceStorageDto
             self.icon_data_url.into_into_dart().into_dart(),
             self.total_bytes.into_into_dart().into_dart(),
             self.files_bytes.into_into_dart().into_dart(),
-            self.chat_media_bytes.into_into_dart().into_dart(),
+            self.app_data_bytes.into_into_dart().into_dart(),
             self.other_bytes.into_into_dart().into_dart(),
             self.largest_files.into_into_dart().into_dart(),
         ]
@@ -11381,7 +11370,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::storage::StorageItemCate
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
             Self::File => 0.into_dart(),
-            Self::ChatMedia => 1.into_dart(),
+            Self::AppData => 1.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -11406,7 +11395,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::storage::StorageOverview
             self.quota_bytes.into_into_dart().into_dart(),
             self.available_disk_bytes.into_into_dart().into_dart(),
             self.files_bytes.into_into_dart().into_dart(),
-            self.chat_media_bytes.into_into_dart().into_dart(),
+            self.app_data_bytes.into_into_dart().into_dart(),
             self.history_bytes.into_into_dart().into_dart(),
             self.reclaimable_bytes.into_into_dart().into_dart(),
             self.other_bytes.into_into_dart().into_dart(),
@@ -12692,7 +12681,6 @@ impl SseEncode for crate::api::dto::runtime::LaunchedProcessDto {
         <crate::api::dto::runtime::DomainKindDto>::sse_encode(self.scope, serializer);
         <bool>::sse_encode(self.ui_kit, serializer);
         <crate::api::dto::runtime::LaunchTypeDto>::sse_encode(self.launch_type, serializer);
-        <bool>::sse_encode(self.built_in, serializer);
         <String>::sse_encode(self.tree_hash_hex, serializer);
         <String>::sse_encode(self.entry_path, serializer);
         <String>::sse_encode(self.entry_html, serializer);
@@ -13143,7 +13131,6 @@ impl SseEncode for crate::api::dto::runtime::OpenHandlerCandidateDto {
         <Option<String>>::sse_encode(self.source_space_hex, serializer);
         <std::collections::HashMap<String, String>>::sse_encode(self.name, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
-        <bool>::sse_encode(self.built_in, serializer);
         <String>::sse_encode(self.handler_id, serializer);
         <crate::api::dto::runtime::OpenHandlerMatchTierDto>::sse_encode(self.tier, serializer);
         <String>::sse_encode(self.match_reason, serializer);
@@ -13454,10 +13441,9 @@ impl SseEncode for crate::api::dto::runtime::PackageInstallStatusDto {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <i32>::sse_encode(
             match self {
-                crate::api::dto::runtime::PackageInstallStatusDto::BuiltIn => 0,
-                crate::api::dto::runtime::PackageInstallStatusDto::NotInstalled => 1,
-                crate::api::dto::runtime::PackageInstallStatusDto::Installed => 2,
-                crate::api::dto::runtime::PackageInstallStatusDto::UpdateAvailable => 3,
+                crate::api::dto::runtime::PackageInstallStatusDto::NotInstalled => 0,
+                crate::api::dto::runtime::PackageInstallStatusDto::Installed => 1,
+                crate::api::dto::runtime::PackageInstallStatusDto::UpdateAvailable => 2,
                 _ => {
                     unimplemented!("");
                 }
@@ -13483,7 +13469,6 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
         );
         <bool>::sse_encode(self.ui_kit, serializer);
         <crate::api::dto::runtime::LaunchTypeDto>::sse_encode(self.launch_type, serializer);
-        <bool>::sse_encode(self.built_in, serializer);
         <crate::api::dto::runtime::PackageAvailabilityDto>::sse_encode(
             self.availability,
             serializer,
@@ -13881,7 +13866,7 @@ impl SseEncode for crate::api::dto::storage::SpaceStorageDto {
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <u64>::sse_encode(self.total_bytes, serializer);
         <u64>::sse_encode(self.files_bytes, serializer);
-        <u64>::sse_encode(self.chat_media_bytes, serializer);
+        <u64>::sse_encode(self.app_data_bytes, serializer);
         <u64>::sse_encode(self.other_bytes, serializer);
         <Vec<crate::api::dto::storage::LargeFileDto>>::sse_encode(self.largest_files, serializer);
     }
@@ -13909,7 +13894,7 @@ impl SseEncode for crate::api::dto::storage::StorageItemCategoryDto {
         <i32>::sse_encode(
             match self {
                 crate::api::dto::storage::StorageItemCategoryDto::File => 0,
-                crate::api::dto::storage::StorageItemCategoryDto::ChatMedia => 1,
+                crate::api::dto::storage::StorageItemCategoryDto::AppData => 1,
                 _ => {
                     unimplemented!("");
                 }
@@ -13927,7 +13912,7 @@ impl SseEncode for crate::api::dto::storage::StorageOverviewDto {
         <Option<u64>>::sse_encode(self.quota_bytes, serializer);
         <Option<u64>>::sse_encode(self.available_disk_bytes, serializer);
         <u64>::sse_encode(self.files_bytes, serializer);
-        <u64>::sse_encode(self.chat_media_bytes, serializer);
+        <u64>::sse_encode(self.app_data_bytes, serializer);
         <u64>::sse_encode(self.history_bytes, serializer);
         <u64>::sse_encode(self.reclaimable_bytes, serializer);
         <u64>::sse_encode(self.other_bytes, serializer);

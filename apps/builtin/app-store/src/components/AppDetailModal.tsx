@@ -15,7 +15,6 @@ import {
   ServerIcon,
   ShieldIcon,
   XIcon,
-  cn,
 } from "@spacekernel/ui";
 import type { StoreDict } from "../locales";
 
@@ -81,7 +80,7 @@ export function AppDetailModal(props: AppDetailModalProps) {
 
   const publishTargets = createMemo(() => {
     const p = pkg();
-    if (!p || p.builtIn || !p.sourceSpaceHex) return [];
+    if (!p || !p.sourceSpaceHex) return [];
     const src = p.sourceSpaceHex.toLowerCase();
     return (props.writableSpaces ?? []).filter(
       (s) => s.spaceHex.toLowerCase() !== src,
@@ -91,7 +90,6 @@ export function AppDetailModal(props: AppDetailModalProps) {
   const scopeLabel = createMemo(() => {
     const p = pkg();
     if (!p) return "";
-    if (p.builtIn) return props.dict.statusBuiltIn;
     if (p.availability === "Global") return props.dict.availabilityGlobal;
     if (p.sourceSpaceHex) {
       const name = props.spaceNames?.get(p.sourceSpaceHex.toLowerCase());
@@ -186,8 +184,9 @@ export function AppDetailModal(props: AppDetailModalProps) {
                       </Show>
                       <Show
                         when={
-                          item().installStatus === "Installed" ||
-                          item().installStatus === "UpdateAvailable"
+                          !isActiveDesktop() &&
+                          (item().installStatus === "Installed" ||
+                            item().installStatus === "UpdateAvailable")
                         }
                       >
                         <NsButton
@@ -211,18 +210,9 @@ export function AppDetailModal(props: AppDetailModalProps) {
                           {props.dict.installedOnAnotherDevice}
                         </span>
                       </Show>
-                      <Show when={item().installStatus === "BuiltIn"}>
-                        <span
-                          class={cn(
-                            "inline-flex items-center rounded-full px-3 py-1 text-[0.7188rem] font-semibold",
-                            isActiveDesktop()
-                              ? "bg-ui-primary-container text-ui-on-primary-container"
-                              : "bg-ui-surface-container text-ui-muted",
-                          )}
-                        >
-                          {isActiveDesktop()
-                            ? props.dict.activeDesktop
-                            : props.dict.statusBuiltIn}
+                      <Show when={isActiveDesktop()}>
+                        <span class="inline-flex items-center rounded-full bg-ui-primary-container px-3 py-1 text-[0.7188rem] font-semibold text-ui-on-primary-container">
+                          {props.dict.activeDesktop}
                         </span>
                       </Show>
                     </div>
