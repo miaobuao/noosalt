@@ -345,8 +345,8 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
               onChangeText={s().handleComposerInput}
               onPreKeyDown={s().handleComposerPreKeyDown}
               onSubmit={(mode) => void s().submitPrompt(undefined, mode)}
-              onFilesPastedOrDropped={(files, insertion) =>
-                void s().handleBrowserFiles(files, insertion)
+              onFilesPastedOrDropped={(files, insertion, origin) =>
+                void s().handleBrowserFiles(files, insertion, origin)
               }
               onRemoveAttachment={s().removeStagedAttachment}
               onPreviewImage={(img) => s().setLightboxImage(img)}
@@ -589,7 +589,7 @@ export function ComposerPanel(props: { state: AgentStateContext }) {
                     if (list && list.length > 0) {
                       const files = Array.from(list);
                       ev.currentTarget.value = "";
-                      void s().handleBrowserFiles(files);
+                      void s().handleBrowserFiles(files, undefined, "attachment");
                     }
                   }}
                 />

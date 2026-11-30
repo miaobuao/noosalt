@@ -413,6 +413,23 @@ export function compileWireTranscript(
             typeof ev.meta.skillPath === "string" ? ev.meta.skillPath : "";
           text = `<skill name="${skillName}" path="${skillPath}">\n${ev.meta.skillBody}\n</skill>\n\n${text}`;
         }
+        if (!edit && ev.meta) {
+          const notes: string[] = [];
+          if (ev.images?.length && Array.isArray(ev.meta.imageDimensionNotes)) {
+            for (const note of ev.meta.imageDimensionNotes) {
+              if (typeof note === "string" && note.trim()) notes.push(note);
+            }
+          }
+          if (Array.isArray(ev.meta.imageOmitNotes)) {
+            for (const note of ev.meta.imageOmitNotes) {
+              if (typeof note === "string" && note.trim()) notes.push(note);
+            }
+          }
+          if (notes.length > 0) {
+            const joined = notes.join("\n");
+            text = text ? `${text}\n\n${joined}` : joined;
+          }
+        }
         const factsToCheck = currentRuntimeFacts;
         const factsCanonical = stableFactsCanonical(factsToCheck);
         if (

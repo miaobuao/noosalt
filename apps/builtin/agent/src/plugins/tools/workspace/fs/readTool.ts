@@ -2,9 +2,13 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { SpaceKernelApi } from "@spacekernel/sdk";
 import {
+  MODEL_IMAGE_MAX_BYTES,
+  detectImageMimeFromBytes,
   inferMimeType,
   isSupportedVisionImageMime,
+  resizeImageForModel,
   uint8ArrayToBase64,
+  type RasterImageDecoder,
 } from "../../../../attachments/attachmentStore.ts";
 import {
   DEFAULT_MAX_BYTES,
@@ -22,6 +26,7 @@ export interface ReadToolOptions {
   threadId?: string;
   defaultCwd?: string | null;
   observationTracker?: FsObservationTracker;
+  imageDecoder?: RasterImageDecoder;
 }
 
 export const READ_TOOL_DESCRIPTION = `Read UTF-8 text or vision images from /open/*, /(data|var)/scratch/*, or staged attachments (/data/attachments/*, /var/attachments/*). Relative paths resolve against the active workspace primary folder. Text output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large text files.`;
@@ -51,19 +56,54 @@ export function createReadTool(
       const inferredMime = inferMimeType(target);
       if (isSupportedVisionImageMime(inferredMime)) {
         const bytes = await vfs.readBytes(target);
+        const effectiveMime = detectImageMimeFromBytes(bytes) ?? inferredMime;
+        const resized = await resizeImageForModel(bytes, effectiveMime, {
+          decoder: options.imageDecoder,
+        });
+        if (resized.exceedsMaxBytes) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Read image file ${target} (${effectiveMime}, ${formatSize(bytes.byteLength)}), but it exceeds the ${formatSize(MODEL_IMAGE_MAX_BYTES)} image payload limit and could not be compressed further.`,
+              },
+            ],
+            details: {
+              path: target,
+              mimeType: effectiveMime,
+              sizeBytes: bytes.byteLength,
+              omittedOversizedImage: true,
+            },
+          };
+        }
+        const summaryLine = `Read image file ${target} (${effectiveMime}, ${formatSize(bytes.byteLength)})`;
+        const text = resized.dimensionNote
+          ? `${summaryLine}\n${resized.dimensionNote}`
+          : summaryLine;
         return {
           content: [
             {
               type: "text",
-              text: `Read image file ${target} (${inferredMime}, ${formatSize(bytes.byteLength)})`,
+              text,
             },
             {
               type: "image",
-              data: uint8ArrayToBase64(bytes),
-              mimeType: inferredMime,
+              data: uint8ArrayToBase64(resized.bytes),
+              mimeType: resized.mimeType,
             },
           ],
-          details: { path: target, mimeType: inferredMime, sizeBytes: bytes.byteLength },
+          details: {
+            path: target,
+            mimeType: effectiveMime,
+            sentMimeType: resized.mimeType,
+            sizeBytes: bytes.byteLength,
+            sentSizeBytes: resized.bytes.byteLength,
+            wasResized: resized.wasResized,
+            ...(resized.originalWidth ? { originalWidth: resized.originalWidth } : {}),
+            ...(resized.originalHeight ? { originalHeight: resized.originalHeight } : {}),
+            ...(resized.width ? { width: resized.width } : {}),
+            ...(resized.height ? { height: resized.height } : {}),
+          },
         };
       }
       const raw = await vfs.readText(target);

@@ -10,10 +10,12 @@ import {
 import { useLocale, useSpaceKernelMeta } from "@spacekernel/sdk-solid";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
-  extractImageContentsFromAttachments,
+  detectImageMimeFromBytes,
   inferMimeType,
+  prepareAttachmentsForLlm,
   stageAttachmentToVfs,
   uint8ArrayToBase64,
+  type AttachmentOrigin,
   type StagedAttachment,
 } from "../attachments/attachmentStore";
 import { bootstrapAgentKernel } from "../bootstrap";
@@ -1860,11 +1862,19 @@ export function useAgentState() {
         kind: a.kind,
         sizeBytes: a.sizeBytes,
       }));
-      const images = extractImageContentsFromAttachments(matchedAttachments);
+      const preparedImages = await prepareAttachmentsForLlm(matchedAttachments);
+      const userMeta: Record<string, unknown> = {};
+      if (preparedImages.dimensionNotes.length > 0) {
+        userMeta.imageDimensionNotes = preparedImages.dimensionNotes;
+      }
+      if (preparedImages.omitNotes.length > 0) {
+        userMeta.imageOmitNotes = preparedImages.omitNotes;
+      }
       await k.require(TOKENS.delegation).sendUserMessage(threadId, {
         text,
         attachments: attachmentRefs.length > 0 ? attachmentRefs : undefined,
-        images: images.length > 0 ? images : undefined,
+        images: preparedImages.images.length > 0 ? preparedImages.images : undefined,
+        ...(Object.keys(userMeta).length > 0 ? { meta: userMeta } : {}),
         source: "human",
         mode: queueMode === "followUp" ? "queue" : "steer",
         providerId: prov.id,
@@ -2034,6 +2044,7 @@ export function useAgentState() {
   const stageAndInsertFiles = async (
     items: Array<{ name: string; bytes: Uint8Array; mimeType?: string }>,
     capturedInsertion?: ComposerAttachmentInsertion | null,
+    origin: AttachmentOrigin = "attachment",
   ) => {
     if (items.length === 0) {
       capturedInsertion?.dispose();
@@ -2053,6 +2064,7 @@ export function useAgentState() {
           name: item.name,
           bytes: item.bytes,
           mimeType: item.mimeType,
+          origin,
         });
         const previewUrl =
           staged.kind === "image" ? staged.previewUrl : undefined;
@@ -2087,6 +2099,7 @@ export function useAgentState() {
   const handleBrowserFiles = async (
     files: File[],
     capturedInsertion?: ComposerAttachmentInsertion | null,
+    origin: AttachmentOrigin = "attachment",
   ) => {
     try {
       const payloads: Array<{ name: string; bytes: Uint8Array; mimeType?: string }> = [];
@@ -2097,7 +2110,7 @@ export function useAgentState() {
           mimeType: f.type || undefined,
         });
       }
-      await stageAndInsertFiles(payloads, capturedInsertion);
+      await stageAndInsertFiles(payloads, capturedInsertion, origin);
     } catch (err) {
       capturedInsertion?.dispose();
       setErrorBanner(formatAgentError(err));
@@ -2120,7 +2133,7 @@ export function useAgentState() {
               bytes: await api.vfs.readBytes(h.path),
             })),
           );
-          await stageAndInsertFiles(payloads, insertion);
+          await stageAndInsertFiles(payloads, insertion, "attachment");
         } else {
           insertion?.dispose();
         }
@@ -2140,7 +2153,7 @@ export function useAgentState() {
     loadingVfsPreviews.add(vfsPath);
     try {
       const bytes = await api.vfs.readBytes(vfsPath);
-      const mime = inferMimeType(vfsPath, "image/png");
+      const mime = detectImageMimeFromBytes(bytes) ?? inferMimeType(vfsPath, "image/png");
       const url = `data:${mime};base64,${uint8ArrayToBase64(bytes)}`;
       setVfsPreviewUrlCache((prev) => ({ ...prev, [vfsPath]: url }));
     } catch {
