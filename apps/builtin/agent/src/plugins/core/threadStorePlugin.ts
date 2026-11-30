@@ -227,7 +227,11 @@ function isValidThreadOrigin(raw: unknown): raw is ThreadOrigin {
 
 function isValidContextBaseline(raw: unknown): boolean {
   if (!isPlainRecord(raw)) return false;
-  return isPlainRecord(raw.sections) && Array.isArray(raw.tools);
+  return (
+    typeof raw.systemPrompt === "string" &&
+    isPlainRecord(raw.sections) &&
+    Array.isArray(raw.tools)
+  );
 }
 
 function isValidRuntimeRequestResolution(raw: unknown): raw is RuntimeRequestResolution {

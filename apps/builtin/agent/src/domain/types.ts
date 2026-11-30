@@ -259,6 +259,7 @@ export type RuntimeRequestRecord =
 export type ContextLayer = "instruction" | "runtime_fact";
 
 export interface ContextBaselineSnapshot {
+  systemPrompt: string;
   sections: Record<string, string>;
   tools: Tool[];
 }

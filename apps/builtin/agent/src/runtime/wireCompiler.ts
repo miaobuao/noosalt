@@ -9,9 +9,10 @@ import type {
   ToolCall,
   ToolReference,
   ToolResultMessage,
+  TranscriptContext,
   UserMessage,
 } from "@earendil-works/pi-ai";
-import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
+import { resolveTranscript, toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
 import type {
   ThreadEvent,
   ThreadState,
@@ -86,22 +87,6 @@ function formatRuntimeContextBlock(
     .map(([key, content]) => `<fact key="${key}">\n${content}\n</fact>`)
     .join("\n\n");
   return `<runtime_context ${attrs}>\n${body}\n</runtime_context>`;
-}
-
-function formatContextUpdateBlock(
-  patches: Readonly<Record<string, string | null>>,
-  reason: string,
-): string {
-  const lines: string[] = [`<context_update reason="${reason}">`];
-  for (const [key, value] of Object.entries(patches).sort(([a], [b]) => a.localeCompare(b))) {
-    if (value === null) {
-      lines.push(`<section key="${key}" retired="true">Section "${key}" has been retired and is no longer active.</section>`);
-    } else {
-      lines.push(`<section key="${key}">\n${value}\n</section>`);
-    }
-  }
-  lines.push("</context_update>");
-  return lines.join("\n");
 }
 
 function resolveRecoveryKindForCall(
@@ -224,14 +209,15 @@ function applyEditedContentToToolResult(
 }
 
 /**
- * Dual-track KV-preserving + protocol-safe transcript compiler.
- * Transforms pure `ThreadState` into provider-ready `AgentMessage[]` and `Tool[]`:
- * 1. Locks `messages[0]` baseline `SystemMessage` sections & respects `supportsMidConvoSystemMessages`.
- * 2. Emits `instruction` section deltas natively mid-convo OR as inline `<context_update>`.
- * 3. Emits `runtime_fact` sections ONLY on change or post-compaction inside `<runtime_context>`.
- * 4. Recovers dangling `toolCall`s (`TOOL_NOT_STARTED` / `TOOL_OUTCOME_UNKNOWN`).
- * 5. Strips stale Anthropic `thinkingSignature` / `redacted` blocks on modified historical prefixes.
- * 6. Injects `ANTHROPIC_TOOL_UPDATE_PLACEHOLDER` when `requiresNonEmptyTools && tools.length === 0`.
+ * KV-preserving + protocol-safe transcript compiler aligned with pi-ai:
+ * 1. Pins `messages[0]` baseline `SystemMessage` (`systemPrompt`, `sections`, `tools`) from log history.
+ * 2. Appends `instruction` section deltas & tool loadout patches in place as mid-convo `SystemMessage`s.
+ * 3. Collapses mid-convo `SystemMessage`s into `messages[0]` via `pi-ai`'s `resolveTranscript` ONLY when
+ *    `!modelCompat.supportsMidConvoSystemMessages`.
+ * 4. Emits `runtime_fact` sections ONLY on change or post-compaction inside `<runtime_context>`.
+ * 5. Recovers dangling `toolCall`s (`TOOL_NOT_STARTED` / `TOOL_OUTCOME_UNKNOWN`).
+ * 6. Strips stale Anthropic `thinkingSignature` / `redacted` blocks on modified historical prefixes.
+ * 7. Injects `ANTHROPIC_TOOL_UPDATE_PLACEHOLDER` when `requiresNonEmptyTools && tools.length === 0`.
  */
 export function compileWireTranscript(
   state: ThreadState,
@@ -245,6 +231,7 @@ export function compileWireTranscript(
   const hasLoadoutPatches = state.wireEvents.some(
     (e) => e.type === "tools.loadout_patched",
   );
+  const baseSystemPrompt = state.baseline?.systemPrompt ?? options.systemPrompt;
   const baselineSections = state.baseline?.sections ?? {};
   const baselineToolsRaw =
     state.baseline?.tools ?? (hasLoadoutPatches ? [] : state.activeTools);
@@ -270,7 +257,7 @@ export function compileWireTranscript(
 
   const initialSystem: SystemMessage = {
     role: "system",
-    content: options.systemPrompt,
+    content: baseSystemPrompt,
     ...(Object.keys(baselineSections).length > 0
       ? { sections: { ...baselineSections } }
       : {}),
@@ -326,6 +313,12 @@ export function compileWireTranscript(
   }
 
   let openAssistantCalls: Array<{ assistantEventId: string; call: ToolCall }> = [];
+  const emittedAssistants: Array<{
+    evId: string;
+    savedPrefixDigest?: string;
+    evTs: number;
+    wireIdx: number;
+  }> = [];
   const flushOpenToolCalls = (ts: number) => {
     for (const pending of openAssistantCalls) {
       const recoveryKind = resolveRecoveryKindForCall(state, pending.call.id);
@@ -378,26 +371,13 @@ export function compileWireTranscript(
             needsRuntimeFacts = true;
           }
         } else {
-          if (options.modelCompat.supportsMidConvoSystemMessages) {
-            const sysDelta: SystemMessage = {
-              role: "system",
-              content: "",
-              sections: { ...ev.patches },
-              timestamp: ev.ts,
-            };
-            messages.push(sysDelta);
-          } else {
-            appendOrCoalesceUserMessage(messages, {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: formatContextUpdateBlock(ev.patches, ev.reason),
-                },
-              ],
-              timestamp: ev.ts,
-            });
-          }
+          const sysDelta: SystemMessage = {
+            role: "system",
+            content: "",
+            sections: { ...ev.patches },
+            timestamp: ev.ts,
+          };
+          messages.push(sysDelta);
         }
         break;
       }
@@ -485,6 +465,12 @@ export function compileWireTranscript(
         }
 
         messages.push(assistantMsg);
+        emittedAssistants.push({
+          evId: ev.id,
+          savedPrefixDigest: ev.prefixDigest,
+          evTs: ev.ts,
+          wireIdx: i,
+        });
         const toolCalls = assistantMsg.content.filter(
           (b): b is ToolCall => b.type === "toolCall",
         );
@@ -541,18 +527,54 @@ export function compileWireTranscript(
     }
   }
 
-  // Ensure initial system message's declared tools stay synchronized when empty loadout needs placeholder
+  const hadMidConvoSystem = messages.slice(1).some((m) => m.role === "system");
+  let finalMessages: AgentMessage[] = messages;
+  if (!options.modelCompat.supportsMidConvoSystemMessages && hadMidConvoSystem) {
+    finalMessages = resolveTranscript(
+      { messages } as unknown as TranscriptContext,
+      false,
+    ).messages as AgentMessage[];
+
+    // Recompute wire prefix digests against the collapsed transcript and strip stale thinking blocks if needed
+    let assistantCursor = 0;
+    for (let mIdx = 0; mIdx < finalMessages.length; mIdx += 1) {
+      const msg = finalMessages[mIdx]!;
+      if (msg.role !== "assistant") continue;
+      const meta = emittedAssistants[assistantCursor++];
+      if (!meta) continue;
+      const digest = computeWirePrefixDigest(finalMessages.slice(0, mIdx));
+      prefixDigestsByEventId[meta.evId] = digest;
+      const hasThinking = msg.content.some((p) => p.type === "thinking");
+      if (hasThinking) {
+        const digestChanged = Boolean(meta.savedPrefixDigest && meta.savedPrefixDigest !== digest);
+        const structurallyShifted =
+          meta.wireIdx > earliestEditedIdx ||
+          (hasCompactionAtStart && meta.wireIdx > 0 && !meta.savedPrefixDigest && meta.evTs < compactionTs);
+        if ((digestChanged || structurallyShifted) && !isTrailingOpenToolAssistant(meta.wireIdx)) {
+          finalMessages[mIdx] = stripAssistantThinkingBlocks(msg);
+          if (!strippedThinkingEventIds.includes(meta.evId)) {
+            strippedThinkingEventIds.push(meta.evId);
+          }
+        }
+      }
+    }
+  }
+
+  // Ensure leading system message's declared tools stay synchronized when empty loadout needs placeholder
+  const headSystem = finalMessages[0];
   if (
+    headSystem &&
+    headSystem.role === "system" &&
     options.modelCompat.requiresNonEmptyTools &&
     resolvedTools.length === 1 &&
     resolvedTools[0]?.name === ANTHROPIC_TOOL_UPDATE_PLACEHOLDER.name &&
-    (!initialSystem.toolsAdded || initialSystem.toolsAdded.length === 0)
+    (!headSystem.toolsAdded || headSystem.toolsAdded.length === 0)
   ) {
-    initialSystem.toolsAdded = resolvedTools;
+    finalMessages[0] = { ...headSystem, toolsAdded: resolvedTools };
   }
 
   return {
-    messages,
+    messages: finalMessages,
     tools: resolvedTools,
     prefixDigestsByEventId,
     recoveredToolCalls,

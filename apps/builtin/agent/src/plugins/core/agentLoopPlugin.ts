@@ -417,6 +417,7 @@ export const agentLoopPlugin: Plugin = {
             description: t.description,
             parameters: t.parameters,
           })),
+          STATIC_SYSTEM_PROMPT,
         );
         if (opts?.extraInstructionPatches) {
           for (const [k, v] of Object.entries(opts.extraInstructionPatches)) {
@@ -577,7 +578,7 @@ export const agentLoopPlugin: Plugin = {
       });
       const est = estimateContextTokens(compiled.messages);
       const settings = resolveCompactionSettings(piModel.contextWindow, true);
-      const prep = prepareCompaction(state, settings, est.tokens);
+      const prep = prepareCompaction(state, settings, est.tokens, STATIC_SYSTEM_PROMPT);
       if (!prep) return { compacted: false, reason: "nothing_to_compact" };
 
       const ac = new AbortController();
@@ -729,6 +730,7 @@ export const agentLoopPlugin: Plugin = {
             firstKeptEventId: last.id,
             tokensBefore: 0,
             baselineSnapshot: {
+              systemPrompt: STATIC_SYSTEM_PROMPT,
               sections: { ...cur.instructionSections },
               tools: [...cur.activeTools],
             },
