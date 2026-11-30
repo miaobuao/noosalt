@@ -711,6 +711,73 @@ fn collect_recursive(
     }
 }
 
+fn validate_builtin_source_parity(repo_root: &Path, dist_dir: &Path) {
+    let builtin_root = repo_root.join("apps").join("builtin");
+    if !builtin_root.is_dir() {
+        return;
+    }
+    let mut entries: Vec<_> = fs::read_dir(&builtin_root)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", builtin_root.display()))
+        .map(|res| res.expect("valid dir entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut discovered_apps = 0usize;
+    for entry in entries {
+        let app_src = entry.path();
+        if !app_src.is_dir() {
+            continue;
+        }
+        let pkg_path = app_src.join("package.json");
+        if !pkg_path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&pkg_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", pkg_path.display()));
+        let parsed = JsonParser::new(&raw)
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", pkg_path.display()));
+        let app_id = match parsed {
+            JsonValue::Object(ref map) => match map.get("name") {
+                Some(JsonValue::Str(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                _ => panic!("{} missing non-empty string 'name'", pkg_path.display()),
+            },
+            _ => panic!("{} root must be a JSON object", pkg_path.display()),
+        };
+
+        let dist_app_dir = dist_dir.join("apps").join(&app_id);
+        let dist_pkg = dist_app_dir.join("package.json");
+        if !dist_pkg.is_file() {
+            panic!(
+                "Missing crates/sys-apps/dist/apps/{app_id}/package.json (from {}). Run 'mise run build-sys-apps' first.",
+                pkg_path.display()
+            );
+        }
+
+        let public_dir = app_src.join("public");
+        if public_dir.is_dir() {
+            let mut pub_files = Vec::new();
+            let mut pub_dirs = Vec::new();
+            collect_recursive(&public_dir, &public_dir, &mut pub_files, &mut pub_dirs);
+            for (rel_slash, src_file) in pub_files {
+                let rel = rel_slash.trim_start_matches('/');
+                let dist_file = dist_app_dir.join(rel);
+                if !dist_file.is_file() {
+                    panic!(
+                        "Missing crates/sys-apps/dist/apps/{app_id}/{rel} (copied from {}). Run 'mise run build-sys-apps' first.",
+                        src_file.display()
+                    );
+                }
+            }
+        }
+        discovered_apps += 1;
+    }
+
+    if discovered_apps == 0 {
+        panic!("No built-in apps discovered under {}", builtin_root.display());
+    }
+}
+
 fn main() {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -735,31 +802,13 @@ fn main() {
         panic!("Missing crates/sys-apps/dist artifacts. Run 'mise run build-sys-apps' first.");
     }
 
-    let required = [
-        "sdk/spacekernel.js",
-        "sdk/loader.js",
-        "sdk/ui.css",
-        "apps/sys.agent/.agents/skills/spacekernel-architecture/SKILL.md",
-        "apps/sys.agent/.agents/skills/agent-extensions/SKILL.md",
-        "apps/sys.agent/.agents/skills/mcp-usage/SKILL.md",
-        "apps/sys.workbench/package.json",
-        "apps/sys.files/package.json",
-        "apps/sys.chat/package.json",
-        "apps/sys.markdown/package.json",
-        "apps/sys.text-editor/package.json",
-        "apps/sys.media-viewer/package.json",
-        "apps/sys.members/package.json",
-        "apps/sys.app-store/package.json",
-        "apps/sys.terminal/package.json",
-        "apps/sys.agent/package.json",
-        "apps/sys.settings/package.json",
-    ];
-    for rel in required {
+    for rel in ["sdk/spacekernel.js", "sdk/loader.js", "sdk/ui.css"] {
         if !dist_dir.join(rel).is_file() {
             panic!("Missing crates/sys-apps/dist/{rel}. Run 'mise run build-sys-apps' first.");
         }
     }
 
+    validate_builtin_source_parity(repo_root, &dist_dir);
     validate_all_dist_manifests(&dist_dir);
 
     let mut files = Vec::new();
