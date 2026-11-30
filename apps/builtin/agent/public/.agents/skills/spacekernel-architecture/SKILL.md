@@ -20,7 +20,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 
 | Mount Path | Access | Purpose |
 | --- | --- | --- |
-| `/app` | Read-only (package tree) | The running app's own package bundle (`package.json`, `index.html`, `assets/*`, and bundled read-only assets such as `/app/skills/<name>/SKILL.md`). |
+| `/app` | Read-only (package tree) | The running app's own package bundle (`package.json`, `index.html`, `assets/*`, and bundled read-only assets such as `/app/.agents/skills/<name>/SKILL.md`). |
 | `/sys` | Read-only (memory FS) | Embedded client bootstrap bundle: `/sys/sdk/` (`spacekernel.js`, `loader.js`, `ui.css`) and `/sys/apps/<app-id>/`. |
 | `/local` | Read-only (local device) | Device-local metadata mirror (mounted only for Home-scoped processes holding `vfs:local`). |
 | `/space` | Explicit RO or RW | Active collaborative Space files, directories, and append-only logs (and `/domains/<domainHex>` for authorized child `AccessDomain`s). |

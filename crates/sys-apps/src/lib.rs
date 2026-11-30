@@ -184,21 +184,22 @@ mod tests {
             );
         }
         assert!(
-            read_system_asset("/sys/apps/sys.agent/skills/spacekernel-architecture/SKILL.md")
+            read_system_asset("/sys/apps/sys.agent/.agents/skills/spacekernel-architecture/SKILL.md")
                 .is_some(),
             "missing bundled agent skill spacekernel-architecture"
         );
         assert!(
-            read_system_asset("/sys/apps/sys.agent/skills/agent-extensions/SKILL.md").is_some(),
+            read_system_asset("/sys/apps/sys.agent/.agents/skills/agent-extensions/SKILL.md")
+                .is_some(),
             "missing bundled agent skill agent-extensions"
         );
         assert!(
-            read_system_asset("/sys/apps/sys.agent/skills/mcp-usage/SKILL.md").is_some(),
+            read_system_asset("/sys/apps/sys.agent/.agents/skills/mcp-usage/SKILL.md").is_some(),
             "missing bundled agent skill mcp-usage"
         );
         assert!(
             !index.iter().any(|m| m.path.starts_with("/skills/")),
-            "skills must live under /apps/sys.agent/skills, not global /sys/skills"
+            "skills must live under /apps/sys.agent/.agents/skills, not global /sys/skills"
         );
     }
 }

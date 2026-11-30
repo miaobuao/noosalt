@@ -2,7 +2,7 @@
  * Skill discovery & frontmatter loader for `sys.agent`.
  *
  * Layered skill discovery:
- * 1. App-bundled read-only skills: `/app/skills/<name>/SKILL.md`
+ * 1. App-bundled read-only skills: `/app/.agents/skills/<name>/SKILL.md`
  * 2. User E2EE Personal Space global skills: `/data/skills/<name>/SKILL.md`
  * 3. Mounted workspace skills: `/ctx/<mount>/.pi/skills/<name>/SKILL.md`
  *    and `/ctx/<mount>/.agents/skills/<name>/SKILL.md`
@@ -135,8 +135,8 @@ export async function discoverAllSkills(
     }
   };
 
-  // Tier 1: App-bundled read-only skills (/app/skills/*)
-  ingest(await scanSkillsDir(vfs, "/app/skills", "builtin"));
+  // Tier 1: App-bundled read-only skills (/app/.agents/skills/*)
+  ingest(await scanSkillsDir(vfs, "/app/.agents/skills", "builtin"));
 
   // Tier 2: User E2EE Personal Space global skills (/data/skills/*)
   if (opts.hasHomeMount) {

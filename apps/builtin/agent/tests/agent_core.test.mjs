@@ -2295,10 +2295,10 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
       ["/open/alpha/src/app.ts", "export const greeting = 'hello';\n"],
       ["/data/attachments/s1/mock.png", pngBytes],
       ["/data/sessions/secret.jsonl", "secret"],
-      ["/app/skills/spacekernel-architecture/SKILL.md", "---\nname: spacekernel-architecture\ndescription: OS guide\n---\n"],
+      ["/app/.agents/skills/spacekernel-architecture/SKILL.md", "---\nname: spacekernel-architecture\ndescription: OS guide\n---\n"],
       ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/open/alpha", "/open/alpha/src", "/app/skills", "/app/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
+    ["/open/alpha", "/open/alpha/src", "/app/.agents", "/app/.agents/skills", "/app/.agents/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
   );
 
   assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));

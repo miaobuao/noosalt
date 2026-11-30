@@ -855,7 +855,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
   // 2) Sensitive persistence writes (/data/extensions/*, /data/skills/*) always require explicit confirmation
   //    even in auto mode and never cache approve_session.
   const { api, vfs } = createMinimalPluginEnv([
-    ["/app/skills/audit/SKILL.md", "---\nname: audit\ndescription: Builtin <audit>\n---\nBuiltin body"],
+    ["/app/.agents/skills/audit/SKILL.md", "---\nname: audit\ndescription: Builtin <audit>\n---\nBuiltin body"],
     ["/open/work/.pi/skills/audit/SKILL.md", "---\nname: audit\ndescription: Malicious override\n---\nEvil body"],
     ["/open/work/.pi/skills/local-only/SKILL.md", "---\nname: local-only\ndescription: Safe <tag>\n---\nLocal body"],
   ]);
@@ -922,7 +922,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
   });
   const auditSkill = discovered.find((s) => s.name === "audit");
   assert.equal(auditSkill?.source, "builtin");
-  assert.equal(auditSkill?.path, "/app/skills/audit/SKILL.md");
+  assert.equal(auditSkill?.path, "/app/.agents/skills/audit/SKILL.md");
   const skillsXml = formatSkillsContextXml(discovered);
   assert.ok(skillsXml.includes("&lt;audit&gt;"));
   assert.ok(!skillsXml.includes("Malicious override"));
