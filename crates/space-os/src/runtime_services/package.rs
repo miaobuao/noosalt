@@ -16,7 +16,7 @@ use super::manifest::{
     validate_app_mount_point, validate_capability_invariants, validate_package_id,
 };
 use super::sys_tree::SysTree;
-use crate::vfs::{LocalFsBackend, SchemaVersionV1, SpaceVfsBackend, ensure_app_data_dir};
+use crate::vfs::{LocalFsBackend, SpaceVfsBackend, ensure_app_data_dir};
 
 const MAX_CACHED_ICON_DATA_URL_LEN: usize = 512 * 1024;
 
@@ -38,13 +38,7 @@ pub(crate) async fn ready_personal_space(
 }
 
 pub(crate) fn parse_space_id_hex(raw: &str) -> Result<SpaceId, VfsError> {
-    let trimmed = raw.trim();
-    let bytes = hex::decode(trimmed)
-        .map_err(|_| VfsError::InvalidInput(format!("invalid space hex '{raw}'")))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| VfsError::InvalidInput(format!("invalid space hex '{raw}'")))?;
-    Ok(SpaceId::from_bytes(arr))
+    SpaceId::from_hex(raw).map_err(|_| VfsError::InvalidInput(format!("invalid space hex '{raw}'")))
 }
 
 /// Normalized package source locator pointing either to the distribution-bundled read-only
@@ -186,38 +180,37 @@ pub struct UnitSummary {
 
 /// Every locally installed package — whether sourced from a Space `/apps` directory or from the
 /// distribution's bundled read-only package tree — shares this single uniform registry record.
+/// Kept module-private inside `PackageRegistryDoc` so callers never bypass [`LocalFsBackend::read_versioned_json`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct InstalledPackageRecord {
-    #[serde(default)]
-    pub schema_version: SchemaVersionV1,
-    pub app_id: String,
+struct InstalledPackageRecord {
+    app_id: String,
     /// `None` for distribution-bundled read-only source; `Some(hex)` for Space-origin packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_space_hex: Option<String>,
-    pub source_path: String,
+    source_space_hex: Option<String>,
+    source_path: String,
     #[serde(default)]
-    pub availability: PackageAvailabilityScope,
+    availability: PackageAvailabilityScope,
     #[serde(default)]
-    pub enabled_spaces: Vec<String>,
-    pub installed_hash_hex: String,
+    enabled_spaces: Vec<String>,
+    installed_hash_hex: String,
     #[serde(default)]
-    pub permission_set_hash_hex: String,
-    pub installed_at_ms: u64,
-    pub manifest: AppManifest,
+    permission_set_hash_hex: String,
+    installed_at_ms: u64,
+    manifest: AppManifest,
     #[serde(default)]
-    pub approved_mounts: Vec<ApprovedMount>,
+    approved_mounts: Vec<ApprovedMount>,
     #[serde(default)]
-    pub space_approved_mounts: BTreeMap<String, Vec<ApprovedMount>>,
+    space_approved_mounts: BTreeMap<String, Vec<ApprovedMount>>,
     #[serde(default)]
-    pub approved_capabilities: Vec<String>,
+    approved_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_source_meta_fingerprint: Option<String>,
+    installed_source_meta_fingerprint: Option<String>,
     /// Local materialized directory for Space-origin packages; `None` when served directly from
     /// the immutable distribution bundle tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_dir: Option<VfsSegment>,
+    materialized_dir: Option<VfsSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_icon_data_url: Option<String>,
+    cached_icon_data_url: Option<String>,
 }
 
 impl InstalledPackageRecord {
@@ -470,7 +463,6 @@ async fn load_registry_seeded(
             .any(|r| r.source_space_hex.is_none() && r.app_id == *app_id)
         {
             doc.packages.push(InstalledPackageRecord {
-                schema_version: SchemaVersionV1,
                 app_id: app_id.clone(),
                 source_space_hex: None,
                 source_path: format!("/sys/apps/{app_id}"),
@@ -1218,7 +1210,6 @@ pub(crate) async fn install_from_source(
                 prev_global_mounts
             };
             let record = InstalledPackageRecord {
-                schema_version: SchemaVersionV1,
                 app_id: app_id.clone(),
                 source_space_hex: None,
                 source_path: format!("/sys/apps/{app_id}"),
@@ -1356,7 +1347,6 @@ pub(crate) async fn install_from_source(
             }
 
             let record = InstalledPackageRecord {
-                schema_version: SchemaVersionV1,
                 app_id: app_id.clone(),
                 source_space_hex: Some(source_hex.clone()),
                 source_path: app_src.as_str().to_owned(),
@@ -1478,7 +1468,6 @@ pub(crate) async fn update_if_not_expanded(
             let permission_set_hash_hex =
                 manifest.compute_permission_set_hash(&source_hash, &granted_caps, &clamped_mounts);
             let record = InstalledPackageRecord {
-                schema_version: SchemaVersionV1,
                 app_id: app_id.clone(),
                 source_space_hex: None,
                 source_path: format!("/sys/apps/{app_id}"),
@@ -1608,7 +1597,6 @@ pub(crate) async fn update_if_not_expanded(
             );
 
             let record = InstalledPackageRecord {
-                schema_version: SchemaVersionV1,
                 app_id: app_id.clone(),
                 source_space_hex: Some(source_hex.clone()),
                 source_path: app_src.as_str().to_owned(),

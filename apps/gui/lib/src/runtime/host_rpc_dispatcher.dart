@@ -1103,13 +1103,53 @@ class HostRpcDispatcher {
       )
       .toList();
 
+  static String _openActionWire(OpenActionDto a) => switch (a) {
+    OpenActionDto.view => 'view',
+    OpenActionDto.edit => 'edit',
+  };
+
+  static OpenActionDto _parseOpenAction(Object? raw) {
+    if (raw == null) return OpenActionDto.edit;
+    return switch (raw.toString().trim().toLowerCase()) {
+      'view' => OpenActionDto.view,
+      'edit' => OpenActionDto.edit,
+      _ => throw HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        "unsupported sys.open action '$raw'",
+      ),
+    };
+  }
+
+  static String _handleResourceKindWire(HandleResourceKindDto k) => switch (k) {
+    HandleResourceKindDto.file => 'file',
+    HandleResourceKindDto.directory => 'directory',
+  };
+
+  static String _httpSchemeWire(HttpSchemeDto s) => switch (s) {
+    HttpSchemeDto.http => 'http',
+    HttpSchemeDto.https => 'https',
+  };
+
+  static HttpSchemeDto _parseHttpScheme(Object? raw, {bool defaultHttps = false}) {
+    final trimmed = raw?.toString().trim().toLowerCase() ?? '';
+    if (trimmed.isEmpty && defaultHttps) return HttpSchemeDto.https;
+    return switch (trimmed) {
+      'http' => HttpSchemeDto.http,
+      'https' => HttpSchemeDto.https,
+      _ => throw HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        "unsupported http scheme '$raw'",
+      ),
+    };
+  }
+
   Map<String, Object?> openTargetToMap(OpenTargetDto t) => {
     'handleId': t.handleId,
     'path': t.path,
     'displayPath': t.displayPath,
     'name': t.name,
     'mime': t.mime,
-    'action': t.action,
+    'action': _openActionWire(t.action),
     'writable': t.writable,
   };
 
@@ -1386,9 +1426,7 @@ class HostRpcDispatcher {
           key: key,
         );
       case 'httpEndpoint':
-        final scheme = (raw['scheme']?.toString().trim().isNotEmpty == true)
-            ? raw['scheme']!.toString().trim().toLowerCase()
-            : 'https';
+        final scheme = _parseHttpScheme(raw['scheme'], defaultHttps: true);
         final host = raw['host']?.toString().trim() ?? '';
         final portRaw = raw['port'];
         final port = portRaw is num
@@ -1454,7 +1492,7 @@ class HostRpcDispatcher {
   static Map<String, Object?> _pickedHandleToWire(PickedHandleDto h) =>
       <String, Object?>{
         'handleId': h.handleId,
-        'kind': h.kind,
+        'kind': _handleResourceKindWire(h.kind),
         'path': h.path,
         'displayName': h.displayName,
         'writable': h.writable,
@@ -1471,7 +1509,7 @@ class HostRpcDispatcher {
         },
         PermissionTargetKindDto.httpEndpoint => <String, Object?>{
           'kind': 'httpEndpoint',
-          'scheme': t.scheme ?? 'https',
+          'scheme': _httpSchemeWire(t.scheme ?? HttpSchemeDto.https),
           'host': t.host ?? '',
           'port': t.port ?? 443,
         },
@@ -1535,9 +1573,21 @@ class HostRpcDispatcher {
     bool isRedirect = false,
   }) async {
     final port = effectiveHttpPort(uri);
+    final HttpSchemeDto parsedScheme;
+    switch (uri.scheme.toLowerCase()) {
+      case 'http':
+        parsedScheme = HttpSchemeDto.http;
+      case 'https':
+        parsedScheme = HttpSchemeDto.https;
+      default:
+        return HostHttpTargetDecision.deny("unsupported scheme '${uri.scheme}'");
+    }
+    if (port <= 0 || port > 65535) {
+      return HostHttpTargetDecision.deny("invalid port '$port'");
+    }
     final decision = await controller.procCheckHttpTarget(
       pid: pid,
-      scheme: uri.scheme.toLowerCase(),
+      scheme: parsedScheme,
       host: uri.host,
       port: port,
       nodeId: nodeId,
@@ -1569,7 +1619,8 @@ class HostRpcDispatcher {
         }
         final reqHost = decision.host ?? uri.host;
         final reqPort = decision.port ?? port;
-        final reqScheme = decision.scheme ?? uri.scheme.toLowerCase();
+        final reqScheme = decision.scheme ?? parsedScheme;
+        final reqSchemeWire = _httpSchemeWire(reqScheme);
         final httpTarget = PermissionTargetDto(
           kind: PermissionTargetKindDto.httpEndpoint,
           scheme: reqScheme,
@@ -1590,7 +1641,7 @@ class HostRpcDispatcher {
             prepared.approvalId == null) {
           return HostHttpTargetDecision.deny(
             prepared.reason ??
-                'HTTP access denied for $reqScheme://$reqHost:$reqPort',
+                'HTTP access denied for $reqSchemeWire://$reqHost:$reqPort',
           );
         }
         final choice = await uiDelegate.showCapabilityGrant(
@@ -1609,7 +1660,7 @@ class HostRpcDispatcher {
         }
         if (committed.state != PermissionStateDto.granted) {
           return HostHttpTargetDecision.deny(
-            'User denied HTTP access to $reqScheme://$reqHost:$reqPort',
+            'User denied HTTP access to $reqSchemeWire://$reqHost:$reqPort',
           );
         }
         return HostHttpTargetDecision.allow(
@@ -2073,7 +2124,7 @@ class HostRpcDispatcher {
           actionDescription: 'steal focus via sys.open',
         );
         final path = params['path']?.toString() ?? '';
-        final action = params['action']?.toString() ?? 'edit';
+        final action = _parseOpenAction(params['action']);
         final forceChooser = params['forceChooser'] == true;
         final res = await controller.sysResolveOpen(
           callerPid: pid,
@@ -2730,6 +2781,7 @@ class HostRpcDispatcher {
       case 'srv.callError':
         final errConnId = _requireNonEmptyString(params, 'connectionId');
         final errCallId = _requireNonEmptyString(params, 'callId');
+        final rawErrMsg = params['message']?.toString().trim() ?? '';
         await controller.srvSendFrame(
           pid,
           errConnId,
@@ -2737,7 +2789,7 @@ class HostRpcDispatcher {
             kind: ServiceFrameKindDto.callError,
             callId: errCallId,
             errorCode: parseClientErrorCodeWire(params['errorCode']?.toString()),
-            message: params['message']?.toString() ?? 'service error',
+            message: rawErrMsg.isEmpty ? 'service error' : rawErrMsg,
             handles: const [],
           ),
           nodeId: nodeId,

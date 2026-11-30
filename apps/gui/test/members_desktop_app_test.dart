@@ -119,7 +119,7 @@ class _RecordingClientGateway implements ClientGateway {
       BigInt pid,
       String spaceHex,
       String subpath,
-      String kind,
+      HandleResourceKindDto kind,
       bool writable,
       bool persistent,
     })
@@ -593,7 +593,7 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,

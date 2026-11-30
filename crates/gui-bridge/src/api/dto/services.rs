@@ -166,41 +166,61 @@ pub struct ServiceFrameInputDto {
     pub byte_count: Option<u32>,
 }
 
+fn require_non_empty_field(value: Option<String>, field: &str) -> Result<String, ClientError> {
+    let raw = value.ok_or_else(|| ClientError::invalid_input(format!("{field} is required")))?;
+    if raw.trim().is_empty() {
+        return Err(ClientError::invalid_input(format!(
+            "{field} must be non-empty"
+        )));
+    }
+    Ok(raw)
+}
+
 impl TryFrom<ServiceFrameInputDto> for model::ServiceFrameInput {
     type Error = ClientError;
 
     fn try_from(v: ServiceFrameInputDto) -> Result<Self, Self::Error> {
         match v.kind {
             ServiceFrameKindDto::CallChunk => Ok(Self::CallChunk {
-                call_id: v.call_id.unwrap_or_default(),
-                data_json: v.data_json.unwrap_or_else(|| "null".to_owned()),
+                call_id: require_non_empty_field(v.call_id, "call_id")?,
+                data_json: v
+                    .data_json
+                    .ok_or_else(|| ClientError::invalid_input("data_json is required"))?,
                 binary_payload: v.binary_payload,
             }),
             ServiceFrameKindDto::CallReply => Ok(Self::CallReply {
-                call_id: v.call_id.unwrap_or_default(),
-                data_json: v.data_json.unwrap_or_else(|| "null".to_owned()),
+                call_id: require_non_empty_field(v.call_id, "call_id")?,
+                data_json: v
+                    .data_json
+                    .ok_or_else(|| ClientError::invalid_input("data_json is required"))?,
                 binary_payload: v.binary_payload,
                 handles: v.handles.into_iter().map(Into::into).collect(),
             }),
             ServiceFrameKindDto::CallError => Ok(Self::CallError {
-                call_id: v.call_id.unwrap_or_default(),
+                call_id: require_non_empty_field(v.call_id, "call_id")?,
                 error_code: v
                     .error_code
-                    .map(Into::into)
-                    .unwrap_or(space_os::runtime_services::ClientErrorCode::Internal),
-                message: v.message.unwrap_or_else(|| "service error".to_owned()),
+                    .ok_or_else(|| ClientError::invalid_input("error_code is required"))?
+                    .into(),
+                message: require_non_empty_field(v.message, "message")?,
             }),
             ServiceFrameKindDto::CallCancel => Ok(Self::CallCancel {
-                call_id: v.call_id.unwrap_or_default(),
+                call_id: require_non_empty_field(v.call_id, "call_id")?,
             }),
             ServiceFrameKindDto::Emit => Ok(Self::Emit {
-                event_name: v.event_name.unwrap_or_default(),
-                data_json: v.data_json.unwrap_or_else(|| "null".to_owned()),
+                event_name: require_non_empty_field(v.event_name, "event_name")?,
+                data_json: v
+                    .data_json
+                    .ok_or_else(|| ClientError::invalid_input("data_json is required"))?,
                 binary_payload: v.binary_payload,
             }),
             ServiceFrameKindDto::Ack => Ok(Self::Ack {
-                frame_count: v.frame_count.unwrap_or(0),
-                byte_count: v.byte_count.unwrap_or(0),
+                frame_count: v
+                    .frame_count
+                    .ok_or_else(|| ClientError::invalid_input("frame_count is required"))?,
+                byte_count: v
+                    .byte_count
+                    .ok_or_else(|| ClientError::invalid_input("byte_count is required"))?,
             }),
         }
     }
@@ -363,5 +383,55 @@ impl From<model::ServiceEvent> for ServiceEventDto {
             event_json: v.event_json,
             binary_payload: v.binary_payload,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_frame_input_dto_rejects_missing_required_fields() {
+        let empty_chunk = ServiceFrameInputDto {
+            kind: ServiceFrameKindDto::CallChunk,
+            call_id: None,
+            event_name: None,
+            data_json: None,
+            binary_payload: None,
+            handles: Vec::new(),
+            error_code: None,
+            message: None,
+            frame_count: None,
+            byte_count: None,
+        };
+        assert!(model::ServiceFrameInput::try_from(empty_chunk).is_err());
+
+        let missing_error_code = ServiceFrameInputDto {
+            kind: ServiceFrameKindDto::CallError,
+            call_id: Some("c1".into()),
+            event_name: None,
+            data_json: None,
+            binary_payload: None,
+            handles: Vec::new(),
+            error_code: None,
+            message: Some("boom".into()),
+            frame_count: None,
+            byte_count: None,
+        };
+        assert!(model::ServiceFrameInput::try_from(missing_error_code).is_err());
+
+        let missing_ack_counts = ServiceFrameInputDto {
+            kind: ServiceFrameKindDto::Ack,
+            call_id: None,
+            event_name: None,
+            data_json: None,
+            binary_payload: None,
+            handles: Vec::new(),
+            error_code: None,
+            message: None,
+            frame_count: Some(1),
+            byte_count: None,
+        };
+        assert!(model::ServiceFrameInput::try_from(missing_ack_counts).is_err());
     }
 }

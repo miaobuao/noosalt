@@ -1899,8 +1899,32 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'space-os',
     invariant: 'userland srv.call MUST always stamp kernel CallerIdentity and never trust caller fields from userland params',
     file: 'crates/space-os/src/runtime_services/service_bus.rs',
-    before: `                "caller": caller_identity_to_json(&caller_identity),`,
-    after: `                "caller": params.get("caller").cloned().unwrap_or_else(|| caller_identity_to_json(&caller_identity)),`,
+    before: `        // Emit frame with strictly kernel-stamped \`caller\` identity (never from user params).
+        let event_json = encode_event_wire(&ServiceBusEventWire::SrvCall {
+            call_id: &call_id,
+            method: trimmed_method,
+            params,
+            caller: &caller_identity,
+            handles: &mounted_wire,
+            call_depth,
+        });`,
+    after: `        let mut caller_identity = caller_identity;
+        if let Some(forged) = params.get("caller").and_then(Value::as_object) {
+            if let Some(pid) = forged.get("pid").and_then(Value::as_u64) {
+                caller_identity.pid = pid;
+            }
+            if let Some(app_id) = forged.get("appId").and_then(Value::as_str) {
+                caller_identity.app_id = app_id.to_owned();
+            }
+        }
+        let event_json = encode_event_wire(&ServiceBusEventWire::SrvCall {
+            call_id: &call_id,
+            method: trimmed_method,
+            params,
+            caller: &caller_identity,
+            handles: &mounted_wire,
+            call_depth,
+        });`,
     cargoArgs: [
       'test',
       '-p',

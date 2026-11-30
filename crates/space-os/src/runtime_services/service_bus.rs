@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
+use super::grants::HandleResourceKind;
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
 use super::kernel_services::{
     self, DomainHex, EmptyParams, Hex32, NonEmptyStr, SpaceHex, SpaceOptParams, UserHex,
@@ -243,16 +244,128 @@ fn stamp_caller_identity(pm: &ProcessManager, proc_ref: &AppProcess) -> ServiceC
     }
 }
 
-fn caller_identity_to_json(caller: &ServiceCallerIdentity) -> Value {
-    serde_json::json!({
-        "pid": caller.pid,
-        "appId": caller.app_id,
-        "sourceSpaceHex": caller.source_space_hex,
-        "packageRefKey": caller.package_ref_key,
-        "unitId": caller.unit_id,
-        "contextDomainHex": caller.context_domain_hex,
-        "instanceId": caller.instance_id,
-    })
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum InboundHandleScopeWire {
+    Call,
+    Connection,
+}
+
+impl From<InboundHandleScopeKind> for InboundHandleScopeWire {
+    fn from(scope: InboundHandleScopeKind) -> Self {
+        match scope {
+            InboundHandleScopeKind::Call => Self::Call,
+            InboundHandleScopeKind::Connection => Self::Connection,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MountedCallHandleWire {
+    handle_id: String,
+    path: String,
+    display_name: String,
+    kind: HandleResourceKind,
+    writable: bool,
+    scope: InboundHandleScopeWire,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyHandleWire {
+    handle_id: String,
+    path: String,
+    display_name: String,
+    kind: HandleResourceKind,
+    writable: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+enum EphemeralClassWire {
+    Presence,
+    EditDelta,
+}
+
+impl From<EphemeralClass> for EphemeralClassWire {
+    fn from(class: EphemeralClass) -> Self {
+        match class {
+            EphemeralClass::Presence => Self::Presence,
+            EphemeralClass::EditDelta => Self::EditDelta,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum ServiceBusEventWire<'a> {
+    #[serde(rename = "srv.connected", rename_all = "camelCase")]
+    SrvConnected {
+        contract: &'a str,
+        caller: &'a ServiceCallerIdentity,
+    },
+    #[serde(rename = "srv.call", rename_all = "camelCase")]
+    SrvCall {
+        call_id: &'a str,
+        method: &'a str,
+        params: &'a Map<String, Value>,
+        caller: &'a ServiceCallerIdentity,
+        handles: &'a [MountedCallHandleWire],
+        call_depth: u8,
+    },
+    #[serde(rename = "srv.chunk", rename_all = "camelCase")]
+    SrvChunk { call_id: &'a str, data: &'a Value },
+    #[serde(rename = "srv.reply", rename_all = "camelCase")]
+    SrvReply {
+        call_id: &'a str,
+        data: &'a Value,
+        handles: &'a [ReplyHandleWire],
+    },
+    #[serde(rename = "srv.error", rename_all = "camelCase")]
+    SrvError {
+        call_id: &'a str,
+        error_code: ClientErrorCode,
+        message: &'a str,
+    },
+    #[serde(rename = "srv.cancel", rename_all = "camelCase")]
+    SrvCancel { call_id: &'a str, reason: &'a str },
+    #[serde(rename = "srv.emit", rename_all = "camelCase")]
+    SrvEmit { event: &'a str, data: &'a Value },
+    #[serde(rename = "srv.disconnected", rename_all = "camelCase")]
+    SrvDisconnected { reason: &'a str },
+    #[serde(rename = "recordAccepted", rename_all = "camelCase")]
+    RecordAccepted {
+        domain_hex: String,
+        object_hex: String,
+        record_hex: String,
+        published_at_ms: u64,
+    },
+    #[serde(rename = "domainUpdated", rename_all = "camelCase")]
+    DomainUpdated {
+        domain_hex: String,
+        control_hex: String,
+        published_at_ms: u64,
+    },
+    #[serde(rename = "domainsChanged", rename_all = "camelCase")]
+    DomainsChanged {
+        parent_domain_hex: String,
+        published_at_ms: u64,
+    },
+    #[serde(rename = "ephemeral", rename_all = "camelCase")]
+    Ephemeral {
+        domain_hex: String,
+        channel: &'a str,
+        class: EphemeralClassWire,
+        path: Option<&'a str>,
+        object_hex: Option<String>,
+        author_user_hex: String,
+        author_device_hex: String,
+        published_at_ms: u64,
+    },
+}
+
+fn encode_event_wire(wire: &ServiceBusEventWire<'_>) -> String {
+    serde_json::to_string(wire).unwrap_or_default()
 }
 
 fn unit_kind_to_info(kind: UnitKind) -> UnitKindInfo {
@@ -260,37 +373,6 @@ fn unit_kind_to_info(kind: UnitKind) -> UnitKindInfo {
         UnitKind::Surface => UnitKindInfo::Surface,
         UnitKind::Service => UnitKindInfo::Service,
         UnitKind::Oneshot => UnitKindInfo::Oneshot,
-    }
-}
-
-fn error_code_str(code: ClientErrorCode) -> &'static str {
-    match code {
-        ClientErrorCode::InvalidInput => "InvalidInput",
-        ClientErrorCode::NotFound => "NotFound",
-        ClientErrorCode::AlreadyExists => "AlreadyExists",
-        ClientErrorCode::DuplicateAccount => "DuplicateAccount",
-        ClientErrorCode::PermissionDenied => "PermissionDenied",
-        ClientErrorCode::PermissionPromptRequired => "PermissionPromptRequired",
-        ClientErrorCode::ResourceExhausted => "ResourceExhausted",
-        ClientErrorCode::Timeout => "Timeout",
-        ClientErrorCode::KeyHostUnavailable => "KeyHostUnavailable",
-        ClientErrorCode::StorageBusy => "StorageBusy",
-        ClientErrorCode::StorageCorrupt => "StorageCorrupt",
-        ClientErrorCode::StorageVersionTooNew => "StorageVersionTooNew",
-        ClientErrorCode::StorageError => "StorageError",
-        ClientErrorCode::MissingObject => "MissingObject",
-        ClientErrorCode::NetworkError => "NetworkError",
-        ClientErrorCode::DeviceRetired => "DeviceRetired",
-        ClientErrorCode::Conflict => "Conflict",
-        ClientErrorCode::ReadOnly => "ReadOnly",
-        ClientErrorCode::NotADirectory => "NotADirectory",
-        ClientErrorCode::IsADirectory => "IsADirectory",
-        ClientErrorCode::SessionInvalidated => "SessionInvalidated",
-        ClientErrorCode::Cancelled => "Cancelled",
-        ClientErrorCode::Unsupported => "Unsupported",
-        ClientErrorCode::WrongPassword => "WrongPassword",
-        ClientErrorCode::UnsupportedCardType => "UnsupportedCardType",
-        ClientErrorCode::Internal => "Internal",
     }
 }
 
@@ -335,13 +417,11 @@ fn collect_userland_teardown(
                 pid: u.caller_pid,
                 connection_id: connection_id.to_owned(),
                 service_id: u.contract.clone(),
-                event_json: serde_json::json!({
-                    "kind": "srv.error",
-                    "callId": call.call_id,
-                    "errorCode": "Cancelled",
-                    "message": reason,
-                })
-                .to_string(),
+                event_json: encode_event_wire(&ServiceBusEventWire::SrvError {
+                    call_id: &call.call_id,
+                    error_code: ClientErrorCode::Cancelled,
+                    message: reason,
+                }),
                 binary_payload: None,
             });
         }
@@ -349,11 +429,7 @@ fn collect_userland_teardown(
             pid: u.caller_pid,
             connection_id: connection_id.to_owned(),
             service_id: u.contract.clone(),
-            event_json: serde_json::json!({
-                "kind": "srv.disconnected",
-                "reason": reason,
-            })
-            .to_string(),
+            event_json: encode_event_wire(&ServiceBusEventWire::SrvDisconnected { reason }),
             binary_payload: None,
         });
     } else {
@@ -362,12 +438,10 @@ fn collect_userland_teardown(
                 pid: u.provider_pid,
                 connection_id: connection_id.to_owned(),
                 service_id: u.contract.clone(),
-                event_json: serde_json::json!({
-                    "kind": "srv.cancel",
-                    "callId": call.call_id,
-                    "reason": reason,
-                })
-                .to_string(),
+                event_json: encode_event_wire(&ServiceBusEventWire::SrvCancel {
+                    call_id: &call.call_id,
+                    reason,
+                }),
                 binary_payload: None,
             });
         }
@@ -375,11 +449,7 @@ fn collect_userland_teardown(
             pid: u.provider_pid,
             connection_id: connection_id.to_owned(),
             service_id: u.contract.clone(),
-            event_json: serde_json::json!({
-                "kind": "srv.disconnected",
-                "reason": reason,
-            })
-            .to_string(),
+            event_json: encode_event_wire(&ServiceBusEventWire::SrvDisconnected { reason }),
             binary_payload: None,
         });
     }
@@ -522,11 +592,11 @@ impl ServiceBusState {
                                 pid: u.caller_pid,
                                 connection_id: conn_id.clone(),
                                 service_id: u.contract.clone(),
-                                event_json: serde_json::json!({
-                                    "kind": "srv.disconnected",
-                                    "reason": "permission_revoked",
-                                })
-                                .to_string(),
+                                event_json: encode_event_wire(
+                                    &ServiceBusEventWire::SrvDisconnected {
+                                        reason: "permission_revoked",
+                                    },
+                                ),
                                 binary_payload: None,
                             });
                         }
@@ -914,14 +984,12 @@ impl ServiceBusState {
                     if !matches_domain {
                         continue;
                     }
-                    let event_json = serde_json::json!({
-                        "kind": "recordAccepted",
-                        "domainHex": hex::encode(domain.as_bytes()),
-                        "objectHex": hex::encode(object.as_bytes()),
-                        "recordHex": hex::encode(record_id.as_bytes()),
-                        "publishedAtMs": ts,
-                    })
-                    .to_string();
+                    let event_json = encode_event_wire(&ServiceBusEventWire::RecordAccepted {
+                        domain_hex: hex::encode(domain.as_bytes()),
+                        object_hex: hex::encode(object.as_bytes()),
+                        record_hex: hex::encode(record_id.as_bytes()),
+                        published_at_ms: ts,
+                    });
                     out.push(ServiceEvent {
                         pid: entry.pid,
                         connection_id: entry.connection_id.clone(),
@@ -950,13 +1018,11 @@ impl ServiceBusState {
                     if !matches_domain {
                         continue;
                     }
-                    let event_json = serde_json::json!({
-                        "kind": "domainUpdated",
-                        "domainHex": hex::encode(domain.as_bytes()),
-                        "controlHex": hex::encode(head.as_bytes()),
-                        "publishedAtMs": ts,
-                    })
-                    .to_string();
+                    let event_json = encode_event_wire(&ServiceBusEventWire::DomainUpdated {
+                        domain_hex: hex::encode(domain.as_bytes()),
+                        control_hex: hex::encode(head.as_bytes()),
+                        published_at_ms: ts,
+                    });
                     out.push(ServiceEvent {
                         pid: entry.pid,
                         connection_id: entry.connection_id.clone(),
@@ -982,12 +1048,10 @@ impl ServiceBusState {
                         && entry.space.default_domain() == *parent_domain
                         && proc_ref.has_domain_mount(entry.space.default_domain(), false)
                     {
-                        let event_json = serde_json::json!({
-                            "kind": "domainsChanged",
-                            "parentDomainHex": hex::encode(parent_domain.as_bytes()),
-                            "publishedAtMs": ts,
-                        })
-                        .to_string();
+                        let event_json = encode_event_wire(&ServiceBusEventWire::DomainsChanged {
+                            parent_domain_hex: hex::encode(parent_domain.as_bytes()),
+                            published_at_ms: ts,
+                        });
                         out.push(ServiceEvent {
                             pid: entry.pid,
                             connection_id: entry.connection_id.clone(),
@@ -1039,22 +1103,16 @@ impl ServiceBusState {
 }
 
 fn format_ephemeral_event_json(msg: &EphemeralMessage, path: Option<&str>) -> String {
-    let class_str = match msg.target.class() {
-        EphemeralClass::Presence => "Presence",
-        EphemeralClass::EditDelta => "EditDelta",
-    };
-    serde_json::json!({
-        "kind": "ephemeral",
-        "domainHex": hex::encode(msg.domain.as_bytes()),
-        "channel": msg.channel.as_str(),
-        "class": class_str,
-        "path": path,
-        "objectHex": msg.target.object().map(|o| hex::encode(o.as_bytes())),
-        "authorUserHex": hex::encode(msg.author.user.as_bytes()),
-        "authorDeviceHex": hex::encode(msg.author.device.as_bytes()),
-        "publishedAtMs": now_epoch_ms(),
+    encode_event_wire(&ServiceBusEventWire::Ephemeral {
+        domain_hex: hex::encode(msg.domain.as_bytes()),
+        channel: msg.channel.as_str(),
+        class: msg.target.class().into(),
+        path,
+        object_hex: msg.target.object().map(|o| hex::encode(o.as_bytes())),
+        author_user_hex: hex::encode(msg.author.user.as_bytes()),
+        author_device_hex: hex::encode(msg.author.device.as_bytes()),
+        published_at_ms: now_epoch_ms(),
     })
-    .to_string()
 }
 
 fn is_supported_v1_range(raw: Option<&str>) -> bool {
@@ -1446,7 +1504,10 @@ impl ServiceBusState {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
         let caller_identity = stamp_caller_identity(pm, caller_proc);
-        let caller_json = caller_identity_to_json(&caller_identity);
+        let connected_event_json = encode_event_wire(&ServiceBusEventWire::SrvConnected {
+            contract: &contract,
+            caller: &caller_identity,
+        });
         let space = caller_proc
             .space
             .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]));
@@ -1490,12 +1551,7 @@ impl ServiceBusState {
             pid: provider_proc.pid,
             connection_id: connection_id.clone(),
             service_id: contract.clone(),
-            event_json: serde_json::json!({
-                "kind": "srv.connected",
-                "contract": contract,
-                "caller": caller_json,
-            })
-            .to_string(),
+            event_json: connected_event_json,
             binary_payload: None,
         });
         Ok(ServiceConnectionInfo {
@@ -2011,17 +2067,14 @@ impl ServiceBusState {
                             conn_handle_ids.push(mounted.handle_id.clone());
                         }
                     }
-                    mounted_wire.push(serde_json::json!({
-                        "handleId": mounted.handle_id,
-                        "path": mounted.path,
-                        "displayName": mounted.display_name,
-                        "kind": mounted.kind.as_str(),
-                        "writable": mounted.writable,
-                        "scope": match h.scope {
-                            InboundHandleScopeKind::Call => "call",
-                            InboundHandleScopeKind::Connection => "connection",
-                        },
-                    }));
+                    mounted_wire.push(MountedCallHandleWire {
+                        handle_id: mounted.handle_id,
+                        path: mounted.path,
+                        display_name: mounted.display_name,
+                        kind: mounted.kind,
+                        writable: mounted.writable,
+                        scope: h.scope.into(),
+                    });
                 }
                 Err(err) => {
                     revoke_call_scoped_handles(pm, provider_pid, &all_mounted_ids);
@@ -2072,20 +2125,19 @@ impl ServiceBusState {
         }
 
         // Emit frame with strictly kernel-stamped `caller` identity (never from user params).
+        let event_json = encode_event_wire(&ServiceBusEventWire::SrvCall {
+            call_id: &call_id,
+            method: trimmed_method,
+            params,
+            caller: &caller_identity,
+            handles: &mounted_wire,
+            call_depth,
+        });
         self.emit_local_event(ServiceEvent {
             pid: provider_pid,
             connection_id: connection_id.to_owned(),
             service_id: contract,
-            event_json: serde_json::json!({
-                "kind": "srv.call",
-                "callId": call_id,
-                "method": trimmed_method,
-                "params": Value::Object(params.clone()),
-                "caller": caller_identity_to_json(&caller_identity),
-                "handles": mounted_wire,
-                "callDepth": call_depth,
-            })
-            .to_string(),
+            event_json,
             binary_payload,
         });
 
@@ -2158,12 +2210,10 @@ impl ServiceBusState {
                     pid: caller_pid,
                     connection_id: connection_id.to_owned(),
                     service_id: contract,
-                    event_json: serde_json::json!({
-                        "kind": "srv.chunk",
-                        "callId": call_id,
-                        "data": data_val,
-                    })
-                    .to_string(),
+                    event_json: encode_event_wire(&ServiceBusEventWire::SrvChunk {
+                        call_id: &call_id,
+                        data: &data_val,
+                    }),
                     binary_payload,
                 });
                 Ok(())
@@ -2217,13 +2267,13 @@ impl ServiceBusState {
                         .grant_receiver_owned_handle(pid, caller_pid, &h.path, h.writable)
                         .await
                         .map_err(|e| ClientError::from_vfs("srv.callReply handle", &e))?;
-                    reply_handles_wire.push(serde_json::json!({
-                        "handleId": mounted.handle_id,
-                        "path": mounted.path,
-                        "displayName": mounted.display_name,
-                        "kind": mounted.kind.as_str(),
-                        "writable": mounted.writable,
-                    }));
+                    reply_handles_wire.push(ReplyHandleWire {
+                        handle_id: mounted.handle_id,
+                        path: mounted.path,
+                        display_name: mounted.display_name,
+                        kind: mounted.kind,
+                        writable: mounted.writable,
+                    });
                 }
 
                 // Atomically complete the call and unmount all Call-scoped inbound handles.
@@ -2253,13 +2303,11 @@ impl ServiceBusState {
                     pid: caller_pid,
                     connection_id: connection_id.to_owned(),
                     service_id: contract,
-                    event_json: serde_json::json!({
-                        "kind": "srv.reply",
-                        "callId": call_id,
-                        "data": data_val,
-                        "handles": reply_handles_wire,
-                    })
-                    .to_string(),
+                    event_json: encode_event_wire(&ServiceBusEventWire::SrvReply {
+                        call_id: &call_id,
+                        data: &data_val,
+                        handles: &reply_handles_wire,
+                    }),
                     binary_payload,
                 });
                 Ok(())
@@ -2300,13 +2348,11 @@ impl ServiceBusState {
                     pid: caller_pid,
                     connection_id: connection_id.to_owned(),
                     service_id: contract,
-                    event_json: serde_json::json!({
-                        "kind": "srv.error",
-                        "callId": call_id,
-                        "errorCode": error_code_str(error_code),
-                        "message": message,
-                    })
-                    .to_string(),
+                    event_json: encode_event_wire(&ServiceBusEventWire::SrvError {
+                        call_id: &call_id,
+                        error_code,
+                        message: &message,
+                    }),
                     binary_payload: None,
                 });
                 Ok(())
@@ -2341,12 +2387,10 @@ impl ServiceBusState {
                     pid: provider_pid,
                     connection_id: connection_id.to_owned(),
                     service_id: contract,
-                    event_json: serde_json::json!({
-                        "kind": "srv.cancel",
-                        "callId": call_id,
-                        "reason": "caller_cancelled",
-                    })
-                    .to_string(),
+                    event_json: encode_event_wire(&ServiceBusEventWire::SrvCancel {
+                        call_id: &call_id,
+                        reason: "caller_cancelled",
+                    }),
                     binary_payload: None,
                 });
                 Ok(())
@@ -2405,12 +2449,10 @@ impl ServiceBusState {
                     pid: caller_pid,
                     connection_id: connection_id.to_owned(),
                     service_id: contract,
-                    event_json: serde_json::json!({
-                        "kind": "srv.emit",
-                        "event": name,
-                        "data": data_val,
-                    })
-                    .to_string(),
+                    event_json: encode_event_wire(&ServiceBusEventWire::SrvEmit {
+                        event: name,
+                        data: &data_val,
+                    }),
                     binary_payload,
                 });
                 Ok(())

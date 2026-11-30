@@ -97,7 +97,7 @@ impl<'de> Deserialize<'de> for ContentDigest {
 }
 
 /// Authoritative raster image MIME types accepted by safe media primitives.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SafeRasterMime {
     #[serde(rename = "image/webp")]
     Webp,

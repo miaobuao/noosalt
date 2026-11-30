@@ -1,9 +1,10 @@
 use std::fmt;
 
 use peer_fabric::{FabricError, HalError, KernelError, NodeError, RecoveryError};
+use serde::Serialize;
 use space_vfs::VfsError;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ClientErrorCode {
     InvalidInput,
     NotFound,

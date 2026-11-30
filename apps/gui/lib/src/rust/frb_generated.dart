@@ -284,7 +284,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -306,7 +306,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
   Future<HttpHostPolicyDecisionDto> crateApiProcCheckHttpTarget({
     required BigInt nodeId,
     required BigInt pid,
-    required String scheme,
+    required HttpSchemeDto scheme,
     required String host,
     required int port,
   });
@@ -349,7 +349,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
-    required String launchOrigin,
+    required LaunchOriginDto launchOrigin,
     String? sourceSurface,
     String? focusGrant,
     BigInt? seatEpoch,
@@ -590,7 +590,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,
@@ -615,7 +615,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required bool forceChooser,
   });
 
@@ -2282,7 +2282,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -2295,7 +2295,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_u_64(pid, serializer);
           sse_encode_String(spaceHex, serializer);
           sse_encode_String(subpath, serializer);
-          sse_encode_String(kind, serializer);
+          sse_encode_handle_resource_kind_dto(kind, serializer);
           sse_encode_bool(writable, serializer);
           sse_encode_bool(persistent, serializer);
           sse_encode_opt_String(displayNameOverride, serializer);
@@ -2420,7 +2420,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   Future<HttpHostPolicyDecisionDto> crateApiProcCheckHttpTarget({
     required BigInt nodeId,
     required BigInt pid,
-    required String scheme,
+    required HttpSchemeDto scheme,
     required String host,
     required int port,
   }) {
@@ -2430,7 +2430,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
-          sse_encode_String(scheme, serializer);
+          sse_encode_http_scheme_dto(scheme, serializer);
           sse_encode_String(host, serializer);
           sse_encode_u_16(port, serializer);
           pdeCallFfi(
@@ -2674,7 +2674,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
-    required String launchOrigin,
+    required LaunchOriginDto launchOrigin,
     String? sourceSurface,
     String? focusGrant,
     BigInt? seatEpoch,
@@ -2688,7 +2688,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_opt_String(targetSpaceHex, serializer);
           sse_encode_opt_String(sourceSpaceHex, serializer);
           sse_encode_String(appId, serializer);
-          sse_encode_String(launchOrigin, serializer);
+          sse_encode_launch_origin_dto(launchOrigin, serializer);
           sse_encode_opt_String(sourceSurface, serializer);
           sse_encode_opt_String(focusGrant, serializer);
           sse_encode_opt_box_autoadd_u_64(seatEpoch, serializer);
@@ -4154,7 +4154,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,
@@ -4167,7 +4167,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_u_64(callerPid, serializer);
           sse_encode_u_64(desktopPid, serializer);
           sse_encode_String(path, serializer);
-          sse_encode_String(action, serializer);
+          sse_encode_open_action_dto(action, serializer);
           sse_encode_String(targetAppId, serializer);
           sse_encode_opt_String(targetSourceSpaceHex, serializer);
           sse_encode_opt_box_autoadd_save_binding_spec_dto(
@@ -4313,7 +4313,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required bool forceChooser,
   }) {
     return handler.executeNormal(
@@ -4323,7 +4323,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(callerPid, serializer);
           sse_encode_String(path, serializer);
-          sse_encode_String(action, serializer);
+          sse_encode_open_action_dto(action, serializer);
           sse_encode_bool(forceChooser, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -5693,6 +5693,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  HttpSchemeDto dco_decode_box_autoadd_http_scheme_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_http_scheme_dto(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_i_32(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -6010,6 +6016,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  HandleResourceKindDto dco_decode_handle_resource_kind_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return HandleResourceKindDto.values[raw as int];
+  }
+
+  @protected
   HttpHostPolicyDecisionDto dco_decode_http_host_policy_decision_dto(
     dynamic raw,
   ) {
@@ -6022,7 +6034,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       isExplicitLoopback: dco_decode_bool(arr[1]),
       host: dco_decode_opt_String(arr[2]),
       port: dco_decode_opt_box_autoadd_u_16(arr[3]),
-      scheme: dco_decode_opt_String(arr[4]),
+      scheme: dco_decode_opt_box_autoadd_http_scheme_dto(arr[4]),
       reason: dco_decode_opt_String(arr[5]),
     );
   }
@@ -6033,6 +6045,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return HttpHostPolicyDecisionKindDto.values[raw as int];
+  }
+
+  @protected
+  HttpSchemeDto dco_decode_http_scheme_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return HttpSchemeDto.values[raw as int];
   }
 
   @protected
@@ -6081,6 +6099,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sizeBytes: dco_decode_u_64(arr[4]),
       category: dco_decode_storage_item_category_dto(arr[5]),
     );
+  }
+
+  @protected
+  LaunchOriginDto dco_decode_launch_origin_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return LaunchOriginDto.values[raw as int];
   }
 
   @protected
@@ -6457,6 +6481,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  OpenActionDto dco_decode_open_action_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return OpenActionDto.values[raw as int];
+  }
+
+  @protected
   OpenDecisionDto dco_decode_open_decision_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return OpenDecisionDto.values[raw as int];
@@ -6496,7 +6526,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       fileName: dco_decode_String(arr[1]),
       mime: dco_decode_String(arr[2]),
       extension_: dco_decode_String(arr[3]),
-      action: dco_decode_String(arr[4]),
+      action: dco_decode_open_action_dto(arr[4]),
       writable: dco_decode_bool(arr[5]),
       decision: dco_decode_open_decision_dto(arr[6]),
       autoTarget: dco_decode_opt_box_autoadd_package_target_dto(arr[7]),
@@ -6517,7 +6547,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       displayPath: dco_decode_String(arr[2]),
       name: dco_decode_String(arr[3]),
       mime: dco_decode_String(arr[4]),
-      action: dco_decode_String(arr[5]),
+      action: dco_decode_open_action_dto(arr[5]),
       writable: dco_decode_bool(arr[6]),
     );
   }
@@ -6593,6 +6623,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return raw == null
         ? null
         : dco_decode_box_autoadd_enrollee_pairing_dto(raw);
+  }
+
+  @protected
+  HttpSchemeDto? dco_decode_opt_box_autoadd_http_scheme_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_http_scheme_dto(raw);
   }
 
   @protected
@@ -6940,7 +6976,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     return PermissionTargetDto(
       kind: dco_decode_permission_target_kind_dto(arr[0]),
       key: dco_decode_opt_String(arr[1]),
-      scheme: dco_decode_opt_String(arr[2]),
+      scheme: dco_decode_opt_box_autoadd_http_scheme_dto(arr[2]),
       host: dco_decode_opt_String(arr[3]),
       port: dco_decode_opt_box_autoadd_u_16(arr[4]),
       handleId: dco_decode_opt_String(arr[5]),
@@ -6961,7 +6997,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return PickedHandleDto(
       handleId: dco_decode_String(arr[0]),
-      kind: dco_decode_String(arr[1]),
+      kind: dco_decode_handle_resource_kind_dto(arr[1]),
       path: dco_decode_String(arr[2]),
       displayName: dco_decode_String(arr[3]),
       writable: dco_decode_bool(arr[4]),
@@ -8021,6 +8057,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  HttpSchemeDto sse_decode_box_autoadd_http_scheme_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_http_scheme_dto(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_32(deserializer));
@@ -8394,6 +8438,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  HandleResourceKindDto sse_decode_handle_resource_kind_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return HandleResourceKindDto.values[inner];
+  }
+
+  @protected
   HttpHostPolicyDecisionDto sse_decode_http_host_policy_decision_dto(
     SseDeserializer deserializer,
   ) {
@@ -8402,7 +8455,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_isExplicitLoopback = sse_decode_bool(deserializer);
     var var_host = sse_decode_opt_String(deserializer);
     var var_port = sse_decode_opt_box_autoadd_u_16(deserializer);
-    var var_scheme = sse_decode_opt_String(deserializer);
+    var var_scheme = sse_decode_opt_box_autoadd_http_scheme_dto(deserializer);
     var var_reason = sse_decode_opt_String(deserializer);
     return HttpHostPolicyDecisionDto(
       kind: var_kind,
@@ -8421,6 +8474,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return HttpHostPolicyDecisionKindDto.values[inner];
+  }
+
+  @protected
+  HttpSchemeDto sse_decode_http_scheme_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return HttpSchemeDto.values[inner];
   }
 
   @protected
@@ -8481,6 +8541,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sizeBytes: var_sizeBytes,
       category: var_category,
     );
+  }
+
+  @protected
+  LaunchOriginDto sse_decode_launch_origin_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return LaunchOriginDto.values[inner];
   }
 
   @protected
@@ -9107,6 +9174,13 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  OpenActionDto sse_decode_open_action_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return OpenActionDto.values[inner];
+  }
+
+  @protected
   OpenDecisionDto sse_decode_open_decision_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
@@ -9154,7 +9228,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_fileName = sse_decode_String(deserializer);
     var var_mime = sse_decode_String(deserializer);
     var var_extension_ = sse_decode_String(deserializer);
-    var var_action = sse_decode_String(deserializer);
+    var var_action = sse_decode_open_action_dto(deserializer);
     var var_writable = sse_decode_bool(deserializer);
     var var_decision = sse_decode_open_decision_dto(deserializer);
     var var_autoTarget = sse_decode_opt_box_autoadd_package_target_dto(
@@ -9188,7 +9262,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_displayPath = sse_decode_String(deserializer);
     var var_name = sse_decode_String(deserializer);
     var var_mime = sse_decode_String(deserializer);
-    var var_action = sse_decode_String(deserializer);
+    var var_action = sse_decode_open_action_dto(deserializer);
     var var_writable = sse_decode_bool(deserializer);
     return OpenTargetDto(
       handleId: var_handleId,
@@ -9310,6 +9384,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_enrollee_pairing_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  HttpSchemeDto? sse_decode_opt_box_autoadd_http_scheme_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_http_scheme_dto(deserializer));
     } else {
       return null;
     }
@@ -9799,7 +9886,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_kind = sse_decode_permission_target_kind_dto(deserializer);
     var var_key = sse_decode_opt_String(deserializer);
-    var var_scheme = sse_decode_opt_String(deserializer);
+    var var_scheme = sse_decode_opt_box_autoadd_http_scheme_dto(deserializer);
     var var_host = sse_decode_opt_String(deserializer);
     var var_port = sse_decode_opt_box_autoadd_u_16(deserializer);
     var var_handleId = sse_decode_opt_String(deserializer);
@@ -9826,7 +9913,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   PickedHandleDto sse_decode_picked_handle_dto(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_handleId = sse_decode_String(deserializer);
-    var var_kind = sse_decode_String(deserializer);
+    var var_kind = sse_decode_handle_resource_kind_dto(deserializer);
     var var_path = sse_decode_String(deserializer);
     var var_displayName = sse_decode_String(deserializer);
     var var_writable = sse_decode_bool(deserializer);
@@ -11063,6 +11150,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_http_scheme_dto(
+    HttpSchemeDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_http_scheme_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self, serializer);
@@ -11424,6 +11520,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_handle_resource_kind_dto(
+    HandleResourceKindDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_http_host_policy_decision_dto(
     HttpHostPolicyDecisionDto self,
     SseSerializer serializer,
@@ -11433,13 +11538,22 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_bool(self.isExplicitLoopback, serializer);
     sse_encode_opt_String(self.host, serializer);
     sse_encode_opt_box_autoadd_u_16(self.port, serializer);
-    sse_encode_opt_String(self.scheme, serializer);
+    sse_encode_opt_box_autoadd_http_scheme_dto(self.scheme, serializer);
     sse_encode_opt_String(self.reason, serializer);
   }
 
   @protected
   void sse_encode_http_host_policy_decision_kind_dto(
     HttpHostPolicyDecisionKindDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_http_scheme_dto(
+    HttpSchemeDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -11491,6 +11605,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.fileName, serializer);
     sse_encode_u_64(self.sizeBytes, serializer);
     sse_encode_storage_item_category_dto(self.category, serializer);
+  }
+
+  @protected
+  void sse_encode_launch_origin_dto(
+    LaunchOriginDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
   }
 
   @protected
@@ -12028,6 +12151,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_open_action_dto(
+    OpenActionDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_open_decision_dto(
     OpenDecisionDto self,
     SseSerializer serializer,
@@ -12070,7 +12202,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.fileName, serializer);
     sse_encode_String(self.mime, serializer);
     sse_encode_String(self.extension_, serializer);
-    sse_encode_String(self.action, serializer);
+    sse_encode_open_action_dto(self.action, serializer);
     sse_encode_bool(self.writable, serializer);
     sse_encode_open_decision_dto(self.decision, serializer);
     sse_encode_opt_box_autoadd_package_target_dto(self.autoTarget, serializer);
@@ -12092,7 +12224,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.displayPath, serializer);
     sse_encode_String(self.name, serializer);
     sse_encode_String(self.mime, serializer);
-    sse_encode_String(self.action, serializer);
+    sse_encode_open_action_dto(self.action, serializer);
     sse_encode_bool(self.writable, serializer);
   }
 
@@ -12204,6 +12336,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_enrollee_pairing_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_http_scheme_dto(
+    HttpSchemeDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_http_scheme_dto(self, serializer);
     }
   }
 
@@ -12625,7 +12770,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_permission_target_kind_dto(self.kind, serializer);
     sse_encode_opt_String(self.key, serializer);
-    sse_encode_opt_String(self.scheme, serializer);
+    sse_encode_opt_box_autoadd_http_scheme_dto(self.scheme, serializer);
     sse_encode_opt_String(self.host, serializer);
     sse_encode_opt_box_autoadd_u_16(self.port, serializer);
     sse_encode_opt_String(self.handleId, serializer);
@@ -12647,7 +12792,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.handleId, serializer);
-    sse_encode_String(self.kind, serializer);
+    sse_encode_handle_resource_kind_dto(self.kind, serializer);
     sse_encode_String(self.path, serializer);
     sse_encode_String(self.displayName, serializer);
     sse_encode_bool(self.writable, serializer);

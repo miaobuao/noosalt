@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, DomainControlOp, FabricFacade, GrantAudience, GrantableRole, InvitationId,
-    JoinGrantLifecycle, JoinGrantState, SpaceId, UserId,
+    JoinGrantLifecycle, JoinGrantState, ObjectId, SpaceId, UserId,
 };
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -138,12 +138,11 @@ pub(crate) struct Hex32(pub [u8; 32]);
 
 impl Hex32 {
     pub(crate) fn parse(raw: &str, label: &str) -> Result<Self, ClientError> {
-        let bytes = hex::decode(raw.trim())
-            .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-            ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)"))
-        })?;
-        Ok(Self(arr))
+        SpaceId::from_hex(raw)
+            .map(|id| Self(*id.as_bytes()))
+            .map_err(|_| {
+                ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)"))
+            })
     }
 }
 
@@ -199,6 +198,7 @@ macro_rules! hex_id_wire {
 
 hex_id_wire!(SpaceHex, SpaceId);
 hex_id_wire!(DomainHex, AccessDomainId);
+hex_id_wire!(ObjectHex, ObjectId);
 hex_id_wire!(UserHex, UserId);
 hex_id_wire!(InvitationHex, InvitationId);
 

@@ -202,7 +202,7 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -257,7 +257,7 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required bool forceChooser,
   });
 
@@ -266,7 +266,7 @@ abstract interface class ClientGateway {
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,
@@ -674,7 +674,7 @@ abstract interface class ClientGateway {
   Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
     required BigInt nodeId,
     required BigInt pid,
-    required String scheme,
+    required HttpSchemeDto scheme,
     required String host,
     required int port,
   });
@@ -701,7 +701,7 @@ abstract interface class ClientGateway {
     String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
-    required String launchOrigin,
+    required LaunchOriginDto launchOrigin,
     String? sourceSurface,
     String? focusGrant,
     BigInt? seatEpoch,
@@ -985,7 +985,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -1086,7 +1086,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required bool forceChooser,
   }) =>
       frb.sysResolveOpen(
@@ -1103,7 +1103,7 @@ class FrbClientGateway implements ClientGateway {
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,
@@ -1828,7 +1828,7 @@ class FrbClientGateway implements ClientGateway {
   Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
     required BigInt nodeId,
     required BigInt pid,
-    required String scheme,
+    required HttpSchemeDto scheme,
     required String host,
     required int port,
   }) =>
@@ -1873,7 +1873,7 @@ class FrbClientGateway implements ClientGateway {
     String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
-    required String launchOrigin,
+    required LaunchOriginDto launchOrigin,
     String? sourceSurface,
     String? focusGrant,
     BigInt? seatEpoch,

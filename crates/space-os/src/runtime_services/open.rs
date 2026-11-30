@@ -8,6 +8,22 @@ use super::manifest::{
 use super::package::PackageSummary;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenAction {
+    View,
+    Edit,
+}
+
+impl OpenAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Edit => "edit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum MatchTier {
     Exact,
     Family,
@@ -52,7 +68,7 @@ pub struct OpenResolution {
     pub file_name: String,
     pub mime: String,
     pub extension: String,
-    pub action: String,
+    pub action: OpenAction,
     pub writable: bool,
     pub decision: OpenDecision,
     pub active_pref: Option<ActiveOpenPreference>,
@@ -62,9 +78,10 @@ pub struct OpenResolution {
 fn match_handler_tier(
     handler: &FileHandlerSpec,
     content: &ContentTypeInfo,
-    action: &str,
+    action: OpenAction,
 ) -> Option<(MatchTier, String)> {
-    if !handler.actions.is_empty() && !handler.actions.iter().any(|a| a == action) {
+    let action_str = action.as_str();
+    if !handler.actions.is_empty() && !handler.actions.iter().any(|a| a == action_str) {
         return None;
     }
 
@@ -95,7 +112,7 @@ pub struct OpenResolveRequest<'a> {
     pub path: &'a str,
     pub file_name: &'a str,
     pub content: &'a ContentTypeInfo,
-    pub action: &'a str,
+    pub action: OpenAction,
     pub writable: bool,
     pub force_chooser: bool,
 }
@@ -244,7 +261,7 @@ pub fn resolve_open_candidates(
         file_name: req.file_name.to_owned(),
         mime: content.mime.clone(),
         extension: content.extension.clone(),
-        action: action.to_owned(),
+        action,
         writable: req.writable,
         decision,
         active_pref,

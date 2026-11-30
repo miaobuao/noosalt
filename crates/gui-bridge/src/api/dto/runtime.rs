@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 
 use space_os::runtime_services::model;
 
@@ -314,6 +315,99 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchOriginDto {
+    Sidebar,
+    DerivedIntent,
+    Launcher,
+    Companion,
+    SystemRestore,
+}
+
+impl From<LaunchOriginDto> for model::LaunchOriginKind {
+    fn from(v: LaunchOriginDto) -> Self {
+        match v {
+            LaunchOriginDto::Sidebar => Self::Sidebar,
+            LaunchOriginDto::DerivedIntent => Self::DerivedIntent,
+            LaunchOriginDto::Launcher => Self::Launcher,
+            LaunchOriginDto::Companion => Self::Companion,
+            LaunchOriginDto::SystemRestore => Self::SystemRestore,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenActionDto {
+    View,
+    Edit,
+}
+
+impl From<model::OpenActionKind> for OpenActionDto {
+    fn from(v: model::OpenActionKind) -> Self {
+        match v {
+            model::OpenActionKind::View => Self::View,
+            model::OpenActionKind::Edit => Self::Edit,
+        }
+    }
+}
+
+impl From<OpenActionDto> for model::OpenActionKind {
+    fn from(v: OpenActionDto) -> Self {
+        match v {
+            OpenActionDto::View => Self::View,
+            OpenActionDto::Edit => Self::Edit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandleResourceKindDto {
+    File,
+    Directory,
+}
+
+impl From<model::HandleResourceKindInfo> for HandleResourceKindDto {
+    fn from(v: model::HandleResourceKindInfo) -> Self {
+        match v {
+            model::HandleResourceKindInfo::File => Self::File,
+            model::HandleResourceKindInfo::Directory => Self::Directory,
+        }
+    }
+}
+
+impl From<HandleResourceKindDto> for model::HandleResourceKindInfo {
+    fn from(v: HandleResourceKindDto) -> Self {
+        match v {
+            HandleResourceKindDto::File => Self::File,
+            HandleResourceKindDto::Directory => Self::Directory,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpSchemeDto {
+    Http,
+    Https,
+}
+
+impl From<model::HttpSchemeKind> for HttpSchemeDto {
+    fn from(v: model::HttpSchemeKind) -> Self {
+        match v {
+            model::HttpSchemeKind::Http => Self::Http,
+            model::HttpSchemeKind::Https => Self::Https,
+        }
+    }
+}
+
+impl From<HttpSchemeDto> for model::HttpSchemeKind {
+    fn from(v: HttpSchemeDto) -> Self {
+        match v {
+            HttpSchemeDto::Http => Self::Http,
+            HttpSchemeDto::Https => Self::Https,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenTargetDto {
     pub handle_id: String,
@@ -321,7 +415,7 @@ pub struct OpenTargetDto {
     pub display_path: String,
     pub name: String,
     pub mime: String,
-    pub action: String,
+    pub action: OpenActionDto,
     pub writable: bool,
 }
 
@@ -333,7 +427,7 @@ impl From<model::OpenTargetInfo> for OpenTargetDto {
             display_path: v.display_path,
             name: v.name,
             mime: v.mime,
-            action: v.action,
+            action: v.action.into(),
             writable: v.writable,
         }
     }
@@ -510,7 +604,7 @@ pub struct HttpHostPolicyDecisionDto {
     pub is_explicit_loopback: bool,
     pub host: Option<String>,
     pub port: Option<u16>,
-    pub scheme: Option<String>,
+    pub scheme: Option<HttpSchemeDto>,
     pub reason: Option<String>,
 }
 
@@ -531,8 +625,8 @@ impl From<model::HttpHostPolicyDecision> for HttpHostPolicyDecisionDto {
                 kind: HttpHostPolicyDecisionKindDto::RequiresApproval,
                 is_explicit_loopback: false,
                 host: Some(host),
-                port: Some(port),
-                scheme: Some(scheme),
+                port: Some(port.get()),
+                scheme: Some(scheme.into()),
                 reason: None,
             },
             model::HttpHostPolicyDecision::Denied { reason } => Self {
@@ -550,7 +644,7 @@ impl From<model::HttpHostPolicyDecision> for HttpHostPolicyDecisionDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PickedHandleDto {
     pub handle_id: String,
-    pub kind: String,
+    pub kind: HandleResourceKindDto,
     pub path: String,
     pub display_name: String,
     pub writable: bool,
@@ -563,7 +657,7 @@ impl From<model::PickedHandleInfo> for PickedHandleDto {
     fn from(v: model::PickedHandleInfo) -> Self {
         Self {
             handle_id: v.handle_id,
-            kind: v.kind,
+            kind: v.kind.into(),
             path: v.path,
             display_name: v.display_name,
             writable: v.writable,
@@ -600,7 +694,7 @@ pub enum PermissionTargetKindDto {
 pub struct PermissionTargetDto {
     pub kind: PermissionTargetKindDto,
     pub key: Option<String>,
-    pub scheme: Option<String>,
+    pub scheme: Option<HttpSchemeDto>,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub handle_id: Option<String>,
@@ -611,17 +705,46 @@ impl TryFrom<PermissionTargetDto> for model::PermissionTargetInput {
 
     fn try_from(v: PermissionTargetDto) -> Result<Self, Self::Error> {
         match v.kind {
-            PermissionTargetKindDto::Capability => Ok(Self::Capability {
-                key: v.key.unwrap_or_default(),
-            }),
-            PermissionTargetKindDto::HttpEndpoint => Ok(Self::HttpEndpoint {
-                scheme: v.scheme.unwrap_or_else(|| "https".to_owned()),
-                host: v.host.unwrap_or_default(),
-                port: v.port.unwrap_or(443),
-            }),
-            PermissionTargetKindDto::Handle => Ok(Self::Handle {
-                handle_id: v.handle_id.unwrap_or_default(),
-            }),
+            PermissionTargetKindDto::Capability => {
+                let key = v.key.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    space_os::runtime_services::ClientError::invalid_input(
+                        "capability key is required",
+                    )
+                })?;
+                Ok(Self::Capability { key })
+            }
+            PermissionTargetKindDto::HttpEndpoint => {
+                let scheme = v
+                    .scheme
+                    .ok_or_else(|| {
+                        space_os::runtime_services::ClientError::invalid_input(
+                            "httpEndpoint scheme is required",
+                        )
+                    })?
+                    .into();
+                let host = v.host.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    space_os::runtime_services::ClientError::invalid_input(
+                        "httpEndpoint host is required",
+                    )
+                })?;
+                let port = v.port.and_then(NonZeroU16::new).ok_or_else(|| {
+                    space_os::runtime_services::ClientError::invalid_input(
+                        "httpEndpoint port must be non-zero",
+                    )
+                })?;
+                Ok(Self::HttpEndpoint { scheme, host, port })
+            }
+            PermissionTargetKindDto::Handle => {
+                let handle_id = v
+                    .handle_id
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        space_os::runtime_services::ClientError::invalid_input(
+                            "handle_id is required",
+                        )
+                    })?;
+                Ok(Self::Handle { handle_id })
+            }
         }
     }
 }
@@ -640,9 +763,9 @@ impl From<model::PermissionTargetInput> for PermissionTargetDto {
             model::PermissionTargetInput::HttpEndpoint { scheme, host, port } => Self {
                 kind: PermissionTargetKindDto::HttpEndpoint,
                 key: None,
-                scheme: Some(scheme),
+                scheme: Some(scheme.into()),
                 host: Some(host),
-                port: Some(port),
+                port: Some(port.get()),
                 handle_id: None,
             },
             model::PermissionTargetInput::Handle { handle_id } => Self {
@@ -909,7 +1032,7 @@ pub struct OpenResolutionDto {
     pub file_name: String,
     pub mime: String,
     pub extension: String,
-    pub action: String,
+    pub action: OpenActionDto,
     pub writable: bool,
     pub decision: OpenDecisionDto,
     pub auto_target: Option<PackageTargetDto>,
@@ -931,7 +1054,7 @@ impl From<model::OpenResolutionInfo> for OpenResolutionDto {
             file_name: v.file_name,
             mime: v.mime,
             extension: v.extension,
-            action: v.action,
+            action: v.action.into(),
             writable: v.writable,
             decision,
             auto_target,
@@ -964,5 +1087,53 @@ impl From<model::CommittedOpenInfo> for CommittedOpenDto {
             pid,
             target: v.target.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_target_dto_rejects_missing_required_fields_and_zero_port() {
+        let missing_key = PermissionTargetDto {
+            kind: PermissionTargetKindDto::Capability,
+            key: None,
+            scheme: None,
+            host: None,
+            port: None,
+            handle_id: None,
+        };
+        assert!(model::PermissionTargetInput::try_from(missing_key).is_err());
+
+        let missing_scheme = PermissionTargetDto {
+            kind: PermissionTargetKindDto::HttpEndpoint,
+            key: None,
+            scheme: None,
+            host: Some("example.com".into()),
+            port: Some(443),
+            handle_id: None,
+        };
+        assert!(model::PermissionTargetInput::try_from(missing_scheme).is_err());
+
+        let zero_port = PermissionTargetDto {
+            kind: PermissionTargetKindDto::HttpEndpoint,
+            key: None,
+            scheme: Some(HttpSchemeDto::Https),
+            host: Some("example.com".into()),
+            port: Some(0),
+            handle_id: None,
+        };
+        assert!(model::PermissionTargetInput::try_from(zero_port).is_err());
+
+        let missing_handle = PermissionTargetDto {
+            kind: PermissionTargetKindDto::Handle,
+            key: None,
+            scheme: None,
+            host: None,
+            port: None,
+            handle_id: Some("   ".into()),
+        };
+        assert!(model::PermissionTargetInput::try_from(missing_handle).is_err());
     }
 }

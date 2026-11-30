@@ -12,8 +12,8 @@ use peer_fabric::{
     BlobWriteSessionId, BoundedCanonicalSet, DagPolicy, DomainControlId, FabricError, FabricFacade,
     GroupId, InlinePayload, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS,
     MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, OpenedRecord, RecordId,
-    RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId,
-    UserId, WireValue, WritePolicy,
+    RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, SubkeyId, TipsPageLimit,
+    TipsQuery, TypeId, UserId, WireValue, WritePolicy,
 };
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
@@ -86,12 +86,8 @@ pub fn node_kind_to_vfs(kind: NodeKind) -> VfsNodeKind {
     }
 }
 
-fn parse_hex_32(raw: &str) -> Result<[u8; 32], VfsError> {
-    let bytes =
-        hex::decode(raw.trim()).map_err(|_| VfsError::InvalidInput("invalid hex".into()))?;
-    bytes
-        .try_into()
-        .map_err(|_| VfsError::InvalidInput("expected 32-byte hex".into()))
+fn parse_record_id_hex(raw: &str) -> Result<RecordId, VfsError> {
+    RecordId::from_hex(raw).map_err(|_| VfsError::InvalidInput("invalid 32-byte record hex".into()))
 }
 
 fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
@@ -870,7 +866,8 @@ impl SpaceVfsBackend {
         if !matches!(local_role, Some(Role::Owner | Role::Manager)) {
             return Err(VfsError::PermissionDenied);
         }
-        let target_sid = parse_hex_32(entry_hex)?;
+        let target_sid = SubkeyId::from_hex(entry_hex)
+            .map_err(|_| VfsError::InvalidInput("invalid entry_hex".into()))?;
         let (node, _) = self.walk(parent_path).await?;
         if node.kind != NodeKind::Dir {
             return Err(VfsError::NotADirectory);
@@ -879,7 +876,7 @@ impl SpaceVfsBackend {
         let entry = proj
             .entries
             .iter()
-            .find(|e| e.subkey_id.as_bytes() == &target_sid)
+            .find(|e| e.subkey_id == target_sid)
             .ok_or(VfsError::NotFound)?;
         let op = DirOpV1::RemoveEntry {
             entry_subkey: entry.entry_subkey,
@@ -1183,7 +1180,7 @@ impl SpaceVfsBackend {
                     Some(list) => {
                         let mut rids = Vec::with_capacity(list.len());
                         for h in list {
-                            rids.push(RecordId::from_bytes(parse_hex_32(h)?));
+                            rids.push(parse_record_id_hex(h)?);
                         }
                         BoundedCanonicalSet::try_new(rids).map_err(|_| {
                             VfsError::InvalidInput("explicit parents exceed record cap".into())
@@ -1432,9 +1429,7 @@ impl SpaceVfsBackend {
         expected_version_hex: Option<&str>,
         compression: BlobCompressionPolicy,
     ) -> Result<SpaceStreamingWriteTarget, VfsError> {
-        let expected_version = expected_version_hex
-            .map(|hex_str| parse_hex_32(hex_str).map(RecordId::from_bytes))
-            .transpose()?;
+        let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
         let (domain, destination, flags) = match self.walk(path).await {
             Ok((existing, _)) => {
                 if existing.kind == NodeKind::Dir {
@@ -2014,7 +2009,7 @@ impl VfsBackend for SpaceVfsBackend {
             if node.kind != NodeKind::File {
                 return Err(VfsError::IsADirectory);
             }
-            let target_rid = RecordId::from_bytes(parse_hex_32(version_hex)?);
+            let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
                 .fabric
                 .get_record(node.domain, target_rid)
@@ -2160,12 +2155,15 @@ impl VfsBackend for SpaceVfsBackend {
                 return Err(VfsError::Unsupported);
             }
             let target_subkey = SubkeyClaimV1 {
-                owner_user: UserId::from_bytes(parse_hex_32(owner_hex)?),
-                nonce: parse_hex_32(nonce_hex)?,
+                owner_user: UserId::from_hex(owner_hex)
+                    .map_err(|_| VfsError::InvalidInput("invalid owner_hex".into()))?,
+                nonce: *SubkeyId::from_hex(nonce_hex)
+                    .map_err(|_| VfsError::InvalidInput("invalid nonce_hex".into()))?
+                    .as_bytes(),
             };
             let mut parents_vec = Vec::with_capacity(parent_record_hexes.len());
             for h in parent_record_hexes {
-                parents_vec.push(RecordId::from_bytes(parse_hex_32(h)?));
+                parents_vec.push(parse_record_id_hex(h)?);
             }
             let parents = BoundedCanonicalSet::try_new(parents_vec)
                 .map_err(|_| VfsError::InvalidInput("parent records exceed limit".into()))?;
@@ -2210,15 +2208,12 @@ impl VfsBackend for SpaceVfsBackend {
             }
             let (proj, _, _, _) = self.load_log_cached(node.domain, node.object).await?;
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-            let cursor_bytes = cursor.and_then(|c| parse_hex_32(c).ok());
+            let cursor_sid = cursor.and_then(|c| SubkeyId::from_hex(c).ok());
+            let cursor_rid = cursor.and_then(|c| RecordId::from_hex(c).ok());
             let events = &proj.events;
             let matches_cursor = |ev: &LogEventView| -> bool {
-                match (cursor, cursor_bytes) {
-                    (Some(_), Some(raw)) => {
-                        ev.subkey_id.as_bytes() == &raw || ev.latest_record.as_bytes() == &raw
-                    }
-                    _ => false,
-                }
+                cursor_sid.is_some_and(|sid| ev.subkey_id == sid)
+                    || cursor_rid.is_some_and(|rid| ev.latest_record == rid)
             };
             let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(events.len()));
             let has_more = match direction {
@@ -2317,9 +2312,7 @@ impl SpaceResourceBackend {
         if !self.writable {
             return Err(VfsError::ReadOnly);
         }
-        let expected_version = expected_version_hex
-            .map(|hex_str| parse_hex_32(hex_str).map(RecordId::from_bytes))
-            .transpose()?;
+        let expected_version = expected_version_hex.map(parse_record_id_hex).transpose()?;
         let recs = self
             .fabric
             .list_object_records(self.domain, self.object)
@@ -2626,7 +2619,7 @@ impl VfsBackend for SpaceResourceBackend {
             if !self.matches_file(path) {
                 return Err(VfsError::NotFound);
             }
-            let target_rid = RecordId::from_bytes(parse_hex_32(version_hex)?);
+            let target_rid = parse_record_id_hex(version_hex)?;
             let rec = self
                 .fabric
                 .get_record(self.domain, target_rid)
@@ -2657,7 +2650,7 @@ impl VfsBackend for SpaceResourceBackend {
             }
             let mut parents_vec = Vec::with_capacity(parent_version_hexes.len());
             for h in parent_version_hexes {
-                parents_vec.push(RecordId::from_bytes(parse_hex_32(h)?));
+                parents_vec.push(parse_record_id_hex(h)?);
             }
             let parents = BoundedCanonicalSet::try_new(parents_vec)
                 .map_err(|_| VfsError::InvalidInput("parent versions exceed record cap".into()))?;

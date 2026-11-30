@@ -9,6 +9,7 @@
 //! bypass the linear storage version gate (`VersionedJson::decode_v1`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{VfsError, VfsPath, VfsSegment};
 use tokio::sync::Mutex;
 
+use super::kernel_services::{DomainHex, ObjectHex, SpaceHex, UserHex};
 use super::manifest::{
     DomainKind, GrantedCapability, PackageRef, UnitSubject, VfsMountMode,
     validate_capability_invariants,
@@ -28,7 +30,8 @@ const MAX_PENDING_APPROVALS: usize = 128;
 const MAX_DISPLAY_NAME_BYTES: usize = 255;
 
 /// Scheme for an explicit runtime HTTP endpoint grant (loopback, private, non-HTTPS, or extra host).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HttpEndpointScheme {
     Http,
     Https,
@@ -58,15 +61,16 @@ impl HttpEndpointScheme {
 pub struct HttpEndpointGrant {
     pub scheme: HttpEndpointScheme,
     pub host: String,
-    pub port: u16,
+    pub port: NonZeroU16,
 }
 
 impl HttpEndpointGrant {
-    pub fn new(scheme: HttpEndpointScheme, raw_host: &str, port: u16) -> Result<Self, VfsError> {
+    pub fn new(
+        scheme: HttpEndpointScheme,
+        raw_host: &str,
+        port: NonZeroU16,
+    ) -> Result<Self, VfsError> {
         let host = normalize_endpoint_host(raw_host)?;
-        if port == 0 {
-            return Err(VfsError::InvalidInput("port must be non-zero".into()));
-        }
         Ok(Self { scheme, host, port })
     }
 
@@ -97,7 +101,8 @@ pub fn normalize_endpoint_host(raw: &str) -> Result<String, VfsError> {
 }
 
 /// Resource kind of a durable `/open/<handle>` grant.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HandleResourceKind {
     File,
     Directory,
@@ -234,7 +239,8 @@ impl SubjectKey {
         package_ref_key: &str,
         unit_id: &str,
     ) -> Result<Self, VfsError> {
-        let ctx_bytes = parse_hex32(context_domain_hex, "context_domain_hex")?;
+        let context_domain = AccessDomainId::from_hex(context_domain_hex)
+            .map_err(|_| VfsError::InvalidInput("invalid context_domain_hex".into()))?;
         let pkg = package_ref_key.trim();
         let unit = unit_id.trim();
         if pkg.is_empty() || unit.is_empty() {
@@ -244,7 +250,7 @@ impl SubjectKey {
         }
         Ok(Self {
             actor_hex: hex::encode(actor.as_bytes()),
-            context_domain_hex: hex::encode(ctx_bytes),
+            context_domain_hex: hex::encode(context_domain.as_bytes()),
             package_ref_key: pkg.to_owned(),
             unit_id: unit.to_owned(),
         })
@@ -326,20 +332,6 @@ pub enum HostGrantDecision {
     Deny,
 }
 
-impl HostGrantDecision {
-    pub fn parse(raw: &str) -> Result<Self, VfsError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "session" | "grant_session" => Ok(Self::GrantSession),
-            "persistent" | "grant_persistent" | "always" => Ok(Self::GrantPersistent),
-            "prompt" | "ask" => Ok(Self::Prompt),
-            "deny" | "denied" | "revoke" => Ok(Self::Deny),
-            _ => Err(VfsError::InvalidInput(format!(
-                "invalid host grant decision '{raw}'"
-            ))),
-        }
-    }
-}
-
 /// Sanitize a file or directory display name for `/open/<handle>/<name>` and UI display.
 pub fn sanitize_handle_display_name(raw: &str, kind: HandleResourceKind) -> String {
     let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
@@ -399,15 +391,6 @@ pub fn derive_space_handle_id(subject: &SubjectKey, resource: &ResourceRef) -> S
     format!("h_{}", hex::encode(&digest.as_bytes()[..8]))
 }
 
-fn parse_hex32(raw: &str, label: &str) -> Result<[u8; 32], VfsError> {
-    let bytes = hex::decode(raw.trim())
-        .map_err(|_| VfsError::InvalidInput(format!("invalid hex for {label}")))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| VfsError::InvalidInput(format!("{label} must be 32 bytes")))?;
-    Ok(arr)
-}
-
 // =============================================================================
 // Private VersionedJson v1 Wire Schema (never exposed publicly)
 // =============================================================================
@@ -442,9 +425,9 @@ struct CapabilityGrantWire {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpEndpointGrantWire {
-    scheme: String,
+    scheme: HttpEndpointScheme,
     host: String,
-    port: u16,
+    port: NonZeroU16,
     state: PersistedStateWire,
 }
 
@@ -452,11 +435,11 @@ struct HttpEndpointGrantWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HandleGrantWire {
     handle_id: String,
-    space_hex: String,
-    domain_hex: String,
-    object_hex: String,
-    kind: String,
-    mode: String,
+    space_hex: SpaceHex,
+    domain_hex: DomainHex,
+    object_hex: ObjectHex,
+    kind: HandleResourceKind,
+    mode: VfsMountMode,
     display_name: String,
     state: PersistedStateWire,
 }
@@ -464,8 +447,8 @@ struct HandleGrantWire {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubjectGrantsWire {
-    actor_hex: String,
-    context_domain_hex: String,
+    actor_hex: UserHex,
+    context_domain_hex: DomainHex,
     package_ref_key: String,
     unit_id: String,
     #[serde(default)]
@@ -492,13 +475,10 @@ impl PersistedGrantMap {
     fn from_wire(wire: GrantStoreDocWire) -> Result<Self, VfsError> {
         let mut subjects = BTreeMap::new();
         for entry in wire.subjects {
-            let actor = UserId::from_bytes(parse_hex32(&entry.actor_hex, "actor_hex")?);
-            let key = SubjectKey::from_raw(
-                actor,
-                &entry.context_domain_hex,
-                &entry.package_ref_key,
-                &entry.unit_id,
-            )?;
+            let actor = entry.actor_hex.into_inner();
+            let ctx_hex = entry.context_domain_hex.to_string();
+            let key =
+                SubjectKey::from_raw(actor, &ctx_hex, &entry.package_ref_key, &entry.unit_id)?;
             let mut snap = SubjectGrantSnapshot::default();
             for cap_wire in entry.capabilities {
                 let cap = GrantedCapability::parse_key(&cap_wire.capability).ok_or_else(|| {
@@ -511,31 +491,22 @@ impl PersistedGrantMap {
                     .insert(cap, cap_wire.state.to_grant_state());
             }
             for ep_wire in entry.http_endpoints {
-                let scheme = HttpEndpointScheme::parse(&ep_wire.scheme)?;
-                let ep = HttpEndpointGrant::new(scheme, &ep_wire.host, ep_wire.port)?;
+                let ep = HttpEndpointGrant::new(ep_wire.scheme, &ep_wire.host, ep_wire.port)?;
                 snap.http_endpoints
                     .insert(ep, ep_wire.state.to_grant_state());
             }
             for h_wire in entry.handles {
                 let handle_id = validate_handle_id(&h_wire.handle_id)?;
-                let space = SpaceId::from_bytes(parse_hex32(&h_wire.space_hex, "space_hex")?);
-                let domain =
-                    AccessDomainId::from_bytes(parse_hex32(&h_wire.domain_hex, "domain_hex")?);
-                let object = ObjectId::from_bytes(parse_hex32(&h_wire.object_hex, "object_hex")?);
-                let kind = HandleResourceKind::parse(&h_wire.kind)?;
-                let mode = VfsMountMode::parse(&h_wire.mode).ok_or_else(|| {
-                    VfsError::InvalidInput(format!("corrupt handle mode '{}'", h_wire.mode))
-                })?;
-                let display_name = sanitize_handle_display_name(&h_wire.display_name, kind);
+                let display_name = sanitize_handle_display_name(&h_wire.display_name, h_wire.kind);
                 let grant = HandleGrant {
                     handle_id: handle_id.clone(),
                     resource: ResourceRef {
-                        space,
-                        domain,
-                        object,
-                        kind,
+                        space: h_wire.space_hex.into_inner(),
+                        domain: h_wire.domain_hex.into_inner(),
+                        object: h_wire.object_hex.into_inner(),
+                        kind: h_wire.kind,
                     },
-                    mode,
+                    mode: h_wire.mode,
                     display_name,
                 };
                 snap.handles
@@ -551,7 +522,7 @@ impl PersistedGrantMap {
         Ok(Self { subjects })
     }
 
-    fn to_wire(&self) -> GrantStoreDocWire {
+    fn to_wire(&self) -> Result<GrantStoreDocWire, VfsError> {
         let mut subjects = Vec::new();
         for (key, snap) in &self.subjects {
             if snap.capabilities.is_empty()
@@ -560,6 +531,10 @@ impl PersistedGrantMap {
             {
                 continue;
             }
+            let actor = UserId::from_hex(&key.actor_hex)
+                .map_err(|_| VfsError::InvalidInput("invalid subject actor_hex".into()))?;
+            let context_domain = AccessDomainId::from_hex(&key.context_domain_hex)
+                .map_err(|_| VfsError::InvalidInput("invalid subject context_domain_hex".into()))?;
             let capabilities = snap
                 .capabilities
                 .iter()
@@ -575,7 +550,7 @@ impl PersistedGrantMap {
                 .iter()
                 .filter_map(|(ep, st)| {
                     persisted_state_wire(*st).map(|state| HttpEndpointGrantWire {
-                        scheme: ep.scheme.as_str().to_owned(),
+                        scheme: ep.scheme,
                         host: ep.host.clone(),
                         port: ep.port,
                         state,
@@ -588,19 +563,19 @@ impl PersistedGrantMap {
                 .filter_map(|(grant, st)| {
                     persisted_state_wire(*st).map(|state| HandleGrantWire {
                         handle_id: grant.handle_id.clone(),
-                        space_hex: hex::encode(grant.resource.space.as_bytes()),
-                        domain_hex: hex::encode(grant.resource.domain.as_bytes()),
-                        object_hex: hex::encode(grant.resource.object.as_bytes()),
-                        kind: grant.resource.kind.as_str().to_owned(),
-                        mode: grant.mode.as_str().to_owned(),
+                        space_hex: SpaceHex(grant.resource.space),
+                        domain_hex: DomainHex(grant.resource.domain),
+                        object_hex: ObjectHex(grant.resource.object),
+                        kind: grant.resource.kind,
+                        mode: grant.mode,
                         display_name: grant.display_name.clone(),
                         state,
                     })
                 })
                 .collect();
             subjects.push(SubjectGrantsWire {
-                actor_hex: key.actor_hex.clone(),
-                context_domain_hex: key.context_domain_hex.clone(),
+                actor_hex: UserHex(actor),
+                context_domain_hex: DomainHex(context_domain),
                 package_ref_key: key.package_ref_key.clone(),
                 unit_id: key.unit_id.clone(),
                 capabilities,
@@ -608,7 +583,7 @@ impl PersistedGrantMap {
                 handles,
             });
         }
-        GrantStoreDocWire { subjects }
+        Ok(GrantStoreDocWire { subjects })
     }
 }
 
@@ -793,7 +768,7 @@ impl GrantStore {
 
     async fn save_persisted_unlocked(&self, map: &PersistedGrantMap) -> Result<(), VfsError> {
         let path = VfsPath::parse(GRANT_STORE_PATH)?;
-        let wire = map.to_wire();
+        let wire = map.to_wire()?;
         self.local_fs.write_versioned_json(&path, &wire).await
     }
 
@@ -1019,9 +994,9 @@ impl GrantStore {
                 .write()
                 .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
             let before = guard.http_endpoints.len();
-            guard
-                .http_endpoints
-                .retain(|(_, s, ep), _| !(s == subject && ep.host == host && ep.port == port));
+            guard.http_endpoints.retain(|(_, s, ep), _| {
+                !(s == subject && ep.host == host && ep.port.get() == port)
+            });
             guard.http_endpoints.len() != before
         };
         let _lock = self.io_lock.lock().await;
@@ -1030,7 +1005,7 @@ impl GrantStore {
             let before = entry.http_endpoints.len();
             entry
                 .http_endpoints
-                .retain(|ep, _| !(ep.host == host && ep.port == port));
+                .retain(|ep, _| !(ep.host == host && ep.port.get() == port));
             if entry.http_endpoints.len() != before {
                 removed = true;
                 self.save_persisted_unlocked(&map).await?;
@@ -1228,7 +1203,12 @@ mod tests {
             package_ref: PackageRef::bundled("org.example.app"),
             unit_id: "main".to_owned(),
         });
-        let ep = HttpEndpointGrant::new(HttpEndpointScheme::Http, "127.0.0.1", 11434).expect("ep");
+        let ep = HttpEndpointGrant::new(
+            HttpEndpointScheme::Http,
+            "127.0.0.1",
+            NonZeroU16::new(11434).expect("nz"),
+        )
+        .expect("ep");
         store
             .set_http_endpoint_grant(
                 &subject,

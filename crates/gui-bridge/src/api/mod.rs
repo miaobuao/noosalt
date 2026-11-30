@@ -333,7 +333,7 @@ pub async fn portal_grant_picked_space_handle(
     pid: u64,
     space_hex: String,
     subpath: String,
-    kind: String,
+    kind: HandleResourceKindDto,
     writable: bool,
     persistent: bool,
     display_name_override: Option<String>,
@@ -343,7 +343,7 @@ pub async fn portal_grant_picked_space_handle(
         pid,
         space_hex,
         subpath,
-        kind,
+        kind.into(),
         writable,
         persistent,
         display_name_override,
@@ -448,10 +448,10 @@ pub async fn sys_resolve_open(
     node_id: u64,
     caller_pid: u64,
     path: String,
-    action: String,
+    action: OpenActionDto,
     force_chooser: bool,
 ) -> Result<OpenResolutionDto, ClientErrorDto> {
-    host::sys_resolve_open(node_id, caller_pid, path, action, force_chooser)
+    host::sys_resolve_open(node_id, caller_pid, path, action.into(), force_chooser)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -466,7 +466,7 @@ pub async fn sys_commit_open(
     caller_pid: u64,
     desktop_pid: u64,
     path: String,
-    action: String,
+    action: OpenActionDto,
     target_app_id: String,
     target_source_space_hex: Option<String>,
     save_binding: Option<SaveBindingSpecDto>,
@@ -476,7 +476,7 @@ pub async fn sys_commit_open(
         caller_pid,
         desktop_pid,
         path,
-        action,
+        action.into(),
         target_app_id,
         target_source_space_hex,
         save_binding.map(Into::into),
@@ -1227,11 +1227,16 @@ pub async fn srv_disconnect(
 pub async fn proc_check_http_target(
     node_id: u64,
     pid: u64,
-    scheme: String,
+    scheme: HttpSchemeDto,
     host: String,
     port: u16,
 ) -> Result<dto::HttpHostPolicyDecisionDto, ClientErrorDto> {
-    host::proc_check_http_target(node_id, pid, scheme, host, port)
+    let nz_port = std::num::NonZeroU16::new(port).ok_or_else(|| {
+        ClientErrorDto::from(space_os::runtime_services::ClientError::invalid_input(
+            "port must be non-zero",
+        ))
+    })?;
+    host::proc_check_http_target(node_id, pid, scheme.into(), host, nz_port)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1276,7 +1281,7 @@ pub async fn proc_spawn_instance_in_domain(
     target_space_hex: Option<String>,
     source_space_hex: Option<String>,
     app_id: String,
-    launch_origin: String,
+    launch_origin: LaunchOriginDto,
     source_surface: Option<String>,
     focus_grant: Option<String>,
     seat_epoch: Option<u64>,
@@ -1287,7 +1292,7 @@ pub async fn proc_spawn_instance_in_domain(
         target_space_hex,
         source_space_hex,
         app_id,
-        launch_origin,
+        launch_origin.into(),
         source_surface,
         focus_grant,
         seat_epoch,

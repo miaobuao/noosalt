@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,9 +8,48 @@ use async_trait::async_trait;
 use bashkit::{
     Builtin, BuiltinContext, ExecResult, FileSystem, Result as BashResult, normalize_path,
 };
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
 use crate::permission_fs::{FsOperation, FsPermissionHook, ShellFsPolicyHandle};
+
+/// Witness type restricting `spaceApp.schemaVersion` strictly to `1` during `app-copy`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PackageSchemaVersionV1;
+
+impl Serialize for PackageSchemaVersionV1 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(1)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageSchemaVersionV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(deserializer)?;
+        if raw != 1 {
+            return Err(serde::de::Error::custom("spaceApp.schemaVersion must be 1"));
+        }
+        Ok(Self)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppCopySpaceAppMeta {
+    #[serde(rename = "schemaVersion")]
+    schema_version: PackageSchemaVersionV1,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppCopyPackageManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "spaceApp")]
+    space_app: AppCopySpaceAppMeta,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 
@@ -411,7 +451,7 @@ impl Builtin for AppCopyBuiltin {
                 ));
             }
         };
-        let mut json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        let mut manifest: AppCopyPackageManifest = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(ExecResult::err(
@@ -420,29 +460,8 @@ impl Builtin for AppCopyBuiltin {
                 ));
             }
         };
-        let Some(obj) = json.as_object_mut() else {
-            return Ok(ExecResult::err(
-                "app-copy: package.json root must be a JSON object\n",
-                1,
-            ));
-        };
-        if obj
-            .get("spaceApp")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|ns| ns.get("schemaVersion"))
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-        {
-            return Ok(ExecResult::err(
-                "app-copy: invalid package.json: spaceApp.schemaVersion must be 1\n",
-                1,
-            ));
-        }
-        obj.insert(
-            "name".into(),
-            serde_json::Value::String(pkg_id.as_str().to_owned()),
-        );
-        let updated = match serde_json::to_vec_pretty(&json) {
+        manifest.name = Some(pkg_id.as_str().to_owned());
+        let updated = match serde_json::to_vec_pretty(&manifest) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Ok(ExecResult::err(

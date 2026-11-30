@@ -432,7 +432,7 @@ class _StandaloneTestGateway implements ClientGateway {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -1099,7 +1099,7 @@ void main() {
           ..portalPickResult = const PortalPickedSpaceTarget(
             spaceHex: 'space_alpha',
             subpath: '/',
-            kind: 'directory',
+            kind: HandleResourceKindDto.directory,
             writable: true,
             persistent: true,
             displayName: 'Alpha',
