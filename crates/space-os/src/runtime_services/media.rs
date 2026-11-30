@@ -97,11 +97,15 @@ impl<'de> Deserialize<'de> for ContentDigest {
 }
 
 /// Authoritative raster image MIME types accepted by safe media primitives.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum SafeRasterMime {
+    #[serde(rename = "image/webp")]
     Webp,
+    #[serde(rename = "image/png")]
     Png,
+    #[serde(rename = "image/jpeg")]
     Jpeg,
+    #[serde(rename = "image/gif")]
     Gif,
 }
 
@@ -142,13 +146,21 @@ impl fmt::Display for SafeRasterMime {
 }
 
 /// Four-dimensional resource limits for safe raster image validation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SafeImageBounds {
     pub max_bytes: u64,
     pub max_width: u32,
     pub max_height: u32,
     pub max_frames: u32,
+    #[serde(alias = "maxPixels")]
     pub max_total_pixels: u64,
+}
+
+impl Default for SafeImageBounds {
+    fn default() -> Self {
+        Self::AVATAR_DEFAULT
+    }
 }
 
 impl SafeImageBounds {
@@ -299,8 +311,10 @@ pub struct SafeRasterMeta {
 }
 
 /// Validated (and optionally sanitized) raster image payload with authoritative metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SafeRasterImage {
+    #[serde(skip_serializing)]
     pub bytes: Vec<u8>,
     pub mime: SafeRasterMime,
     pub digest: ContentDigest,

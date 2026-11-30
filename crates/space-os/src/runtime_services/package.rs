@@ -138,10 +138,27 @@ fn validate_and_clamp_approved_mounts(
     Ok(granted.into_values().collect())
 }
 
+fn ser_unit_kind<S: serde::Serializer>(v: &UnitKind, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match v {
+        UnitKind::Surface => "Surface",
+        UnitKind::Service => "Service",
+        UnitKind::Oneshot => "Oneshot",
+    })
+}
+
+fn ser_unit_activation<S: serde::Serializer>(v: &UnitActivation, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match v {
+        UnitActivation::Manual => "Manual",
+        UnitActivation::OnDemand => "OnDemand",
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum PackageAvailabilityScope {
+    #[serde(alias = "global")]
     Global,
     #[default]
+    #[serde(alias = "spaceScoped")]
     SpaceScoped,
 }
 
@@ -153,13 +170,17 @@ pub enum PackageInstallStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UnitSummary {
     pub id: String,
+    #[serde(serialize_with = "ser_unit_kind")]
     pub kind: UnitKind,
+    #[serde(serialize_with = "ser_unit_activation")]
     pub activation: UnitActivation,
     pub launch_type: LaunchType,
     pub exported: bool,
     pub provides: Vec<String>,
+    #[serde(skip_serializing)]
     pub capabilities: Vec<String>,
 }
 
@@ -230,6 +251,7 @@ struct PackageRegistryDoc {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PackageSummary {
     pub app_id: String,
     #[serde(default)]
@@ -255,6 +277,8 @@ pub struct PackageSummary {
     pub http_hosts: Vec<String>,
     pub requested_mounts: Vec<RequestedMount>,
     pub approved_mounts: Vec<ApprovedMount>,
+    #[serde(default)]
+    pub mount_reasons: BTreeMap<String, LocalizedText>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
     #[serde(default)]
@@ -561,6 +585,15 @@ fn summary_from_installed(
         &approved_mounts,
     );
     let http_hosts = manifest_http_hosts(&latest_manifest);
+    let mount_reasons = latest_manifest
+        .requested_mounts
+        .iter()
+        .filter_map(|m| {
+            m.reason
+                .as_ref()
+                .map(|r| (m.mount_point.clone(), r.clone()))
+        })
+        .collect();
     let capability_reasons = latest_manifest.capability_reasons();
     let provides = latest_manifest.all_provides();
     let units = unit_summaries(&latest_manifest);
@@ -588,6 +621,7 @@ fn summary_from_installed(
         http_hosts,
         requested_mounts: latest_manifest.requested_mounts,
         approved_mounts,
+        mount_reasons,
         requested_capabilities: latest_manifest.capabilities,
         approved_capabilities: record.approved_capabilities.clone(),
         capability_reasons,
@@ -609,6 +643,15 @@ fn summary_from_uninstalled_source(
     let provides = manifest.all_provides();
     let units = unit_summaries(&manifest);
     let http_hosts = manifest_http_hosts(&manifest);
+    let mount_reasons = manifest
+        .requested_mounts
+        .iter()
+        .filter_map(|m| {
+            m.reason
+                .as_ref()
+                .map(|r| (m.mount_point.clone(), r.clone()))
+        })
+        .collect();
     let capability_reasons = manifest.capability_reasons();
     let requested_as_approved = default_approved_mounts(&manifest);
     let perm_hash = manifest.compute_permission_set_hash(
@@ -641,6 +684,7 @@ fn summary_from_uninstalled_source(
         http_hosts,
         requested_mounts: manifest.requested_mounts,
         approved_mounts: Vec::new(),
+        mount_reasons,
         requested_capabilities: manifest.capabilities,
         approved_capabilities: Vec::new(),
         capability_reasons,

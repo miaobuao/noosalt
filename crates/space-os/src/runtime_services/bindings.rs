@@ -7,7 +7,9 @@ use crate::vfs::LocalFsBackend;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BindingScope {
+    #[serde(alias = "global")]
     Global,
+    #[serde(alias = "space")]
     Space,
 }
 
@@ -38,13 +40,18 @@ impl BindingScopeTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum BindingMatchKind {
+    #[serde(alias = "contract")]
     Contract,
+    #[serde(alias = "extension")]
     Extension,
+    #[serde(alias = "mimeExact")]
     MimeExact,
+    #[serde(alias = "mimeFamily")]
     MimeFamily,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BindingEntry {
     pub scope: BindingScope,
     pub match_kind: BindingMatchKind,

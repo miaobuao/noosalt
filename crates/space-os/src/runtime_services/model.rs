@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
+use serde::Serialize;
+
 use super::error::ClientError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1012,13 +1014,15 @@ pub enum ClientUiScaleMode {
     Manual,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HostAssetMediaKind {
     Image,
     Video,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostAssetInfo {
     pub slot: String,
     pub revision: u64,

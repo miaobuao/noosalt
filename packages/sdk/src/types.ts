@@ -1211,13 +1211,12 @@ export type PubsubServiceEvent = ServiceEvent<PubsubWatchEvent>;
 
 export interface DomainsServiceMethods {
   listChildren: {
-    params?: { appTag?: string | null; spaceHex?: string | null };
+    params?: { spaceHex?: string | null };
     result: { domains: DomainInfoEntry[] };
   };
   createChild: {
     params: {
       label?: string | null;
-      appTag?: string | null;
       memberUserHexes?: string[];
       mount?: boolean;
       mountPoint?: string | null;

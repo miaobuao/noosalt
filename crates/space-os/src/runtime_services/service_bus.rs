@@ -8,8 +8,9 @@ use peer_fabric::{
     DomainGenesisSpec, DomainInfoSnapshot, EphemeralChannel, EphemeralClass, EphemeralMessage,
     EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade,
     GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1,
-    RecordPayloadV1, Role, SpaceId, TypeId, UserId, WireValue, WritePolicy,
+    RecordPayloadV1, Role, SpaceId, TypeId, WireValue, WritePolicy,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use space_vfs::VfsPath;
 use tokio::sync::{broadcast, oneshot};
@@ -17,7 +18,11 @@ use tokio::sync::{broadcast, oneshot};
 use super::accounts::now_epoch_ms;
 use super::error::{ClientError, ClientErrorCode};
 use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
-use super::kernel_services;
+use super::kernel_services::{
+    self, DomainHex, EmptyParams, Hex32, NonEmptyStr, SpaceHex, SpaceOptParams, UserHex,
+    WireGrantableRole, de_bool_default_true, de_null_default, de_opt_hex, de_opt_non_empty,
+    decode_params, ok_typed,
+};
 use super::manifest::{
     ContractId, ContractPattern, DomainKind, GrantedCapability, KernelContract, SRV_DOMAINS,
     SRV_PUBSUB, SrvGrant, UnitKind, topic_pattern_matches, validate_event_topic,
@@ -1096,103 +1101,78 @@ fn parse_params_object(params_json: &str) -> Result<Map<String, Value>, ClientEr
     }
 }
 
-fn req_str(params: &Map<String, Value>, key: &str) -> Result<String, ClientError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| ClientError::invalid_input(format!("{key} must be a string")))
-}
-
-fn opt_str(params: &Map<String, Value>, key: &str) -> Result<Option<String>, ClientError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(ClientError::invalid_input(format!(
-            "{key} must be a string"
-        ))),
+const fn role_lower(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Manager => "manager",
+        Role::Editor => "editor",
+        Role::Viewer => "viewer",
     }
 }
 
-fn opt_bool(params: &Map<String, Value>, key: &str) -> Result<Option<bool>, ClientError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(val) => val
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| ClientError::invalid_input(format!("{key} must be a boolean"))),
+const fn role_pascal(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "Owner",
+        Role::Manager => "Manager",
+        Role::Editor => "Editor",
+        Role::Viewer => "Viewer",
     }
 }
 
-fn opt_str_vec(params: &Map<String, Value>, key: &str) -> Result<Vec<String>, ClientError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    ClientError::invalid_input(format!("{key} entries must be strings"))
-                })?;
-                out.push(s.to_owned());
-            }
-            Ok(out)
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainMemberWire {
+    user_hex: UserHex,
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainSnapshotWire<'a> {
+    domain_hex: DomainHex,
+    parent_domain_hex: Option<DomainHex>,
+    owner_hex: UserHex,
+    label: Option<&'a str>,
+    app_tag: Option<&'a str>,
+    mount_point: Option<&'a str>,
+    member_count: u64,
+    members: Vec<DomainMemberWire>,
+    parent_access_blocked: bool,
+    removed_members: Vec<UserHex>,
+    crypto_ready: bool,
+}
+
+impl<'a> DomainSnapshotWire<'a> {
+    fn from_snapshot(info: &'a DomainInfoSnapshot, mount_point: Option<&'a str>) -> Self {
+        Self {
+            domain_hex: DomainHex(info.domain),
+            parent_domain_hex: info.parent_domain.map(DomainHex),
+            owner_hex: UserHex(info.owner),
+            label: info.label.as_deref(),
+            app_tag: info.app_tag.as_deref(),
+            mount_point,
+            member_count: info.member_count(),
+            members: info
+                .members
+                .iter()
+                .map(|(u, r)| DomainMemberWire {
+                    user_hex: UserHex(*u),
+                    role: role_lower(*r),
+                })
+                .collect(),
+            parent_access_blocked: info.parent_access_blocked,
+            removed_members: info.removed_members.iter().copied().map(UserHex).collect(),
+            crypto_ready: info.crypto_ready,
         }
-        Some(_) => Err(ClientError::invalid_input(format!(
-            "{key} must be an array"
-        ))),
     }
 }
 
-fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
-    let bytes = hex::decode(raw.trim())
-        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
-    bytes
-        .try_into()
-        .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
-}
-
-fn domain_snapshot_to_json(info: &DomainInfoSnapshot, mount_point: Option<&str>) -> Value {
-    let members: Vec<Value> = info
-        .members
-        .iter()
-        .map(|(u, r)| {
-            serde_json::json!({
-                "userHex": hex::encode(u.as_bytes()),
-                "role": match r {
-                    Role::Owner => "owner",
-                    Role::Manager => "manager",
-                    Role::Editor => "editor",
-                    Role::Viewer => "viewer",
-                },
-            })
-        })
-        .collect();
-    let removed_members: Vec<String> = info
-        .removed_members
-        .iter()
-        .map(|u| hex::encode(u.as_bytes()))
-        .collect();
-    serde_json::json!({
-        "domainHex": hex::encode(info.domain.as_bytes()),
-        "parentDomainHex": info.parent_domain.map(|d| hex::encode(d.as_bytes())),
-        "ownerHex": hex::encode(info.owner.as_bytes()),
-        "label": info.label,
-        "appTag": info.app_tag,
-        "mountPoint": mount_point,
-        "memberCount": info.member_count(),
-        "members": members,
-        "parentAccessBlocked": info.parent_access_blocked,
-        "removedMembers": removed_members,
-        "cryptoReady": info.crypto_ready,
-    })
-}
-
-fn ok_json(val: Value) -> ServiceCallResponse {
-    ServiceCallResponse {
-        result_json: val.to_string(),
-        binary: None,
-        pending_approval: None,
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AsyncCallStartedWire {
+    call_id: String,
+    #[serde(rename = "async")]
+    is_async: bool,
 }
 
 impl ServiceBusState {
@@ -1645,7 +1625,7 @@ impl ServiceBusState {
                     .filter(|s| !s.is_empty())
                 {
                     Some(raw) => {
-                        let sp = SpaceId::from_bytes(parse_hex_32(raw, "spaceHex")?);
+                        let sp = SpaceId::from_bytes(Hex32::parse(raw, "spaceHex")?.0);
                         if caller_proc.manifest_scope == DomainKind::Space
                             && caller_proc.space != Some(sp)
                         {
@@ -2109,10 +2089,10 @@ impl ServiceBusState {
             binary_payload,
         });
 
-        Ok(ok_json(serde_json::json!({
-            "callId": call_id,
-            "async": true,
-        })))
+        ok_typed(&AsyncCallStartedWire {
+            call_id,
+            is_async: true,
+        })
     }
 
     pub(crate) async fn send_userland_frame(
@@ -2634,7 +2614,6 @@ pub async fn srv_call_with_handles(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         let conn = service_bus.get_for_pid(pid, &connection_id)?;
-        let params = parse_params_object(&params_json)?;
         let approval_ref = host_approval_id
             .as_deref()
             .map(str::trim)
@@ -2642,6 +2621,7 @@ pub async fn srv_call_with_handles(
 
         match conn.endpoint {
             ServiceEndpoint::Userland => {
+                let params = parse_params_object(&params_json)?;
                 service_bus
                     .start_userland_call(
                         &fabric,
@@ -2665,7 +2645,7 @@ pub async fn srv_call_with_handles(
                         &streaming,
                         &conn,
                         &method,
-                        &params,
+                        &params_json,
                     )
                     .await
                 }
@@ -2675,7 +2655,7 @@ pub async fn srv_call_with_handles(
                         &pm,
                         &conn,
                         &method,
-                        &params,
+                        &params_json,
                         approval_ref,
                     )
                     .await
@@ -2687,7 +2667,7 @@ pub async fn srv_call_with_handles(
                         &service_bus,
                         &conn,
                         &method,
-                        &params,
+                        &params_json,
                         binary_payload,
                     )
                     .await
@@ -2700,13 +2680,20 @@ pub async fn srv_call_with_handles(
                         &streaming,
                         &conn,
                         &method,
-                        &params,
+                        &params_json,
                         approval_ref,
                     )
                     .await
                 }
                 ServiceKind::Spaces => {
-                    kernel_services::handle_spaces_read_call(&fabric, &pm, &conn, &method).await
+                    kernel_services::handle_spaces_read_call(
+                        &fabric,
+                        &pm,
+                        &conn,
+                        &method,
+                        &params_json,
+                    )
+                    .await
                 }
                 ServiceKind::HostAssets => {
                     kernel_services::handle_host_assets_call(
@@ -2714,18 +2701,30 @@ pub async fn srv_call_with_handles(
                         &pm,
                         &conn,
                         &method,
-                        &params,
+                        &params_json,
                         binary_payload,
                     )
                     .await
                 }
                 ServiceKind::Media => {
-                    kernel_services::handle_media_call(&pm, &conn, &method, &params, binary_payload)
-                        .await
+                    kernel_services::handle_media_call(
+                        &pm,
+                        &conn,
+                        &method,
+                        &params_json,
+                        binary_payload,
+                    )
+                    .await
                 }
                 ServiceKind::Wm => {
                     kernel_services::handle_wm_call(
-                        node_id, &fabric, &pm, &streaming, &conn, &method, &params,
+                        node_id,
+                        &fabric,
+                        &pm,
+                        &streaming,
+                        &conn,
+                        &method,
+                        &params_json,
                     )
                     .await
                 }
@@ -2735,7 +2734,7 @@ pub async fn srv_call_with_handles(
                         &conn,
                         KernelContract::PortalSecuritySpace,
                         &method,
-                        &params,
+                        &params_json,
                     )
                     .await
                 }
@@ -2745,7 +2744,7 @@ pub async fn srv_call_with_handles(
                         &conn,
                         KernelContract::PortalSecurityAccount,
                         &method,
-                        &params,
+                        &params_json,
                     )
                     .await
                 }
@@ -2781,16 +2780,122 @@ pub async fn srv_call(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateChildParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    member_user_hexes: Vec<UserHex>,
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
+    mount: bool,
+    #[serde(default)]
+    mount_point: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MountChildParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    domain_hex: DomainHex,
+    #[serde(default)]
+    mount_point: Option<String>,
+    #[serde(default = "default_true", deserialize_with = "de_bool_default_true")]
+    writable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnmountChildParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    #[serde(default)]
+    mount_point: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    domain_hex: Option<DomainHex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InviteMembersParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    domain_hex: DomainHex,
+    #[serde(default, deserialize_with = "de_null_default")]
+    role: WireGrantableRole,
+    #[serde(default, deserialize_with = "de_null_default")]
+    member_user_hexes: Vec<UserHex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveChildMemberParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    domain_hex: DomainHex,
+    user_hex: UserHex,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChildDomainParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    domain_hex: DomainHex,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainMembersListWire {
+    domain_hex: DomainHex,
+    members: Vec<DomainMemberWire>,
+}
+
+#[derive(Serialize)]
+struct DomainsListWire<'a> {
+    domains: Vec<DomainSnapshotWire<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MountedChildWire {
+    domain_hex: DomainHex,
+    mount_point: String,
+    writable: bool,
+}
+
+#[derive(Serialize)]
+struct UnmountedWire {
+    unmounted: bool,
+}
+
+#[derive(Serialize)]
+struct RemovedFlagWire {
+    removed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlHexWire {
+    control_hex: Hex32,
+}
+
 fn resolve_domains_parent(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
-    params: &Map<String, Value>,
+    space_hex: Option<SpaceHex>,
 ) -> Result<AccessDomainId, ClientError> {
     let own_domain = conn.space.default_domain();
-    let Some(raw) = opt_str(params, "spaceHex")? else {
+    let Some(target_space) = space_hex.map(SpaceHex::into_inner) else {
         return Ok(own_domain);
     };
-    let target_space = SpaceId::from_bytes(parse_hex_32(&raw, "spaceHex")?);
     let target_domain = target_space.default_domain();
     if target_domain == own_domain {
         return Ok(own_domain);
@@ -2816,11 +2921,12 @@ async fn handle_domains_call(
     streaming: &Arc<StreamingSessionRegistry>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
 ) -> Result<ServiceCallResponse, ClientError> {
-    let parent_domain = resolve_domains_parent(pm, conn, params)?;
     match method {
         "listMembers" => {
+            let p: SpaceOptParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .process(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.listMembers", &e))?;
@@ -2841,28 +2947,22 @@ async fn handle_domains_call(
                     "local user is not an active member of this space",
                 ));
             }
-            let members: Vec<Value> = info
+            let members = info
                 .members
                 .into_iter()
-                .map(|(user, role)| {
-                    let role_str = match role {
-                        peer_fabric::Role::Owner => "Owner",
-                        peer_fabric::Role::Manager => "Manager",
-                        peer_fabric::Role::Editor => "Editor",
-                        peer_fabric::Role::Viewer => "Viewer",
-                    };
-                    serde_json::json!({
-                        "userHex": hex::encode(user.as_bytes()),
-                        "role": role_str,
-                    })
+                .map(|(user, role)| DomainMemberWire {
+                    user_hex: UserHex(user),
+                    role: role_pascal(role),
                 })
                 .collect();
-            Ok(ok_json(serde_json::json!({
-                "domainHex": hex::encode(parent_domain.as_bytes()),
-                "members": members,
-            })))
+            ok_typed(&DomainMembersListWire {
+                domain_hex: DomainHex(parent_domain),
+                members,
+            })
         }
         "listChildren" => {
+            let p: SpaceOptParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.listChildren", &e))?;
@@ -2871,22 +2971,20 @@ async fn handle_domains_call(
                 .list_children(parent_domain, Some(owner_tag))
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.listChildren", &e))?;
-            let items: Vec<Value> = children
+            let domains = children
                 .iter()
-                .map(|c| domain_snapshot_to_json(c, None))
+                .map(|c| DomainSnapshotWire::from_snapshot(c, None))
                 .collect();
-            Ok(ok_json(serde_json::json!({ "domains": items })))
+            ok_typed(&DomainsListWire { domains })
         }
         "createChild" => {
+            let p: CreateChildParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.createChild", &e))?;
-            let label = opt_str(params, "label")?;
-            let member_hexes = opt_str_vec(params, "memberUserHexes")?;
-            let do_mount = opt_bool(params, "mount")?.unwrap_or(true);
-            let mount_point = opt_str(params, "mountPoint")?;
             // Fail-fast BEFORE creating the domain or sending invitations when mounting is requested!
-            if do_mount {
+            if p.mount {
                 let _ = pm
                     .ensure_domains_read(conn.pid)
                     .map_err(|e| ClientError::from_vfs("domains.createChild mount precheck", &e))?;
@@ -2897,7 +2995,7 @@ async fn handle_domains_call(
                 .local_user()
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild local_user", &e))?;
-            let parsed_space_name = match label.as_deref() {
+            let parsed_space_name = match p.label.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => Some(
                     SpaceName::parse(raw)
                         .map_err(|_| ClientError::invalid_input("invalid child domain label"))?,
@@ -2908,8 +3006,8 @@ async fn handle_domains_call(
             let mut invitees = Vec::new();
             let mut seen = BTreeSet::new();
             seen.insert(local_user);
-            for raw_hex in member_hexes {
-                let u = UserId::from_bytes(parse_hex_32(&raw_hex, "memberUserHex")?);
+            for user_hex in p.member_user_hexes {
+                let u = user_hex.into_inner();
                 if seen.insert(u) {
                     initial_members.insert(u, GrantableRole::Editor);
                     invitees.push(u);
@@ -2972,7 +3070,7 @@ async fn handle_domains_call(
                 .apply_domain_control(
                     child_domain,
                     DomainControlOp::SetDomainMeta {
-                        label,
+                        label: p.label,
                         app_tag: Some(owner_tag),
                     },
                 )
@@ -2986,9 +3084,9 @@ async fn handle_domains_call(
                         ClientError::from_fabric("domains.createChild invite_child_members", &e)
                     })?;
             }
-            let mounted_path = if do_mount {
+            let mounted_path = if p.mount {
                 let (mp, _) = pm
-                    .mount_child_domain(conn.pid, child_domain, mount_point.as_deref(), true)
+                    .mount_child_domain(conn.pid, child_domain, p.mount_point.as_deref(), true)
                     .await
                     .map_err(|e| ClientError::from_vfs("domains.createChild mount", &e))?;
                 Some(mp)
@@ -3000,18 +3098,19 @@ async fn handle_domains_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild info", &e))?
                 .ok_or_else(|| ClientError::internal("created child domain missing"))?;
-            Ok(ok_json(domain_snapshot_to_json(
+            ok_typed(&DomainSnapshotWire::from_snapshot(
                 &info,
                 mounted_path.as_deref(),
-            )))
+            ))
         }
         "mountChild" => {
+            let p: MountChildParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
-            let domain_hex = req_str(params, "domainHex")?;
-            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
                 .await
@@ -3025,27 +3124,28 @@ async fn handle_domains_call(
                     "child domain does not belong to this package in this space",
                 ));
             }
-            let mount_point = opt_str(params, "mountPoint")?;
-            let writable = opt_bool(params, "writable")?.unwrap_or(true);
             let (mp, eff_writable) = pm
-                .mount_child_domain(conn.pid, child_domain, mount_point.as_deref(), writable)
+                .mount_child_domain(conn.pid, child_domain, p.mount_point.as_deref(), p.writable)
                 .await
                 .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "domainHex": hex::encode(child_domain.as_bytes()),
-                "mountPoint": mp,
-                "writable": eff_writable,
-            })))
+            ok_typed(&MountedChildWire {
+                domain_hex: p.domain_hex,
+                mount_point: mp,
+                writable: eff_writable,
+            })
         }
         "unmountChild" => {
+            let p: UnmountChildParams = decode_params(params_json)?;
+            let _ = resolve_domains_parent(pm, conn, p.space_hex)?;
             pm.ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
-            let mp = match opt_str(params, "mountPoint")? {
-                Some(p) => p,
+            let mp = match p.mount_point {
+                Some(mp) => mp,
                 None => {
-                    let domain_hex = req_str(params, "domainHex")?;
-                    let d = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
-                    format!("/domains/{}", hex::encode(d.as_bytes()))
+                    let d = p.domain_hex.ok_or_else(|| {
+                        ClientError::invalid_input("mountPoint or domainHex is required")
+                    })?;
+                    format!("/domains/{d}")
                 }
             };
             let unmounted_domain = pm
@@ -3060,17 +3160,18 @@ async fn handle_domains_call(
                         .await;
                 }
             }
-            Ok(ok_json(
-                serde_json::json!({ "unmounted": unmounted_domain.is_some() }),
-            ))
+            ok_typed(&UnmountedWire {
+                unmounted: unmounted_domain.is_some(),
+            })
         }
         "inviteMembers" => {
+            let p: InviteMembersParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
-            let domain_hex = req_str(params, "domainHex")?;
-            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
                 .await
@@ -3084,20 +3185,10 @@ async fn handle_domains_call(
                     "child domain does not belong to this package in this space",
                 ));
             }
-            let role = match opt_str(params, "role")?.as_deref() {
-                None | Some("editor") => GrantableRole::Editor,
-                Some("manager") => GrantableRole::Manager,
-                Some("viewer") => GrantableRole::Viewer,
-                Some(other) => {
-                    return Err(ClientError::invalid_input(format!(
-                        "invalid member role '{other}'"
-                    )));
-                }
-            };
-            let member_hexes = opt_str_vec(params, "memberUserHexes")?;
-            let mut users = Vec::with_capacity(member_hexes.len());
-            for raw_hex in member_hexes {
-                let u = UserId::from_bytes(parse_hex_32(&raw_hex, "memberUserHex")?);
+            let role: GrantableRole = p.role.into();
+            let mut users = Vec::with_capacity(p.member_user_hexes.len());
+            for user_hex in p.member_user_hexes {
+                let u = user_hex.into_inner();
                 fabric
                     .apply_domain_control(
                         child_domain,
@@ -3118,17 +3209,17 @@ async fn handle_domains_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.inviteMembers reload", &e))?
                 .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
-            Ok(ok_json(domain_snapshot_to_json(&updated, None)))
+            ok_typed(&DomainSnapshotWire::from_snapshot(&updated, None))
         }
         "removeMember" => {
+            let p: RemoveChildMemberParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
-            let domain_hex = req_str(params, "domainHex")?;
-            let user_hex = req_str(params, "userHex")?;
-            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
-            let user = UserId::from_bytes(parse_hex_32(&user_hex, "userHex")?);
+            let child_domain = p.domain_hex.into_inner();
+            let user = p.user_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
                 .await
@@ -3146,15 +3237,16 @@ async fn handle_domains_call(
                 .apply_domain_control(child_domain, DomainControlOp::RemoveMember { user })
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.removeMember", &e))?;
-            Ok(ok_json(serde_json::json!({ "removed": true })))
+            ok_typed(&RemovedFlagWire { removed: true })
         }
         "advanceParentAnchor" => {
+            let p: ChildDomainParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
             let owner_tag = proc_ref.package_ref.domain_local_key();
-            let domain_hex = req_str(params, "domainHex")?;
-            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
                 .await
@@ -3172,11 +3264,13 @@ async fn handle_domains_call(
                 .apply_domain_control(child_domain, DomainControlOp::AdvanceParentAnchor)
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.advanceParentAnchor", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "controlHex": hex::encode(cid.as_bytes()),
-            })))
+            ok_typed(&ControlHexWire {
+                control_hex: Hex32(*cid.as_bytes()),
+            })
         }
         "syncDomains" => {
+            let p: SpaceOptParams = decode_params(params_json)?;
+            let parent_domain = resolve_domains_parent(pm, conn, p.space_hex)?;
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.syncDomains", &e))?;
@@ -3189,11 +3283,11 @@ async fn handle_domains_call(
                 .list_children(parent_domain, Some(owner_tag))
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.syncDomains list", &e))?;
-            let items: Vec<Value> = children
+            let domains = children
                 .iter()
-                .map(|c| domain_snapshot_to_json(c, None))
+                .map(|c| DomainSnapshotWire::from_snapshot(c, None))
                 .collect();
-            Ok(ok_json(serde_json::json!({ "domains": items })))
+            ok_typed(&DomainsListWire { domains })
         }
         other => Err(ClientError::not_found(format!(
             "unknown sys.domains@1 method '{other}'"
@@ -3201,18 +3295,130 @@ async fn handle_domains_call(
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+enum WireEphemeralClass {
+    #[default]
+    #[serde(alias = "presence")]
+    Presence,
+    #[serde(alias = "edit_delta")]
+    EditDelta,
+}
+
+impl From<WireEphemeralClass> for EphemeralClass {
+    fn from(v: WireEphemeralClass) -> Self {
+        match v {
+            WireEphemeralClass::Presence => Self::Presence,
+            WireEphemeralClass::EditDelta => Self::EditDelta,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PubsubWatchParams {
+    #[serde(default)]
+    include_parent: Option<bool>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    domains: Vec<DomainHex>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    topics: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PubsubSubscribeParams {
+    channel: NonEmptyStr,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    domain_hex: Option<DomainHex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PubsubUnsubscribeParams {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    domain_hex: Option<DomainHex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PubsubPublishParams {
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    topic: Option<String>,
+    #[serde(default)]
+    channel: Option<NonEmptyStr>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    class: WireEphemeralClass,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    domain_hex: Option<DomainHex>,
+    #[serde(default)]
+    payload_json: Option<String>,
+    #[serde(default)]
+    payload: Option<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchResultWire {
+    include_parent: bool,
+    domains: Vec<DomainHex>,
+    topics: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UnwatchedWire {
+    unwatched: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscribedWire {
+    domain_hex: DomainHex,
+    channel: String,
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RemovedCountWire {
+    removed: usize,
+}
+
+#[derive(Serialize)]
+struct DeliveredCountWire {
+    delivered: usize,
+}
+
+#[derive(Serialize)]
+struct PublishedWire {
+    published: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TopicEventWire<'a> {
+    kind: &'static str,
+    topic: &'a str,
+    sender_app_id: &'a str,
+    sender_pid: u64,
+    space_hex: SpaceHex,
+    published_at_ms: u64,
+    payload: Value,
+}
+
 async fn validate_authorized_domain(
     fabric: &Arc<dyn FabricFacade>,
     proc_ref: &AppProcess,
     own_space: SpaceId,
-    raw_hex: Option<&str>,
+    target: Option<DomainHex>,
     require_writable: bool,
 ) -> Result<AccessDomainId, ClientError> {
     let own_domain = own_space.default_domain();
-    let domain = match raw_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        None => own_domain,
-        Some(hex_str) => AccessDomainId::from_bytes(parse_hex_32(hex_str, "domainHex")?),
-    };
+    let domain = target.map(DomainHex::into_inner).unwrap_or(own_domain);
     let info = fabric
         .domain_info(domain)
         .await
@@ -3268,16 +3474,17 @@ async fn handle_pubsub_call(
     service_bus: &Arc<ServiceBusState>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
     binary_payload: Option<Vec<u8>>,
 ) -> Result<ServiceCallResponse, ClientError> {
     match method {
         "watch" => {
+            let p: PubsubWatchParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_pubsub_watch(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.watch", &e))?;
             let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);
-            let include_parent = match opt_bool(params, "includeParent")? {
+            let include_parent = match p.include_parent {
                 Some(true) if !has_parent_mount => {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
@@ -3287,11 +3494,10 @@ async fn handle_pubsub_call(
                 Some(v) => v,
                 None => has_parent_mount,
             };
-            let raw_domains = opt_str_vec(params, "domains")?;
             let mut domains = BTreeSet::new();
-            for dh in raw_domains {
+            for dh in p.domains {
                 let authorized =
-                    validate_authorized_domain(fabric, &proc_ref, conn.space, Some(&dh), false)
+                    validate_authorized_domain(fabric, &proc_ref, conn.space, Some(dh), false)
                         .await?;
                 if !proc_ref.has_domain_mount(authorized, false) {
                     return Err(ClientError::new(
@@ -3301,9 +3507,8 @@ async fn handle_pubsub_call(
                 }
                 domains.insert(authorized);
             }
-            let raw_topics = opt_str_vec(params, "topics")?;
             let mut topics = BTreeSet::new();
-            for t in raw_topics {
+            for t in p.topics {
                 validate_event_topic(&t, true)
                     .map_err(|e| ClientError::from_vfs("pubsub.watch topic", &e))?;
                 topics.insert(t);
@@ -3335,19 +3540,14 @@ async fn handle_pubsub_call(
                     sub.topics.insert(t);
                 }
             }
-            let domain_hexes: Vec<String> = sub
-                .domains
-                .iter()
-                .map(|d| hex::encode(d.as_bytes()))
-                .collect();
-            let topic_list: Vec<String> = sub.topics.iter().cloned().collect();
-            Ok(ok_json(serde_json::json!({
-                "includeParent": sub.include_parent,
-                "domains": domain_hexes,
-                "topics": topic_list,
-            })))
+            ok_typed(&WatchResultWire {
+                include_parent: sub.include_parent,
+                domains: sub.domains.iter().copied().map(DomainHex).collect(),
+                topics: sub.topics.iter().cloned().collect(),
+            })
         }
         "unwatch" => {
+            let _: EmptyParams = decode_params(params_json)?;
             let mut guard = service_bus
                 .connections
                 .lock()
@@ -3357,18 +3557,16 @@ async fn handle_pubsub_call(
             {
                 *watch = None;
             }
-            Ok(ok_json(serde_json::json!({ "unwatched": true })))
+            ok_typed(&UnwatchedWire { unwatched: true })
         }
         "subscribe" => {
-            // A5: Subscribing to ephemeral channels (Presence/EditDelta) requires CAP_PUBSUB_EPHEMERAL!
+            let p: PubsubSubscribeParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_pubsub_ephemeral(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.subscribe", &e))?;
-            let raw_channel = req_str(params, "channel")?;
-            let channel = EphemeralChannel::new(raw_channel)
+            let channel = EphemeralChannel::new(p.channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
-            let raw_path = opt_str(params, "path")?;
-            let (domain, scope, response_path) = match raw_path {
+            let (domain, scope, response_path) = match p.path {
                 Some(raw) => {
                     let vfs_path = VfsPath::parse(&raw)
                         .map_err(|e| ClientError::from_vfs("pubsub.subscribe path", &e))?;
@@ -3388,12 +3586,11 @@ async fn handle_pubsub_call(
                     )
                 }
                 None => {
-                    let dh = opt_str(params, "domainHex")?;
                     let d = validate_authorized_domain(
                         fabric,
                         &proc_ref,
                         conn.space,
-                        dh.as_deref(),
+                        p.domain_hex,
                         false,
                     )
                     .await?;
@@ -3441,19 +3638,15 @@ async fn handle_pubsub_call(
                 channel,
                 scope,
             });
-            Ok(ok_json(serde_json::json!({
-                "domainHex": hex::encode(domain.as_bytes()),
-                "channel": channel_name,
-                "path": response_path,
-            })))
+            ok_typed(&SubscribedWire {
+                domain_hex: DomainHex(domain),
+                channel: channel_name,
+                path: response_path,
+            })
         }
         "unsubscribe" => {
-            let channel = opt_str(params, "channel")?;
-            let domain_hex = opt_str(params, "domainHex")?;
-            let domain = domain_hex
-                .as_deref()
-                .map(|h| parse_hex_32(h, "domainHex").map(AccessDomainId::from_bytes))
-                .transpose()?;
+            let p: PubsubUnsubscribeParams = decode_params(params_json)?;
+            let domain = p.domain_hex.map(DomainHex::into_inner);
             let mut guard = service_bus
                 .connections
                 .lock()
@@ -3465,7 +3658,7 @@ async fn handle_pubsub_call(
             {
                 let before = list.len();
                 list.retain(|s| {
-                    let chan_match = channel.as_deref().is_none_or(|c| s.channel.as_str() == c);
+                    let chan_match = p.channel.as_deref().is_none_or(|c| s.channel.as_str() == c);
                     let dom_match = domain.is_none_or(|d| s.domain == d);
                     !(chan_match && dom_match)
                 });
@@ -3473,16 +3666,17 @@ async fn handle_pubsub_call(
             } else {
                 0
             };
-            Ok(ok_json(serde_json::json!({ "removed": removed })))
+            ok_typed(&RemovedCountWire { removed })
         }
         "publish" => {
+            let p: PubsubPublishParams = decode_params(params_json)?;
             let proc_ref = pm
                 .ensure_pubsub_ephemeral(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.publish", &e))?;
-            if let Some(topic) = opt_str(params, "topic")? {
+            if let Some(topic) = p.topic {
                 validate_event_topic(&topic, false)
                     .map_err(|e| ClientError::from_vfs("pubsub.publish topic", &e))?;
-                let payload_val = params.get("payload").cloned().unwrap_or(Value::Null);
+                let payload_val = p.payload.unwrap_or(Value::Null);
                 let ts = now_epoch_ms();
                 let targets = service_bus.matching_topic_targets(
                     conn.space,
@@ -3490,16 +3684,16 @@ async fn handle_pubsub_call(
                     Some(&conn.connection_id),
                     pm,
                 );
-                let event_json = serde_json::json!({
-                    "kind": "topic",
-                    "topic": topic,
-                    "senderAppId": conn.app_id,
-                    "senderPid": conn.pid,
-                    "spaceHex": hex::encode(conn.space.as_bytes()),
-                    "publishedAtMs": ts,
-                    "payload": payload_val,
+                let event_json = serde_json::to_string(&TopicEventWire {
+                    kind: "topic",
+                    topic: &topic,
+                    sender_app_id: &conn.app_id,
+                    sender_pid: conn.pid,
+                    space_hex: SpaceHex(conn.space),
+                    published_at_ms: ts,
+                    payload: payload_val,
                 })
-                .to_string();
+                .map_err(|e| ClientError::internal(format!("encode topic event: {e}")))?;
                 let delivered = targets.len();
                 for target in targets {
                     service_bus.emit_local_event(ServiceEvent {
@@ -3510,23 +3704,16 @@ async fn handle_pubsub_call(
                         binary_payload: binary_payload.clone(),
                     });
                 }
-                return Ok(ok_json(serde_json::json!({ "delivered": delivered })));
+                return ok_typed(&DeliveredCountWire { delivered });
             }
 
-            let raw_channel = req_str(params, "channel")?;
-            let channel = EphemeralChannel::new(raw_channel)
+            let raw_channel = p
+                .channel
+                .ok_or_else(|| ClientError::invalid_input("channel or topic is required"))?;
+            let channel = EphemeralChannel::new(raw_channel.into_inner())
                 .map_err(|_| ClientError::invalid_input("invalid ephemeral channel name"))?;
-            let class = match opt_str(params, "class")?.as_deref() {
-                None | Some("Presence") | Some("presence") => EphemeralClass::Presence,
-                Some("EditDelta") | Some("edit_delta") => EphemeralClass::EditDelta,
-                Some(other) => {
-                    return Err(ClientError::invalid_input(format!(
-                        "invalid ephemeral class '{other}'"
-                    )));
-                }
-            };
-            let path = opt_str(params, "path")?;
-            let (domain, target) = match &path {
+            let class: EphemeralClass = p.class.into();
+            let (domain, target) = match &p.path {
                 Some(raw_path) => {
                     let vfs_path = VfsPath::parse(raw_path)
                         .map_err(|e| ClientError::from_vfs("pubsub.publish path", &e))?;
@@ -3600,12 +3787,11 @@ async fn handle_pubsub_call(
                             "EditDelta publish requires an explicit mounted object path",
                         ));
                     }
-                    let dh = opt_str(params, "domainHex")?;
                     let d = validate_authorized_domain(
                         fabric,
                         &proc_ref,
                         conn.space,
-                        dh.as_deref(),
+                        p.domain_hex,
                         false,
                     )
                     .await?;
@@ -3614,10 +3800,11 @@ async fn handle_pubsub_call(
             };
             let raw_payload = match binary_payload {
                 Some(bytes) => bytes,
-                None => match opt_str(params, "payloadJson")? {
+                None => match p.payload_json {
                     Some(s) => s.into_bytes(),
-                    None => params
-                        .get("payload")
+                    None => p
+                        .payload
+                        .as_ref()
                         .map(ToString::to_string)
                         .unwrap_or_default()
                         .into_bytes(),
@@ -3634,7 +3821,7 @@ async fn handle_pubsub_call(
                 })
                 .await
                 .map_err(|e| ClientError::from_fabric("pubsub.publish", &e))?;
-            Ok(ok_json(serde_json::json!({ "published": true })))
+            ok_typed(&PublishedWire { published: true })
         }
         other => Err(ClientError::not_found(format!(
             "unknown sys.pubsub@1 method '{other}'"
@@ -3939,33 +4126,16 @@ mod tests {
             .expect("eph conn");
 
         // 1. Watch-only PID calling `subscribe` MUST be rejected with PermissionDenied!
-        let mut sub_params = Map::new();
-        sub_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
-        let err = handle_pubsub_call(
-            &facade,
-            &pm,
-            &bus,
-            &watch_conn,
-            "subscribe",
-            &sub_params,
-            None,
-        )
-        .await
-        .expect_err("watch-only PID must not subscribe to ephemeral channel");
+        let sub_json = r#"{"channel":"collab"}"#;
+        let err = handle_pubsub_call(&facade, &pm, &bus, &watch_conn, "subscribe", sub_json, None)
+            .await
+            .expect_err("watch-only PID must not subscribe to ephemeral channel");
         assert_eq!(err.code, ClientErrorCode::PermissionDenied);
 
         // 2. Ephemeral PID subscribes domain-wide (no `path`).
-        handle_pubsub_call(
-            &facade,
-            &pm,
-            &bus,
-            &eph_conn,
-            "subscribe",
-            &sub_params,
-            None,
-        )
-        .await
-        .expect("domain-wide subscribe");
+        handle_pubsub_call(&facade, &pm, &bus, &eph_conn, "subscribe", sub_json, None)
+            .await
+            .expect("domain-wide subscribe");
 
         let author = DeviceRef {
             user: user.user_id(),
@@ -4015,16 +4185,13 @@ mod tests {
         );
 
         // 3. Now subscribe with an explicit readable path `/docs/note.md` -> receives EditDelta!
-        let mut bound_params = Map::new();
-        bound_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
-        bound_params.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
         handle_pubsub_call(
             &facade,
             &pm,
             &bus,
             &eph_conn,
             "subscribe",
-            &bound_params,
+            r#"{"channel":"collab","path":"/docs/note.md"}"#,
             None,
         )
         .await
@@ -4286,16 +4453,13 @@ mod tests {
             .expect("conn");
 
         // 1. Unbound EditDelta publish (no `path`) MUST be rejected!
-        let mut unbound_edit = Map::new();
-        unbound_edit.insert("channel".to_owned(), Value::String("collab".to_owned()));
-        unbound_edit.insert("class".to_owned(), Value::String("EditDelta".to_owned()));
         let err = handle_pubsub_call(
             &facade,
             &pm,
             &bus,
             &conn,
             "publish",
-            &unbound_edit,
+            r#"{"channel":"collab","class":"EditDelta"}"#,
             Some(b"delta".to_vec()),
         )
         .await
@@ -4303,17 +4467,13 @@ mod tests {
         assert_eq!(err.code, ClientErrorCode::PermissionDenied);
 
         // 2. Object-bound EditDelta publish on writable /docs/note.md succeeds.
-        let mut bound_edit = Map::new();
-        bound_edit.insert("channel".to_owned(), Value::String("collab".to_owned()));
-        bound_edit.insert("class".to_owned(), Value::String("EditDelta".to_owned()));
-        bound_edit.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
         handle_pubsub_call(
             &facade,
             &pm,
             &bus,
             &conn,
             "publish",
-            &bound_edit,
+            r#"{"channel":"collab","class":"EditDelta","path":"/docs/note.md"}"#,
             Some(b"delta".to_vec()),
         )
         .await
@@ -4321,12 +4481,17 @@ mod tests {
 
         // 3. Subscribe to `/docs/note.md`, revoke UNRELATED mount `/extra` (bumps revocation epoch),
         //    call `prune_for_pid`, and verify `/docs/note.md` subscription survives with refreshed epoch!
-        let mut sub_params = Map::new();
-        sub_params.insert("channel".to_owned(), Value::String("collab".to_owned()));
-        sub_params.insert("path".to_owned(), Value::String("/docs/note.md".to_owned()));
-        handle_pubsub_call(&facade, &pm, &bus, &conn, "subscribe", &sub_params, None)
-            .await
-            .expect("subscribe /docs/note.md");
+        handle_pubsub_call(
+            &facade,
+            &pm,
+            &bus,
+            &conn,
+            "subscribe",
+            r#"{"channel":"collab","path":"/docs/note.md"}"#,
+            None,
+        )
+        .await
+        .expect("subscribe /docs/note.md");
 
         pm.permissions_revoke_self(
             proc_launched.pid,
@@ -4454,15 +4619,13 @@ mod tests {
             )
             .expect("watch_conn");
 
-        let mut explicit_parent = Map::new();
-        explicit_parent.insert("includeParent".to_owned(), Value::Bool(true));
         let watch_err = handle_pubsub_call(
             &facade,
             &pm,
             &bus,
             &watch_conn,
             "watch",
-            &explicit_parent,
+            r#"{"includeParent":true}"#,
             None,
         )
         .await
@@ -4470,7 +4633,7 @@ mod tests {
         assert_eq!(watch_err.code, ClientErrorCode::PermissionDenied);
 
         let default_watch =
-            handle_pubsub_call(&facade, &pm, &bus, &watch_conn, "watch", &Map::new(), None)
+            handle_pubsub_call(&facade, &pm, &bus, &watch_conn, "watch", "{}", None)
                 .await
                 .expect("default watch without includeParent succeeds with includeParent=false");
         let parsed_resp: Value = serde_json::from_str(&default_watch.result_json).expect("json");
@@ -4548,7 +4711,7 @@ mod tests {
         let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
         let os = SpaceOs::new(Arc::clone(&facade));
         let space = SpaceId::from_bytes([0xD5; 32]);
-        let bob = UserId::from_bytes([0xBB; 32]);
+        let bob = peer_fabric::UserId::from_bytes([0xBB; 32]);
         os.create_space(
             space.default_domain(),
             "DomainsTest",
@@ -4794,7 +4957,7 @@ mod tests {
                 &streaming,
                 &conn_mo,
                 "listChildren",
-                &Map::new()
+                "{}"
             )
             .await
             .expect_err("manage-only must not call listChildren")
@@ -4809,7 +4972,7 @@ mod tests {
                 &streaming,
                 &conn_mo,
                 "syncDomains",
-                &Map::new()
+                "{}"
             )
             .await
             .expect_err("manage-only must not call syncDomains")
@@ -4818,13 +4981,12 @@ mod tests {
         );
 
         // createChild(mount: true) MUST fail-fast BEFORE creating any domain or sending invites!
-        let mut create_mount_params = Map::new();
-        create_mount_params.insert("label".to_owned(), Value::String("OrphanRisk".to_owned()));
-        create_mount_params.insert("mount".to_owned(), Value::Bool(true));
-        create_mount_params.insert(
-            "memberUserHexes".to_owned(),
-            serde_json::json!([hex::encode(bob.as_bytes())]),
-        );
+        let create_mount_json = serde_json::json!({
+            "label": "OrphanRisk",
+            "mount": true,
+            "memberUserHexes": [hex::encode(bob.as_bytes())],
+        })
+        .to_string();
         assert_eq!(
             handle_domains_call(
                 &facade,
@@ -4833,7 +4995,7 @@ mod tests {
                 &streaming,
                 &conn_mo,
                 "createChild",
-                &create_mount_params,
+                &create_mount_json,
             )
             .await
             .expect_err("manage-only createChild(mount: true) must fail fast")
@@ -4850,9 +5012,6 @@ mod tests {
         );
 
         // createChild(mount: false) succeeds for manage-only process!
-        let mut create_nomount = Map::new();
-        create_nomount.insert("label".to_owned(), Value::String("NoMountRoom".to_owned()));
-        create_nomount.insert("mount".to_owned(), Value::Bool(false));
         let nomount_resp = handle_domains_call(
             &facade,
             &pm,
@@ -4860,7 +5019,7 @@ mod tests {
             &streaming,
             &conn_mo,
             "createChild",
-            &create_nomount,
+            r#"{"label":"NoMountRoom","mount":false}"#,
         )
         .await
         .expect("manage-only createChild(mount: false) succeeds");
@@ -4887,9 +5046,23 @@ mod tests {
             )
             .expect("conn_beta");
 
-        let mut alpha_create = Map::new();
-        alpha_create.insert("label".to_owned(), Value::String("AlphaSecret".to_owned()));
-        alpha_create.insert("mount".to_owned(), Value::Bool(true));
+        // Spoofed/unknown `appTag` input must be rejected at deserialization (`deny_unknown_fields`).
+        assert_eq!(
+            handle_domains_call(
+                &facade,
+                &pm,
+                &bus,
+                &streaming,
+                &conn_alpha,
+                "createChild",
+                r#"{"label":"Bad","appTag":"org.example.appbeta"}"#,
+            )
+            .await
+            .expect_err("spoofed appTag must be rejected")
+            .code,
+            ClientErrorCode::InvalidInput
+        );
+
         let alpha_resp = handle_domains_call(
             &facade,
             &pm,
@@ -4897,7 +5070,7 @@ mod tests {
             &streaming,
             &conn_alpha,
             "createChild",
-            &alpha_create,
+            r#"{"label":"AlphaSecret","mount":true}"#,
         )
         .await
         .expect("alpha createChild");
@@ -4916,7 +5089,7 @@ mod tests {
                 &streaming,
                 &conn_alpha,
                 "listChildren",
-                &Map::new(),
+                "{}",
             )
             .await
             .expect("alpha list")
@@ -4934,7 +5107,7 @@ mod tests {
                     &streaming,
                     &conn_beta,
                     read_method,
-                    &Map::new(),
+                    "{}",
                 )
                 .await
                 .expect("beta read")
@@ -4948,25 +5121,28 @@ mod tests {
         }
 
         // Beta attempting mountChild, inviteMembers, removeMember, advanceParentAnchor on Alpha's domain MUST fail!
-        let mut target_params = Map::new();
-        target_params.insert(
-            "domainHex".to_owned(),
-            Value::String(alpha_domain_hex.clone()),
-        );
-        target_params.insert(
-            "userHex".to_owned(),
-            Value::String(hex::encode(bob.as_bytes())),
-        );
-        target_params.insert(
-            "memberUserHexes".to_owned(),
-            serde_json::json!([hex::encode(bob.as_bytes())]),
-        );
-        for method in [
-            "mountChild",
-            "inviteMembers",
-            "removeMember",
-            "advanceParentAnchor",
-        ] {
+        let bob_hex = hex::encode(bob.as_bytes());
+        let beta_attempts = [
+            (
+                "mountChild",
+                serde_json::json!({ "domainHex": alpha_domain_hex }).to_string(),
+            ),
+            (
+                "inviteMembers",
+                serde_json::json!({ "domainHex": alpha_domain_hex, "memberUserHexes": [bob_hex] })
+                    .to_string(),
+            ),
+            (
+                "removeMember",
+                serde_json::json!({ "domainHex": alpha_domain_hex, "userHex": bob_hex })
+                    .to_string(),
+            ),
+            (
+                "advanceParentAnchor",
+                serde_json::json!({ "domainHex": alpha_domain_hex }).to_string(),
+            ),
+        ];
+        for (method, payload_json) in beta_attempts {
             let err = handle_domains_call(
                 &facade,
                 &pm,
@@ -4974,7 +5150,7 @@ mod tests {
                 &streaming,
                 &conn_beta,
                 method,
-                &target_params,
+                &payload_json,
             )
             .await
             .expect_err("beta must be denied access to alpha child domain");
