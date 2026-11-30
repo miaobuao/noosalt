@@ -309,11 +309,14 @@ impl WasmIdbRawStore {
     }
 }
 
+type BlockedTimerSlot = Rc<RefCell<Option<(JsValue, Closure<dyn FnMut()>)>>>;
+
 struct DeleteReqGuard {
     req: IdbOpenDbRequest,
     _on_success: Closure<dyn FnMut(Event)>,
     _on_error: Closure<dyn FnMut(Event)>,
     _on_blocked: Closure<dyn FnMut(Event)>,
+    blocked_timer: BlockedTimerSlot,
 }
 
 impl Drop for DeleteReqGuard {
@@ -321,19 +324,105 @@ impl Drop for DeleteReqGuard {
         self.req.set_onsuccess(None);
         self.req.set_onerror(None);
         self.req.set_onblocked(None);
+        if let Ok(mut slot) = self.blocked_timer.try_borrow_mut()
+            && let Some((id, _cb)) = slot.take()
+            && let Ok(clear_val) =
+                Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+            && let Ok(clear_fn) = clear_val.dyn_into::<Function>()
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate clearTimeout JS exceptions"
+            )]
+            let _ = clear_fn.call1(&js_sys::global(), &id);
+        }
     }
+}
+
+async fn sleep_macrotask_ms(ms: i32) {
+    let global = js_sys::global();
+    let Ok(set_timeout_val) = Reflect::get(&global, &JsValue::from_str("setTimeout")) else {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "microtask yield promise always resolves"
+        )]
+        let _ = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&JsValue::UNDEFINED)).await;
+        return;
+    };
+    let Ok(set_timeout) = set_timeout_val.dyn_into::<Function>() else {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "microtask yield promise always resolves"
+        )]
+        let _ = wasm_bindgen_futures::JsFuture::from(Promise::resolve(&JsValue::UNDEFINED)).await;
+        return;
+    };
+    let (slot, fut) = oneshot_pair::<()>();
+    let cb_slot = Rc::clone(&slot);
+    let cb = Closure::once(move || {
+        resolve_oneshot(&cb_slot, Ok(()));
+    });
+    let timer_id = set_timeout
+        .call2(&global, cb.as_ref().unchecked_ref(), &JsValue::from(ms))
+        .ok();
+    struct TimeoutCancelGuard {
+        timer_id: Option<JsValue>,
+        _cb: Closure<dyn FnMut()>,
+    }
+    impl Drop for TimeoutCancelGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.timer_id.take()
+                && let Ok(clear_val) =
+                    Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+                && let Ok(clear_fn) = clear_val.dyn_into::<Function>()
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "Drop cannot propagate clearTimeout JS exceptions"
+                )]
+                let _ = clear_fn.call1(&js_sys::global(), &id);
+            }
+        }
+    }
+    let mut guard = TimeoutCancelGuard { timer_id, _cb: cb };
+    if guard.timer_id.is_some() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "macrotask timer resolves with Ok(())"
+        )]
+        let _ = fut.await;
+        guard.timer_id = None;
+    }
+}
+
+async fn acquire_web_lock_for_destroy(lock_name: &str) -> Result<WebExclusiveLock, HalError> {
+    // Closing an account node cancels same-worker background tasks that drop `WasmIdbRawStore`
+    // on subsequent event-loop turns. Wait briefly across macrotasks before failing as `Busy`.
+    const MAX_ATTEMPTS: usize = 40;
+    const RETRY_DELAY_MS: i32 = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        match acquire_web_lock_with_microtask_retry(lock_name).await {
+            Ok(lock) => return Ok(lock),
+            Err(HalError::Busy(_)) if attempt + 1 < MAX_ATTEMPTS => {
+                sleep_macrotask_ms(RETRY_DELAY_MS).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    acquire_web_lock(lock_name, true).await
 }
 
 /// Deletes the IndexedDB database backing `namespace` under an exclusive Web Lock.
 pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     let lock_name = format!("{LOCK_PREFIX}{namespace}");
-    let _lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
+    let _lock = acquire_web_lock_for_destroy(&lock_name).await?;
     let factory = idb_factory()?;
     let db_name = format!("{DB_PREFIX}{namespace}");
     let req: IdbOpenDbRequest = factory
         .delete_database(&db_name)
         .map_err(|_| HalError::Store("indexedDB deleteDatabase failed".into()))?;
     let (slot, fut) = oneshot_pair::<()>();
+    let blocked_timer: BlockedTimerSlot = Rc::new(RefCell::new(None));
     let slot_ok = Rc::clone(&slot);
     let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
         resolve_oneshot(&slot_ok, Ok(()));
@@ -346,7 +435,38 @@ pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
         );
     });
     let slot_blocked = Rc::clone(&slot);
+    let timer_slot = Rc::clone(&blocked_timer);
     let on_blocked = Closure::<dyn FnMut(Event)>::new(move |_| {
+        // Because we already hold the exclusive Web Lock for `namespace`, a transient `onblocked`
+        // event is usually Chromium's IndexedDB thread finishing our own just-closed `db.close()`.
+        // Give it a bounded grace window to fire `onsuccess` before failing closed as `Busy`.
+        if let Ok(mut guard) = timer_slot.try_borrow_mut() {
+            if guard.is_some() {
+                return;
+            }
+            let global = js_sys::global();
+            if let Ok(set_timeout_val) = Reflect::get(&global, &JsValue::from_str("setTimeout"))
+                && let Ok(set_timeout) = set_timeout_val.dyn_into::<Function>()
+            {
+                let timeout_slot = Rc::clone(&slot_blocked);
+                let cb = Closure::once(move || {
+                    resolve_oneshot(
+                        &timeout_slot,
+                        Err(HalError::Busy(
+                            "indexedDB deleteDatabase blocked by another tab".into(),
+                        )),
+                    );
+                });
+                if let Ok(id) = set_timeout.call2(
+                    &global,
+                    cb.as_ref().unchecked_ref(),
+                    &JsValue::from(5_000_i32),
+                ) {
+                    *guard = Some((id, cb));
+                    return;
+                }
+            }
+        }
         resolve_oneshot(
             &slot_blocked,
             Err(HalError::Busy(
@@ -362,6 +482,7 @@ pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
         _on_success: on_success,
         _on_error: on_error,
         _on_blocked: on_blocked,
+        blocked_timer,
     };
     fut.await
 }

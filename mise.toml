@@ -14,7 +14,6 @@ java = "temurin-21.0.13+9.0.LTS"
 "cargo:cargo-ndk" = "4.1.2"
 "aqua:EmbarkStudios/cargo-deny" = "0.22.0"
 "aqua:ast-grep/ast-grep" = "0.51.3"
-"npm:oxlint" = "1.94.0"
 "cargo:kani-verifier" = "0.68.0"
 
 [tasks.sync-brand]

@@ -50,14 +50,21 @@ export function parseCompiledWasmTestArtifacts(stdout) {
   return artifacts;
 }
 
-export function resolveWasmTestConcurrency(artifactCount, cpuCount, rawEnvConcurrency = null) {
+export function resolveWasmTestConcurrency(
+  artifactCount,
+  cpuCount,
+  rawEnvConcurrency = null,
+  totalMemBytes = null,
+) {
   const count = Math.max(1, artifactCount);
   const parsed = rawEnvConcurrency ? Number.parseInt(String(rawEnvConcurrency), 10) : null;
-  const limit =
-    Number.isInteger(parsed) && parsed > 0
-      ? parsed
-      : Math.max(1, cpuCount);
-  return Math.min(count, limit);
+  if (Number.isInteger(parsed) && parsed > 0) {
+    return Math.min(count, parsed);
+  }
+  if (typeof totalMemBytes === 'number' && totalMemBytes > 0 && totalMemBytes <= 10 * 1024 ** 3) {
+    return 1;
+  }
+  return Math.min(count, Math.max(1, cpuCount));
 }
 
 export async function runParallelWasmTests({
@@ -87,6 +94,7 @@ export async function runParallelWasmTests({
     artifacts.length,
     os.cpus().length,
     concurrency ?? process.env.WASM_TEST_CONCURRENCY,
+    os.totalmem(),
   );
   console.log(
     `[wasm-tests] Built ${artifacts.length} test binary(ies) in ${buildSec}s; running with concurrency ${workerCount} via ${runner}...`,
@@ -94,6 +102,7 @@ export async function runParallelWasmTests({
   const runStart = Date.now();
   const results = new Array(artifacts.length);
   let nextIdx = 0;
+  let failed = 0;
   async function runWorker() {
     while (true) {
       const idx = nextIdx;
@@ -111,22 +120,20 @@ export async function runParallelWasmTests({
         .split('\n')
         .find((line) => line.includes('test result:'))
         ?.trim();
-      results[idx] = { ...art, ...res, sec, summary };
+      const entry = { ...art, ...res, sec, summary };
+      results[idx] = entry;
+      if (entry.code === 0) {
+        console.log(`[wasm-tests] PASS ${entry.name} (${entry.sec}s) ${entry.summary ?? ''}`.trimEnd());
+      } else {
+        failed += 1;
+        console.error(`[wasm-tests] FAIL ${entry.name} (exit ${entry.code}, ${entry.sec}s)`);
+        if (entry.stdout) console.error(entry.stdout);
+        if (entry.stderr) console.error(entry.stderr);
+      }
     }
   }
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
-  let failed = 0;
-  for (const r of results) {
-    if (r.code === 0) {
-      console.log(`[wasm-tests] PASS ${r.name} (${r.sec}s) ${r.summary ?? ''}`.trimEnd());
-    } else {
-      failed += 1;
-      console.error(`[wasm-tests] FAIL ${r.name} (exit ${r.code}, ${r.sec}s)`);
-      if (r.stdout) console.error(r.stdout);
-      if (r.stderr) console.error(r.stderr);
-    }
-  }
   const totalSec = ((Date.now() - runStart) / 1000).toFixed(2);
   if (failed > 0) {
     throw new Error(`WASM tests failed in ${failed}/${results.length} binary(ies).`);

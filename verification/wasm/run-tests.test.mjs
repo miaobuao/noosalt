@@ -14,6 +14,7 @@ test('parseCompiledWasmTestArtifacts extracts .wasm test executables from cargo 
     { name: 'space_vfs', executable: '/tmp/a/space_vfs.wasm' },
   ]);
   assert.equal(resolveWasmTestConcurrency(7, 2), 2);
-  assert.equal(resolveWasmTestConcurrency(7, 14), 7);
-  assert.equal(resolveWasmTestConcurrency(7, 14, '3'), 3);
+  assert.equal(resolveWasmTestConcurrency(7, 2, null, 7 * 1024 ** 3), 1);
+  assert.equal(resolveWasmTestConcurrency(7, 14, null, 30 * 1024 ** 3), 7);
+  assert.equal(resolveWasmTestConcurrency(7, 14, '3', 7 * 1024 ** 3), 3);
 });
