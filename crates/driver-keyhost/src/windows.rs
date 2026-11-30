@@ -119,11 +119,11 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
 }
 
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
-    let mut input = CRYPT_INTEGER_BLOB {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len()).map_err(|_| HalError::Key("dpapi len".into()))?,
         pbData: plain.as_ptr().cast_mut(),
     };
-    let mut entropy = CRYPT_INTEGER_BLOB {
+    let entropy = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(ENTROPY_DOMAIN.len())
             .map_err(|_| HalError::Key("dpapi entropy len".into()))?,
         pbData: ENTROPY_DOMAIN.as_ptr().cast_mut(),
@@ -136,10 +136,10 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
     // SAFETY: input and entropy point to valid immutable slices for the call duration.
     let ok = unsafe {
         CryptProtectData(
-            &mut input,
+            &input,
             null(),
-            &mut entropy,
-            null_mut(),
+            &entropy,
+            null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
@@ -153,11 +153,11 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
 }
 
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
-    let mut input = CRYPT_INTEGER_BLOB {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(sealed.len()).map_err(|_| HalError::Key("dpapi len".into()))?,
         pbData: sealed.as_ptr().cast_mut(),
     };
-    let mut entropy = CRYPT_INTEGER_BLOB {
+    let entropy = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(ENTROPY_DOMAIN.len())
             .map_err(|_| HalError::Key("dpapi entropy len".into()))?,
         pbData: ENTROPY_DOMAIN.as_ptr().cast_mut(),
@@ -170,10 +170,10 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
     // SAFETY: input and entropy point to valid immutable slices for the call duration.
     let ok = unsafe {
         CryptUnprotectData(
-            &mut input,
-            null(),
-            &mut entropy,
+            &input,
             null_mut(),
+            &entropy,
+            null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,

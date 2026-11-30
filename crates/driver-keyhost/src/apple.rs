@@ -20,7 +20,7 @@ use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
 use security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 use security_framework_sys::item::{
     kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass, kSecClassGenericPassword,
-    kSecMatchLimit, kSecMatchLimitOne, kSecReturnData, kSecValueData,
+    kSecMatchLimit, kSecReturnData, kSecValueData,
 };
 use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
 use zeroize::Zeroizing;
@@ -32,11 +32,12 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 #[allow(
     unsafe_code,
-    reason = "Apple Security.framework read-only CFStringRef constant symbol"
+    reason = "Apple Security.framework read-only CFStringRef constant symbols"
 )]
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
+    static kSecMatchLimitOne: CFStringRef;
 }
 
 /// Reads an immutable `Security.framework` `extern static CFStringRef` constant into a `CFString`
