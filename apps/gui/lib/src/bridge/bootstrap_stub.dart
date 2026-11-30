@@ -1,4 +1,4 @@
-import '../state/workspace_controller.dart';
+import 'bootstrap_config.dart';
 
-Future<WorkspaceController> createDefaultController() =>
+Future<PlatformBootstrapConfig> resolvePlatformBootstrapConfig() =>
     throw UnsupportedError('Unsupported platform');

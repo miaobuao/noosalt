@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 
 import '../bridge/gateway.dart';
 import '../rust/api/dto.dart';
-import '../ui/navigation/workspace_route.dart';
 import 'account_session.dart';
+import 'workspace_route.dart';
 
 part 'workspace_controller_accounts.dart';
 part 'workspace_controller_spaces.dart';

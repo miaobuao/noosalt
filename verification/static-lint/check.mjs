@@ -1086,10 +1086,75 @@ function stripDartComments(text) {
     .replace(/^\s*\/\/.*$/gm, '');
 }
 
+export const GUI_SRC_LAYER_DAG = {
+  bridge: ['rust'],
+  state: ['rust', 'bridge'],
+  ui: ['rust', 'bridge', 'state'],
+  runtime: ['rust', 'bridge', 'state', 'ui'],
+  host: ['rust', 'bridge', 'state', 'runtime'],
+  compositor: ['host', 'runtime', 'ui'],
+  app_root: ['rust', 'bridge', 'state', 'ui', 'runtime', 'host', 'compositor'],
+};
+
+function resolveGuiSrcRelativeLayer(relPath, importPath) {
+  if (!importPath || importPath.startsWith('dart:') || importPath.startsWith('package:')) {
+    return null;
+  }
+  const srcPrefix = 'apps/gui/lib/src/';
+  if (!relPath.startsWith(srcPrefix)) return null;
+  const fromSegments = relPath.slice(srcPrefix.length).split('/');
+  fromSegments.pop(); // file name
+  for (const seg of importPath.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (fromSegments.length === 0) return null;
+      fromSegments.pop();
+    } else {
+      fromSegments.push(seg);
+    }
+  }
+  if (fromSegments.length === 0) return null;
+  return {
+    layer: fromSegments[0],
+    subpath: fromSegments.join('/'),
+  };
+}
+
 export function checkGuiLayerDag(dartFiles) {
   const errors = [];
+  const srcPrefix = 'apps/gui/lib/src/';
+  const importRe = /^\s*(?:import|export)\s+['"]([^'"]+)['"]/gm;
+
   for (const { relPath, text } of dartFiles) {
     const code = stripDartComments(text);
+
+    // Enforce full acyclic layer DAG across apps/gui/lib/src/* directories.
+    if (relPath.startsWith(srcPrefix)) {
+      const rest = relPath.slice(srcPrefix.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx !== -1) {
+        const srcLayer = rest.slice(0, slashIdx);
+        const allowedDeps = GUI_SRC_LAYER_DAG[srcLayer];
+        if (allowedDeps) {
+          const allowedSet = new Set(allowedDeps);
+          for (const m of code.matchAll(importRe)) {
+            const target = resolveGuiSrcRelativeLayer(relPath, m[1]);
+            if (!target || target.layer === srcLayer) continue;
+            if (!allowedSet.has(target.layer)) {
+              errors.push(
+                `${relPath}: ${srcLayer}/ must not depend on ${target.layer}/ (violates acyclic GUI layer DAG: ${target.subpath})`,
+              );
+            }
+            if (srcLayer === 'compositor' && target.layer === 'ui' && !target.subpath.startsWith('ui/theme/')) {
+              errors.push(
+                `${relPath}: compositor/ may only import ui/theme/ from ui/ (got ${target.subpath})`,
+              );
+            }
+          }
+        }
+      }
+    }
+
     if (relPath.startsWith('apps/gui/lib/src/host/')) {
       if (/import\s+['"][^'"]*(?:compositor|app_root)\//.test(code)) {
         errors.push(`${relPath}: host/ must not depend on compositor/ or app_root/`);

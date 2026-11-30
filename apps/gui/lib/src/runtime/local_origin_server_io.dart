@@ -4,11 +4,11 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import '../host/trusted_host_gateway.dart';
 import '../rust/api/dto.dart';
 import '../ui/theme/design_tokens.dart';
 import 'host_http_proxy.dart';
 import 'host_http_proxy_stub.dart';
+import 'host_process_model.dart';
 import 'worker_sandbox.dart';
 
 const String spaceKernelFrameMime = 'application/x-spacekernel-frame';
