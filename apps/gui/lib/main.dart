@@ -4,9 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import 'l10n/app_localizations.dart';
-import 'src/bridge/bootstrap.dart';
+import 'src/app_root/app_bootstrap.dart';
+import 'src/app_root/workspace_router_delegate.dart';
 import 'src/state/workspace_controller.dart';
-import 'src/ui/navigation/workspace_route.dart';
+import 'src/state/workspace_route.dart';
 import 'src/ui/screens/file_import.dart';
 import 'src/ui/screens/modals.dart';
 import 'src/ui/theme/app_theme.dart';

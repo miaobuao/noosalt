@@ -470,6 +470,22 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
       text: "import '../compositor/compositor_stage.dart';",
     },
     {
+      relPath: 'apps/gui/lib/src/bridge/bootstrap_io.dart',
+      text: "import '../state/workspace_controller.dart';",
+    },
+    {
+      relPath: 'apps/gui/lib/src/state/workspace_controller.dart',
+      text: "import '../ui/screens/onboarding_view.dart';",
+    },
+    {
+      relPath: 'apps/gui/lib/src/ui/screens/onboarding_view.dart',
+      text: "import '../../app_root/session_root.dart';",
+    },
+    {
+      relPath: 'apps/gui/lib/src/runtime/local_origin_server_io.dart',
+      text: "import '../host/trusted_host_gateway.dart';",
+    },
+    {
       relPath: 'apps/gui/lib/src/compositor/compositor_stage_web.dart',
       text: "import '../rust/api/dto.dart';\nconst s = 'allow-scripts allow-same-origin';\ndocument.write('x');",
     },
@@ -479,6 +495,10 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
     },
   ]);
   assert.ok(bad.some((e) => e.includes('host/ must not depend on compositor/')));
+  assert.ok(bad.some((e) => e.includes('bridge/ must not depend on state/')));
+  assert.ok(bad.some((e) => e.includes('state/ must not depend on ui/')));
+  assert.ok(bad.some((e) => e.includes('ui/ must not depend on app_root/')));
+  assert.ok(bad.some((e) => e.includes('runtime/ must not depend on host/')));
   assert.ok(bad.some((e) => e.includes('compositor/ must never import rust/')));
   assert.ok(bad.some((e) => e.includes('allow-same-origin')));
   assert.ok(bad.some((e) => e.includes('document.write')));

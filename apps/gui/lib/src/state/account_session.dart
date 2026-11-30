@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import '../rust/api/dto.dart';
-import '../ui/navigation/workspace_route.dart';
+import 'workspace_route.dart';
 
 sealed class AccountNodePhase {
   const AccountNodePhase();
