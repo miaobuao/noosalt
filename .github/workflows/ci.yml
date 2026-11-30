@@ -243,8 +243,10 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-      WASM_TEST_CONCURRENCY: "2"
+      WASM_TEST_CONCURRENCY: "1"
     steps:
       - name: Free runner disk space
         shell: bash
@@ -418,6 +420,7 @@ jobs:
           path: .playwright-results
           retention-days: 3
           if-no-files-found: ignore
+          include-hidden-files: true
 
   build-linux:
     name: Compile Linux Desktop (x86_64)
