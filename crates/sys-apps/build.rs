@@ -739,9 +739,9 @@ fn main() {
         "sdk/spacekernel.js",
         "sdk/loader.js",
         "sdk/ui.css",
-        "apps/sys.agent/skills/spacekernel-architecture/SKILL.md",
-        "apps/sys.agent/skills/agent-extensions/SKILL.md",
-        "apps/sys.agent/skills/mcp-usage/SKILL.md",
+        "apps/sys.agent/.agents/skills/spacekernel-architecture/SKILL.md",
+        "apps/sys.agent/.agents/skills/agent-extensions/SKILL.md",
+        "apps/sys.agent/.agents/skills/mcp-usage/SKILL.md",
         "apps/sys.workbench/package.json",
         "apps/sys.files/package.json",
         "apps/sys.chat/package.json",
@@ -877,6 +877,7 @@ fn main() {
     writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
     for (vfs_path, _, _, abs_str) in &asset_entries {
         if vfs_path.ends_with("/package.json")
+            || vfs_path.ends_with("/SKILL.md")
             || vfs_path.ends_with("/assets/icon.svg")
             || vfs_path.ends_with("/assets/icon.webp")
             || vfs_path.ends_with("/assets/icon.png")

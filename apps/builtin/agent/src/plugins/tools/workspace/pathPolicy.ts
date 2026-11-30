@@ -2,7 +2,7 @@ const READABLE_ROOTS = [
   "/open",
   "/data/scratch",
   "/var/scratch",
-  "/app/skills",
+  "/app/.agents/skills",
   "/data/skills",
   "/data/extensions",
   "/data/attachments",
@@ -64,7 +64,7 @@ export function normalizeCtxFilePath(rawPath: string, defaultCwd?: string | null
 }
 
 /**
- * Allows read-only inspection of app-bundled skills (`/app/skills/*`), user global
+ * Allows read-only inspection of app-bundled skills (`/app/.agents/skills/*`), user global
  * skills (`/data/skills/*`), user extensions (`/data/extensions/*`), and per-thread
  * scratch folders (`/(data|var)/scratch/*`) in addition to `/open/*`, while keeping
  * `/data/config/*` and `/data/sessions/*` out of fs tool reads.
@@ -75,7 +75,7 @@ export function normalizeReadablePath(rawPath: string, defaultCwd?: string | nul
     return clean;
   }
   throw new Error(
-    `Access denied: read path "${clean}" is outside allowed /open/*, /(data|var)/scratch/*, /app/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
+    `Access denied: read path "${clean}" is outside allowed /open/*, /(data|var)/scratch/*, /app/.agents/skills/*, /data/(skills|extensions|attachments|plans)/*, and /var/(attachments|plans|spill)/* roots.`,
   );
 }
 
