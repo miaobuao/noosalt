@@ -5,7 +5,7 @@ description: Design and build polished, accessible, cross-platform Space app UIs
 
 # Space App UI & Modern Web Craft
 
-Build Space apps that feel native to the host workbench across desktop, mobile, and web WebViews (Chromium, WebView2, WKWebView, and WebKitGTK), using host-synchronized tokens and zero-dependency modern web platform primitives.
+Build Space apps that feel native to the host workbench across desktop, mobile, and web WebViews (Chromium, WebView2, WKWebView, and WebKitGTK), using host-synchronized tokens and zero-dependency modern web platform primitives. For `package.json` manifest rules, capabilities, and the `window.spacekernel` SDK, also load `/app/.agents/skills/space-app-dev/SKILL.md`.
 
 ## 1. Host Design Tokens & `uiKit` Integration
 
@@ -41,11 +41,11 @@ Space apps execute inside `<iframe sandbox="allow-scripts">` (never `allow-same-
 
 | Avoid (Blocked or Broken in Sandbox) | Use Instead |
 | --- | --- |
-| `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie` | `api.vfs` (`/data/*` for synced app state, `/var/*` for device-local cache, `/space/*` for shared Space data) |
-| Raw `fetch()`, `XMLHttpRequest`, `WebSocket` | `api.http` (when `io:http` is declared) or `api.vfs` / `/srv` services |
+| `localStorage`, `sessionStorage`, `IndexedDB`, `document.cookie` | `window.spacekernel.vfs` (`/data/*` for synced app state when `vfs:mount(own_data)` is declared, `/var/*` for device-local cache, `/space/*` when `vfs:mount(files)` is declared) |
+| Raw `fetch()`, `XMLHttpRequest`, `WebSocket` | `window.spacekernel.http` (when `io:http` is declared) or `vfs` / `/srv` services |
 | External CDN fonts, icons, CSS, or scripts | `--ui-font-sans` / `--ui-font-mono`, bundled assets, and inline `<svg>` using `currentColor` |
 | `window.history.pushState(...)` path routing | In-memory view state or URL hash (`#...`) |
-| Inline `onclick="..."` / `eval()` / `new Function()` | `addEventListener(...)` and static ES modules |
+| Inline `<script>...</script>`, classic `<script src="...">`, `onclick="..."`, `eval()`, `new Function()` | External `<script type="module" src="./...">`, `addEventListener(...)`, and static ES modules |
 | Service Workers, Cache API, WebAuthn, Payment Request | Kernel VFS caching and host-mediated capabilities |
 
 ## 3. Cross-Platform WebView-Safe Modern HTML & CSS
@@ -86,4 +86,4 @@ Before finishing a Space app UI, verify:
 2. **Translucent Surface**: No opaque box seams when `data-surface-material="translucent"` is set.
 3. **Narrow & Touch**: Clean layout at `390px` width and comfortable touch targets under `data-pointer="coarse"`, with zero horizontal overflow.
 4. **Keyboard & Screen Reader**: Every interactive control is reachable via `Tab`, shows `:focus-visible`, closes overlays on `Escape`, and announces async status updates cleanly (`role="status"` / `aria-live="polite"`).
-5. **Sandbox Compliance**: Zero calls to `localStorage`, raw `fetch()`, external CDNs, or inline HTML event handlers.
+5. **Sandbox Compliance**: Zero calls to `localStorage`, raw `fetch()`, external CDNs, inline `<script>` blocks, non-module `<script src="...">` tags, or inline HTML event handlers.

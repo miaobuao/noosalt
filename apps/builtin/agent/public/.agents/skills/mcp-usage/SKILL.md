@@ -26,11 +26,11 @@ Configured Remote MCP servers are managed securely on the Host (E2EE synced in P
 
 ## 2. Batching with Code Mode
 
-When querying multiple MCP tools or combining MCP results with local `/ctx/*` files, batch them inside `codemode`:
+When querying multiple MCP tools or combining MCP results with mounted `/open/*` files, batch them inside `codemode`:
 ```js
 const [docs, local] = await Promise.all([
   tools.mcp({ action: "call_tool", server: "context7", tool: "query-docs", arguments: { query: "virtualizer" } }),
-  tools.read({ path: "/ctx/workspace/README.md" }),
+  tools.read({ path: "/open/<handle>/README.md" }),
 ]);
 return { docs: docs.slice(0, 2000), local };
 ```
