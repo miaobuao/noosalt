@@ -1,0 +1,1119 @@
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+
+use bytes::Bytes;
+use node_substrate::{
+    AccessDomainId, DomainControlId, DomainControlOp, DomainTopology, EndpointId, FabricKvOp,
+    NodeError, Role, UserId, WireValue, derive_content_hash,
+};
+
+use super::{
+    DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1,
+    DropPendingEntry, DropPutDecision, DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1,
+    MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, derive_user_drop_bucket, drop_cursor_kv_key,
+    verify_drop_put_ack,
+};
+use crate::engine::FabricBucket;
+use crate::wire::{DropTtlMs, StorageClass};
+
+#[derive(Debug)]
+enum UserPayloadApplyOutcome {
+    Applied { made_progress: bool },
+    PendingDependency,
+    Rejected,
+}
+
+impl crate::engine::FabricNode {
+    /// Client `Drop(Put)` to one custodian over authenticated `PeerLink`.
+    /// Verifies `verified.caps().storage_class != Ephemeral`, `DurableAckV1` signer (`ack_node ==
+    /// verified.peer()`), blind bucket scope, and envelope digest.
+    pub async fn drop_put(
+        &self,
+        custodian: EndpointId,
+        parent_domain: AccessDomainId,
+        bucket: DropBucketId,
+        envelope: DropEnvelopeV1,
+        ttl_ms: DropTtlMs,
+    ) -> Result<DropPutDecision, crate::engine::FabricError> {
+        let envelope_bytes = envelope.to_canonical_bytes();
+        let envelope_digest = derive_content_hash(&envelope_bytes);
+        // Authenticate custodian FIRST and verify membership in `parent_domain` BEFORE
+        // sending any blind envelope or bucket ID (prevents cross-Space metadata leakage!).
+        let (verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
+        if self
+            .node
+            .effective_role(parent_domain, verified.peer().user)?
+            .is_none()
+        {
+            stream.close().await;
+            return Ok(DropPutDecision::Unauthorized);
+        }
+        let req = crate::wire::PeerLinkReq::DropPut {
+            parent_domain,
+            bucket,
+            envelope: Box::new(envelope),
+            ttl_ms,
+        };
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
+        let resp_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| {
+                crate::engine::FabricError::Transport("drop put stream closed before reply".into())
+            })?;
+        stream.close().await;
+        let resp = crate::wire::PeerLinkResp::from_canonical_bytes(&resp_bytes)
+            .map_err(node_substrate::KernelError::from)?;
+        match resp {
+            crate::wire::PeerLinkResp::DropPutOk {
+                ack,
+                seq,
+                custodian_boot_epoch,
+            } => {
+                if verified.caps().storage_class == StorageClass::Ephemeral {
+                    return Ok(DropPutDecision::Rejected);
+                }
+                let Some(verified_ack) =
+                    verify_drop_put_ack(*ack, verified.peer(), bucket, envelope_digest)
+                else {
+                    return Ok(DropPutDecision::Rejected);
+                };
+                Ok(DropPutDecision::Accepted {
+                    ack: Box::new(verified_ack),
+                    seq,
+                    custodian_boot_epoch,
+                })
+            }
+            crate::wire::PeerLinkResp::Unauthorized => Ok(DropPutDecision::Unauthorized),
+            crate::wire::PeerLinkResp::DropQuotaExceeded => Ok(DropPutDecision::QuotaExceeded),
+            _ => Ok(DropPutDecision::Rejected),
+        }
+    }
+
+    /// Seals and sends a sharded RFC 9180 HPKE `drop-user` onboarding/grant/approval payload to `recipient`.
+    pub async fn send_user_drop_hpke(
+        &self,
+        custodian: EndpointId,
+        parent_domain: AccessDomainId,
+        recipient: UserId,
+        payload: &UserDropPayloadV1,
+        ttl_ms: DropTtlMs,
+    ) -> Result<DropPutDecision, crate::engine::FabricError> {
+        let recipient_devices = self.node.user_active_device_hpke_keys(recipient)?;
+        let signer = self.node.local_device()?;
+        let env = self.node.env();
+        let user_env = DropUserEnvelopeV1::seal(
+            parent_domain,
+            recipient,
+            &recipient_devices,
+            payload,
+            &signer,
+            |buf| env.fill_random(buf),
+        )
+        .map_err(node_substrate::KernelError::from)?;
+        let bucket = derive_user_drop_bucket(parent_domain, recipient);
+        self.drop_put(
+            custodian,
+            parent_domain,
+            bucket,
+            DropEnvelopeV1::UserPayload(user_env),
+            ttl_ms,
+        )
+        .await
+    }
+
+    /// Opens a zero-polling long-lived `Drop(Subscribe)` push stream to `custodian`,
+    /// awaits the initial `Hello` (immediately detecting any `boot_epoch` change or `seq` gap
+    /// and triggering fallback `Sync`), and spawns the push receiver task.
+    pub async fn subscribe_drop(
+        self: &std::sync::Arc<Self>,
+        custodian: EndpointId,
+        parent_domain: AccessDomainId,
+        buckets: Vec<DropBucketId>,
+    ) -> Result<tokio::task::JoinHandle<()>, crate::engine::FabricError> {
+        let (_verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
+        let subscriptions: Vec<DropSubscribeCursor> = {
+            let st = self
+                .drop
+                .lock()
+                .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
+            buckets
+                .iter()
+                .map(|&bucket| DropSubscribeCursor {
+                    bucket,
+                    cursor: st
+                        .cursors
+                        .get(&(custodian, bucket))
+                        .copied()
+                        .unwrap_or_default(),
+                })
+                .collect()
+        };
+        let req = crate::wire::PeerLinkReq::DropSubscribe {
+            parent_domain,
+            subscriptions,
+        };
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
+
+        // Synchronously await initial Hello so boot_epoch / gap detection completes immediately!
+        let hello_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| {
+                crate::engine::FabricError::Transport("drop subscribe closed before hello".into())
+            })?;
+        let subscribed_set: BTreeSet<DropBucketId> = buckets.iter().copied().collect();
+        let hello = DropStreamFrame::from_canonical_bytes(&hello_bytes)
+            .map_err(node_substrate::KernelError::from)?;
+        let custodian_boot_epoch = match hello {
+            DropStreamFrame::Hello {
+                custodian_boot_epoch,
+                watermarks,
+            } => {
+                self.process_drop_hello(
+                    custodian,
+                    custodian_boot_epoch,
+                    &watermarks,
+                    &subscribed_set,
+                )
+                .await?;
+                custodian_boot_epoch
+            }
+            DropStreamFrame::Unauthorized => return Err(crate::engine::FabricError::Unauthorized),
+            DropStreamFrame::Item { .. } => {
+                return Err(crate::engine::FabricError::Transport(
+                    "unexpected item before drop hello".into(),
+                ));
+            }
+        };
+
+        let fabric = std::sync::Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            while let Ok(Some(bytes)) = stream.recv_frame().await {
+                let Ok(DropStreamFrame::Item {
+                    bucket,
+                    seq,
+                    envelope,
+                }) = DropStreamFrame::from_canonical_bytes(&bytes)
+                else {
+                    break;
+                };
+                // Reject unsolicited items for buckets not in this subscription!
+                if !subscribed_set.contains(&bucket) {
+                    break;
+                }
+                // NEVER skip an unpersisted item (`seq = N`) and advance cursor on `N+1`!
+                // Any transient/full-queue/lock failure breaks & closes the stream so reconnect retries `N`.
+                if fabric
+                    .handle_inbound_drop_item(
+                        custodian,
+                        custodian_boot_epoch,
+                        bucket,
+                        seq,
+                        *envelope,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            stream.close().await;
+        });
+        Ok(handle)
+    }
+
+    async fn process_drop_hello(
+        &self,
+        custodian: EndpointId,
+        custodian_boot_epoch: NonZeroU64,
+        watermarks: &[DropBucketWatermark],
+        subscribed_buckets: &BTreeSet<DropBucketId>,
+    ) -> Result<(), crate::engine::FabricError> {
+        let mut cursor_ops = Vec::new();
+        let mut staged_cursors = Vec::new();
+        let mut gap_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
+        let mut gap_events = Vec::new();
+
+        {
+            let st = self
+                .drop
+                .lock()
+                .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
+            for wm in watermarks {
+                if !subscribed_buckets.contains(&wm.bucket) {
+                    continue;
+                }
+                let prev = st
+                    .cursors
+                    .get(&(custodian, wm.bucket))
+                    .copied()
+                    .unwrap_or_default();
+                let prev_last_seq = prev.last_seq();
+                let prev_boot_epoch = prev.boot_epoch();
+                let boot_changed =
+                    prev_boot_epoch.is_some_and(|epoch| epoch != custodian_boot_epoch);
+                let latest_seq = wm.range.latest_seq();
+                let min_available = wm.range.min_available_seq();
+                // Detect ALL gap cases:
+                // 1. Live watermark trimmed past `prev_last_seq + 1`
+                // 2. Bucket emptied after expiry while `latest_seq > prev_last_seq`
+                // 3. Same `boot_epoch` rollback (`latest_seq < prev_last_seq`)
+                let seq_gap = match wm.range {
+                    DropBucketRange::Retained { min_available, .. }
+                        if prev_last_seq.saturating_add(1) < min_available.get() =>
+                    {
+                        true
+                    }
+                    DropBucketRange::Empty { latest_seq } if latest_seq > prev_last_seq => true,
+                    _ => !boot_changed && latest_seq < prev_last_seq,
+                };
+
+                if boot_changed || seq_gap {
+                    let observed_seq = min_available.map_or(latest_seq, NonZeroU64::get);
+                    let expected_seq =
+                        NonZeroU64::new(prev_last_seq.saturating_add(1)).unwrap_or(NonZeroU64::MAX);
+                    gap_events.push(crate::facade::FabricEvent::DropGapDetected {
+                        custodian,
+                        bucket: wm.bucket,
+                        prev_boot_epoch,
+                        new_boot_epoch: custodian_boot_epoch,
+                        expected_seq,
+                        observed_seq,
+                    });
+                    if let Some(&dom) = st.bucket_domain_map.get(&wm.bucket) {
+                        gap_domains.insert(dom);
+                    }
+                }
+
+                let next_last_seq = if boot_changed {
+                    0
+                } else if let DropBucketRange::Retained { min_available, .. } = wm.range
+                    && prev_last_seq.saturating_add(1) < min_available.get()
+                {
+                    min_available.get().saturating_sub(1)
+                } else if matches!(wm.range, DropBucketRange::Empty { .. })
+                    && latest_seq > prev_last_seq
+                {
+                    latest_seq
+                } else if !boot_changed && latest_seq < prev_last_seq {
+                    min_available.map_or(0, |m| m.get().saturating_sub(1))
+                } else {
+                    prev_last_seq
+                };
+                let next_cursor = DropCursorState::Anchored {
+                    custodian_boot_epoch,
+                    last_seq: next_last_seq,
+                };
+                if next_cursor != prev {
+                    staged_cursors.push(((custodian, wm.bucket), next_cursor));
+                    cursor_ops.push(FabricKvOp::Put {
+                        bucket: FabricBucket::DropCursors as u8,
+                        key: drop_cursor_kv_key(custodian, wm.bucket),
+                        value: Bytes::from(next_cursor.to_canonical_bytes()),
+                    });
+                }
+            }
+        }
+
+        // Persist-Before-Commit: atomically commit cursor updates AND durable gap-sync domains
+        // to FabricKv FIRST so any partition/reboot during fallback Sync never loses gap recovery!
+        for &domain in &gap_domains {
+            cursor_ops.push(FabricKvOp::Put {
+                bucket: FabricBucket::DropGapSync as u8,
+                key: domain.as_bytes().to_vec(),
+                value: Bytes::from_static(&[1]),
+            });
+        }
+        if !cursor_ops.is_empty() {
+            self.node.fabric_kv().commit(cursor_ops).await?;
+            if let Ok(mut st) = self.drop.lock() {
+                for (k, v) in staged_cursors {
+                    st.cursors.insert(k, v);
+                }
+                for &domain in &gap_domains {
+                    st.pending_gap_sync_domains.insert(domain);
+                }
+            }
+        }
+
+        for ev in gap_events {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(ev);
+        }
+        // Fallback Sync on boot_epoch change or seq gap! Clear durable marker ONLY on actual success.
+        if !gap_domains.is_empty() {
+            let peers = self.known_peers_snapshot();
+            for domain in gap_domains {
+                let mut synced_any = false;
+                for &peer in &peers {
+                    if self.sync_with_peer(peer, domain).await.is_ok() {
+                        synced_any = true;
+                    }
+                }
+                if synced_any {
+                    self.clear_drop_gap_sync_domain(domain).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_user_drop_envelope(
+        &self,
+        user_env: &DropUserEnvelopeV1,
+    ) -> Result<UserPayloadApplyOutcome, crate::engine::FabricError> {
+        // Authenticate `uploader` is an active device in `Kernel.users` AND active member of `parent_domain`!
+        if !self.node.is_device_active(user_env.uploader)?
+            || self
+                .node
+                .effective_role(user_env.parent_domain, user_env.uploader.user)?
+                .is_none()
+        {
+            return Ok(UserPayloadApplyOutcome::Rejected);
+        }
+        let local_dev = self.node.local_device()?;
+        let Ok(payload) = user_env.open_for_device(&local_dev) else {
+            return Ok(UserPayloadApplyOutcome::Rejected);
+        };
+
+        match &payload {
+            UserDropPayloadV1::ChildDomainInvite {
+                child_domain,
+                parent_domain,
+                domain_controls,
+                phase_secrets,
+                ..
+            } => {
+                // Strict structural & parent-domain binding BEFORE applying anything!
+                if *parent_domain != user_env.parent_domain || domain_controls.is_empty() {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                if domain_controls.iter().any(|dc| dc.domain != *child_domain) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                let first_is_matching_child_genesis = matches!(
+                    &domain_controls[0].op,
+                    DomainControlOp::Genesis { spec, .. }
+                        if spec.domain == *child_domain
+                            && spec.parent_domain() == Some(user_env.parent_domain)
+                );
+                if !first_is_matching_child_genesis {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+
+                // Atomic pure dry-run BEFORE committing any state!
+                // Verifies the entire control chain AND confirms `uploader` is genuinely a
+                // Manager/Owner of `child_domain` with ZERO partial mutation on unauthorized invites.
+                let preview_role = match self.node.preview_domain_controls_effective_role(
+                    *child_domain,
+                    domain_controls,
+                    user_env.uploader.user,
+                ) {
+                    Ok(role) => role,
+                    Err(NodeError::Kernel(
+                        node_substrate::KernelError::UnknownDomain
+                        | node_substrate::KernelError::InvalidControlChain
+                        | node_substrate::KernelError::MissingParentControlAnchor,
+                    )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                    Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                        return Err(err.into());
+                    }
+                    Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                };
+                if !preview_role.is_some_and(Role::is_manager_or_owner) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+
+                let mut made_progress = false;
+                for dc in domain_controls {
+                    match self.node.apply_domain_control(dc.clone()).await {
+                        Ok(head) => {
+                            made_progress = true;
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "watch channel may have no subscribers"
+                            )]
+                            let _ = self.events_tx.send(
+                                crate::facade::FabricEvent::DomainControlUpdated {
+                                    domain: *child_domain,
+                                    head,
+                                },
+                            );
+                        }
+                        Err(NodeError::Kernel(
+                            node_substrate::KernelError::UnknownDomain
+                            | node_substrate::KernelError::InvalidControlChain
+                            | node_substrate::KernelError::MissingParentControlAnchor,
+                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    }
+                }
+
+                // Re-verify post-commit effective role as defense-in-depth before registering secrets.
+                let uploader_child_role = self
+                    .node
+                    .effective_role(*child_domain, user_env.uploader.user)?;
+                if !uploader_child_role.is_some_and(Role::is_manager_or_owner) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+
+                // Collect valid control IDs actually present on `child_domain`; NEVER register
+                // secrets for unknown phases or overwrite existing `(child_domain, cid)` secrets!
+                let valid_cids: BTreeSet<DomainControlId> = self
+                    .node
+                    .domain_control_records(*child_domain)?
+                    .into_iter()
+                    .map(|dc| dc.control_id())
+                    .collect();
+                for (&cid, sec) in phase_secrets {
+                    if !valid_cids.contains(&cid) {
+                        continue;
+                    }
+                    if self.node.domain_phase_secret(*child_domain, cid)?.is_some() {
+                        // Write-once immutability: never overwrite an already-registered PhaseSecret!
+                        continue;
+                    }
+                    if self
+                        .node
+                        .register_phase_secret(*child_domain, cid, sec.clone())
+                        .await
+                        .is_err()
+                    {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                }
+                self.refresh_or_leave_domain_topic(*child_domain).await?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self
+                    .events_tx
+                    .send(crate::facade::FabricEvent::DropUserPayloadReceived {
+                        parent_domain: user_env.parent_domain,
+                        uploader: user_env.uploader,
+                        payload: Box::new(payload),
+                    });
+                Ok(UserPayloadApplyOutcome::Applied { made_progress })
+            }
+            UserDropPayloadV1::GovernanceProposal { .. } => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self
+                    .events_tx
+                    .send(crate::facade::FabricEvent::DropUserPayloadReceived {
+                        parent_domain: user_env.parent_domain,
+                        uploader: user_env.uploader,
+                        payload: Box::new(payload),
+                    });
+                Ok(UserPayloadApplyOutcome::Applied {
+                    made_progress: false,
+                })
+            }
+            UserDropPayloadV1::PhaseSecretUpdate {
+                domain,
+                domain_controls,
+                phase_secrets,
+            } => {
+                if domain_controls.iter().any(|dc| dc.domain != *domain) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                // Verify strict parent_domain binding BEFORE applying ANY domain_controls!
+                // A `PhaseSecretUpdate` delivered via `user_env.parent_domain` may ONLY target
+                // `user_env.parent_domain` itself (root) or a managed child whose `parent_domain == user_env.parent_domain`.
+                let existing_dom = self.node.domain_state(*domain)?;
+                let genesis_parent_ok = match &existing_dom {
+                    Some(dom_state) => match dom_state.genesis().topology {
+                        DomainTopology::ManagedChild { parent_domain, .. } => {
+                            parent_domain == user_env.parent_domain
+                        }
+                        DomainTopology::Root => *domain == user_env.parent_domain,
+                    },
+                    None => match domain_controls.first().map(|dc| &dc.op) {
+                        Some(DomainControlOp::Genesis { spec, .. }) => {
+                            spec.domain == *domain
+                                && match spec.topology {
+                                    DomainTopology::ManagedChild { parent_domain, .. } => {
+                                        parent_domain == user_env.parent_domain
+                                    }
+                                    DomainTopology::Root => *domain == user_env.parent_domain,
+                                }
+                        }
+                        _ => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                    },
+                };
+                if !genesis_parent_ok {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+                // Only the Domain Owner rotates & distributes PhaseSecrets (plus L1 verifies phase_secret_commit).
+                if !domain_controls.is_empty() {
+                    let preview_role = match self.node.preview_domain_controls_effective_role(
+                        *domain,
+                        domain_controls,
+                        user_env.uploader.user,
+                    ) {
+                        Ok(role) => role,
+                        Err(NodeError::Kernel(
+                            node_substrate::KernelError::UnknownDomain
+                            | node_substrate::KernelError::InvalidControlChain
+                            | node_substrate::KernelError::MissingParentControlAnchor,
+                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    };
+                    if preview_role != Some(Role::Owner) {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                } else {
+                    let role = self.node.effective_role(*domain, user_env.uploader.user)?;
+                    if role != Some(Role::Owner) {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                }
+
+                let mut made_progress = false;
+                for dc in domain_controls {
+                    match self.node.apply_domain_control(dc.clone()).await {
+                        Ok(head) => {
+                            made_progress = true;
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "watch channel may have no subscribers"
+                            )]
+                            let _ = self.events_tx.send(
+                                crate::facade::FabricEvent::DomainControlUpdated {
+                                    domain: *domain,
+                                    head,
+                                },
+                            );
+                        }
+                        Err(NodeError::Kernel(
+                            node_substrate::KernelError::UnknownDomain
+                            | node_substrate::KernelError::InvalidControlChain
+                            | node_substrate::KernelError::MissingParentControlAnchor,
+                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
+                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    }
+                }
+
+                // Re-verify post-commit authority & parent binding before registering phase secrets.
+                if let Some(dom_state) = self.node.domain_state(*domain)? {
+                    let parent_ok = match dom_state.genesis().topology {
+                        DomainTopology::ManagedChild { parent_domain, .. } => {
+                            parent_domain == user_env.parent_domain
+                        }
+                        DomainTopology::Root => *domain == user_env.parent_domain,
+                    };
+                    if !parent_ok {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                }
+                if self.node.effective_role(*domain, user_env.uploader.user)? != Some(Role::Owner) {
+                    return Ok(UserPayloadApplyOutcome::Rejected);
+                }
+
+                let valid_cids: BTreeSet<DomainControlId> = self
+                    .node
+                    .domain_control_records(*domain)?
+                    .into_iter()
+                    .map(|dc| dc.control_id())
+                    .collect();
+                for (&cid, sec) in phase_secrets {
+                    if !valid_cids.contains(&cid) {
+                        continue;
+                    }
+                    if self.node.domain_phase_secret(*domain, cid)?.is_some() {
+                        continue;
+                    }
+                    // L1 verifies cryptographic `phase_secret_commit`; reject forged secrets cleanly.
+                    if self
+                        .node
+                        .register_phase_secret(*domain, cid, sec.clone())
+                        .await
+                        .is_err()
+                    {
+                        return Ok(UserPayloadApplyOutcome::Rejected);
+                    }
+                    made_progress = true;
+                }
+                self.refresh_or_leave_domain_topic(*domain).await?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self
+                    .events_tx
+                    .send(crate::facade::FabricEvent::DropUserPayloadReceived {
+                        parent_domain: user_env.parent_domain,
+                        uploader: user_env.uploader,
+                        payload: Box::new(payload),
+                    });
+                Ok(UserPayloadApplyOutcome::Applied { made_progress })
+            }
+        }
+    }
+
+    pub(super) async fn handle_inbound_drop_item(
+        &self,
+        custodian: EndpointId,
+        custodian_boot_epoch: NonZeroU64,
+        bucket: DropBucketId,
+        seq: NonZeroU64,
+        envelope: DropEnvelopeV1,
+    ) -> Result<(), crate::engine::FabricError> {
+        let _recv_gate = self.drop_recv_gate.lock().await;
+
+        let prev = self.drop_cursor(custodian, bucket).unwrap_or_default();
+        let prev_last_seq = prev.last_seq();
+        let prev_boot_epoch = prev.boot_epoch();
+        if prev_boot_epoch == Some(custodian_boot_epoch) && seq.get() <= prev_last_seq {
+            return Ok(());
+        }
+
+        // Detect live sequence gap -> emit event & defer fallback Sync until `_recv_gate` is released
+        // (avoids reentrant self-deadlock when `sync_with_peer` calls `drain_pending_dependencies`).
+        let expected_seq =
+            NonZeroU64::new(prev_last_seq.saturating_add(1)).unwrap_or(NonZeroU64::MAX);
+        let gap_sync_domain = if seq > expected_seq {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self
+                .events_tx
+                .send(crate::facade::FabricEvent::DropGapDetected {
+                    custodian,
+                    bucket,
+                    prev_boot_epoch,
+                    new_boot_epoch: custodian_boot_epoch,
+                    expected_seq,
+                    observed_seq: seq.get(),
+                });
+            self.drop
+                .lock()
+                .ok()
+                .and_then(|st| st.bucket_domain_map.get(&bucket).copied())
+        } else {
+            None
+        };
+
+        let next_cursor = DropCursorState::Anchored {
+            custodian_boot_epoch,
+            last_seq: seq.get(),
+        };
+        let cursor_op = FabricKvOp::Put {
+            bucket: FabricBucket::DropCursors as u8,
+            key: drop_cursor_kv_key(custodian, bucket),
+            value: Bytes::from(next_cursor.to_canonical_bytes()),
+        };
+
+        let item_id = envelope.item_id();
+        let has_pending_capacity = self
+            .drop
+            .lock()
+            .map(|st| {
+                st.pending_deps.contains_key(&item_id)
+                    || st.pending_deps.len() < MAX_PENDING_DEP_QUEUE
+            })
+            .unwrap_or(false);
+
+        let mut made_progress = false;
+        match envelope {
+            DropEnvelopeV1::DomainRecord(rec) => {
+                let dom = rec.context.domain;
+                let obj = rec.context.object;
+                let mut staged_pending: Option<DropPendingEntry> = None;
+
+                // Single ACID L2 transaction binding Admit | PendingDependency | DeterministicallyRejected
+                // with durable cursor advance (ZERO head-of-line blocking!).
+                // If PendingDependency queue is FULL, commits NEITHER pending nor cursor -> zero silent loss!
+                let outcome = self
+                    .node
+                    .admit_record_with_outcome_ops(
+                        rec.clone(),
+                        node_substrate::AdmissionOrigin::Remote,
+                        |outcome| match outcome {
+                            node_substrate::AcceptOutcome::PendingDependency { .. } => {
+                                if has_pending_capacity {
+                                    let entry = DropPendingEntry {
+                                        item_id,
+                                        bucket,
+                                        envelope: DropEnvelopeV1::DomainRecord(rec),
+                                    };
+                                    let encoded = Bytes::from(entry.to_canonical_bytes());
+                                    staged_pending = Some(entry);
+                                    vec![
+                                        cursor_op.clone(),
+                                        FabricKvOp::Put {
+                                            bucket: FabricBucket::PendingDeps as u8,
+                                            key: item_id.as_bytes().to_vec(),
+                                            value: encoded,
+                                        },
+                                    ]
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            node_substrate::AcceptOutcome::Admitted { .. }
+                            | node_substrate::AcceptOutcome::DeterministicallyRejected(_)
+                            | node_substrate::AcceptOutcome::RoutedToLocalWork(_) => {
+                                vec![cursor_op.clone()]
+                            }
+                        },
+                    )
+                    .await?;
+
+                if matches!(
+                    outcome,
+                    node_substrate::AcceptOutcome::PendingDependency { .. }
+                ) && !has_pending_capacity
+                {
+                    return Err(crate::engine::FabricError::Transport(
+                        "pending dependency queue full".into(),
+                    ));
+                }
+
+                if let Ok(mut st) = self.drop.lock() {
+                    st.cursors.insert((custodian, bucket), next_cursor);
+                    if let Some(pending_entry) = staged_pending {
+                        st.pending_deps.insert(item_id, pending_entry);
+                    }
+                }
+                if let node_substrate::AcceptOutcome::Admitted { record_id, .. } = outcome {
+                    made_progress = true;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "watch channel may have no subscribers"
+                    )]
+                    let _ = self
+                        .events_tx
+                        .send(crate::facade::FabricEvent::RecordAccepted {
+                            domain: dom,
+                            object: obj,
+                            record_id,
+                        });
+                }
+            }
+            DropEnvelopeV1::DomainControl(dc) => {
+                let dom = dc.domain;
+                match self
+                    .node
+                    .apply_domain_control_with_fabric_ops(dc.clone(), vec![cursor_op.clone()])
+                    .await
+                {
+                    Ok(head) => {
+                        made_progress = true;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                        }
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort topic refresh/leave after drop domain control"
+                        )]
+                        let _ = self.refresh_or_leave_domain_topic(dom).await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ =
+                            self.events_tx
+                                .send(crate::facade::FabricEvent::DomainControlUpdated {
+                                    domain: dom,
+                                    head,
+                                });
+                    }
+                    Err(NodeError::Kernel(
+                        node_substrate::KernelError::UnknownDomain
+                        | node_substrate::KernelError::InvalidControlChain
+                        | node_substrate::KernelError::MissingParentControlAnchor,
+                    )) => {
+                        if !has_pending_capacity {
+                            return Err(crate::engine::FabricError::Transport(
+                                "pending dependency queue full".into(),
+                            ));
+                        }
+                        let pending_entry = DropPendingEntry {
+                            item_id,
+                            bucket,
+                            envelope: DropEnvelopeV1::DomainControl(dc),
+                        };
+                        let ops = vec![
+                            cursor_op,
+                            FabricKvOp::Put {
+                                bucket: FabricBucket::PendingDeps as u8,
+                                key: item_id.as_bytes().to_vec(),
+                                value: Bytes::from(pending_entry.to_canonical_bytes()),
+                            },
+                        ];
+                        self.node.fabric_kv().commit(ops).await?;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                            st.pending_deps.insert(item_id, pending_entry);
+                        }
+                    }
+                    Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                        // Transient storage/lock error: NEVER advance cursor or drop item!
+                        return Err(err.into());
+                    }
+                    Err(_) => {
+                        // Deterministically invalid control record -> advance cursor without HOL stall.
+                        self.node.fabric_kv().commit(vec![cursor_op]).await?;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                        }
+                    }
+                }
+            }
+            DropEnvelopeV1::UserPayload(user_env) => {
+                match self.apply_user_drop_envelope(&user_env).await? {
+                    UserPayloadApplyOutcome::Applied {
+                        made_progress: prog,
+                    } => {
+                        made_progress = prog;
+                        self.node.fabric_kv().commit(vec![cursor_op]).await?;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                        }
+                    }
+                    UserPayloadApplyOutcome::PendingDependency => {
+                        if !has_pending_capacity {
+                            return Err(crate::engine::FabricError::Transport(
+                                "pending dependency queue full".into(),
+                            ));
+                        }
+                        let pending_entry = DropPendingEntry {
+                            item_id,
+                            bucket,
+                            envelope: DropEnvelopeV1::UserPayload(user_env),
+                        };
+                        let ops = vec![
+                            cursor_op,
+                            FabricKvOp::Put {
+                                bucket: FabricBucket::PendingDeps as u8,
+                                key: item_id.as_bytes().to_vec(),
+                                value: Bytes::from(pending_entry.to_canonical_bytes()),
+                            },
+                        ];
+                        self.node.fabric_kv().commit(ops).await?;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                            st.pending_deps.insert(item_id, pending_entry);
+                        }
+                    }
+                    UserPayloadApplyOutcome::Rejected => {
+                        // Deterministically unauthorized/not-for-this-device -> advance cursor cleanly.
+                        self.node.fabric_kv().commit(vec![cursor_op]).await?;
+                        if let Ok(mut st) = self.drop.lock() {
+                            st.cursors.insert((custodian, bucket), next_cursor);
+                        }
+                    }
+                }
+            }
+        }
+
+        if made_progress {
+            let _ = self.drain_pending_dependencies_unlocked().await?;
+        }
+        // Release `_recv_gate` BEFORE any network `sync_with_peer` (which calls `drain_pending_dependencies`)
+        // to eliminate reentrant self-deadlock and avoid holding the local receive gate across network I/O.
+        drop(_recv_gate);
+
+        if let Some(domain) = gap_sync_domain {
+            self.node
+                .fabric_kv()
+                .commit(vec![FabricKvOp::Put {
+                    bucket: FabricBucket::DropGapSync as u8,
+                    key: domain.as_bytes().to_vec(),
+                    value: Bytes::from_static(&[1]),
+                }])
+                .await?;
+            if let Ok(mut st) = self.drop.lock() {
+                st.pending_gap_sync_domains.insert(domain);
+            }
+            let mut synced_any = false;
+            for peer in self.known_peers_snapshot() {
+                if self.sync_with_peer(peer, domain).await.is_ok() {
+                    synced_any = true;
+                }
+            }
+            if synced_any {
+                self.clear_drop_gap_sync_domain(domain).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-enters L1 `Kernel::accept_record` / `apply_domain_control` / `apply_user_drop_envelope`
+    /// for all durably staged `PendingDependency` items in a fixed-point loop until no more
+    /// dependencies unblock (supports reverse chains up to `MAX_PENDING_DEP_QUEUE`).
+    pub async fn drain_pending_dependencies(&self) -> Result<usize, crate::engine::FabricError> {
+        let _recv_gate = self.drop_recv_gate.lock().await;
+        self.drain_pending_dependencies_unlocked().await
+    }
+
+    async fn drain_pending_dependencies_unlocked(
+        &self,
+    ) -> Result<usize, crate::engine::FabricError> {
+        let mut admitted_total: usize = 0;
+        for _ in 0..=MAX_PENDING_DEP_QUEUE {
+            let entries: Vec<DropPendingEntry> = self.pending_drop_dependencies();
+            if entries.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for entry in entries {
+                let del_op = FabricKvOp::Delete {
+                    bucket: FabricBucket::PendingDeps as u8,
+                    key: entry.item_id.as_bytes().to_vec(),
+                };
+                match entry.envelope {
+                    DropEnvelopeV1::DomainRecord(rec) => {
+                        let dom = rec.context.domain;
+                        let obj = rec.context.object;
+                        let outcome = self
+                            .node
+                            .admit_record_with_outcome_ops(
+                                rec,
+                                node_substrate::AdmissionOrigin::Remote,
+                                |out| match out {
+                                    node_substrate::AcceptOutcome::Admitted { .. }
+                                    | node_substrate::AcceptOutcome::DeterministicallyRejected(_)
+                                    | node_substrate::AcceptOutcome::RoutedToLocalWork(_) => {
+                                        vec![del_op.clone()]
+                                    }
+                                    node_substrate::AcceptOutcome::PendingDependency { .. } => {
+                                        Vec::new()
+                                    }
+                                },
+                            )
+                            .await?;
+                        match outcome {
+                            node_substrate::AcceptOutcome::Admitted { record_id, .. } => {
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                progressed = true;
+                                admitted_total = admitted_total.saturating_add(1);
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "watch channel may have no subscribers"
+                                )]
+                                let _ = self.events_tx.send(
+                                    crate::facade::FabricEvent::RecordAccepted {
+                                        domain: dom,
+                                        object: obj,
+                                        record_id,
+                                    },
+                                );
+                            }
+                            node_substrate::AcceptOutcome::DeterministicallyRejected(_)
+                            | node_substrate::AcceptOutcome::RoutedToLocalWork(_) => {
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                progressed = true;
+                            }
+                            node_substrate::AcceptOutcome::PendingDependency { .. } => {}
+                        }
+                    }
+                    DropEnvelopeV1::DomainControl(dc) => {
+                        let dom = dc.domain;
+                        match self
+                            .node
+                            .apply_domain_control_with_fabric_ops(dc, vec![del_op.clone()])
+                            .await
+                        {
+                            Ok(head) => {
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                progressed = true;
+                                admitted_total = admitted_total.saturating_add(1);
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort topic refresh/leave after pending domain control drain"
+                                )]
+                                let _ = self.refresh_or_leave_domain_topic(dom).await;
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "watch channel may have no subscribers"
+                                )]
+                                let _ = self.events_tx.send(
+                                    crate::facade::FabricEvent::DomainControlUpdated {
+                                        domain: dom,
+                                        head,
+                                    },
+                                );
+                            }
+                            Err(NodeError::Kernel(
+                                node_substrate::KernelError::UnknownDomain
+                                | node_substrate::KernelError::InvalidControlChain
+                                | node_substrate::KernelError::MissingParentControlAnchor,
+                            )) => {}
+                            Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
+                                return Err(err.into());
+                            }
+                            Err(_) => {
+                                self.node.fabric_kv().commit(vec![del_op]).await?;
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                progressed = true;
+                            }
+                        }
+                    }
+                    DropEnvelopeV1::UserPayload(user_env) => {
+                        match self.apply_user_drop_envelope(&user_env).await? {
+                            UserPayloadApplyOutcome::Applied { made_progress } => {
+                                self.node.fabric_kv().commit(vec![del_op]).await?;
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                if made_progress {
+                                    progressed = true;
+                                    admitted_total = admitted_total.saturating_add(1);
+                                }
+                            }
+                            UserPayloadApplyOutcome::PendingDependency => {}
+                            UserPayloadApplyOutcome::Rejected => {
+                                self.node.fabric_kv().commit(vec![del_op]).await?;
+                                if let Ok(mut st) = self.drop.lock() {
+                                    st.pending_deps.remove(&entry.item_id);
+                                }
+                                progressed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(admitted_total)
+    }
+
+    // ==================== Separated `OfflineDeliveryObligation` ====================
+}
