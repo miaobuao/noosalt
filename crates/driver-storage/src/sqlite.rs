@@ -469,6 +469,8 @@ impl RawStorePort for SqliteRawStore {
                 // barriers on every single commit.
                 match std::fs::metadata(&*wal_path) {
                     Ok(meta) => {
+                        #[cfg(not(unix))]
+                        let _ = meta;
                         #[cfg(unix)]
                         let needs_dir_and_wal_sync = {
                             let id = file_identity(&meta);

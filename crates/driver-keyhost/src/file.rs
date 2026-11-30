@@ -9,6 +9,7 @@
 //!   clobbering an existing target (`renameat_with(NOREPLACE)` or `linkat` + `unlinkat`) + parent fsync.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -117,11 +118,16 @@ impl FileKeyPort {
         let meta = file
             .metadata()
             .map_err(|e| HalError::Key(format!("fstat key file: {e}")))?;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "st_dev is i32 on Darwin and u64 on Linux"
+        )]
+        let stat_dev = u64::try_from(stat.st_dev).ok();
         if !meta.is_file()
             || meta.nlink() != 1
             || (meta.permissions().mode() & 0o077) != 0
             || meta.len() > MAX_KEY_FILE_BYTES
-            || meta.dev() != stat.st_dev
+            || stat_dev != Some(meta.dev())
             || meta.ino() != stat.st_ino
         {
             return Err(HalError::Key(

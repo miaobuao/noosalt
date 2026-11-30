@@ -32,11 +32,15 @@ export function parseKaniCrateSpecs(rawArgs) {
  * Splits `totalCpus` evenly across `slotCount` concurrent Kani slots so active CBMC
  * processes stay bounded by available CPU cores without starving or oversubscribing.
  */
-export function computeSlotJobBudgets(totalCpus, slotCount) {
+export function computeSlotJobBudgets(totalCpus, slotCount, maxTotalJobs = null) {
   const cpus = Math.max(1, totalCpus);
-  const slots = Math.max(1, slotCount);
-  const base = Math.max(1, Math.floor(cpus / slots));
-  const rem = Math.max(0, cpus - base * slots);
+  const cappedTotal =
+    Number.isInteger(maxTotalJobs) && maxTotalJobs > 0
+      ? Math.min(cpus, maxTotalJobs)
+      : cpus;
+  const slots = Math.max(1, Math.min(slotCount, cappedTotal));
+  const base = Math.max(1, Math.floor(cappedTotal / slots));
+  const rem = Math.max(0, cappedTotal - base * slots);
   return Array.from({ length: slots }, (_, idx) => base + (idx < rem ? 1 : 0));
 }
 
@@ -93,12 +97,22 @@ export async function runParallelKani({
     throw new Error('No Kani crate specs provided.');
   }
   const cpuCount = Math.max(1, os.cpus().length);
+  const envMaxJobs = process.env.KANI_MAX_JOBS
+    ? Number.parseInt(process.env.KANI_MAX_JOBS, 10)
+    : null;
+  // Cap concurrent CBMC solvers to 1 on low-RAM hosts (e.g. 7 GiB GitHub runners) to prevent OOM.
+  const maxTotalJobs =
+    Number.isInteger(envMaxJobs) && envMaxJobs > 0
+      ? envMaxJobs
+      : os.totalmem() <= 10 * 1024 ** 3
+        ? 1
+        : null;
   const envSlots = process.env.KANI_SLOTS ? Number.parseInt(process.env.KANI_SLOTS, 10) : null;
   const defaultSlots = Math.min(
     specs.length,
     Math.min(3, Math.max(1, Math.floor(cpuCount / 4))),
   );
-  const slotCount = Math.min(
+  const requestedSlots = Math.min(
     specs.length,
     Number.isInteger(slots) && slots > 0
       ? slots
@@ -106,7 +120,8 @@ export async function runParallelKani({
         ? envSlots
         : defaultSlots,
   );
-  const slotBudgets = computeSlotJobBudgets(cpuCount, slotCount);
+  const slotBudgets = computeSlotJobBudgets(cpuCount, requestedSlots, maxTotalJobs);
+  const slotCount = slotBudgets.length;
   const baseTargetDir = process.env.CARGO_TARGET_DIR
     ? path.resolve(process.env.CARGO_TARGET_DIR)
     : path.join(repoRoot, 'target');

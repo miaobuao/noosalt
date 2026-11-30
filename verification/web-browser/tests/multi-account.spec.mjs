@@ -107,8 +107,18 @@ test("multi-account switching, isolation, persistence, and removal", async ({ pa
     .or(page.getByRole("button", { name: "Remove local account" }))
     .first()
     .click();
-  await page.getByRole("button", { name: "Remove local account", exact: true }).last().waitFor({ timeout: 15000 });
-  await page.getByRole("button", { name: "Remove local account", exact: true }).last().click();
+  // Wait for the confirmation dialog (distinct from the Account Switcher and popup menu by its
+  // Cancel button) before clicking Remove local account, avoiding fade-out races on CI runners.
+  const confirmDialog = page.getByRole("dialog").filter({
+    has: page.getByRole("button", { name: "Cancel", exact: true }),
+  });
+  await confirmDialog.waitFor({ timeout: 15000 });
+  const confirmRemoveBtn = confirmDialog.getByRole("button", {
+    name: "Remove local account",
+    exact: true,
+  });
+  await confirmRemoveBtn.waitFor({ timeout: 15000 });
+  await confirmRemoveBtn.click();
   await page.getByRole("group", { name: /Account Beta/ }).waitFor({ state: "detached", timeout: 25000 });
   await page.getByRole("button", { name: "Close", exact: true }).last().click();
   await waitForSpaceVolume(page, "Alpha Space", { timeout: 15000 });
