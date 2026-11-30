@@ -12,6 +12,8 @@
 //!    propagation, and `AdvanceParentAnchor` cascade stripping.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
@@ -57,6 +59,60 @@ fn next_permutation<T: Ord>(slice: &mut [T]) -> bool {
     slice.swap(i, j);
     slice[i + 1..].reverse();
     true
+}
+
+/// Visits every permutation of `0..n` exactly once and returns the total count.
+/// Shards by leading element across OS threads on native targets so all `7! = 5,040`
+/// permutations run in parallel without omitting any ordering.
+fn for_each_permutation_parallel<F>(n: usize, check: F) -> usize
+where
+    F: Fn(&[usize]) + Sync,
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if n <= 1 {
+            let order: Vec<usize> = (0..n).collect();
+            check(&order);
+            return 1;
+        }
+        let total = AtomicUsize::new(0);
+        let check_ref = &check;
+        let total_ref = &total;
+        std::thread::scope(|scope| {
+            for first in 0..n {
+                scope.spawn(move || {
+                    let mut rest: Vec<usize> = (0..n).filter(|&x| x != first).collect();
+                    let mut order = Vec::with_capacity(n);
+                    let mut local_count = 0usize;
+                    loop {
+                        order.clear();
+                        order.push(first);
+                        order.extend_from_slice(&rest);
+                        check_ref(&order);
+                        local_count += 1;
+                        if !next_permutation(&mut rest) {
+                            break;
+                        }
+                    }
+                    total_ref.fetch_add(local_count, Ordering::Relaxed);
+                });
+            }
+        });
+        total.load(Ordering::Relaxed)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut count = 0usize;
+        loop {
+            check(&order);
+            count += 1;
+            if !next_permutation(&mut order) {
+                break;
+            }
+        }
+        count
+    }
 }
 
 #[derive(Clone)]
@@ -426,12 +482,8 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
     ];
 
     let expected_live_blobs = BTreeSet::from([cid_o1, cid_k2]);
-    let mut order: Vec<usize> = (0..racing_items.len()).collect();
-    let mut permutation_count = 0usize;
-
-    loop {
-        permutation_count += 1;
-        let replica = deliver_order_to_fixpoint(base_replica.clone(), &racing_items, &order);
+    let permutation_count = for_each_permutation_parallel(racing_items.len(), |order| {
+        let replica = deliver_order_to_fixpoint(base_replica.clone(), &racing_items, order);
 
         assert_eq!(
             replica.record_state(u1.record_id()),
@@ -490,11 +542,7 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
             expected_live_blobs,
             "domain live blob refcounts diverged in order {order:?}"
         );
-
-        if !next_permutation(&mut order) {
-            break;
-        }
-    }
+    });
 
     assert_eq!(
         permutation_count, 5_040,
@@ -735,11 +783,8 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
         ArrivalItem::Record(Box::new(r_valid.clone())),
     ];
 
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    let mut count = 0usize;
-    loop {
-        count += 1;
-        let rep = deliver_order_to_fixpoint(base.clone(), &items, &order);
+    let count = for_each_permutation_parallel(items.len(), |order| {
+        let rep = deliver_order_to_fixpoint(base.clone(), &items, order);
         let dom_state = rep.domain(dom).expect("dom");
 
         assert_eq!(dom_state.current_owner(), owner.user_id());
@@ -771,11 +816,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
         );
         let head = rep.object_head(dom, oid).expect("head");
         assert_eq!(head.tips(), &BTreeSet::from([r_valid.record_id()]));
-
-        if !next_permutation(&mut order) {
-            break;
-        }
-    }
+    });
     assert_eq!(count, 5_040);
 }
 

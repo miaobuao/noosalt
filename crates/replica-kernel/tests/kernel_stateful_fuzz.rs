@@ -95,7 +95,7 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
         );
     }
 
-    for idx in 0..raw_bytes.len() {
+    let verify_bit_flip = |idx: usize| {
         let mut mutated = raw_bytes.clone();
         mutated[idx] ^= 0x01;
         if let Ok(parsed) = EncryptedRecoveryCard::from_bytes(&mutated) {
@@ -104,6 +104,31 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
                 parsed.open("correct-horse-battery-staple").is_err(),
                 "bit-flipped recovery card at byte {idx} MUST fail authentication"
             );
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(raw_bytes.len().max(1));
+        let chunk_size = raw_bytes.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for start in (0..raw_bytes.len()).step_by(chunk_size) {
+                let end = (start + chunk_size).min(raw_bytes.len());
+                let verify = &verify_bit_flip;
+                scope.spawn(move || {
+                    for idx in start..end {
+                        verify(idx);
+                    }
+                });
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for idx in 0..raw_bytes.len() {
+            verify_bit_flip(idx);
         }
     }
 

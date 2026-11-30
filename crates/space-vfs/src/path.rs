@@ -463,6 +463,16 @@ mod proptest_adversarial {
 mod kani_proofs {
     use super::*;
 
+    #[inline]
+    fn assert_slice_eq_universal(lhs: &[u8], rhs: &[u8]) {
+        assert_eq!(lhs.len(), rhs.len());
+        if !lhs.is_empty() {
+            let k: usize = kani::any();
+            kani::assume(k < lhs.len());
+            assert_eq!(lhs[k], rhs[k]);
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(6)]
     fn validate_segment_soundness_and_completeness() {
@@ -537,14 +547,14 @@ mod kani_proofs {
             Some(tail) => {
                 assert!(validate_path_bytes(tail).is_ok());
                 if prefix == b"/" {
-                    assert_eq!(tail, path);
+                    assert_slice_eq_universal(tail, path);
                 } else if path == prefix {
-                    assert_eq!(tail, b"/");
+                    assert!(tail.len() == 1 && tail[0] == b'/');
                 } else {
                     assert!(path.len() > prefix.len());
-                    assert_eq!(&path[..prefix.len()], prefix);
+                    assert_slice_eq_universal(&path[..prefix.len()], prefix);
                     assert_eq!(path[prefix.len()], b'/');
-                    assert_eq!(tail, &path[prefix.len()..]);
+                    assert_slice_eq_universal(tail, &path[prefix.len()..]);
                 }
             }
             None => {

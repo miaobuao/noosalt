@@ -83,7 +83,7 @@ export async function waitForButtonEnabled(page, name, timeoutMs = 15000) {
       );
       if (!disabled) return;
     }
-    await sleep(100);
+    await sleep(30);
   }
   throw new Error(`Timed out waiting for button "${name}" to become enabled`);
 }
@@ -108,7 +108,7 @@ export async function waitForClipboardMatch(page, regex, label, timeoutMs = 1000
     if (regex.test(text)) {
       return text;
     }
-    await sleep(100);
+    await sleep(30);
   }
   throw new Error(`Timed out reading ${label} from clipboard`);
 }

@@ -95,172 +95,186 @@ async fn scan_all(
     out
 }
 
-#[tokio::test]
-async fn sqlite_vs_in_memory_raw_store_differential_fuzz_with_reopens() {
-    let namespaces = [
-        KvNamespace::Kernel(0),
-        KvNamespace::Kernel(2),
-        KvNamespace::Fabric(0),
-        KvNamespace::Fabric(7),
-    ];
-    let key_pool: Vec<Vec<u8>> = vec![
-        vec![],
-        vec![0x00],
-        vec![0x00, 0x00],
-        vec![0x00, 0xFF],
-        vec![0x01, 0xFE],
-        vec![0x01, 0xFF],
-        vec![0x01, 0xFF, 0x00],
-        vec![0x01, 0xFF, 0xFF],
-        vec![0x02, 0x00],
-        vec![0x7F, 0x80],
-        vec![0xFE, 0xFF],
-        vec![0xFF],
-        vec![0xFF, 0x00],
-        vec![0xFF, 0xFF],
-    ];
-    let prefix_pool: Vec<Vec<u8>> = vec![
-        vec![],
-        vec![0x00],
-        vec![0x01, 0xFF],
-        vec![0x02],
-        vec![0xFE],
-        vec![0xFF],
-        vec![0xFF, 0xFF],
-    ];
+#[test]
+fn sqlite_vs_in_memory_raw_store_differential_fuzz_with_reopens() {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for seed in 1u64..=10 {
+            handles.push(scope.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("current_thread runtime");
+                rt.block_on(async move {
+            let namespaces = [
+                KvNamespace::Kernel(0),
+                KvNamespace::Kernel(2),
+                KvNamespace::Fabric(0),
+                KvNamespace::Fabric(7),
+            ];
+            let key_pool: Vec<Vec<u8>> = vec![
+                vec![],
+                vec![0x00],
+                vec![0x00, 0x00],
+                vec![0x00, 0xFF],
+                vec![0x01, 0xFE],
+                vec![0x01, 0xFF],
+                vec![0x01, 0xFF, 0x00],
+                vec![0x01, 0xFF, 0xFF],
+                vec![0x02, 0x00],
+                vec![0x7F, 0x80],
+                vec![0xFE, 0xFF],
+                vec![0xFF],
+                vec![0xFF, 0x00],
+                vec![0xFF, 0xFF],
+            ];
+            let prefix_pool: Vec<Vec<u8>> = vec![
+                vec![],
+                vec![0x00],
+                vec![0x01, 0xFF],
+                vec![0x02],
+                vec![0xFE],
+                vec![0xFF],
+                vec![0xFF, 0xFF],
+            ];
 
-    for seed in 1u64..=10 {
-        let mut rng = XorShift64::new(seed * 0x517C_C1B7 + 3);
-        let dir = fresh_temp_dir("diff");
-        let mut sqlite = SqliteRawStore::open(&dir).expect("open sqlite");
-        let mem = InMemoryRawStore::new();
+            let mut rng = XorShift64::new(seed * 0x517C_C1B7 + 3);
+            let dir = fresh_temp_dir("diff");
+            let mut sqlite = SqliteRawStore::open(&dir).expect("open sqlite");
+            let mem = InMemoryRawStore::new();
 
-        let blob_ids: Vec<BlobChunkId> = (0..10)
-            .map(|_| BlobChunkId::from_bytes(rng.next_bytes32()))
-            .collect();
+            let blob_ids: Vec<BlobChunkId> = (0..10)
+                .map(|_| BlobChunkId::from_bytes(rng.next_bytes32()))
+                .collect();
 
-        for step in 0..55u32 {
-            match rng.next_usize(6) {
-                0 | 1 => {
-                    // Multi-op atomic batch with puts, overwrites, and deletes across namespaces
-                    let op_count = 1 + rng.next_usize(6);
-                    let mut ops = Vec::with_capacity(op_count);
-                    for _ in 0..op_count {
-                        let ns = namespaces[rng.next_usize(namespaces.len())];
-                        let key = key_pool[rng.next_usize(key_pool.len())].clone();
-                        if rng.next_usize(3) == 0 {
-                            ops.push(KvWriteOp::Delete { ns, key });
-                        } else {
-                            let vlen = rng.next_usize(40);
-                            let mut val = vec![0u8; vlen];
-                            for b in &mut val {
-                                *b = (rng.next_u64() & 0xFF) as u8;
+            for step in 0..55u32 {
+                match rng.next_usize(6) {
+                    0 | 1 => {
+                        // Multi-op atomic batch with puts, overwrites, and deletes across namespaces
+                        let op_count = 1 + rng.next_usize(6);
+                        let mut ops = Vec::with_capacity(op_count);
+                        for _ in 0..op_count {
+                            let ns = namespaces[rng.next_usize(namespaces.len())];
+                            let key = key_pool[rng.next_usize(key_pool.len())].clone();
+                            if rng.next_usize(3) == 0 {
+                                ops.push(KvWriteOp::Delete { ns, key });
+                            } else {
+                                let vlen = rng.next_usize(40);
+                                let mut val = vec![0u8; vlen];
+                                for b in &mut val {
+                                    *b = (rng.next_u64() & 0xFF) as u8;
+                                }
+                                ops.push(KvWriteOp::Put {
+                                    ns,
+                                    key,
+                                    value: Bytes::from(val),
+                                });
                             }
-                            ops.push(KvWriteOp::Put {
-                                ns,
-                                key,
-                                value: Bytes::from(val),
-                            });
                         }
+                        sqlite.commit_batch(ops.clone()).await.expect("sql commit");
+                        mem.commit_batch(ops).await.expect("mem commit");
                     }
-                    sqlite.commit_batch(ops.clone()).await.expect("sql commit");
-                    mem.commit_batch(ops).await.expect("mem commit");
-                }
-                2 => {
-                    // Put blob chunk (including empty & multi-KB payloads)
-                    let cid = blob_ids[rng.next_usize(blob_ids.len())];
-                    let len = if rng.next_usize(4) == 0 {
-                        0
-                    } else {
-                        1 + rng.next_usize(4096)
-                    };
-                    let data = Bytes::from(vec![(rng.next_u64() & 0xFF) as u8; len]);
-                    sqlite
-                        .put_blob_chunk(cid, data.clone())
-                        .await
-                        .expect("sql put blob");
-                    mem.put_blob_chunk(cid, data).await.expect("mem put blob");
-                }
-                3 => {
-                    // Delete subset of blob chunks
-                    let n = rng.next_usize(4);
-                    let ids: Vec<BlobChunkId> = (0..n)
-                        .map(|_| blob_ids[rng.next_usize(blob_ids.len())])
-                        .collect();
-                    sqlite.delete_blob_chunks(&ids).await.expect("sql del blob");
-                    mem.delete_blob_chunks(&ids).await.expect("mem del blob");
-                }
-                4 => {
-                    // Flush durable + close + reopen SQLite from disk!
-                    sqlite.flush_durable().await.expect("sql flush");
-                    mem.flush_durable().await.expect("mem flush");
-                    drop(sqlite);
-                    sqlite = SqliteRawStore::open(&dir).expect("reopen sqlite");
-                }
-                _ => {
-                    // Spot check get + multi_get + has_blob_chunks
-                    let ns = namespaces[rng.next_usize(namespaces.len())];
-                    let k = &key_pool[rng.next_usize(key_pool.len())];
-                    assert_eq!(
-                        sqlite.get(ns, k).await.expect("sg"),
-                        mem.get(ns, k).await.expect("mg"),
-                        "get mismatch (seed={seed}, step={step})"
-                    );
-                    let subset: Vec<Vec<u8>> = (0..4)
-                        .map(|_| key_pool[rng.next_usize(key_pool.len())].clone())
-                        .collect();
-                    assert_eq!(
-                        sqlite.multi_get(ns, &subset).await.expect("smg"),
-                        mem.multi_get(ns, &subset).await.expect("mmg"),
-                        "multi_get mismatch (seed={seed}, step={step})"
-                    );
-                    assert_eq!(
-                        sqlite.has_blob_chunks(&blob_ids).await.expect("sh"),
-                        mem.has_blob_chunks(&blob_ids).await.expect("mh"),
-                        "has_blob_chunks mismatch (seed={seed}, step={step})"
-                    );
-                }
-            }
-
-            // Every 10 steps: exhaustive scan_range + blob inventory differential check!
-            if step % 10 == 9 {
-                for &ns in &namespaces {
-                    for prefix in &prefix_pool {
-                        let page_lim = 1 + (rng.next_u64() % 4) as u32;
-                        let s_all = scan_all(&sqlite, ns, prefix.clone(), page_lim).await;
-                        let m_all = scan_all(&mem, ns, prefix.clone(), page_lim).await;
+                    2 => {
+                        // Put blob chunk (including empty & multi-KB payloads)
+                        let cid = blob_ids[rng.next_usize(blob_ids.len())];
+                        let len = if rng.next_usize(4) == 0 {
+                            0
+                        } else {
+                            1 + rng.next_usize(4096)
+                        };
+                        let data = Bytes::from(vec![(rng.next_u64() & 0xFF) as u8; len]);
+                        sqlite
+                            .put_blob_chunk(cid, data.clone())
+                            .await
+                            .expect("sql put blob");
+                        mem.put_blob_chunk(cid, data).await.expect("mem put blob");
+                    }
+                    3 => {
+                        // Delete subset of blob chunks
+                        let n = rng.next_usize(4);
+                        let ids: Vec<BlobChunkId> = (0..n)
+                            .map(|_| blob_ids[rng.next_usize(blob_ids.len())])
+                            .collect();
+                        sqlite.delete_blob_chunks(&ids).await.expect("sql del blob");
+                        mem.delete_blob_chunks(&ids).await.expect("mem del blob");
+                    }
+                    4 => {
+                        // Flush durable + close + reopen SQLite from disk!
+                        sqlite.flush_durable().await.expect("sql flush");
+                        mem.flush_durable().await.expect("mem flush");
+                        drop(sqlite);
+                        sqlite = SqliteRawStore::open(&dir).expect("reopen sqlite");
+                    }
+                    _ => {
+                        // Spot check get + multi_get + has_blob_chunks
+                        let ns = namespaces[rng.next_usize(namespaces.len())];
+                        let k = &key_pool[rng.next_usize(key_pool.len())];
                         assert_eq!(
-                            s_all, m_all,
-                            "scan_range mismatch (seed={seed}, step={step}, ns={ns:?}, prefix={prefix:?}, lim={page_lim})"
+                            sqlite.get(ns, k).await.expect("sg"),
+                            mem.get(ns, k).await.expect("mg"),
+                            "get mismatch (seed={seed}, step={step})"
+                        );
+                        let subset: Vec<Vec<u8>> = (0..4)
+                            .map(|_| key_pool[rng.next_usize(key_pool.len())].clone())
+                            .collect();
+                        assert_eq!(
+                            sqlite.multi_get(ns, &subset).await.expect("smg"),
+                            mem.multi_get(ns, &subset).await.expect("mmg"),
+                            "multi_get mismatch (seed={seed}, step={step})"
+                        );
+                        assert_eq!(
+                            sqlite.has_blob_chunks(&blob_ids).await.expect("sh"),
+                            mem.has_blob_chunks(&blob_ids).await.expect("mh"),
+                            "has_blob_chunks mismatch (seed={seed}, step={step})"
                         );
                     }
                 }
-                let s_ids: BTreeSet<_> = sqlite
-                    .list_blob_chunk_ids()
-                    .await
-                    .expect("sl")
-                    .into_iter()
-                    .collect();
-                let m_ids: BTreeSet<_> = mem
-                    .list_blob_chunk_ids()
-                    .await
-                    .expect("ml")
-                    .into_iter()
-                    .collect();
-                assert_eq!(s_ids, m_ids, "blob id set mismatch (seed={seed})");
-                for &cid in &s_ids {
-                    assert_eq!(
-                        sqlite.get_blob_chunk(cid).await.expect("sgb"),
-                        mem.get_blob_chunk(cid).await.expect("mgb"),
-                        "blob payload mismatch for {cid:?} (seed={seed})"
-                    );
+
+                // Every 10 steps: exhaustive scan_range + blob inventory differential check!
+                if step % 10 == 9 {
+                    for &ns in &namespaces {
+                        for prefix in &prefix_pool {
+                            let page_lim = 1 + (rng.next_u64() % 4) as u32;
+                            let s_all = scan_all(&sqlite, ns, prefix.clone(), page_lim).await;
+                            let m_all = scan_all(&mem, ns, prefix.clone(), page_lim).await;
+                            assert_eq!(
+                                s_all, m_all,
+                                "scan_range mismatch (seed={seed}, step={step}, ns={ns:?}, prefix={prefix:?}, lim={page_lim})"
+                            );
+                        }
+                    }
+                    let s_ids: BTreeSet<_> = sqlite
+                        .list_blob_chunk_ids()
+                        .await
+                        .expect("sl")
+                        .into_iter()
+                        .collect();
+                    let m_ids: BTreeSet<_> = mem
+                        .list_blob_chunk_ids()
+                        .await
+                        .expect("ml")
+                        .into_iter()
+                        .collect();
+                    assert_eq!(s_ids, m_ids, "blob id set mismatch (seed={seed})");
+                    for &cid in &s_ids {
+                        assert_eq!(
+                            sqlite.get_blob_chunk(cid).await.expect("sgb"),
+                            mem.get_blob_chunk(cid).await.expect("mgb"),
+                            "blob payload mismatch for {cid:?} (seed={seed})"
+                        );
+                    }
                 }
             }
-        }
 
-        drop(sqlite);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+            drop(sqlite);
+            let _ = std::fs::remove_dir_all(&dir);
+                });
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("seed thread");
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -449,163 +463,179 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
     }
 }
 
-#[tokio::test]
-async fn sqlite_delete_range_differential_bounds_and_reopen_torture() {
-    let namespaces = [
-        KvNamespace::Kernel(1),
-        KvNamespace::Kernel(5),
-        KvNamespace::Fabric(0),
-    ];
-    let key_pool: Vec<Vec<u8>> = vec![
-        vec![],
-        vec![0x00],
-        vec![0x00, 0x00],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09],
-        vec![0x00, 0xFF],
-        vec![0x01, 0x00],
-        vec![0x01, 0xFF],
-        vec![0x7F, 0xFF],
-        vec![0xFE],
-        vec![0xFF],
-        vec![0xFF, 0x00],
-        vec![0xFF, 0xFF],
-    ];
+#[test]
+fn sqlite_delete_range_differential_bounds_and_reopen_torture() {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for seed in 1u64..=10 {
+            handles.push(scope.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("current_thread runtime");
+                rt.block_on(async move {
+            let namespaces = [
+                KvNamespace::Kernel(1),
+                KvNamespace::Kernel(5),
+                KvNamespace::Fabric(0),
+            ];
+            let key_pool: Vec<Vec<u8>> = vec![
+                vec![],
+                vec![0x00],
+                vec![0x00, 0x00],
+                vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+                vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],
+                vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05],
+                vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09],
+                vec![0x00, 0xFF],
+                vec![0x01, 0x00],
+                vec![0x01, 0xFF],
+                vec![0x7F, 0xFF],
+                vec![0xFE],
+                vec![0xFF],
+                vec![0xFF, 0x00],
+                vec![0xFF, 0xFF],
+            ];
 
-    for seed in 1u64..=10 {
-        let mut rng = XorShift64::new(seed * 0xA24B_AED4 + 17);
-        let dir = fresh_temp_dir("del-range");
-        let mut sqlite = SqliteRawStore::open(&dir).expect("open sqlite");
-        let mem = InMemoryRawStore::new();
+            let mut rng = XorShift64::new(seed * 0xA24B_AED4 + 17);
+            let dir = fresh_temp_dir("del-range");
+            let mut sqlite = SqliteRawStore::open(&dir).expect("open sqlite");
+            let mem = InMemoryRawStore::new();
 
-        for step in 0..60u32 {
-            match rng.next_usize(4) {
-                0 | 1 => {
-                    // Populate keys across multiple namespaces
-                    let n = 1 + rng.next_usize(6);
-                    let mut ops = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        let ns = namespaces[rng.next_usize(namespaces.len())];
-                        let key = key_pool[rng.next_usize(key_pool.len())].clone();
-                        let val =
-                            Bytes::from(vec![u8::try_from(rng.next_u64() & 0xFF).expect("u8"); 12]);
-                        ops.push(KvWriteOp::Put {
-                            ns,
-                            key,
-                            value: val,
-                        });
+            for step in 0..60u32 {
+                match rng.next_usize(4) {
+                    0 | 1 => {
+                        // Populate keys across multiple namespaces
+                        let n = 1 + rng.next_usize(6);
+                        let mut ops = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let ns = namespaces[rng.next_usize(namespaces.len())];
+                            let key = key_pool[rng.next_usize(key_pool.len())].clone();
+                            let val = Bytes::from(vec![
+                                u8::try_from(rng.next_u64() & 0xFF).expect("u8");
+                                12
+                            ]);
+                            ops.push(KvWriteOp::Put {
+                                ns,
+                                key,
+                                value: val,
+                            });
+                        }
+                        sqlite.commit_batch(ops.clone()).await.expect("sql put");
+                        mem.commit_batch(ops).await.expect("mem put");
                     }
-                    sqlite.commit_batch(ops.clone()).await.expect("sql put");
-                    mem.commit_batch(ops).await.expect("mem put");
+                    2 => {
+                        // Differential inclusive delete_range (including start == end and start > end!)
+                        let ns = namespaces[rng.next_usize(namespaces.len())];
+                        let start = key_pool[rng.next_usize(key_pool.len())].clone();
+                        let end = key_pool[rng.next_usize(key_pool.len())].clone();
+                        let s_del = sqlite
+                            .delete_range(ns, start.clone(), end.clone())
+                            .await
+                            .expect("sql delete_range");
+                        let m_del = mem
+                            .delete_range(ns, start.clone(), end.clone())
+                            .await
+                            .expect("mem delete_range");
+                        assert_eq!(
+                            s_del, m_del,
+                            "delete_range count mismatch (seed={seed}, step={step}, ns={ns:?}, start={start:?}, end={end:?})"
+                        );
+                    }
+                    _ => {
+                        // Flush durable + close + reopen SQLite to verify range deletes persisted cleanly
+                        sqlite.flush_durable().await.expect("sql flush");
+                        mem.flush_durable().await.expect("mem flush");
+                        drop(sqlite);
+                        sqlite = SqliteRawStore::open(&dir).expect("reopen sqlite");
+                    }
                 }
-                2 => {
-                    // Differential inclusive delete_range (including start == end and start > end!)
-                    let ns = namespaces[rng.next_usize(namespaces.len())];
-                    let start = key_pool[rng.next_usize(key_pool.len())].clone();
-                    let end = key_pool[rng.next_usize(key_pool.len())].clone();
-                    let s_del = sqlite
-                        .delete_range(ns, start.clone(), end.clone())
-                        .await
-                        .expect("sql delete_range");
-                    let m_del = mem
-                        .delete_range(ns, start.clone(), end.clone())
-                        .await
-                        .expect("mem delete_range");
-                    assert_eq!(
-                        s_del, m_del,
-                        "delete_range count mismatch (seed={seed}, step={step}, ns={ns:?}, start={start:?}, end={end:?})"
-                    );
-                }
-                _ => {
-                    // Flush durable + close + reopen SQLite to verify range deletes persisted cleanly
-                    sqlite.flush_durable().await.expect("sql flush");
-                    mem.flush_durable().await.expect("mem flush");
-                    drop(sqlite);
-                    sqlite = SqliteRawStore::open(&dir).expect("reopen sqlite");
+
+                if step % 10 == 9 {
+                    for &ns in &namespaces {
+                        let s_all = scan_all(&sqlite, ns, Vec::new(), 3).await;
+                        let m_all = scan_all(&mem, ns, Vec::new(), 3).await;
+                        assert_eq!(
+                            s_all, m_all,
+                            "post-delete_range scan mismatch (seed={seed}, step={step}, ns={ns:?})"
+                        );
+                    }
                 }
             }
 
-            if step % 10 == 9 {
-                for &ns in &namespaces {
-                    let s_all = scan_all(&sqlite, ns, Vec::new(), 3).await;
-                    let m_all = scan_all(&mem, ns, Vec::new(), 3).await;
-                    assert_eq!(
-                        s_all, m_all,
-                        "post-delete_range scan mismatch (seed={seed}, step={step}, ns={ns:?})"
-                    );
-                }
-            }
+            // Explicit boundary check: start > end is a zero-deletion no-op, start == end deletes single key,
+            // and cross-namespace siblings remain completely untouched.
+            let k_a = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+            let k_b = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02];
+            let setup = vec![
+                KvWriteOp::Put {
+                    ns: KvNamespace::Kernel(1),
+                    key: k_a.clone(),
+                    value: Bytes::from_static(b"wal-1"),
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Kernel(1),
+                    key: k_b.clone(),
+                    value: Bytes::from_static(b"wal-2"),
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Kernel(5),
+                    key: k_a.clone(),
+                    value: Bytes::from_static(b"cold-1"),
+                },
+            ];
+            sqlite.commit_batch(setup.clone()).await.expect("setup sql");
+            mem.commit_batch(setup).await.expect("setup mem");
+
+            assert_eq!(
+                sqlite
+                    .delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
+                    .await
+                    .expect("inverted sql"),
+                0
+            );
+            assert_eq!(
+                mem.delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
+                    .await
+                    .expect("inverted mem"),
+                0
+            );
+            assert_eq!(
+                sqlite
+                    .delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
+                    .await
+                    .expect("single sql"),
+                1
+            );
+            assert_eq!(
+                mem.delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
+                    .await
+                    .expect("single mem"),
+                1
+            );
+            sqlite.flush_durable().await.expect("flush");
+            drop(sqlite);
+            let reopened = SqliteRawStore::open(&dir).expect("reopen");
+            assert_eq!(
+                reopened.get(KvNamespace::Kernel(1), &k_a).await.expect("g"),
+                None
+            );
+            assert_eq!(
+                reopened.get(KvNamespace::Kernel(1), &k_b).await.expect("g"),
+                Some(Bytes::from_static(b"wal-2"))
+            );
+            assert_eq!(
+                reopened.get(KvNamespace::Kernel(5), &k_a).await.expect("g"),
+                Some(Bytes::from_static(b"cold-1"))
+            );
+
+            drop(reopened);
+            let _ = std::fs::remove_dir_all(&dir);
+                });
+            }));
         }
-
-        // Explicit boundary check: start > end is a zero-deletion no-op, start == end deletes single key,
-        // and cross-namespace siblings remain completely untouched.
-        let k_a = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
-        let k_b = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02];
-        let setup = vec![
-            KvWriteOp::Put {
-                ns: KvNamespace::Kernel(1),
-                key: k_a.clone(),
-                value: Bytes::from_static(b"wal-1"),
-            },
-            KvWriteOp::Put {
-                ns: KvNamespace::Kernel(1),
-                key: k_b.clone(),
-                value: Bytes::from_static(b"wal-2"),
-            },
-            KvWriteOp::Put {
-                ns: KvNamespace::Kernel(5),
-                key: k_a.clone(),
-                value: Bytes::from_static(b"cold-1"),
-            },
-        ];
-        sqlite.commit_batch(setup.clone()).await.expect("setup sql");
-        mem.commit_batch(setup).await.expect("setup mem");
-
-        assert_eq!(
-            sqlite
-                .delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
-                .await
-                .expect("inverted sql"),
-            0
-        );
-        assert_eq!(
-            mem.delete_range(KvNamespace::Kernel(1), k_b.clone(), k_a.clone())
-                .await
-                .expect("inverted mem"),
-            0
-        );
-        assert_eq!(
-            sqlite
-                .delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
-                .await
-                .expect("single sql"),
-            1
-        );
-        assert_eq!(
-            mem.delete_range(KvNamespace::Kernel(1), k_a.clone(), k_a.clone())
-                .await
-                .expect("single mem"),
-            1
-        );
-        sqlite.flush_durable().await.expect("flush");
-        drop(sqlite);
-        let reopened = SqliteRawStore::open(&dir).expect("reopen");
-        assert_eq!(
-            reopened.get(KvNamespace::Kernel(1), &k_a).await.expect("g"),
-            None
-        );
-        assert_eq!(
-            reopened.get(KvNamespace::Kernel(1), &k_b).await.expect("g"),
-            Some(Bytes::from_static(b"wal-2"))
-        );
-        assert_eq!(
-            reopened.get(KvNamespace::Kernel(5), &k_a).await.expect("g"),
-            Some(Bytes::from_static(b"cold-1"))
-        );
-
-        drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        for handle in handles {
+            handle.join().expect("seed thread");
+        }
+    });
 }

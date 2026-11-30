@@ -18,6 +18,7 @@ import {
   checkPanicFreeCrates,
   checkRustPurity,
   checkSchemaVersion,
+  checkWasmTestParity,
   checkWebSandbox,
   checkWorkspaceDag,
   WORKSPACE_LAYER_DAG,
@@ -335,7 +336,73 @@ run = [
   assert.equal(bad.length, 3);
   assert.ok(bad.some((e) => e.includes('enum StubErr')));
   assert.ok(bad.some((e) => e.includes('fn model_fake')));
-  assert.ok(bad.some((e) => e.includes('cargo kani -p peer-fabric')));
+  assert.ok(bad.some((e) => e.includes("missing 'peer-fabric'")));
+
+  const runnerToml = `
+[tasks.check-kani]
+run = "node verification/kani/run.mjs replica-kernel:stubbing peer-fabric"
+`;
+  assert.deepEqual(
+    checkKaniAuthenticityAndParity(
+      [
+        {
+          crateName: 'replica-kernel',
+          relPath: 'crates/replica-kernel/src/kani_proofs.rs',
+          text: '#[kani::proof]\nfn real_proof() { assert!(prod_fn()); }',
+        },
+        {
+          crateName: 'peer-fabric',
+          relPath: 'crates/peer-fabric/src/kani_proofs.rs',
+          text: '#[kani::proof]\nfn peer_proof() { assert!(prod_fn()); }',
+        },
+      ],
+      runnerToml,
+    ),
+    [],
+  );
+});
+
+test('checkWasmTestParity enforces targeted wasm32 test coverage in mise.toml and ci.yml', () => {
+  const miseToml = `
+[tasks.check-wasm]
+run = [
+  "cargo test -p space-vfs -p space-os --lib --target wasm32-unknown-unknown --locked",
+]
+`;
+  const ciYml = `
+jobs:
+  check-wasm:
+    steps:
+      - run: |
+          cargo test -p space-vfs -p space-os --lib --target wasm32-unknown-unknown --locked
+  build-linux:
+    steps: []
+`;
+  assert.deepEqual(
+    checkWasmTestParity(
+      [
+        { crateName: 'space-vfs', relPath: 'crates/space-vfs/src/layers.rs', text: '#[wasm_bindgen_test]\nfn ok() {}' },
+        { crateName: 'space-os', relPath: 'crates/space-os/src/lib.rs', text: '#[wasm_bindgen_test::wasm_bindgen_test(async)]\nasync fn ok() {}' },
+      ],
+      [],
+      miseToml,
+      ciYml,
+    ),
+    [],
+  );
+
+  const bad = checkWasmTestParity(
+    [
+      { crateName: 'space-vfs', relPath: 'crates/space-vfs/src/layers.rs', text: '#[wasm_bindgen_test]\nfn ok() {}' },
+      { crateName: 'gui-bridge', relPath: 'crates/gui-bridge/src/api.rs', text: '#[wasm_bindgen_test]\nfn missing() {}' },
+    ],
+    [{ crateName: 'peer-fabric', relPath: 'crates/peer-fabric/tests/wasm.rs', text: '#[wasm_bindgen_test]\nfn it() {}' }],
+    miseToml,
+    ciYml,
+  );
+  assert.ok(bad.some((e) => e.includes('mise.toml [tasks.check-wasm]') && e.includes('-p gui-bridge')));
+  assert.ok(bad.some((e) => e.includes('.github/workflows/ci.yml check-wasm') && e.includes('-p gui-bridge')));
+  assert.ok(bad.some((e) => e.includes("--tests") && e.includes('peer-fabric')));
 });
 
 test('checkAuthzNoWildcardAllow rejects wildcard allow arms in authorization functions', () => {

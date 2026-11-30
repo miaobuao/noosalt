@@ -69,7 +69,7 @@ test("dual isolated browser pairing & encrypted Relay sync", async ({ browser })
           break;
         }
       }
-      await sleep(1000);
+      await sleep(150);
     }
     assert(readyToApprove, "Browser A did not reach verified Approve state within 60s");
     await approveBtn.click();

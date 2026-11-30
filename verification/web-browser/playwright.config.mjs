@@ -6,7 +6,8 @@ import { resolveChromiumExecutable } from "./static-server.mjs";
 process.env.TMPDIR = "/tmp";
 
 const executablePath = resolveChromiumExecutable(chromium);
-const defaultWorkers = Math.min(4, Math.max(2, Math.floor(os.cpus().length / 2)));
+const maxWorkers = process.env.CI ? 4 : 6;
+const defaultWorkers = Math.min(maxWorkers, Math.max(2, Math.floor(os.cpus().length / 2)));
 const workers = process.env.PW_WORKERS ? Number(process.env.PW_WORKERS) : defaultWorkers;
 
 export default defineConfig({
