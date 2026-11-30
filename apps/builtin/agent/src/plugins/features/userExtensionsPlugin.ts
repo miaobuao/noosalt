@@ -5,6 +5,7 @@ import type {
   ToolEffect,
   ToolExposure,
 } from "../../domain/types.ts";
+import { resolveHomeBase } from "../../config/homeRoot.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import {
@@ -820,7 +821,7 @@ export function createUserExtensionsPlugin(
       const discover = async (): Promise<LoadedExtensionInfo[]> => {
         unloadAll();
         if (config.hasHomeMount()) {
-          const dir = "/data/extensions";
+          const dir = `${resolveHomeBase(config.getHomeRoot())}/extensions`;
           let entries: Array<{ name: string; kind: string }> = [];
           try {
             entries = await vfs.readdir(dir);

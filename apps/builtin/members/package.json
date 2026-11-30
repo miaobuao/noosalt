@@ -15,7 +15,6 @@
       "zh": "查看空间成员并通过宿主确认签发一次性邀请"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -63,8 +62,7 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "members",
+              "path": "/.meta/members",
               "mode": "rw"
             },
             "reason": {
@@ -75,13 +73,12 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
+              "path": "/data/.config/members",
               "mode": "rw"
             },
             "reason": {
-              "en": "Store your private contact aliases in your personal encrypted app data",
-              "zh": "在个人加密应用数据中保存你的私密联系人备注名"
+              "en": "Store your private contact aliases in your personal Space configuration",
+              "zh": "在个人空间配置中保存你的私密联系人备注名"
             }
           },
           {
@@ -118,8 +115,7 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "members",
+              "path": "/.meta/members",
               "mode": "ro"
             },
             "reason": {
@@ -130,8 +126,7 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
+              "path": "/data/.config/members",
               "mode": "ro"
             },
             "reason": {

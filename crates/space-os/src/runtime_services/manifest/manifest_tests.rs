@@ -79,23 +79,17 @@ fn rejects_plain_string_display_name_description_and_reasons() {
 }
 
 #[test]
-fn three_plane_lattice_dual_redlines_and_kernel_contract_isolation() {
+fn three_plane_lattice_privilege_isolation_and_kernel_contract_isolation() {
     // 1. Canonical key roundtrip across all 3 planes.
     let sample_caps = vec![
         GrantedCapability::Vfs(VfsGrant::LocalRead),
         GrantedCapability::vfs_space(
-            SpaceScope::Current,
-            SpaceTreeNode::OwnData,
+            VfsPath::parse("/data/.config/agent").unwrap(),
             VfsMountMode::Rw,
         ),
-        GrantedCapability::vfs_space(
-            SpaceScope::Current,
-            SpaceTreeNode::Files {
-                subpath: Some(VfsPath::parse("/docs/sub").unwrap()),
-            },
-            VfsMountMode::Ro,
-        ),
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw),
+        GrantedCapability::vfs_space(VfsPath::parse("/data/docs/sub").unwrap(), VfsMountMode::Ro),
+        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw),
+        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro),
         GrantedCapability::kernel_srv(KernelContract::Wm),
         GrantedCapability::kernel_srv(KernelContract::DomainsGovernance),
         GrantedCapability::Srv(SrvGrant::Userland(ContractPattern::Any)),
@@ -138,53 +132,22 @@ fn three_plane_lattice_dual_redlines_and_kernel_contract_isolation() {
     assert!(ContractId::parse_userland("kernel.custom.fake@1").is_err());
     assert!(ContractId::parse_userland("org.example.llm@1").is_ok());
 
-    // 4. Product lattice order on SpaceMountGrant.
-    let current_docs_ro = GrantedCapability::vfs_space(
-        SpaceScope::Current,
-        SpaceTreeNode::Files {
-            subpath: Some(VfsPath::parse("/docs").unwrap()),
-        },
-        VfsMountMode::Ro,
-    );
-    let current_files_rw = GrantedCapability::vfs_space(
-        SpaceScope::Current,
-        SpaceTreeNode::Files { subpath: None },
-        VfsMountMode::Rw,
-    );
-    let all_root_rw =
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw);
-    assert!(current_docs_ro.is_covered_by(&current_files_rw));
-    assert!(!current_files_rw.is_covered_by(&current_docs_ro));
-    assert!(current_files_rw.is_covered_by(&all_root_rw));
-    assert!(!all_root_rw.is_covered_by(&current_files_rw));
+    // 4. Product lattice order on SpaceMountGrant (`path × mode`).
+    let docs_ro =
+        GrantedCapability::vfs_space(VfsPath::parse("/data/docs").unwrap(), VfsMountMode::Ro);
+    let data_rw = GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw);
+    let root_rw = GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw);
+    assert!(docs_ro.is_covered_by(&data_rw));
+    assert!(!data_rw.is_covered_by(&docs_ro));
+    assert!(data_rw.is_covered_by(&root_rw));
+    assert!(!root_rw.is_covered_by(&data_rw));
 
-    // 5. Dual redlines:
-    // Redline 1: AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS
-    let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
-    for bulk in [
-        GrantedCapability::vfs_space(
-            SpaceScope::All,
-            SpaceTreeNode::Files { subpath: None },
-            VfsMountMode::Ro,
-        ),
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw),
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw),
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro),
-        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
-        GrantedCapability::Vfs(VfsGrant::LocalRead),
-        GrantedCapability::kernel_srv(KernelContract::DomainsAllRead),
-    ] {
-        let set = BTreeSet::from([bulk.clone(), http_any.clone()]);
-        assert!(
-            validate_capability_invariants(&set, DomainKind::Home).is_err(),
-            "air-gap redline must reject {bulk} + io:http"
-        );
-    }
-
-    // Redline 2: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
+    // 5. Privilege isolation invariant: RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE
     for raw_root in [
-        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro),
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw),
+        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Ro),
+        GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Rw),
+        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro),
+        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw),
         GrantedCapability::Vfs(VfsGrant::LocalRead),
     ] {
         for ctrl in [
@@ -193,43 +156,86 @@ fn three_plane_lattice_dual_redlines_and_kernel_contract_isolation() {
         ] {
             let set = BTreeSet::from([raw_root.clone(), ctrl.clone()]);
             assert!(
-                validate_capability_invariants(&set, DomainKind::Home).is_err(),
-                "control-plane isolation redline must reject {raw_root} + {ctrl}"
+                validate_capability_invariants(&set).is_err(),
+                "control-plane isolation invariant must reject {raw_root} + {ctrl}"
             );
         }
     }
 
-    // Valid combination: Agent (`current_space:own_data:rw` + `io:http:*` + `srv:connect:*`).
+    // Valid combination: Agent / Sync app combining VFS mount + `io:http:*` + `srv:connect:*`.
+    let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
     let agent_set = BTreeSet::from([
         GrantedCapability::vfs_space(
-            SpaceScope::Current,
-            SpaceTreeNode::OwnData,
+            VfsPath::parse("/data/.config/agent").unwrap(),
             VfsMountMode::Rw,
         ),
+        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw),
         http_any,
         userland_any,
         GrantedCapability::kernel_srv(KernelContract::PkgRead),
         GrantedCapability::Io(IoGrant::Shell),
     ]);
-    assert!(validate_capability_invariants(&agent_set, DomainKind::Home).is_ok());
+    assert!(validate_capability_invariants(&agent_set).is_ok());
 
-    // Legacy `actions` field and legacy capability IDs are strictly rejected.
-    let legacy_actions = serde_json::json!({
-        "name": "org.example.legacy",
-        "version": "1.0.0",
-        "spaceApp": {
-            "schemaVersion": 1,
-            "displayName": { "en": "Legacy" },
-            "icon": "assets/icon.svg",
-            "entry": "index.html",
-            "actions": []
-        }
-    });
-    assert!(
-        AppManifest::parse_validated(
-            &serde_json::to_vec(&legacy_actions).unwrap(),
-            "org.example.legacy"
-        )
-        .is_err()
-    );
+    // Valid combination: Workbench (`/.meta/members` ro + `/data/.config/workbench` rw + `kernel.wm@1`).
+    let wm_set = BTreeSet::from([
+        GrantedCapability::vfs_space(
+            VfsPath::parse("/data/.config/workbench").unwrap(),
+            VfsMountMode::Rw,
+        ),
+        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro),
+        GrantedCapability::kernel_srv(KernelContract::Wm),
+    ]);
+    assert!(validate_capability_invariants(&wm_set).is_ok());
+
+    // Legacy `scope` / `actions` fields and legacy vfs:mount args are strictly rejected.
+    for legacy in [
+        serde_json::json!({
+            "name": "org.example.legacy",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Legacy" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "actions": []
+            }
+        }),
+        serde_json::json!({
+            "name": "org.example.legacy",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Legacy" },
+                "icon": "assets/icon.svg",
+                "scope": "home",
+                "entry": "index.html"
+            }
+        }),
+        serde_json::json!({
+            "name": "org.example.legacy",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Legacy" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": "vfs:mount",
+                        "arguments": { "scope": "all_spaces", "node": "files", "mode": "ro" },
+                        "reason": { "en": "Old schema" }
+                    }
+                ]
+            }
+        }),
+    ] {
+        assert!(
+            AppManifest::parse_validated(
+                &serde_json::to_vec(&legacy).unwrap(),
+                "org.example.legacy"
+            )
+            .is_err()
+        );
+    }
 }

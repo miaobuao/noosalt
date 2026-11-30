@@ -35,7 +35,7 @@ use crate::runtime_services::open::{
     resolve_open_candidates,
 };
 use crate::runtime_services::package::resolve_runnable_package;
-use crate::vfs::{SpaceResourceBackend, SpaceVfsBackend, anchor_files_subpath, map_fabric_err};
+use crate::vfs::{SpaceResourceBackend, SpaceVfsBackend, anchor_data_subpath, map_fabric_err};
 
 impl ProcessManager {
     async fn resolve_transfer_source(
@@ -307,7 +307,7 @@ impl ProcessManager {
     }
 
     /// Trusted L5 directory listing for the Space File/Folder Picker (`kernel.portal.pick@1`),
-    /// strictly anchored inside the target Space's `/files` partition.
+    /// strictly anchored inside the target Space's `/data` directory.
     pub async fn list_space_picker_entries(
         &self,
         target_space: SpaceId,
@@ -332,7 +332,7 @@ impl ProcessManager {
         } else {
             VfsPath::parse(subpath)?
         };
-        let anchored = anchor_files_subpath(&clean_sub)?;
+        let anchored = anchor_data_subpath(&clean_sub)?;
         let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), target_space);
         let mut entries = backend.readdir(&anchored).await?;
         entries.sort_by(|a, b| {
@@ -394,7 +394,7 @@ impl ProcessManager {
         } else {
             VfsPath::parse(space_files_subpath)?
         };
-        let anchored = anchor_files_subpath(&clean_sub)?;
+        let anchored = anchor_data_subpath(&clean_sub)?;
         let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), target_space);
         let st = backend.stat(&anchored).await?;
         let expected_kind = match kind {
@@ -422,7 +422,7 @@ impl ProcessManager {
             .filter(|s| !s.is_empty())
             .or_else(|| clean_sub.segments().last())
             .unwrap_or(match kind {
-                HandleResourceKind::Directory => "files",
+                HandleResourceKind::Directory => "data",
                 HandleResourceKind::File => "file",
             });
         let display_name = sanitize_handle_display_name(raw_name, kind);
@@ -543,14 +543,13 @@ impl ProcessManager {
         }
         let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
         let source = caller.resolve_caller_source(&vfs_path)?;
-        let files_partition = VfsPath::parse("/files")?;
+        let data_root = VfsPath::parse("/data")?;
         let local_root = VfsPath::parse("/local")?;
         let target_space = match &source {
             ResolvedCallerSource::Space {
                 space_path,
                 space_backend,
                 source_resource,
-                display_path,
                 ..
             } => {
                 let dom = space_backend.domain();
@@ -561,19 +560,14 @@ impl ProcessManager {
                     .ok()
                     .flatten()
                     .and_then(|info| info.parent_domain);
-                // Partition boundary guard: on root Spaces, delegated `intent:open` handles may
-                // only be issued for user files inside `files/` (or already-bound child domains /
-                // the app's own `/data` folder). Never hand out raw internal `data/`, `apps/`,
-                // `etc/`, or `share/` partitions from a Space root mount via `intent:open`.
-                if source_resource.is_none() && parent_dom.is_none() {
-                    let in_spaces_tree = display_path.starts_with("/spaces/");
-                    let is_own_data_mount =
-                        display_path == "/data" || display_path.starts_with("/data/");
-                    if (in_spaces_tree || !is_own_data_mount)
-                        && space_path.strip_prefix(&files_partition).is_none()
-                    {
-                        return Err(VfsError::PermissionDenied);
-                    }
+                // Metadata boundary guard: on root Spaces, delegated `intent:open` handles may
+                // only be issued for files inside `/data` (or already-bound child domains).
+                // Never hand out `/.meta/*` system files via `intent:open`.
+                if source_resource.is_none()
+                    && parent_dom.is_none()
+                    && space_path.strip_prefix(&data_root).is_none()
+                {
+                    return Err(VfsError::PermissionDenied);
                 }
                 match parent_dom {
                     Some(parent) => SpaceId::from_domain(parent),
@@ -584,7 +578,7 @@ impl ProcessManager {
                 if backend_path == &local_root || backend_path.strip_prefix(&local_root).is_some() {
                     return Err(VfsError::PermissionDenied);
                 }
-                caller.require_space()?
+                caller.personal_space
             }
         };
         let space_writable = self.space_is_writable(target_space).await?;
@@ -604,7 +598,7 @@ impl ProcessManager {
             };
             sniff_content_type(file_name, &prefix_bytes)
         };
-        let installed = self.list_installed_unlocked(target_space).await?;
+        let installed = self.list_installed_unlocked().await?;
         let bindings = list_bindings(&self.local_fs, target_space).await?;
 
         let resolution = resolve_open_candidates(
@@ -658,21 +652,13 @@ impl ProcessManager {
         {
             return Err(VfsError::PermissionDenied);
         }
-        let caller_space = caller.require_space()?;
-        let is_session_workbench = desktop.has_kernel_contract(KernelContract::Wm);
         if save_binding.is_some() && !(desktop.has_pkg_manage() || caller.has_pkg_manage()) {
             return Err(VfsError::PermissionDenied);
         }
 
         let _guard = self.registry_lock.lock().await;
-        let (resolution, vfs_path, source, target_space, can_write) =
+        let (resolution, vfs_path, source, target_space, _can_write) =
             Box::pin(self.resolve_open_inner(&caller, raw_path, action, true)).await?;
-        if !is_session_workbench {
-            let desktop_space = desktop.require_space()?;
-            if caller_space != desktop_space && target_space != desktop_space {
-                return Err(VfsError::PermissionDenied);
-            }
-        }
         if matches!(resolution.decision, OpenDecision::NoHandler) {
             return Err(VfsError::NotFound);
         }
@@ -746,13 +732,9 @@ impl ProcessManager {
 
         let file_name = vfs_path.file_segment().ok_or(VfsError::InvalidPath)?;
 
-        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let personal_space = SpaceId::personal(actor);
         let mut resolved_pkg = Box::pin(resolve_runnable_package(
             &self.sys,
             &self.local_fs,
-            target_space,
-            personal_space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
@@ -795,7 +777,6 @@ impl ProcessManager {
             };
             if let Some((existing_proc, existing_target)) = self.find_existing_open_file(
                 desktop_pid,
-                target_space,
                 target_app_id,
                 &unit.id,
                 resolved_source_space,
@@ -815,7 +796,6 @@ impl ProcessManager {
         if launch_type == LaunchType::Singleton
             && let Some(existing_proc) = self.find_running_child(
                 desktop_pid,
-                target_space,
                 target_app_id,
                 &unit.id,
                 resolved_source_space,
@@ -866,13 +846,11 @@ impl ProcessManager {
         .to_owned();
         let app_id_owned = resolved_pkg.app_id.clone();
         let (target_proc, mut launched) = Box::pin(self.build_and_register_process(
-            Some(target_space),
             resolved_pkg,
             SpawnProcessOptions {
                 ppid: Some(desktop_pid),
                 kind: ProcessKind::Gui,
                 unit,
-                can_write_space: can_write,
                 safe_mode: desktop.safe_mode,
             },
         ))
@@ -901,11 +879,8 @@ impl ProcessManager {
             None
         };
         if let Ok(mut guard) = self.instances.write() {
-            let reg_space_hex = hex::encode(target_proc.space.unwrap_or(target_space).as_bytes());
             let _ = guard.register_new_running(
                 launched.pid,
-                reg_space_hex,
-                target_proc.domain_kind,
                 &pkg_ref,
                 app_id_owned,
                 unit_id,
@@ -933,7 +908,7 @@ impl ProcessManager {
             return SpaceId::from_hex(raw)
                 .map_err(|_| VfsError::InvalidInput("invalid target_space_hex".into()));
         }
-        caller.require_space()
+        Ok(caller.personal_space)
     }
 
     pub async fn commit_save_as(
@@ -957,7 +932,7 @@ impl ProcessManager {
             target_space,
         ));
         let requested_dir = VfsPath::parse(dir_subpath)?;
-        let dir_path = anchor_files_subpath(&requested_dir)?;
+        let dir_path = anchor_data_subpath(&requested_dir)?;
         let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
@@ -976,15 +951,11 @@ impl ProcessManager {
 
         let content = sniff_content_type(file_seg.as_str(), data);
         let display_rel = requested_dir.join_validated_segment(&file_seg);
-        let display_path = if caller.space == Some(target_space) && target_space_hex.is_none() {
-            format!("/space{}", display_rel.as_str())
-        } else {
-            format!(
-                "/spaces/{}/files{}",
-                hex::encode(target_space.as_bytes()),
-                display_rel.as_str()
-            )
-        };
+        let display_path = format!(
+            "/spaces/{}/data{}",
+            hex::encode(target_space.as_bytes()),
+            display_rel.as_str()
+        );
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,
@@ -1019,7 +990,7 @@ impl ProcessManager {
             target_space,
         ));
         let requested_dir = VfsPath::parse(dir_subpath)?;
-        let dir_path = anchor_files_subpath(&requested_dir)?;
+        let dir_path = anchor_data_subpath(&requested_dir)?;
         let dir_stat = space_backend.stat(&dir_path).await?;
         if dir_stat.kind != VfsNodeKind::Directory {
             return Err(VfsError::NotADirectory);
@@ -1088,17 +1059,13 @@ impl ProcessManager {
         ));
         let content = sniff_content_type(file_name.as_str(), &header_preview);
         let display_rel = target_space_path
-            .strip_prefix(&VfsPath::parse("/files")?)
+            .strip_prefix(&VfsPath::parse("/data")?)
             .unwrap_or_else(|| target_space_path.clone());
-        let display_path = if caller.space == Some(target_space) {
-            format!("/space{}", display_rel.as_str())
-        } else {
-            format!(
-                "/spaces/{}/files{}",
-                hex::encode(target_space.as_bytes()),
-                display_rel.as_str()
-            )
-        };
+        let display_path = format!(
+            "/spaces/{}/data{}",
+            hex::encode(target_space.as_bytes()),
+            display_rel.as_str()
+        );
         caller.bind_single_file_handle(BindSingleFileParams {
             source: BindFileSource::Space {
                 space_path: target_space_path,

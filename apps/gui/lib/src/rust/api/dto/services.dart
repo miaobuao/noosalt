@@ -72,7 +72,6 @@ class ServiceBusDirectiveDto {
   final String? sourceSpaceHex;
   final String? unitId;
   final UnitKindDto? unitKind;
-  final String? targetSpaceHex;
   final BigInt? callerPid;
   final bool? callerIsGui;
   final BigInt? workerPid;
@@ -86,7 +85,6 @@ class ServiceBusDirectiveDto {
     this.sourceSpaceHex,
     this.unitId,
     this.unitKind,
-    this.targetSpaceHex,
     this.callerPid,
     this.callerIsGui,
     this.workerPid,
@@ -102,7 +100,6 @@ class ServiceBusDirectiveDto {
       sourceSpaceHex.hashCode ^
       unitId.hashCode ^
       unitKind.hashCode ^
-      targetSpaceHex.hashCode ^
       callerPid.hashCode ^
       callerIsGui.hashCode ^
       workerPid.hashCode ^
@@ -120,7 +117,6 @@ class ServiceBusDirectiveDto {
           sourceSpaceHex == other.sourceSpaceHex &&
           unitId == other.unitId &&
           unitKind == other.unitKind &&
-          targetSpaceHex == other.targetSpaceHex &&
           callerPid == other.callerPid &&
           callerIsGui == other.callerIsGui &&
           workerPid == other.workerPid &&
@@ -321,7 +317,6 @@ class ServiceInstanceInfoDto {
   final String? sourceSpaceHex;
   final String unitId;
   final UnitKindDto unitKind;
-  final String contextDomainHex;
   final List<String> contracts;
 
   const ServiceInstanceInfoDto({
@@ -331,7 +326,6 @@ class ServiceInstanceInfoDto {
     this.sourceSpaceHex,
     required this.unitId,
     required this.unitKind,
-    required this.contextDomainHex,
     required this.contracts,
   });
 
@@ -343,7 +337,6 @@ class ServiceInstanceInfoDto {
       sourceSpaceHex.hashCode ^
       unitId.hashCode ^
       unitKind.hashCode ^
-      contextDomainHex.hashCode ^
       contracts.hashCode;
 
   @override
@@ -357,7 +350,6 @@ class ServiceInstanceInfoDto {
           sourceSpaceHex == other.sourceSpaceHex &&
           unitId == other.unitId &&
           unitKind == other.unitKind &&
-          contextDomainHex == other.contextDomainHex &&
           contracts == other.contracts;
 }
 

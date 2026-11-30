@@ -299,12 +299,29 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     }
   }
 
+  String? _personalSpaceHex() {
+    for (final s in widget.controller.spaces) {
+      if (s.isPersonal) return s.spaceHex;
+    }
+    return null;
+  }
+
   @override
   Future<PackageApprovalResult?> showPackageApproval(
     PackageSummaryDto summary, {
     required bool isUpdate,
   }) => _runHostModal(
-    () => showPackageApprovalModal(context, summary, isUpdate: isUpdate),
+    () => showPackageApprovalModal(
+      context,
+      summary,
+      isUpdate: isUpdate,
+      currentSpaceHex: widget.controller.selectedSpace?.spaceHex,
+      spaceNames: {
+        for (final s in widget.controller.spaces) s.spaceHex: s.name,
+      },
+      availableSpaces: widget.controller.spaces,
+      personalSpaceHex: _personalSpaceHex(),
+    ),
   );
 
   @override
@@ -356,6 +373,8 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
       handle: handle,
       reason: reason,
       providerCandidates: providerCandidates,
+      availableSpaces: widget.controller.spaces,
+      personalSpaceHex: _personalSpaceHex(),
     ),
   );
 
@@ -365,6 +384,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
     required PermissionTargetDto target,
     PickedHandleDto? handle,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) async {
     final confirmed = await _runHostModal(
       () => showHostPermissionChangeConfirmModal(
@@ -373,6 +393,7 @@ class SessionRootState extends State<SessionRoot> implements HostUiDelegate {
         target: target,
         handle: handle,
         decision: decision,
+        spaceBinding: spaceBinding,
       ),
     );
     return confirmed == true;

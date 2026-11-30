@@ -1,7 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  CAP_SRV_DOMAINS_GOVERNANCE,
-  CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
   type InstanceRecord,
@@ -132,35 +130,6 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         spaceHex: null,
         iconDataUrl: app.iconDataUrl,
       });
-    }
-    for (const space of props.spaces) {
-      const seen = new Set<string>();
-      for (const app of props.spaceAppsByDomain[space.spaceHex] ?? []) {
-        if (
-          app.provides.includes(CONTRACT_SURFACE_WM) ||
-          app.scope === "home" ||
-          (Array.isArray(app.units) &&
-            app.units.length > 0 &&
-            !app.units.some((u) => u.kind === "Surface")) ||
-          (space.isPersonal &&
-            (app.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||
-              app.approvedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE))) ||
-          seen.has(app.appId)
-        ) {
-          continue;
-        }
-        seen.add(app.appId);
-        all.push({
-          kind: "app",
-          id: `space:${space.spaceHex}:${app.appId}`,
-          label: resolveLocalizedText(app.name, loc, app.appId),
-          searchNames: allLocalizedTextValues(app.name),
-          subtitle: space.name,
-          appId: app.appId,
-          spaceHex: space.spaceHex,
-          iconDataUrl: app.iconDataUrl,
-        });
-      }
     }
 
     const q = query().trim();

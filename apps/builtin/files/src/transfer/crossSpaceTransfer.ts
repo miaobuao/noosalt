@@ -48,7 +48,7 @@ export interface ParsedVolumePath {
   canonicalPath: string;
 }
 
-export type SpacePartitionName = "files" | "data" | "apps" | "etc" | "share";
+export type SpacePartitionName = "data" | ".meta";
 
 export interface ParsedSpacePath {
   spaceHex: string;
@@ -104,9 +104,9 @@ export interface TransferParams {
 }
 
 const DEFAULT_CHUNK_BYTES = 1024 * 1024;
-const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})\/files(?:(\/.*))?$/;
-const SPACE_ROOT_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/(files|data|apps|etc|share)(?:(\/.*))?)?$/;
-const SPACE_MOUNT_HEX_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/files)?$/;
+const VOLUME_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})\/data(?:(\/.*))?$/;
+const SPACE_ROOT_PATH_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/(data|\.meta)(?:(\/.*))?)?$/;
+const SPACE_MOUNT_HEX_RE = /^\/spaces\/([0-9a-fA-F]{64})(?:\/data)?$/;
 
 export function parseSpaceHexFromMount(mountPoint: string): string | null {
   const canonical = canonicalizeVfsPath(mountPoint);
@@ -136,11 +136,9 @@ export function isFilesPartitionPath(fullPath: string): boolean {
   if (!canonical) return false;
   const sp = parseSpacePath(canonical);
   if (sp) {
-    return sp.partition === "files";
+    return sp.partition === "data";
   }
   return (
-    canonical === "/space" ||
-    canonical.startsWith("/space/") ||
     canonical.startsWith("/domains/") ||
     canonical.startsWith("/open/")
   );
@@ -219,7 +217,7 @@ export function parseVolumePath(fullPath: string): ParsedVolumePath | null {
   if (!m) return null;
   const spaceHex = m[1]!.toLowerCase();
   const rel = m[2] && m[2].length > 0 ? m[2] : "/";
-  const mountRoot = `/spaces/${spaceHex}/files`;
+  const mountRoot = `/spaces/${spaceHex}/data`;
   return {
     spaceHex,
     mountRoot,

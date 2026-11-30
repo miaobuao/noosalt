@@ -1,11 +1,15 @@
 import {
   isSpaceKernelError,
+  personalConfigPath,
   type CallOptions,
   type SpaceStatusSummary,
   type VfsFileTip,
 } from "@spacekernel/sdk";
 
-export const WORKBENCH_PREFS_PATH = "/data/workbench-prefs.json";
+export function workbenchPrefsPath(personalSpaceHex: string): string {
+  return personalConfigPath(personalSpaceHex, "workbench", "prefs.json");
+}
+
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 const APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_ALIAS_LEN = 64;
@@ -523,28 +527,26 @@ export interface LoadWorkbenchPrefsResult {
 
 async function readAndMergePrefsTips(
   vfs: WorkbenchPrefsVfsAdapter,
+  personalSpaceHex: string,
   opts?: CallOptions,
-): Promise<{ doc: WorkbenchPrefsDocument; tips: VfsFileTip[] }> {
+): Promise<{ doc: WorkbenchPrefsDocument; tips: VfsFileTip[]; path: string }> {
+  const path = workbenchPrefsPath(personalSpaceHex);
   let tips: VfsFileTip[];
   try {
-    tips = await vfs.readTips(WORKBENCH_PREFS_PATH, opts);
+    tips = await vfs.readTips(path, opts);
   } catch (err) {
     if (isNotFoundError(err)) {
-      return { doc: emptyWorkbenchPrefsDocument(), tips: [] };
+      return { doc: emptyWorkbenchPrefsDocument(), tips: [], path };
     }
     throw err;
   }
   if (!tips || tips.length === 0) {
-    return { doc: emptyWorkbenchPrefsDocument(), tips: [] };
+    return { doc: emptyWorkbenchPrefsDocument(), tips: [], path };
   }
 
   const docs: WorkbenchPrefsDocument[] = [];
   for (const tip of tips) {
-    const rawText = await vfs.readVersionText(
-      WORKBENCH_PREFS_PATH,
-      tip.versionHex,
-      opts,
-    );
+    const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
     try {
       docs.push(parseWorkbenchPrefsDocument(JSON.parse(rawText)));
     } catch {
@@ -552,17 +554,22 @@ async function readAndMergePrefsTips(
     }
   }
 
-  return { doc: mergeWorkbenchPrefsDocuments(docs), tips };
+  return { doc: mergeWorkbenchPrefsDocuments(docs), tips, path };
 }
 
 export async function loadAndReconcileWorkbenchPrefs(
   vfs: WorkbenchPrefsVfsAdapter,
+  personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadWorkbenchPrefsResult> {
-  const { doc: merged, tips } = await readAndMergePrefsTips(vfs, opts);
+  const { doc: merged, tips, path } = await readAndMergePrefsTips(
+    vfs,
+    personalSpaceHex,
+    opts,
+  );
   if (tips.length > 1) {
     const mergedHex = await vfs.mergeWrite(
-      WORKBENCH_PREFS_PATH,
+      path,
       tips.map((t) => t.versionHex),
       JSON.stringify(merged, null, 2),
       opts,
@@ -577,21 +584,26 @@ export async function loadAndReconcileWorkbenchPrefs(
 
 export async function mutateWorkbenchPrefsDocument(
   vfs: WorkbenchPrefsVfsAdapter,
+  personalSpaceHex: string,
   mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
   opts?: CallOptions,
 ): Promise<WorkbenchPrefsDocument> {
-  const { doc: current, tips } = await readAndMergePrefsTips(vfs, opts);
+  const { doc: current, tips, path } = await readAndMergePrefsTips(
+    vfs,
+    personalSpaceHex,
+    opts,
+  );
   const next = mutator(current);
   const serialized = JSON.stringify(next, null, 2);
   if (tips.length > 0) {
     await vfs.mergeWrite(
-      WORKBENCH_PREFS_PATH,
+      path,
       tips.map((t) => t.versionHex),
       serialized,
       opts,
     );
   } else {
-    await vfs.writeText(WORKBENCH_PREFS_PATH, serialized, opts);
+    await vfs.writeText(path, serialized, opts);
   }
   return next;
 }

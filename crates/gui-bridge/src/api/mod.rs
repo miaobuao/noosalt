@@ -394,11 +394,18 @@ pub async fn permissions_commit_approval(
     pid: u64,
     approval_id: String,
     decision: PermissionDecisionDto,
+    space_binding: Option<SpaceBindingDto>,
 ) -> Result<PermissionCommitDto, ClientErrorDto> {
-    host::permissions_commit_approval(node_id, pid, approval_id, decision.into())
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    host::permissions_commit_approval(
+        node_id,
+        pid,
+        approval_id,
+        decision.into(),
+        space_binding.map(Into::into),
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
 }
 
 pub async fn permissions_revoke_self(
@@ -424,20 +431,20 @@ pub async fn permissions_list_for_actor(
 
 pub async fn permissions_set_by_host(
     node_id: u64,
-    context_domain_hex: String,
     package_ref_key: String,
     unit_id: String,
     target: PermissionTargetDto,
     decision: PermissionDecisionDto,
+    space_binding: Option<SpaceBindingDto>,
 ) -> Result<PermissionCommitDto, ClientErrorDto> {
     let parsed = target.try_into().map_err(ClientErrorDto::from)?;
     host::permissions_set_by_host(
         node_id,
-        context_domain_hex,
         package_ref_key,
         unit_id,
         parsed,
         decision.into(),
+        space_binding.map(Into::into),
     )
     .await
     .map(Into::into)
@@ -1161,9 +1168,8 @@ pub async fn proc_spawn_service_unit(
     app_id: String,
     source_space_hex: Option<String>,
     unit_id: String,
-    target_space_hex: Option<String>,
 ) -> Result<dto::LaunchedProcessDto, ClientErrorDto> {
-    host::proc_spawn_service_unit(node_id, app_id, source_space_hex, unit_id, target_space_hex)
+    host::proc_spawn_service_unit(node_id, app_id, source_space_hex, unit_id)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -1242,16 +1248,6 @@ pub async fn proc_check_http_target(
         .map_err(Into::into)
 }
 
-pub async fn merge_app_data_conflicts(
-    node_id: u64,
-    domain_hex: String,
-    domain_local_key: String,
-) -> Result<u64, ClientErrorDto> {
-    host::merge_app_data_conflicts(node_id, domain_hex, domain_local_key)
-        .await
-        .map_err(Into::into)
-}
-
 pub async fn proc_spawn_workbench(
     node_id: u64,
     target: TargetKindDto,
@@ -1273,12 +1269,11 @@ pub async fn proc_session_snapshot_json(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "FRB bridge endpoint mirrors multi-domain instance launch parameters"
+    reason = "FRB bridge endpoint mirrors instance launch parameters"
 )]
-pub async fn proc_spawn_instance_in_domain(
+pub async fn proc_spawn_instance(
     node_id: u64,
     workbench_pid: u64,
-    target_space_hex: Option<String>,
     source_space_hex: Option<String>,
     app_id: String,
     launch_origin: LaunchOriginDto,
@@ -1286,10 +1281,9 @@ pub async fn proc_spawn_instance_in_domain(
     focus_grant: Option<String>,
     seat_epoch: Option<u64>,
 ) -> Result<dto::LaunchedInstanceResultDto, ClientErrorDto> {
-    host::proc_spawn_instance_in_domain(
+    host::proc_spawn_instance(
         node_id,
         workbench_pid,
-        target_space_hex,
         source_space_hex,
         app_id,
         launch_origin.into(),
@@ -1331,12 +1325,11 @@ pub async fn proc_list_spaces_for_pid(
         .map_err(Into::into)
 }
 
-pub async fn proc_list_installed_in_domain(
+pub async fn proc_list_installed(
     node_id: u64,
     pid: u64,
-    target_space_hex: Option<String>,
 ) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
-    host::proc_list_installed_in_domain(node_id, pid, target_space_hex)
+    host::proc_list_installed(node_id, pid)
         .await
         .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)

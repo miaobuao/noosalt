@@ -5,33 +5,6 @@ use space_os::runtime_services::model;
 
 use super::vfs::VfsMountDto;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AppMountSpecDto {
-    pub mount_point: String,
-    pub space_subpath: String,
-    pub writable: bool,
-}
-
-impl From<model::AppMountSpec> for AppMountSpecDto {
-    fn from(v: model::AppMountSpec) -> Self {
-        Self {
-            mount_point: v.mount_point,
-            space_subpath: v.space_subpath,
-            writable: v.writable,
-        }
-    }
-}
-
-impl From<AppMountSpecDto> for model::AppMountSpec {
-    fn from(v: AppMountSpecDto) -> Self {
-        Self {
-            mount_point: v.mount_point,
-            space_subpath: v.space_subpath,
-            writable: v.writable,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LaunchTypeDto {
     Singleton,
@@ -45,21 +18,6 @@ impl From<model::LaunchTypeKind> for LaunchTypeDto {
             model::LaunchTypeKind::Singleton => Self::Singleton,
             model::LaunchTypeKind::Specified => Self::Specified,
             model::LaunchTypeKind::Multiton => Self::Multiton,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DomainKindDto {
-    Space,
-    Home,
-}
-
-impl From<model::DomainKindInfo> for DomainKindDto {
-    fn from(v: model::DomainKindInfo) -> Self {
-        match v {
-            model::DomainKindInfo::Space => Self::Space,
-            model::DomainKindInfo::Home => Self::Home,
         }
     }
 }
@@ -217,31 +175,6 @@ impl From<model::UnitSummaryInfo> for UnitSummaryDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PackageAvailabilityDto {
-    Global,
-    #[default]
-    SpaceScoped,
-}
-
-impl From<model::PackageAvailabilityKind> for PackageAvailabilityDto {
-    fn from(v: model::PackageAvailabilityKind) -> Self {
-        match v {
-            model::PackageAvailabilityKind::Global => Self::Global,
-            model::PackageAvailabilityKind::SpaceScoped => Self::SpaceScoped,
-        }
-    }
-}
-
-impl From<PackageAvailabilityDto> for model::PackageAvailabilityKind {
-    fn from(v: PackageAvailabilityDto) -> Self {
-        match v {
-            PackageAvailabilityDto::Global => Self::Global,
-            PackageAvailabilityDto::SpaceScoped => Self::SpaceScoped,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageSummaryDto {
     pub app_id: String,
@@ -250,20 +183,15 @@ pub struct PackageSummaryDto {
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindDto,
     pub description: Option<HashMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeDto,
-    pub availability: PackageAvailabilityDto,
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
     pub installed_hash_hex: Option<String>,
     pub source_hash_hex: Option<String>,
     pub permission_set_hash_hex: Option<String>,
     pub http_hosts: Vec<String>,
-    pub requested_mounts: Vec<AppMountSpecDto>,
-    pub approved_mounts: Vec<AppMountSpecDto>,
-    pub mount_reasons: HashMap<String, HashMap<String, String>>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
     pub capability_reasons: HashMap<String, HashMap<String, String>>,
@@ -282,24 +210,15 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             version: v.version,
             entry: v.entry,
             icon_data_url: v.icon_data_url,
-            scope: v.scope.into(),
             description: v.description.map(|m| m.into_iter().collect()),
             ui_kit: v.ui_kit,
             launch_type: v.launch_type.into(),
-            availability: v.availability.into(),
             source_path: v.source_path,
             install_status: v.install_status.into(),
             installed_hash_hex: v.installed_hash_hex,
             source_hash_hex: v.source_hash_hex,
             permission_set_hash_hex: v.permission_set_hash_hex,
             http_hosts: v.http_hosts,
-            requested_mounts: v.requested_mounts.into_iter().map(Into::into).collect(),
-            approved_mounts: v.approved_mounts.into_iter().map(Into::into).collect(),
-            mount_reasons: v
-                .mount_reasons
-                .into_iter()
-                .map(|(k, m)| (k, m.into_iter().collect()))
-                .collect(),
             requested_capabilities: v.requested_capabilities,
             approved_capabilities: v.approved_capabilities,
             capability_reasons: v
@@ -457,9 +376,9 @@ pub struct LaunchedProcessDto {
     pub kind: ProcessKindDto,
     pub app_id: String,
     pub source_space_hex: Option<String>,
+    pub personal_space_hex: String,
     pub name: HashMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindDto,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeDto,
     pub tree_hash_hex: String,
@@ -479,9 +398,9 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             kind: v.kind.into(),
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
+            personal_space_hex: v.personal_space_hex,
             name: v.name.into_iter().collect(),
             icon_data_url: v.icon_data_url,
-            scope: v.scope.into(),
             ui_kit: v.ui_kit,
             launch_type: v.launch_type.into(),
             tree_hash_hex: v.tree_hash_hex,
@@ -905,12 +824,51 @@ impl From<model::PermissionCommitInfo> for PermissionCommitDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpaceBindingKindDto {
+    All,
+    Selected,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceBindingDto {
+    pub kind: SpaceBindingKindDto,
+    pub space_hexes: Vec<String>,
+}
+
+impl From<model::SpaceBindingInfo> for SpaceBindingDto {
+    fn from(v: model::SpaceBindingInfo) -> Self {
+        match v {
+            model::SpaceBindingInfo::All => Self {
+                kind: SpaceBindingKindDto::All,
+                space_hexes: Vec::new(),
+            },
+            model::SpaceBindingInfo::Selected { space_hexes } => Self {
+                kind: SpaceBindingKindDto::Selected,
+                space_hexes,
+            },
+        }
+    }
+}
+
+impl From<SpaceBindingDto> for model::SpaceBindingInfo {
+    fn from(v: SpaceBindingDto) -> Self {
+        match v.kind {
+            SpaceBindingKindDto::All => Self::All,
+            SpaceBindingKindDto::Selected => Self::Selected {
+                space_hexes: v.space_hexes,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectGrantItemDto {
     pub target: PermissionTargetDto,
     pub state: PermissionStateDto,
     pub persistence: Option<PermissionPersistenceDto>,
     pub handle: Option<PickedHandleDto>,
+    pub space_binding: Option<SpaceBindingDto>,
 }
 
 impl From<model::SubjectGrantItemInfo> for SubjectGrantItemDto {
@@ -920,6 +878,7 @@ impl From<model::SubjectGrantItemInfo> for SubjectGrantItemDto {
             state: v.state.into(),
             persistence: v.persistence.map(Into::into),
             handle: v.handle.map(Into::into),
+            space_binding: v.space_binding.map(Into::into),
         }
     }
 }
@@ -927,14 +886,12 @@ impl From<model::SubjectGrantItemInfo> for SubjectGrantItemDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectPermissionsDto {
     pub actor_hex: String,
-    pub context_domain_hex: String,
     pub package_ref_key: String,
     pub app_id: String,
     pub source_space_hex: Option<String>,
     pub unit_id: String,
     pub app_name: HashMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindDto,
     pub entries: Vec<SubjectGrantItemDto>,
 }
 
@@ -942,14 +899,12 @@ impl From<model::SubjectPermissionsInfo> for SubjectPermissionsDto {
     fn from(v: model::SubjectPermissionsInfo) -> Self {
         Self {
             actor_hex: v.actor_hex,
-            context_domain_hex: v.context_domain_hex,
             package_ref_key: v.package_ref_key,
             app_id: v.app_id,
             source_space_hex: v.source_space_hex,
             unit_id: v.unit_id,
             app_name: v.app_name.into_iter().collect(),
             icon_data_url: v.icon_data_url,
-            scope: v.scope.into(),
             entries: v.entries.into_iter().map(Into::into).collect(),
         }
     }

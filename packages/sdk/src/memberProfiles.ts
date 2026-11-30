@@ -1,3 +1,4 @@
+import { personalConfigPath } from "./pathUtil.ts";
 import type {
   CallOptions,
   MemberAvatarInfo,
@@ -16,7 +17,18 @@ export const CONTRACT_HOST_BACKDROP = "std.host.backdrop@1" as const;
 
 export const MAX_MEMBER_NAME_BYTES = 128;
 export const MAX_MEMBER_NAME_CHARS = 64;
-export const MEMBER_ALIASES_DATA_PATH = "/data/member_aliases.json";
+
+export function spaceMembersBasePath(spaceHex: string): string {
+  const clean = String(spaceHex || "").trim().toLowerCase();
+  if (!clean) {
+    throw new Error("spaceHex is required for member profile path");
+  }
+  return `/spaces/${clean}/.meta/members`;
+}
+
+export function memberAliasesPath(personalSpaceHex: string): string {
+  return personalConfigPath(personalSpaceHex, "members", "aliases.json");
+}
 
 const PROFILE_LOG_PAGE_LIMIT = 200;
 const MAX_PROFILE_LOG_PAGES = 100;
@@ -221,7 +233,7 @@ function compareRankDesc(
 }
 
 /**
- * Pure arrival-order-independent reducer for `/etc/members/profiles` AppendLog events.
+ * Pure arrival-order-independent reducer for `/.meta/members/profiles` AppendLog events.
  * Enforces strict `authorUserHex === subkeyOwnerHex` binding and ranks concurrent subkeys
  * strictly by `(profileRev DESC, latestCausalHeight DESC, latestRecordHex DESC)` without wall-clock LWW.
  */
@@ -336,12 +348,20 @@ export interface ProfileVfsSubset {
 export interface ProcessMetaSnapshot {
   mounts?: ReadonlyArray<{ mountPoint: string }>;
   capabilities?: ReadonlyArray<string>;
-  scope?: "home" | "space";
-  env?: { userHex?: string | null; spaceHex?: string | null };
+  personalSpaceHex?: string | null;
+  env?: {
+    userHex?: string | null;
+    personalSpaceHex?: string | null;
+    spaceHex?: string | null;
+  };
 }
 
 export interface ProfileRuntimeMetaProvider {
-  env?: () => { userHex?: string | null; spaceHex?: string | null };
+  env?: () => {
+    userHex?: string | null;
+    personalSpaceHex?: string | null;
+    spaceHex?: string | null;
+  };
   info?: () => ProcessMetaSnapshot;
   meta?: ProcessMetaSnapshot | (() => ProcessMetaSnapshot);
 }
@@ -361,6 +381,7 @@ function resolveProcessMeta(api: ProfileRuntimeMetaProvider): ProcessMetaSnapsho
 
 function resolveProcessEnv(api: ProfileRuntimeMetaProvider): {
   userHex?: string | null;
+  personalSpaceHex?: string | null;
   spaceHex?: string | null;
 } {
   if (typeof api.env === "function") {
@@ -369,25 +390,14 @@ function resolveProcessEnv(api: ProfileRuntimeMetaProvider): {
   return resolveProcessMeta(api).env ?? {};
 }
 
-function isHomeScopeProcess(meta: ProcessMetaSnapshot): boolean {
-  if (meta.scope === "home") return true;
-  if (meta.scope === "space") return false;
-  const mounts = meta.mounts ?? [];
-  if (
-    mounts.some(
-      (m) => m.mountPoint === "/home/etc/members" || m.mountPoint.startsWith("/spaces/"),
-    )
-  ) {
-    return true;
-  }
-  const caps = meta.capabilities ?? [];
-  if (caps.some((c) => c.startsWith("vfs:mount:all_spaces:"))) {
-    return true;
-  }
-  if (mounts.some((m) => m.mountPoint === "/etc/members")) {
-    return false;
-  }
-  return true;
+export function resolvePersonalSpaceHex(api: ProfileRuntimeMetaProvider): string {
+  const procEnv = resolveProcessEnv(api);
+  const fromEnv = String(procEnv.personalSpaceHex || "").trim().toLowerCase();
+  if (fromEnv) return fromEnv;
+  const fromMeta = String(resolveProcessMeta(api).personalSpaceHex || "")
+    .trim()
+    .toLowerCase();
+  return fromMeta;
 }
 
 function isErrorCode(err: unknown, code: string): boolean {
@@ -531,7 +541,7 @@ async function sweepOwnOrphanAvatars(
 }
 
 /**
- * Atomic three-step profile+avatar commit for a Space `/etc/members` mount:
+ * Atomic three-step profile+avatar commit for a Space `/.meta/members` mount:
  * 1. Write content-addressed avatar blob (`writePolicy: "author_only"`) BEFORE updating `profiles`.
  * 2. Mutate/Append `profiles` with `profile_rev = prev + 1` and redact redundant own subkeys.
  * 3. Remove superseded own avatar blob and lazily sweep own orphan blobs when conflict-free.
@@ -652,11 +662,13 @@ export async function commitSelfProfileInMount(
 
 export async function readMemberAliasesFile(
   vfs: Pick<ProfileVfsSubset, "readText">,
+  personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<Record<string, string>> {
+  const aliasesPath = memberAliasesPath(personalSpaceHex);
   let rawText: string;
   try {
-    rawText = await vfs.readText(MEMBER_ALIASES_DATA_PATH, opts);
+    rawText = await vfs.readText(aliasesPath, opts);
   } catch (err) {
     if (isErrorCode(err, "NotFound")) {
       return {};
@@ -699,11 +711,13 @@ export async function readMemberAliasesFile(
 
 export async function writeMemberAliasFile(
   vfs: Pick<ProfileVfsSubset, "readText" | "writeText">,
+  personalSpaceHex: string,
   selfHex: string,
   targetUserHex: string,
   alias: string | null,
   opts?: CallOptions & { nowMs?: number },
 ): Promise<string | null> {
+  const aliasesPath = memberAliasesPath(personalSpaceHex);
   const normSelf = normalizeUserHex(selfHex);
   const normTarget = normalizeUserHex(targetUserHex);
   if (normTarget === normSelf) {
@@ -712,7 +726,7 @@ export async function writeMemberAliasFile(
     );
   }
   const normalized = normalizeMemberName(alias);
-  const existing = await readMemberAliasesFile(vfs, opts);
+  const existing = await readMemberAliasesFile(vfs, personalSpaceHex, opts);
   const nowMs = opts?.nowMs ?? Date.now();
   if (normalized === null) {
     delete existing[normTarget];
@@ -727,7 +741,7 @@ export async function writeMemberAliasFile(
         .map(([uid, val]) => [uid, { alias: val, updatedAtMs: nowMs }]),
     ),
   };
-  await vfs.writeText(MEMBER_ALIASES_DATA_PATH, JSON.stringify(doc, null, 2), opts);
+  await vfs.writeText(aliasesPath, JSON.stringify(doc, null, 2), opts);
   return normalized;
 }
 
@@ -747,7 +761,7 @@ export async function readSelfProfileFromVfs(
   api: ProfileRuntimeMetaProvider & {
     vfs: Pick<ProfileVfsSubset, "readLog">;
   },
-  opts?: CallOptions & { spaceHex?: string },
+  opts?: CallOptions & { spaceHex?: string; personalSpaceHex?: string },
 ): Promise<SelfProfileInfo> {
   const selfHex = String(resolveProcessEnv(api).userHex || "").trim().toLowerCase();
   if (!selfHex) {
@@ -760,32 +774,22 @@ export async function readSelfProfileFromVfs(
       hasSpaceAvatarOverride: false,
     };
   }
-  const homeScope = isHomeScopeProcess(resolveProcessMeta(api));
+  const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
+    .trim()
+    .toLowerCase();
   const requestedSpace = opts?.spaceHex?.trim().toLowerCase() || "";
-  const homeProfiles = homeScope
-    ? await readSpaceProfilesFromVfs(api.vfs, "/home/etc/members", opts).catch(
-        () => new Map<string, ResolvedSpaceMemberProfile>(),
-      )
+  const homeProfiles = personalHex
+    ? await readSpaceProfilesFromVfs(
+        api.vfs,
+        spaceMembersBasePath(personalHex),
+        opts,
+      ).catch(() => new Map<string, ResolvedSpaceMemberProfile>())
     : new Map<string, ResolvedSpaceMemberProfile>();
   const defaultResolved = homeProfiles.get(selfHex);
   const defaultDisplayName = defaultResolved?.entry.displayName ?? null;
   const defaultAvatar = defaultResolved?.entry.avatar ?? null;
 
-  if (!requestedSpace) {
-    if (!homeScope) {
-      const spProfiles = await readSpaceProfilesFromVfs(api.vfs, "/etc/members", opts).catch(
-        () => new Map<string, ResolvedSpaceMemberProfile>(),
-      );
-      const sp = spProfiles.get(selfHex)?.entry;
-      return {
-        defaultDisplayName: null,
-        defaultAvatar: null,
-        spaceDisplayName: sp?.displayName ?? null,
-        spaceAvatar: sp?.avatar ?? null,
-        hasSpaceNameOverride: Boolean(sp?.customNameForSpace),
-        hasSpaceAvatarOverride: Boolean(sp?.customAvatarForSpace),
-      };
-    }
+  if (!requestedSpace || requestedSpace === personalHex) {
     return {
       defaultDisplayName,
       defaultAvatar,
@@ -796,12 +800,11 @@ export async function readSelfProfileFromVfs(
     };
   }
 
-  const spaceBase = homeScope
-    ? `/spaces/${requestedSpace}/etc/members`
-    : "/etc/members";
-  const spProfiles = await readSpaceProfilesFromVfs(api.vfs, spaceBase, opts).catch(
-    () => new Map<string, ResolvedSpaceMemberProfile>(),
-  );
+  const spProfiles = await readSpaceProfilesFromVfs(
+    api.vfs,
+    spaceMembersBasePath(requestedSpace),
+    opts,
+  ).catch(() => new Map<string, ResolvedSpaceMemberProfile>());
   const sp = spProfiles.get(selfHex)?.entry;
   const hasSpaceNameOverride = Boolean(sp?.customNameForSpace);
   const hasSpaceAvatarOverride = Boolean(sp?.customAvatarForSpace);
@@ -820,8 +823,9 @@ export async function readSelfProfileFromVfs(
 }
 
 /**
- * Updates the user's default profile in Personal Space (`/home/etc/members`) and independently
- * propagates unchanged default fields to all writable collaborative Spaces without wall-clock LWW.
+ * Updates the user's default profile in Personal Space (`/spaces/<personalHex>/.meta/members`)
+ * and independently propagates unchanged default fields to all writable collaborative Spaces
+ * without wall-clock LWW.
  */
 export async function setSelfProfileAndPropagateVfs(
   api: ProfileRuntimeMetaProvider & {
@@ -830,13 +834,31 @@ export async function setSelfProfileAndPropagateVfs(
     spaces: Pick<SpaceKernelApi["spaces"], "list">;
   },
   patch: ProfilePatch,
-  opts?: CallOptions & { nowMs?: number },
+  opts?: CallOptions & { nowMs?: number; personalSpaceHex?: string },
 ): Promise<SelfProfileInfo> {
   const selfHex = normalizeUserHex(String(resolveProcessEnv(api).userHex || ""));
   const nowMs = opts?.nowMs ?? Date.now();
-  const prevHome = (
-    await readSpaceProfilesFromVfs(api.vfs, "/home/etc/members", opts)
-  ).get(selfHex);
+
+  let spaces: SpaceStatusSummary[] = [];
+  try {
+    spaces = await api.spaces.list(opts);
+  } catch {
+    spaces = [];
+  }
+  const personalHex = (
+    opts?.personalSpaceHex ??
+    resolvePersonalSpaceHex(api) ??
+    spaces.find((s) => s.isPersonal)?.spaceHex ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  if (!personalHex) {
+    throw new Error("personalSpaceHex is required to update default member profile");
+  }
+  const personalBase = spaceMembersBasePath(personalHex);
+
+  const prevHome = (await readSpaceProfilesFromVfs(api.vfs, personalBase, opts)).get(selfHex);
 
   const nextName =
     patch.displayName === undefined
@@ -860,7 +882,7 @@ export async function setSelfProfileAndPropagateVfs(
 
   const saved = await commitSelfProfileInMount(
     api.vfs,
-    "/home/etc/members",
+    personalBase,
     selfHex,
     {
       displayName: nextName,
@@ -891,7 +913,7 @@ export async function setSelfProfileAndPropagateVfs(
   if (!propAvatarImg && saved.avatar) {
     const fileName = memberAvatarFileName(selfHex, saved.avatar.digest);
     const verified = await api.media
-      .readSafeImage(`/home/etc/members/avatars/${fileName}`, AVATAR_BOUNDS, opts)
+      .readSafeImage(`${personalBase}/avatars/${fileName}`, AVATAR_BOUNDS, opts)
       .catch(() => null);
     if (verified && verified.digest === saved.avatar.digest) {
       propAvatarImg = {
@@ -902,15 +924,9 @@ export async function setSelfProfileAndPropagateVfs(
     }
   }
 
-  let spaces: SpaceStatusSummary[] = [];
-  try {
-    spaces = await api.spaces.list(opts);
-  } catch {
-    spaces = [];
-  }
   for (const sp of spaces) {
     if (sp.isPersonal || !sp.canWrite) continue;
-    const spBase = `/spaces/${sp.spaceHex.trim().toLowerCase()}/etc/members`;
+    const spBase = spaceMembersBasePath(sp.spaceHex);
     try {
       const existingMap = await readSpaceProfilesFromVfs(api.vfs, spBase, opts);
       const existing = existingMap.get(selfHex)?.entry;
@@ -977,27 +993,28 @@ export async function setSpaceMemberProfileVfs(
     media: Pick<SpaceKernelApi["media"], "sanitizeRaster" | "readSafeImage">;
   },
   patch: ProfilePatch,
-  opts?: CallOptions & { spaceHex?: string; nowMs?: number },
+  opts?: CallOptions & { spaceHex?: string; personalSpaceHex?: string; nowMs?: number },
 ): Promise<SelfProfileInfo> {
   const procEnv = resolveProcessEnv(api);
   const selfHex = normalizeUserHex(String(procEnv.userHex || ""));
   const nowMs = opts?.nowMs ?? Date.now();
-  const homeScope = isHomeScopeProcess(resolveProcessMeta(api));
   const targetSpaceHex = (opts?.spaceHex ?? procEnv.spaceHex ?? "").trim().toLowerCase();
   if (!targetSpaceHex) {
     throw new Error("spaceHex is required to update Space member profile");
   }
+  const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
+    .trim()
+    .toLowerCase();
+  const personalBase = personalHex ? spaceMembersBasePath(personalHex) : null;
 
-  const homeProfiles = homeScope
-    ? await readSpaceProfilesFromVfs(api.vfs, "/home/etc/members", opts).catch(
+  const homeProfiles = personalBase
+    ? await readSpaceProfilesFromVfs(api.vfs, personalBase, opts).catch(
         () => new Map<string, ResolvedSpaceMemberProfile>(),
       )
     : new Map<string, ResolvedSpaceMemberProfile>();
   const defaultEntry = homeProfiles.get(selfHex)?.entry;
 
-  const spBase = homeScope
-    ? `/spaces/${targetSpaceHex}/etc/members`
-    : "/etc/members";
+  const spBase = spaceMembersBasePath(targetSpaceHex);
   const spProfiles = await readSpaceProfilesFromVfs(api.vfs, spBase, opts);
   const prevSpace = spProfiles.get(selfHex)?.entry;
 
@@ -1029,10 +1046,10 @@ export async function setSpaceMemberProfileVfs(
   } else if (patch.avatarBytes === null || patch.avatarBytes.byteLength === 0) {
     nextCustomAvatar = false;
     const defAv = defaultEntry?.avatarMeta ?? null;
-    if (defAv && homeScope) {
+    if (defAv && personalBase) {
       const fileName = memberAvatarFileName(selfHex, defAv.digest);
       const verified = await api.media
-        .readSafeImage(`/home/etc/members/avatars/${fileName}`, AVATAR_BOUNDS, opts)
+        .readSafeImage(`${personalBase}/avatars/${fileName}`, AVATAR_BOUNDS, opts)
         .catch(() => null);
       if (verified && verified.digest === defAv.digest) {
         avatarToWrite = {
@@ -1126,7 +1143,7 @@ export async function listCryptographicDomainMembers(
 }
 
 /**
- * Combines the kernel's cryptographic member roster with reduced `/etc/members/profiles`
+ * Combines the kernel's cryptographic member roster with reduced `/.meta/members/profiles`
  * entries and optional private user aliases (`alias > profileName > null`).
  */
 export async function resolveSpaceMembersFromVfs(
@@ -1136,28 +1153,31 @@ export async function resolveSpaceMembersFromVfs(
   },
   opts?: CallOptions & {
     spaceHex?: string;
+    personalSpaceHex?: string;
     aliases?: Record<string, string>;
   },
 ): Promise<MemberInfo[]> {
   const procEnv = resolveProcessEnv(api);
   const selfHex = String(procEnv.userHex || "").trim().toLowerCase();
-  const homeScope = isHomeScopeProcess(resolveProcessMeta(api));
   const targetSpaceHex = (opts?.spaceHex ?? procEnv.spaceHex ?? "").trim().toLowerCase();
-  const membersBase =
-    homeScope && targetSpaceHex
-      ? `/spaces/${targetSpaceHex}/etc/members`
-      : "/etc/members";
+  const personalHex = (opts?.personalSpaceHex ?? resolvePersonalSpaceHex(api))
+    .trim()
+    .toLowerCase();
+  if (!targetSpaceHex) {
+    throw new Error("spaceHex is required to resolve Space members");
+  }
+  const membersBase = spaceMembersBasePath(targetSpaceHex);
 
   const [roster, spaceProfiles, homeProfiles] = await Promise.all([
     listCryptographicDomainMembers(api, {
-      spaceHex: targetSpaceHex || undefined,
+      spaceHex: targetSpaceHex,
       signal: opts?.signal,
     }),
     readSpaceProfilesFromVfs(api.vfs, membersBase, opts).catch(
       () => new Map<string, ResolvedSpaceMemberProfile>(),
     ),
-    homeScope
-      ? readSpaceProfilesFromVfs(api.vfs, "/home/etc/members", opts).catch(
+    personalHex && personalHex !== targetSpaceHex
+      ? readSpaceProfilesFromVfs(api.vfs, spaceMembersBasePath(personalHex), opts).catch(
           () => new Map<string, ResolvedSpaceMemberProfile>(),
         )
       : Promise.resolve(new Map<string, ResolvedSpaceMemberProfile>()),

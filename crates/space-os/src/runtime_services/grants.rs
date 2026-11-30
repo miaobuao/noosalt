@@ -1,9 +1,9 @@
 //! Unified device-local capability & durable handle grant store (`GrantStore`).
 //!
-//! All runtime capability overrides, explicit HTTP endpoint approvals, and durable
-//! `/open/<handle>` file/directory grants converge into a single `VersionedJson` v1
-//! ledger on `/local` (`/grants/v1.json`) keyed by authoritative
-//! [`UnitSubject`] = `(Actor, ContextDomain, PackageRef, UnitId)`.
+//! All runtime capability overrides, per-mount `SpaceBinding` policies, explicit HTTP endpoint
+//! approvals, and durable `/open/<handle>` file/directory grants converge into a single
+//! `VersionedJson` v1 ledger on `/local` (`/grants/v1.json`) keyed by authoritative
+//! [`UnitSubject`] = `(Actor, PackageRef, UnitId)`.
 //!
 //! Public domain structs intentionally omit `serde::Deserialize` so callers can never
 //! bypass the linear storage version gate (`VersionedJson::decode_v1`).
@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use super::kernel_services::{DomainHex, ObjectHex, SpaceHex, UserHex};
 use super::manifest::{
-    DomainKind, GrantedCapability, PackageRef, UnitSubject, VfsMountMode,
+    GrantedCapability, PackageRef, SpaceMountGrant, UnitSubject, VfsGrant, VfsMountMode,
     validate_capability_invariants,
 };
 use crate::vfs::LocalFsBackend;
@@ -214,11 +214,59 @@ impl GrantState {
     }
 }
 
+/// User-controlled Space binding for a granted `vfs:mount` capability.
+///
+/// Decouples *which* Space volumes a unit can mount from the path/mode declared in its manifest.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SpaceBinding {
+    #[default]
+    All,
+    Selected(BTreeSet<SpaceId>),
+}
+
+impl SpaceBinding {
+    pub fn allows(&self, space: SpaceId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected(set) => set.contains(&space),
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    pub fn selected_space_hexes(&self) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Selected(set) => set.iter().map(|s| hex::encode(s.as_bytes())).collect(),
+        }
+    }
+
+    pub fn from_parts(all: bool, space_hexes: &[String]) -> Result<Self, VfsError> {
+        if all {
+            return Ok(Self::All);
+        }
+        let mut set = BTreeSet::new();
+        for raw in space_hexes {
+            let sp = SpaceId::from_hex(raw.trim())
+                .map_err(|_| VfsError::InvalidInput(format!("invalid space hex '{raw}'")))?;
+            set.insert(sp);
+        }
+        Ok(Self::Selected(set))
+    }
+
+    pub fn selected_single(space: SpaceId) -> Self {
+        let mut set = BTreeSet::new();
+        set.insert(space);
+        Self::Selected(set)
+    }
+}
+
 /// Canonical string-keyed subject identity used inside the grant table.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SubjectKey {
     pub actor_hex: String,
-    pub context_domain_hex: String,
     pub package_ref_key: String,
     pub unit_id: String,
 }
@@ -227,20 +275,12 @@ impl SubjectKey {
     pub fn from_unit_subject(subject: &UnitSubject) -> Self {
         Self {
             actor_hex: hex::encode(subject.actor.as_bytes()),
-            context_domain_hex: hex::encode(subject.context_domain.as_bytes()),
-            package_ref_key: subject.package_ref.domain_local_key(),
+            package_ref_key: subject.package_ref.canonical_key(),
             unit_id: subject.unit_id.clone(),
         }
     }
 
-    pub fn from_raw(
-        actor: UserId,
-        context_domain_hex: &str,
-        package_ref_key: &str,
-        unit_id: &str,
-    ) -> Result<Self, VfsError> {
-        let context_domain = AccessDomainId::from_hex(context_domain_hex)
-            .map_err(|_| VfsError::InvalidInput("invalid context_domain_hex".into()))?;
+    pub fn from_raw(actor: UserId, package_ref_key: &str, unit_id: &str) -> Result<Self, VfsError> {
         let pkg = package_ref_key.trim();
         let unit = unit_id.trim();
         if pkg.is_empty() || unit.is_empty() {
@@ -250,21 +290,14 @@ impl SubjectKey {
         }
         Ok(Self {
             actor_hex: hex::encode(actor.as_bytes()),
-            context_domain_hex: hex::encode(context_domain.as_bytes()),
             package_ref_key: pkg.to_owned(),
             unit_id: unit.to_owned(),
         })
     }
 
-    pub fn matches_package(
-        &self,
-        actor: UserId,
-        context_domain: AccessDomainId,
-        package_ref: &PackageRef,
-    ) -> bool {
+    pub fn matches_package(&self, actor: UserId, package_ref: &PackageRef) -> bool {
         self.actor_hex == hex::encode(actor.as_bytes())
-            && self.context_domain_hex == hex::encode(context_domain.as_bytes())
-            && self.package_ref_key == package_ref.domain_local_key()
+            && self.package_ref_key == package_ref.canonical_key()
     }
 }
 
@@ -272,6 +305,7 @@ impl SubjectKey {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SubjectGrantSnapshot {
     pub capabilities: BTreeMap<GrantedCapability, GrantState>,
+    pub space_bindings: BTreeMap<SpaceMountGrant, SpaceBinding>,
     pub http_endpoints: BTreeMap<HttpEndpointGrant, GrantState>,
     pub handles: BTreeMap<String, (HandleGrant, GrantState)>,
 }
@@ -377,8 +411,6 @@ pub fn derive_space_handle_id(subject: &SubjectKey, resource: &ResourceRef) -> S
     hasher.update(b"spacekernel/handle-id/v1\0");
     hasher.update(subject.actor_hex.as_bytes());
     hasher.update(b"\0");
-    hasher.update(subject.context_domain_hex.as_bytes());
-    hasher.update(b"\0");
     hasher.update(subject.package_ref_key.as_bytes());
     hasher.update(b"\0");
     hasher.update(subject.unit_id.as_bytes());
@@ -416,10 +448,39 @@ impl PersistedStateWire {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SpaceBindingWire {
+    All,
+    Selected { spaces: Vec<SpaceHex> },
+}
+
+impl SpaceBindingWire {
+    fn from_binding(binding: &SpaceBinding) -> Self {
+        match binding {
+            SpaceBinding::All => Self::All,
+            SpaceBinding::Selected(set) => Self::Selected {
+                spaces: set.iter().copied().map(SpaceHex).collect(),
+            },
+        }
+    }
+
+    fn into_binding(self) -> SpaceBinding {
+        match self {
+            Self::All => SpaceBinding::All,
+            Self::Selected { spaces } => {
+                SpaceBinding::Selected(spaces.into_iter().map(SpaceHex::into_inner).collect())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CapabilityGrantWire {
     capability: String,
     state: PersistedStateWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    space_binding: Option<SpaceBindingWire>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -448,7 +509,6 @@ struct HandleGrantWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubjectGrantsWire {
     actor_hex: UserHex,
-    context_domain_hex: DomainHex,
     package_ref_key: String,
     unit_id: String,
     #[serde(default)]
@@ -476,9 +536,7 @@ impl PersistedGrantMap {
         let mut subjects = BTreeMap::new();
         for entry in wire.subjects {
             let actor = entry.actor_hex.into_inner();
-            let ctx_hex = entry.context_domain_hex.to_string();
-            let key =
-                SubjectKey::from_raw(actor, &ctx_hex, &entry.package_ref_key, &entry.unit_id)?;
+            let key = SubjectKey::from_raw(actor, &entry.package_ref_key, &entry.unit_id)?;
             let mut snap = SubjectGrantSnapshot::default();
             for cap_wire in entry.capabilities {
                 let cap = GrantedCapability::parse_key(&cap_wire.capability).ok_or_else(|| {
@@ -487,6 +545,16 @@ impl PersistedGrantMap {
                         cap_wire.capability
                     ))
                 })?;
+                if let Some(binding_wire) = cap_wire.space_binding {
+                    let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = cap else {
+                        return Err(VfsError::InvalidInput(format!(
+                            "corrupt grant store: non-vfs:mount capability '{}' has spaceBinding",
+                            cap_wire.capability
+                        )));
+                    };
+                    snap.space_bindings
+                        .insert(mount.clone(), binding_wire.into_binding());
+                }
                 snap.capabilities
                     .insert(cap, cap_wire.state.to_grant_state());
             }
@@ -533,15 +601,23 @@ impl PersistedGrantMap {
             }
             let actor = UserId::from_hex(&key.actor_hex)
                 .map_err(|_| VfsError::InvalidInput("invalid subject actor_hex".into()))?;
-            let context_domain = AccessDomainId::from_hex(&key.context_domain_hex)
-                .map_err(|_| VfsError::InvalidInput("invalid subject context_domain_hex".into()))?;
             let capabilities = snap
                 .capabilities
                 .iter()
                 .filter_map(|(cap, st)| {
-                    persisted_state_wire(*st).map(|state| CapabilityGrantWire {
-                        capability: cap.to_key(),
-                        state,
+                    persisted_state_wire(*st).map(|state| {
+                        let space_binding = match cap {
+                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => snap
+                                .space_bindings
+                                .get(mount)
+                                .map(SpaceBindingWire::from_binding),
+                            _ => None,
+                        };
+                        CapabilityGrantWire {
+                            capability: cap.to_key(),
+                            state,
+                            space_binding,
+                        }
                     })
                 })
                 .collect();
@@ -575,7 +651,6 @@ impl PersistedGrantMap {
                 .collect();
             subjects.push(SubjectGrantsWire {
                 actor_hex: UserHex(actor),
-                context_domain_hex: DomainHex(context_domain),
                 package_ref_key: key.package_ref_key.clone(),
                 unit_id: key.unit_id.clone(),
                 capabilities,
@@ -603,6 +678,7 @@ fn persisted_state_wire(state: GrantState) -> Option<PersistedStateWire> {
 #[derive(Default)]
 struct SessionGrants {
     capabilities: BTreeMap<(u64, SubjectKey, GrantedCapability), GrantState>,
+    space_bindings: BTreeMap<(u64, SubjectKey, SpaceMountGrant), SpaceBinding>,
     http_endpoints: BTreeMap<(u64, SubjectKey, HttpEndpointGrant), GrantState>,
     handles: BTreeMap<(u64, SubjectKey, String), (HandleGrant, GrantState)>,
 }
@@ -737,6 +813,7 @@ impl GrantStore {
     pub fn clear_pid(&self, pid: u64) {
         if let Ok(mut guard) = self.session.write() {
             guard.capabilities.retain(|(p, _, _), _| *p != pid);
+            guard.space_bindings.retain(|(p, _, _), _| *p != pid);
             guard.http_endpoints.retain(|(p, _, _), _| *p != pid);
             guard.handles.retain(|(p, _, _), _| *p != pid);
         }
@@ -749,6 +826,7 @@ impl GrantStore {
     pub fn clear_all_sessions(&self) {
         if let Ok(mut guard) = self.session.write() {
             guard.capabilities.clear();
+            guard.space_bindings.clear();
             guard.http_endpoints.clear();
             guard.handles.clear();
         }
@@ -790,6 +868,11 @@ impl GrantStore {
                     out.capabilities.insert(cap.clone(), *st);
                 }
             }
+            for ((p, s, mount), binding) in &guard.space_bindings {
+                if *p == target_pid && s == subject {
+                    out.space_bindings.insert(mount.clone(), binding.clone());
+                }
+            }
             for ((p, s, ep), st) in &guard.http_endpoints {
                 if *p == target_pid && s == subject {
                     out.http_endpoints.insert(ep.clone(), *st);
@@ -828,6 +911,14 @@ impl GrantStore {
                     .insert(cap.clone(), *st);
             }
         }
+        for ((_, s, mount), binding) in &guard.space_bindings {
+            if s.actor_hex == actor_hex {
+                out.entry(s.clone())
+                    .or_default()
+                    .space_bindings
+                    .insert(mount.clone(), binding.clone());
+            }
+        }
         for ((_, s, ep), st) in &guard.http_endpoints {
             if s.actor_hex == actor_hex {
                 out.entry(s.clone())
@@ -849,6 +940,10 @@ impl GrantStore {
 
     /// Mutates a capability grant for `subject`, enforcing `validate_capability_invariants`
     /// across the package's effective capabilities before committing.
+    ///
+    /// For `vfs:mount` capabilities, `space_binding` sets or updates the user's `SpaceBinding`
+    /// (`All | Selected`). When `space_binding` is `None` on a grant, any existing binding is
+    /// preserved (defaulting to `SpaceBinding::All` if none existed yet).
     pub async fn set_capability_grant(
         &self,
         subject: &SubjectKey,
@@ -856,15 +951,22 @@ impl GrantStore {
         decision: HostGrantDecision,
         session_pid: Option<u64>,
         package_effective_caps: &BTreeSet<GrantedCapability>,
-        manifest_scope: DomainKind,
+        space_binding: Option<SpaceBinding>,
     ) -> Result<GrantState, VfsError> {
+        if space_binding.is_some()
+            && !matches!(capability, GrantedCapability::Vfs(VfsGrant::Space(_)))
+        {
+            return Err(VfsError::InvalidInput(
+                "space_binding is only valid for vfs:mount capabilities".into(),
+            ));
+        }
         if matches!(
             decision,
             HostGrantDecision::GrantSession | HostGrantDecision::GrantPersistent
         ) {
             let mut candidate = package_effective_caps.clone();
             candidate.insert(capability.clone());
-            validate_capability_invariants(&candidate, manifest_scope)?;
+            validate_capability_invariants(&candidate)?;
         }
 
         match decision {
@@ -879,6 +981,13 @@ impl GrantStore {
                     .session
                     .write()
                     .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
+                if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability
+                    && let Some(binding) = space_binding
+                {
+                    guard
+                        .space_bindings
+                        .insert((pid, subject.clone(), mount.clone()), binding);
+                }
                 guard
                     .capabilities
                     .insert((pid, subject.clone(), capability), state);
@@ -904,18 +1013,51 @@ impl GrantStore {
                     guard
                         .capabilities
                         .retain(|(_, s, c), _| !(s == subject && c == &capability));
+                    if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability {
+                        guard
+                            .space_bindings
+                            .retain(|(_, s, m), _| !(s == subject && m == mount));
+                    }
                 }
                 let _lock = self.io_lock.lock().await;
                 let mut map = self.load_persisted_unlocked().await?;
-                map.subjects
-                    .entry(subject.clone())
-                    .or_default()
-                    .capabilities
-                    .insert(capability, state);
+                let entry = map.subjects.entry(subject.clone()).or_default();
+                if let GrantedCapability::Vfs(VfsGrant::Space(ref mount)) = capability {
+                    if matches!(decision, HostGrantDecision::Deny) {
+                        entry.space_bindings.remove(mount);
+                    } else if let Some(binding) = space_binding {
+                        entry.space_bindings.insert(mount.clone(), binding);
+                    }
+                }
+                entry.capabilities.insert(capability, state);
                 self.save_persisted_unlocked(&map).await?;
                 Ok(state)
             }
         }
+    }
+
+    /// Persists a batch of initial per-mount `SpaceBinding` policies (typically at install time).
+    pub async fn set_initial_space_bindings(
+        &self,
+        subject: &SubjectKey,
+        bindings: &BTreeMap<SpaceMountGrant, SpaceBinding>,
+    ) -> Result<(), VfsError> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.io_lock.lock().await;
+        let mut map = self.load_persisted_unlocked().await?;
+        let entry = map.subjects.entry(subject.clone()).or_default();
+        for (mount, binding) in bindings {
+            entry
+                .capabilities
+                .entry(GrantedCapability::Vfs(VfsGrant::Space(mount.clone())))
+                .or_insert(GrantState::Granted {
+                    persistence: GrantPersistence::Persistent,
+                });
+            entry.space_bindings.insert(mount.clone(), binding.clone());
+        }
+        self.save_persisted_unlocked(&map).await
     }
 
     /// Mutates an explicit HTTP endpoint grant (`scheme://host:port`) for `subject`.
@@ -1105,7 +1247,7 @@ impl GrantStore {
         package_ref: &PackageRef,
     ) -> Result<(), VfsError> {
         let actor_hex = hex::encode(actor.as_bytes());
-        let pkg_key = package_ref.domain_local_key();
+        let pkg_key = package_ref.canonical_key();
         {
             let mut guard = self
                 .session
@@ -1113,6 +1255,9 @@ impl GrantStore {
                 .map_err(|_| VfsError::Backend("grant store lock poisoned".into()))?;
             guard
                 .capabilities
+                .retain(|(_, s, _), _| !(s.actor_hex == actor_hex && s.package_ref_key == pkg_key));
+            guard
+                .space_bindings
                 .retain(|(_, s, _), _| !(s.actor_hex == actor_hex && s.package_ref_key == pkg_key));
             guard
                 .http_endpoints
@@ -1148,9 +1293,7 @@ mod tests {
     use space_vfs::VfsBackend;
 
     use super::*;
-    use crate::runtime_services::manifest::{
-        HttpHostPattern, IoGrant, KernelContract, SpaceScope, SpaceTreeNode,
-    };
+    use crate::runtime_services::manifest::{HttpHostPattern, IoGrant, KernelContract};
 
     async fn make_local_fs(seed: u8) -> (UserIdentity, Arc<LocalFsBackend>) {
         let hub = InMemoryNetHub::new();
@@ -1196,10 +1339,8 @@ mod tests {
     async fn version_gate_v1_roundtrip_v2_too_new_and_v0_corrupt() {
         let (user, local_fs) = make_local_fs(1).await;
         let store = GrantStore::new(Arc::clone(&local_fs));
-        let space = SpaceId::from_bytes([0x11; 32]);
         let subject = SubjectKey::from_unit_subject(&UnitSubject {
             actor: user.user_id(),
-            context_domain: space.default_domain(),
             package_ref: PackageRef::bundled("org.example.app"),
             unit_id: "main".to_owned(),
         });
@@ -1275,44 +1416,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforces_dual_redlines_session_isolation_handles_and_single_use_approvals() {
+    async fn enforces_privilege_isolation_space_bindings_handles_and_single_use_approvals() {
         let (user, local_fs) = make_local_fs(2).await;
         let store = GrantStore::new(local_fs);
         let space = SpaceId::from_bytes([0x22; 32]);
         let subject = SubjectKey::from_unit_subject(&UnitSubject {
             actor: user.user_id(),
-            context_domain: space.default_domain(),
             package_ref: PackageRef::bundled("org.example.agent"),
             unit_id: "main".to_owned(),
         });
 
         let http_any = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
-        let all_files = GrantedCapability::vfs_space(
-            SpaceScope::All,
-            SpaceTreeNode::Files { subpath: None },
-            VfsMountMode::Ro,
-        );
-        let root_ro =
-            GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Ro);
+        let data_mount =
+            SpaceMountGrant::new(VfsPath::parse("/data").expect("p"), VfsMountMode::Rw);
+        let data_cap = GrantedCapability::Vfs(VfsGrant::Space(data_mount.clone()));
+        let root_ro = GrantedCapability::vfs_space(VfsPath::root(), VfsMountMode::Ro);
         let wm = GrantedCapability::kernel_srv(KernelContract::Wm);
 
-        // Air-gap redline rejected at runtime GrantStore mutation.
+        // Agent / sync app combining `/data` + `io:http:*` is allowed with explicit SpaceBinding.
         let held_http = BTreeSet::from([http_any.clone()]);
+        store
+            .set_capability_grant(
+                &subject,
+                data_cap.clone(),
+                HostGrantDecision::GrantPersistent,
+                None,
+                &held_http,
+                Some(SpaceBinding::selected_single(space)),
+            )
+            .await
+            .expect("vfs:mount + io:http allowed with SpaceBinding");
+        let snap_after_bind = store
+            .snapshot_for_subject(&subject, None)
+            .await
+            .expect("snap");
+        assert_eq!(
+            snap_after_bind.space_bindings.get(&data_mount),
+            Some(&SpaceBinding::selected_single(space))
+        );
+
+        // Root / `/data` + host control plane isolation invariant rejected at runtime GrantStore mutation.
+        let held_root = BTreeSet::from([root_ro]);
         assert!(
             store
                 .set_capability_grant(
                     &subject,
-                    all_files,
+                    wm.clone(),
                     HostGrantDecision::GrantPersistent,
                     None,
-                    &held_http,
-                    DomainKind::Home,
+                    &held_root,
+                    None,
                 )
                 .await
                 .is_err()
         );
-        // Root + host control plane redline rejected at runtime GrantStore mutation.
-        let held_root = BTreeSet::from([root_ro]);
+        let held_data = BTreeSet::from([data_cap]);
         assert!(
             store
                 .set_capability_grant(
@@ -1320,8 +1478,8 @@ mod tests {
                     wm,
                     HostGrantDecision::GrantPersistent,
                     None,
-                    &held_root,
-                    DomainKind::Home,
+                    &held_data,
+                    None,
                 )
                 .await
                 .is_err()

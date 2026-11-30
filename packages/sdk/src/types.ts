@@ -4,25 +4,19 @@ export type GrantableRole = "Manager" | "Editor" | "Viewer";
 export type MemberRole = "Owner" | GrantableRole;
 export type DomainMemberRole = "owner" | "manager" | "editor" | "viewer";
 export type LaunchType = "singleton" | "specified" | "multiton";
-export type DomainKind = "space" | "home";
 export type ProcessKind = "Gui" | "Service";
 export type UnitKind = "Surface" | "Service" | "Oneshot";
 export type UnitActivation = "Manual" | "OnDemand";
-export type PackageAvailabilityScope = "Global" | "SpaceScoped";
 export type PackageInstallStatus =
   | "NotInstalled"
   | "Installed"
   | "UpdateAvailable";
 export type VfsNodeKind = "File" | "Directory" | "AppendLog";
 export type VfsLogReadDirection = "Forward" | "Backward";
-export type SpaceScope = "current_space" | "all_spaces";
-export type SpaceTreeNodeKind =
-  | "files"
-  | "own_data"
-  | "apps"
-  | "members"
-  | "root";
 export type VfsMountMode = "ro" | "rw";
+export type SpaceBinding =
+  | { kind: "all" }
+  | { kind: "selected"; spaceHexes: string[] };
 
 export type KernelContract =
   | "kernel.domains.children.read@1"
@@ -52,12 +46,9 @@ export type KernelContract =
 export type SpaceAppCapabilityGrant =
   | {
       id: "vfs:mount";
-      arguments: {
-        scope?: SpaceScope;
-        node: SpaceTreeNodeKind;
+      arguments?: {
+        path?: string;
         mode?: VfsMountMode;
-        subpath?: string;
-        mountPoint?: string;
       };
       reason?: LocalizedText;
     }
@@ -255,7 +246,7 @@ export interface InstanceRecord {
   instanceId: InstanceId;
   surfaceId: SurfaceId;
   domainId: DomainId;
-  domainKind: DomainKind;
+  domainKind?: string;
   appId: string;
   sourceSpaceHex?: string | null;
   unitId: string;
@@ -729,6 +720,7 @@ export interface AppEnv {
   hostAssets?: Record<string, HostAssetInfo | null>;
   viewportWidth?: number;
   viewportHeight?: number;
+  personalSpaceHex?: string;
   spaceHex: string;
   spaceName: string;
   spaceRole: MemberRole;
@@ -765,12 +757,6 @@ export interface VfsMountInfo {
   mountPoint: string;
   writable: boolean;
   source: string;
-}
-
-export interface AppMountSpec {
-  mountPoint: string;
-  spaceSubpath: string;
-  writable: boolean;
 }
 
 export interface FileHandlerSpec {
@@ -812,20 +798,15 @@ export interface PackageSummary {
   version: string;
   entry: string;
   iconDataUrl?: string | null;
-  scope?: DomainKind;
   description?: LocalizedText | null;
   uiKit: boolean;
   launchType: LaunchType;
-  availability?: PackageAvailabilityScope;
   sourcePath: string;
   installStatus: PackageInstallStatus;
   installedHashHex?: string | null;
   sourceHashHex: string | null;
   permissionSetHashHex?: string | null;
   httpHosts?: string[];
-  requestedMounts: AppMountSpec[];
-  approvedMounts: AppMountSpec[];
-  mountReasons?: Record<string, LocalizedText>;
   requestedCapabilities: string[];
   approvedCapabilities: string[];
   capabilityReasons?: Record<string, LocalizedText>;
@@ -849,9 +830,9 @@ export interface LaunchedProcessBase {
   kind: ProcessKind;
   appId: string;
   sourceSpaceHex?: string | null;
+  personalSpaceHex?: string;
   name: LocalizedText;
   iconDataUrl?: string | null;
-  scope?: DomainKind;
   uiKit: boolean;
   launchType: LaunchType;
   treeHashHex: string;
@@ -1075,27 +1056,26 @@ export interface SubjectGrantItem {
   state: PermissionState;
   persistence: PermissionPersistence | null;
   handle?: PickedHandle;
+  spaceBinding?: SpaceBinding | null;
 }
 
 export interface SubjectPermissions {
   actorHex: string;
-  contextDomainHex: string;
   packageRefKey: string;
   appId: string;
   sourceSpaceHex: string | null;
   unitId: string;
   appName: LocalizedText;
   iconDataUrl: string | null;
-  scope: "home" | "space";
   entries: SubjectGrantItem[];
 }
 
 export interface SetPermissionByHostRequest {
-  contextDomainHex: string;
   packageRefKey: string;
   unitId: string;
   target: PermissionTarget;
   decision: HostPermissionDecision;
+  spaceBinding?: SpaceBinding;
 }
 
 export type SysOpenResult =
@@ -1375,7 +1355,6 @@ export interface SrvCallerIdentity {
   sourceSpaceHex: string | null;
   packageRefKey: string;
   unitId: string;
-  contextDomainHex: string;
   instanceId: string | null;
 }
 
@@ -1386,7 +1365,6 @@ export interface SrvInstanceInfo {
   sourceSpaceHex: string | null;
   unitId: string;
   unitKind: "surface" | "service" | "oneshot";
-  contextDomainHex: string;
   contracts: string[];
 }
 
@@ -1475,6 +1453,7 @@ export interface PartialSessionMeta {
   ppid?: number | null;
   appId?: string;
   sourceSpaceHex?: string | null;
+  personalSpaceHex?: string;
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;
@@ -1491,6 +1470,7 @@ export interface SessionMeta {
   ppid?: number | null;
   appId?: string;
   sourceSpaceHex?: string | null;
+  personalSpaceHex?: string;
   name?: string;
   iconDataUrl?: string | null;
   kind?: ProcessKind;

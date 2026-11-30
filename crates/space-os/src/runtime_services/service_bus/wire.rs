@@ -46,10 +46,6 @@ impl ServiceKind {
             _ => None,
         }
     }
-
-    pub(crate) const fn requires_process_space(self) -> bool {
-        matches!(self, Self::Domains | Self::Pubsub)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -31,12 +31,7 @@ const CANONICAL_DIGEST_RE = /^blake3:[0-9a-f]{64}$/;
 export function memberAvatarPath(spaceHex: string, fileName: string): string {
   const cleanSpace = spaceHex.trim().toLowerCase();
   const cleanFile = fileName.trim().replace(/^\/+/, "");
-  return `/spaces/${cleanSpace}/etc/members/avatars/${cleanFile}`;
-}
-
-export function homeAvatarPath(fileName: string): string {
-  const cleanFile = fileName.trim().replace(/^\/+/, "");
-  return `/home/etc/members/avatars/${cleanFile}`;
+  return `/spaces/${cleanSpace}/.meta/members/avatars/${cleanFile}`;
 }
 
 export interface AvatarLoadRequest {

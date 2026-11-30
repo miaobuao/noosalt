@@ -4,6 +4,7 @@ import {
   normalizeUserHex,
   readMemberAliasesFile,
   readSelfProfileFromVfs,
+  resolvePersonalSpaceHex,
   resolveSpaceMembersFromVfs,
   type ProcessMetaSnapshot,
   type ProfileVfsSubset,
@@ -90,9 +91,12 @@ async function boot(): Promise<void> {
         }
         case "listMembers": {
           const spaceHex = optionalSpaceHex(req.params.spaceHex);
-          const aliases = await readMemberAliasesFile(api.vfs, {
-            signal: req.signal,
-          }).catch(() => ({} as Record<string, string>));
+          const pHex = resolvePersonalSpaceHex(api);
+          const aliases = pHex
+            ? await readMemberAliasesFile(api.vfs, pHex, {
+                signal: req.signal,
+              }).catch(() => ({} as Record<string, string>))
+            : ({} as Record<string, string>);
           const members = await resolveSpaceMembersFromVfs(api, {
             spaceHex,
             aliases,
@@ -106,9 +110,12 @@ async function boot(): Promise<void> {
           const chunkSize = Number.isFinite(rawChunk)
             ? Math.max(1, Math.min(100, Math.floor(rawChunk)))
             : 25;
-          const aliases = await readMemberAliasesFile(api.vfs, {
-            signal: req.signal,
-          }).catch(() => ({} as Record<string, string>));
+          const pHex = resolvePersonalSpaceHex(api);
+          const aliases = pHex
+            ? await readMemberAliasesFile(api.vfs, pHex, {
+                signal: req.signal,
+              }).catch(() => ({} as Record<string, string>))
+            : ({} as Record<string, string>);
           const members = await resolveSpaceMembersFromVfs(api, {
             spaceHex,
             aliases,
@@ -134,9 +141,12 @@ async function boot(): Promise<void> {
           return { data: profile };
         }
         case "listAliases": {
-          const aliases = await readMemberAliasesFile(api.vfs, {
-            signal: req.signal,
-          });
+          const pHex = resolvePersonalSpaceHex(api);
+          const aliases = pHex
+            ? await readMemberAliasesFile(api.vfs, pHex, {
+                signal: req.signal,
+              })
+            : ({} as Record<string, string>);
           return { data: { aliases } };
         }
         case "getAlias": {
@@ -150,9 +160,12 @@ async function boot(): Promise<void> {
               err instanceof Error ? err.message : "invalid userHex",
             );
           }
-          const aliases = await readMemberAliasesFile(api.vfs, {
-            signal: req.signal,
-          });
+          const pHex = resolvePersonalSpaceHex(api);
+          const aliases = pHex
+            ? await readMemberAliasesFile(api.vfs, pHex, {
+                signal: req.signal,
+              })
+            : ({} as Record<string, string>);
           return { data: { userHex: uid, alias: aliases[uid] ?? null } };
         }
         default:

@@ -13,7 +13,6 @@ import { collectTransferables } from "../src/transferables.ts";
 import {
   AVATAR_MAX_BYTES,
   createAvatarLoader,
-  homeAvatarPath,
   memberAvatarPath,
 } from "../src/avatarLoader.ts";
 
@@ -1320,9 +1319,13 @@ test("formatMemberDisplayParts always appends short fingerprint, governance/medi
   });
   assert.deepEqual(await commitP, { asset: null, mediaUrl: null });
 
-  const writePolP = api.vfs.writeBytes("/home/etc/members/avatars/a", new Uint8Array([1, 2]), {
-    writePolicy: "author_only",
-  });
+  const writePolP = api.vfs.writeBytes(
+    `/spaces/${"aa".repeat(32)}/.meta/members/avatars/a`,
+    new Uint8Array([1, 2]),
+    {
+      writePolicy: "author_only",
+    },
+  );
   await Promise.resolve();
   assert.equal(port.sent[5].payload.method, "vfs.write");
   assert.equal(port.sent[5].payload.params.writePolicy, "author_only");
@@ -1386,9 +1389,8 @@ test("createAvatarLoader verifies digest, size cap, authoritative MIME, creator 
 
   assert.equal(
     memberAvatarPath("AA".repeat(32), "avatar.webp"),
-    `/spaces/${"aa".repeat(32)}/etc/members/avatars/avatar.webp`,
+    `/spaces/${"aa".repeat(32)}/.meta/members/avatars/avatar.webp`,
   );
-  assert.equal(homeAvatarPath("/avatar.png"), "/home/etc/members/avatars/avatar.png");
 
   const created = [];
   const revoked = [];
@@ -1692,7 +1694,6 @@ test("api.srv supports symmetric userland serve/connect, async* streaming, Abort
               sourceSpaceHex: null,
               unitId: "gateway",
               unitKind: "service",
-              contextDomainHex: "aa".repeat(32),
               contracts: readyContracts,
             },
           ],
@@ -1722,7 +1723,6 @@ test("api.srv supports symmetric userland serve/connect, async* streaming, Abort
               sourceSpaceHex: null,
               packageRefKey: "bundled:org.example.client",
               unitId: "main",
-              contextDomainHex: "aa".repeat(32),
               instanceId: "inst-10",
             },
           },
@@ -1745,7 +1745,6 @@ test("api.srv supports symmetric userland serve/connect, async* streaming, Abort
               sourceSpaceHex: null,
               packageRefKey: "bundled:org.example.client",
               unitId: "main",
-              contextDomainHex: "aa".repeat(32),
               instanceId: "inst-10",
             },
             handles: (payload.params.handles || []).map((h, i) => ({

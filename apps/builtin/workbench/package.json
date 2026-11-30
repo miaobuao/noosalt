@@ -25,7 +25,6 @@
       "zh": "自托管全局工作台，集成空间切换、分屏标签页与全局固定侧栏"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -89,16 +88,18 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
+              "path": "/data/.config/workbench",
               "mode": "rw"
+            },
+            "reason": {
+              "en": "Sync pinned Dock apps, Space ordering, and workspace preferences in your personal Space",
+              "zh": "在个人空间中跨设备同步固定应用、空间排序与工作台偏好"
             }
           },
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "members",
+              "path": "/.meta/members",
               "mode": "ro"
             }
           },

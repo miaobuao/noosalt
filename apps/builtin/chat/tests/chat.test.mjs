@@ -97,7 +97,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
-      rootPath: "/data/channels/random",
+      rootPath: "/data/Chats/random",
       title: "#random",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 100,
@@ -121,7 +121,7 @@ test("groupConversations pins #general first and separates DMs and private group
       kind: "SpaceChannel",
       domainHex: "dom1",
       parentSpaceHex: "space1",
-      rootPath: "/data/channels/general",
+      rootPath: "/data/Chats/general",
       title: "#general",
       participantUserHexes: ["aa", "bb"],
       createdAtMs: 50,
@@ -585,7 +585,7 @@ test("listDirectMessageSpaces aggregates 2-member Root Spaces as sovereign 1:1 D
   assert.equal(dmSpaces[0].conversationId, `dm-space:${dmSpaceHex}`);
   assert.equal(dmSpaces[0].kind, "Dm");
   assert.equal(dmSpaces[0].domainHex, dmSpaceHex);
-  assert.equal(dmSpaces[0].rootPath, `/spaces/${dmSpaceHex}/data/channels/general`);
+  assert.equal(dmSpaces[0].rootPath, `/spaces/${dmSpaceHex}/data/Chats/general`);
   assert.equal(dmSpaces[0].parentAccessBlocked, false);
   assert.deepEqual(dmSpaces[0].participantUserHexes, [alice, bob]);
 });
@@ -817,7 +817,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   // 1. Multi-chunk upload & download preserving caller buffer across transferables
   const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70]);
   assert.equal(collectTransferables({ data: payload }).length, 1);
-  const upRef = await streamUploadAttachment(vfs, "/data/channels/general", "m1", {
+  const upRef = await streamUploadAttachment(vfs, "/data/Chats/general", "m1", {
     name: "multi.bin",
     bytes: payload,
   });
@@ -833,7 +833,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
 
   // 2. 0-byte upload & download (0 chunk calls)
   calls.length = 0;
-  const zeroRef = await streamUploadAttachment(vfs, "/data/channels/general", "m2", {
+  const zeroRef = await streamUploadAttachment(vfs, "/data/Chats/general", "m2", {
     name: "empty.bin",
     bytes: new Uint8Array(0),
   });
@@ -862,7 +862,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
   calls.length = 0;
   failAtUploadOffset = 3;
   await assert.rejects(
-    streamUploadAttachment(vfs, "/data/channels/general", "m3", { name: "bad.bin", bytes: payload }),
+    streamUploadAttachment(vfs, "/data/Chats/general", "m3", { name: "bad.bin", bytes: payload }),
     /chunk write failed/,
   );
   assert.equal(calls.some((c) => c.method === "vfs.abortWrite"), true);
@@ -887,7 +887,7 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     return out;
   };
   await assert.rejects(
-    streamUploadAttachment(vfs, "/data/channels/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
+    streamUploadAttachment(vfs, "/data/Chats/general", "m4", { name: "abort.bin", bytes: payload }, { signal: ac.signal }),
     (err) => err.code === "Cancelled",
   );
   const abortCall = calls.find((c) => c.method === "vfs.abortWrite");
@@ -899,15 +899,15 @@ test("streamUploadAttachment and streamSaveAttachment stream over generic VFS wi
     streamSaveAttachment(vfs, sys, {
       path: "/space/secret.txt",
       fileName: "secret.txt",
-      conversationRootPath: "/data/channels/general",
+      conversationRootPath: "/data/Chats/general",
     }),
     (err) => err.code === "PermissionDenied",
   );
   await assert.rejects(
     streamSaveAttachment(vfs, sys, {
-      path: "/data/channels/general/attachments/../../secret.txt",
+      path: "/data/Chats/general/attachments/../../secret.txt",
       fileName: "secret.txt",
-      conversationRootPath: "/data/channels/general",
+      conversationRootPath: "/data/Chats/general",
     }),
     (err) => err.code === "PermissionDenied",
   );
@@ -971,9 +971,9 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   const duplicate = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
 
   // D7: Space channel meta.json forging `conversationId: "priv:<dm>"` MUST NOT hijack DM ID!
-  await vfs.mkdir("/data/channels/spoof");
+  await vfs.mkdir("/data/Chats/spoof");
   await vfs.writeText(
-    "/data/channels/spoof/meta.json",
+    "/data/Chats/spoof/meta.json",
     JSON.stringify({
       schema_version: 1,
       conversationId: `priv:${childHex}`,
@@ -989,7 +989,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
     canWriteSpace: true,
     members,
   });
-  const spoofEntry = afterSpoof.find((c) => c.rootPath === "/data/channels/spoof");
+  const spoofEntry = afterSpoof.find((c) => c.rootPath === "/data/Chats/spoof");
   assert.ok(spoofEntry);
   assert.equal(spoofEntry.conversationId, "channel:spoof");
   assert.equal(
@@ -1301,19 +1301,19 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
     conversationId: "channel:general",
     kind: "SpaceChannel",
     parentSpaceHex: "11".repeat(32),
-    rootPath: "/data/channels/general",
+    rootPath: "/data/Chats/general",
     title: "#general",
     participantUserHexes: [alice, bob],
     createdAtMs: 1,
   };
-  await vfs.mkdir("/data/channels/general");
+  await vfs.mkdir("/data/Chats/general");
 
   const oldMsg = { messageId: "m_old_2023", sentAtMs: Date.UTC(2023, 4, 15, 10, 0, 0) };
   const newMsg = { messageId: "m_new_2026", sentAtMs: Date.UTC(2026, 10, 27, 4, 0, 0) };
   assert.equal(formatReactionMonthBucket(oldMsg.sentAtMs), "2023-05");
   assert.equal(
     reactionShardPath(conv.rootPath, oldMsg.sentAtMs, oldMsg.messageId),
-    "/data/channels/general/reactions/2023-05/m_old_2023",
+    "/data/Chats/general/reactions/2023-05/m_old_2023",
   );
   assert.equal(reactionShardPath(conv.rootPath, oldMsg.sentAtMs, "../escape"), null);
 
@@ -1374,7 +1374,7 @@ test("sharded reactions AppendLog uses two-level month/message shards, mutateLog
   });
   assert.equal(r1Recovered.subkeyNonceHex, r1.subkeyNonceHex);
 
-  const oldShardLog = vfs.logs.get("/data/channels/general/reactions/2023-05/m_old_2023");
+  const oldShardLog = vfs.logs.get("/data/Chats/general/reactions/2023-05/m_old_2023");
   assert.equal(
     oldShardLog?.length,
     2,
@@ -1474,7 +1474,7 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
   };
 
   const wavBytes = synthesizeToneWav(0.5, 16000, 440);
-  const uploaded = await streamUploadAttachment(vfs, "/data/channels/general", "m_wav", {
+  const uploaded = await streamUploadAttachment(vfs, "/data/Chats/general", "m_wav", {
     name: "voice-20261127-111605.wav",
     bytes: wavBytes,
   });
@@ -1484,14 +1484,14 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
 
   const readBack = await streamReadAttachmentBytes(vfs, {
     path: uploaded.path,
-    conversationRootPath: "/data/channels/general",
+    conversationRootPath: "/data/Chats/general",
   });
   assert.deepEqual(Array.from(readBack), Array.from(wavBytes));
 
   await assert.rejects(
     streamReadAttachmentBytes(vfs, {
       path: uploaded.path,
-      conversationRootPath: "/data/channels/general",
+      conversationRootPath: "/data/Chats/general",
       maxBytes: 100,
     }),
     (err) => err.code === "InvalidInput",
@@ -1499,7 +1499,7 @@ test("streamUploadAttachment populates WAV audioMeta and streamReadAttachmentByt
   await assert.rejects(
     streamReadAttachmentBytes(vfs, {
       path: "/space/secret.wav",
-      conversationRootPath: "/data/channels/general",
+      conversationRootPath: "/data/Chats/general",
     }),
     (err) => err.code === "PermissionDenied",
   );
@@ -1545,7 +1545,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
 
   const uploaded = await streamUploadAttachment(
     uploadVfs,
-    "/data/channels/general",
+    "/data/Chats/general",
     "m_img_tall",
     { name: "long-shot.png", bytes: pngBytes },
   );
@@ -1561,7 +1561,7 @@ test("streamUploadAttachment extracts imageMeta from PNG bytes and chatStore per
     conversationId: "channel:general",
     kind: "SpaceChannel",
     parentSpaceHex: "11".repeat(32),
-    rootPath: "/data/channels/general",
+    rootPath: "/data/Chats/general",
     title: "#general",
     participantUserHexes: [alice],
     createdAtMs: 100,
@@ -1657,7 +1657,7 @@ test("lazy default channel materialization uses localized title once and never o
     defaultChannelTitle: "#general",
   });
   assert.equal(writeCount, 0);
-  const storedMeta = JSON.parse(await vfs.readText("/data/channels/general/meta.json"));
+  const storedMeta = JSON.parse(await vfs.readText("/data/Chats/general/meta.json"));
   assert.equal(storedMeta.title, "#综合");
 });
 
@@ -1695,7 +1695,7 @@ test("listConversationMessagesPage paginates arbitrarily deep history beyond 200
     conversationId: "channel:general",
     kind: "SpaceChannel",
     parentSpaceHex: "11".repeat(32),
-    rootPath: "/data/channels/general",
+    rootPath: "/data/Chats/general",
     title: "#general",
     participantUserHexes: [alice],
     createdAtMs: 1,
@@ -1815,7 +1815,7 @@ test("buildChatThreadRows, estimateChatThreadRowHeight, and prepend anchor resto
       content: {
         kind: "text",
         body: "",
-        attachments: [{ name: "photo.png", path: "/data/channels/general/attachments/p.png", size: 1024, imageMeta: { width: 400, height: 300 } }],
+        attachments: [{ name: "photo.png", path: "/data/Chats/general/attachments/p.png", size: 1024, imageMeta: { width: 400, height: 300 } }],
       },
       deliveryStatus: "Delivered",
     },
@@ -1828,7 +1828,7 @@ test("buildChatThreadRows, estimateChatThreadRowHeight, and prepend anchor resto
         kind: "board",
         boardId: "b1",
         title: "Arch",
-        bundlePath: "/data/channels/general/boards/2026-01/b1",
+        bundlePath: "/data/Chats/general/boards/2026-01/b1",
         background: "dot",
       },
       deliveryStatus: "Pending",

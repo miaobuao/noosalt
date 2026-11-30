@@ -183,37 +183,34 @@ async fn compute_storage_overview(
         let mut space_root_app_data_bytes: u64 = 0;
         let mut space_largest_files: Vec<LargeFileInfo> = Vec::new();
 
-        if info.crypto_ready && !info.domain_roots.is_empty() {
-            if let Ok(files_root) = VfsPath::parse("/files") {
-                let walk = walk_vfs_files_metadata(
-                    &backend,
-                    &files_root,
-                    "/files",
-                    &sp_info.space_hex,
-                    &sp_info.name,
-                    StorageItemCategory::File,
-                )
-                .await;
-                space_files_bytes = space_files_bytes.saturating_add(walk.total_file_bytes);
-                any_truncated |= walk.truncated;
-                space_largest_files.extend(walk.files);
+        if info.crypto_ready
+            && !info.domain_roots.is_empty()
+            && let Ok(data_root) = VfsPath::parse("/data")
+        {
+            let walk = walk_vfs_files_metadata(
+                &backend,
+                &data_root,
+                "/data",
+                &sp_info.space_hex,
+                &sp_info.name,
+                StorageItemCategory::File,
+            )
+            .await;
+            for file in walk.files {
+                if file.path.starts_with("/.config/") || file.path.starts_with("/apps/") {
+                    space_root_app_data_bytes =
+                        space_root_app_data_bytes.saturating_add(file.size_bytes);
+                    space_app_data_bytes = space_app_data_bytes.saturating_add(file.size_bytes);
+                    space_largest_files.push(LargeFileInfo {
+                        category: StorageItemCategory::AppData,
+                        ..file
+                    });
+                } else {
+                    space_files_bytes = space_files_bytes.saturating_add(file.size_bytes);
+                    space_largest_files.push(file);
+                }
             }
-
-            if let Ok(data_root) = VfsPath::parse("/data") {
-                let walk = walk_vfs_files_metadata(
-                    &backend,
-                    &data_root,
-                    "/data",
-                    &sp_info.space_hex,
-                    &sp_info.name,
-                    StorageItemCategory::AppData,
-                )
-                .await;
-                space_root_app_data_bytes = walk.total_file_bytes;
-                space_app_data_bytes = space_app_data_bytes.saturating_add(walk.total_file_bytes);
-                any_truncated |= walk.truncated;
-                space_largest_files.extend(walk.files);
-            }
+            any_truncated |= walk.truncated;
         }
 
         let mut root_domain_blob_bytes: u64 = 0;
@@ -373,7 +370,6 @@ mod tests {
 
     use crate::SpaceOs;
     use crate::runtime_services::space_meta::SpaceIconCache;
-    use crate::vfs::partitions::ensure_app_data_dir;
 
     #[tokio::test]
     async fn storage_overview_aggregates_files_chat_and_reclaims_cache() {
@@ -438,12 +434,12 @@ mod tests {
         let studio_backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), studio_space);
         let v1_bytes = vec![0x42u8; 80_000];
         studio_backend
-            .write(&VfsPath::parse("/files/deck.pdf").expect("p"), &v1_bytes)
+            .write(&VfsPath::parse("/data/deck.pdf").expect("p"), &v1_bytes)
             .await
             .expect("write v1");
         let v2_bytes = vec![0x55u8; 96_000];
         studio_backend
-            .write(&VfsPath::parse("/files/deck.pdf").expect("p"), &v2_bytes)
+            .write(&VfsPath::parse("/data/deck.pdf").expect("p"), &v2_bytes)
             .await
             .expect("write v2");
 
@@ -451,28 +447,28 @@ mod tests {
         let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), personal_space);
         personal_backend
             .write(
-                &VfsPath::parse("/files/notes.md").expect("p"),
+                &VfsPath::parse("/data/notes.md").expect("p"),
                 b"# Hello\nworld",
             )
             .await
             .expect("write note");
 
-        // Write application data for a user-authored Space app under Design Studio's /data partition.
-        let app_key = crate::runtime_services::manifest::PackageRef::domain(
-            studio_space.default_domain(),
-            "com.example.messenger",
-        )
-        .domain_local_key();
-        let _ = ensure_app_data_dir(&fabric, studio_space.default_domain(), &app_key)
-            .await
-            .expect("ensure app data dir");
+        // Write application config/data under Design Studio's /data/.config directory.
         studio_backend
-            .mkdir(&VfsPath::parse(&format!("/data/{app_key}/attachments")).expect("p"))
+            .mkdir(&VfsPath::parse("/data/.config").expect("p"))
+            .await
+            .expect("mkdir .config");
+        studio_backend
+            .mkdir(&VfsPath::parse("/data/.config/messenger").expect("p"))
+            .await
+            .expect("mkdir messenger");
+        studio_backend
+            .mkdir(&VfsPath::parse("/data/.config/messenger/attachments").expect("p"))
             .await
             .expect("mkdir attachments");
         studio_backend
             .write(
-                &VfsPath::parse(&format!("/data/{app_key}/attachments/voice.wav")).expect("p"),
+                &VfsPath::parse("/data/.config/messenger/attachments/voice.wav").expect("p"),
                 &vec![0x77u8; 12_345],
             )
             .await

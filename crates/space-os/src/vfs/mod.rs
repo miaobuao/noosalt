@@ -4,7 +4,7 @@
 
 pub mod backends;
 pub mod local_fs;
-pub mod partitions;
+pub mod volume_layout;
 
 pub use backends::{
     QuarantineReason, QuarantinedDirEntry, ResolvedObjectRef, SpaceResourceBackend,
@@ -12,14 +12,12 @@ pub use backends::{
     node_kind_to_vfs, vfs_policy_to_base,
 };
 pub use local_fs::LocalFsBackend;
-pub use partitions::{
-    AppDataDirResolution, AppDataMergeOutcome, DOMAIN_PARTITIONS, DomainPartitions,
-    ETC_MEMBERS_DIR_NAME, MEMBER_AVATARS_DIR_NAME, MEMBER_PROFILES_LOG_NAME, PARTITION_APPS,
-    PARTITION_DATA, PARTITION_ETC, PARTITION_FILES, PARTITION_SHARE, anchor_files_subpath,
-    ensure_app_data_dir, ensure_domain_five_partitions, ensure_etc_members_layout,
-    ensure_managers_only_dir, ensure_member_profiles_log, merge_app_data_conflicts,
-    resolve_app_data_dir, resolve_data_partition_dir, resolve_etc_members_dir,
-    resolve_member_avatars_dir, resolve_member_profiles_log,
+pub use volume_layout::{
+    DATA_DIR_NAME, MEMBER_AVATARS_DIR_NAME, MEMBER_PROFILES_LOG_NAME, META_DIR_NAME,
+    META_INFO_FILE_NAME, META_MEMBERS_DIR_NAME, VolumeLayout, anchor_data_subpath,
+    ensure_managers_only_dir, ensure_member_profiles_log, ensure_meta_members_layout,
+    ensure_volume_layout, resolve_data_dir, resolve_member_avatars_dir,
+    resolve_member_profiles_log, resolve_meta_dir, resolve_meta_members_dir,
 };
 
 use peer_fabric::{

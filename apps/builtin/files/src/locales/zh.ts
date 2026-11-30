@@ -39,16 +39,10 @@ export const filesZh: FilesDict = {
     `仅显示前 ${shownText}（共 ${totalText}）。`,
   partitionHint: (name: string): string | null => {
     switch (name) {
-      case "files":
-        return "用户文件工作区";
       case "data":
-        return "应用私有加密数据";
-      case "apps":
-        return "空间应用包目录";
-      case "etc":
-        return "成员资料与配置";
-      case "share":
-        return "外部授权共享目录";
+        return "空间数据与文件";
+      case ".meta":
+        return "空间元信息与成员";
       default:
         return null;
     }

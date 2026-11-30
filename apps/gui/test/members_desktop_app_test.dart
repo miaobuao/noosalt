@@ -504,8 +504,8 @@ class _RecordingClientGateway implements ClientGateway {
       pid: pid,
       kind: ProcessKindDto.gui,
       appId: 'sys.workbench',
+      personalSpaceHex: '11' * 32,
       name: {'en': 'Workbench'},
-      scope: DomainKindDto.home,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
       treeHashHex: '00',
@@ -544,8 +544,8 @@ class _RecordingClientGateway implements ClientGateway {
       ppid: desktopPid,
       kind: ProcessKindDto.gui,
       appId: appId,
+      personalSpaceHex: '11' * 32,
       name: {'en': appId == 'sys.members' ? 'Members' : 'Files'},
-      scope: DomainKindDto.space,
       uiKit: true,
       launchType: LaunchTypeDto.singleton,
       treeHashHex: '11',
@@ -559,7 +559,7 @@ class _RecordingClientGateway implements ClientGateway {
               'srv:connect:kernel.domains.read@1',
               'srv:connect:kernel.domains.governance@1',
               'srv:connect:kernel.portal.pick@1',
-              'vfs:mount:current_space:members:ro',
+              'vfs:mount:ro:/.meta/members',
             ]
           : const [
               'srv:connect:kernel.portal.pick@1',
@@ -644,6 +644,7 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) async {
     permissionCommitCalls.add((
       pid: pid,

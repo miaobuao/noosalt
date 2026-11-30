@@ -166,13 +166,22 @@ export const settingsZh: SettingsDict = {
   permUpdateError: "更新权限失败，请重试。",
   permCapHttpAny: "访问外部网络",
   permCapHttpHost: (host: string) => `连接到 ${host}`,
-  permCapFilesCurrent: "访问当前空间文件",
-  permCapFilesAll: "跨空间访问文件",
-  permCapOwnDataCurrent: "访问应用私有数据（当前空间）",
-  permCapOwnDataAll: "跨空间访问应用私有数据",
+  permCapMountRoot: (rw: boolean) =>
+    rw ? "访问空间根目录（可读写）" : "访问空间根目录（只读）",
+  permCapMountData: (rw: boolean) =>
+    rw ? "访问空间数据与文件（可读写）" : "访问空间数据与文件（只读）",
+  permCapMountMeta: (rw: boolean) =>
+    rw ? "访问空间元信息与成员（可读写）" : "访问空间元信息与成员（只读）",
+  permCapMountPath: (path: string, rw: boolean) =>
+    rw ? `挂载路径 ${path}（可读写）` : `挂载路径 ${path}（只读）`,
   permCapMembers: "读取或更新成员资料",
   permCapSpaceRoot: "访问空间根目录",
-  permCapSpaceApps: "访问空间内已发布应用",
+  permCapSpaceApps: "访问空间应用目录",
+  permSpaceBindingLabel: "授权空间范围",
+  permSpaceBindingAll: "全部空间",
+  permSpaceBindingSelected: "指定空间",
+  permSpaceBindingCount: (n: number) => `${n} 个空间`,
+  permSpaceBindingNone: "未选择空间",
   permCapShell: "在沙箱内执行命令",
   permCapMicrophone: "使用麦克风录音",
   permCapLocalStorage: "读取本地设备缓存",

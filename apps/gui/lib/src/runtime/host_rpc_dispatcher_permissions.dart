@@ -223,6 +223,7 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
           pid: pid,
           approvalId: prepared.approvalId!,
           decision: decision,
+          spaceBinding: sheetChoice?.spaceBinding,
           nodeId: nodeId,
         );
         _applyPermissionProcessUpdates(committed.updates, desk);
@@ -255,14 +256,12 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
             .map(
               (s) => <String, Object?>{
                 'actorHex': s.actorHex,
-                'contextDomainHex': s.contextDomainHex,
                 'packageRefKey': s.packageRefKey,
                 'appId': s.appId,
                 'sourceSpaceHex': s.sourceSpaceHex,
                 'unitId': s.unitId,
                 'appName': Map<String, String>.of(s.appName),
                 'iconDataUrl': s.iconDataUrl,
-                'scope': s.scope == DomainKindDto.home ? 'home' : 'space',
                 'entries': s.entries
                     .map(
                       (e) => <String, Object?>{
@@ -271,6 +270,8 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
                         'persistence': _permissionPersistenceWire(e.persistence),
                         if (e.handle != null)
                           'handle': _pickedHandleToWire(e.handle!),
+                        if (e.spaceBinding != null)
+                          'spaceBinding': _spaceBindingToWire(e.spaceBinding!),
                       },
                     )
                     .toList(),
@@ -285,19 +286,17 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
           desk.pid,
           actionDescription: 'update app permissions',
         );
-        final ctxHex = _requireNonEmptyString(params, 'contextDomainHex');
         final pkgRefKey = _requireNonEmptyString(params, 'packageRefKey');
         final targetUnitId = _requireNonEmptyString(params, 'unitId');
         final hostTarget = _parsePermissionTarget(params['target']);
         final hostDecision = _parseHostPermissionDecision(params['decision']);
+        final spaceBinding = _parseOptionalSpaceBinding(params['spaceBinding']);
         final allSubjects = await controller.permissionsListForActor(
           nodeId: nodeId,
         );
         SubjectPermissionsDto? matchedSubject;
         for (final s in allSubjects) {
-          if (s.contextDomainHex == ctxHex &&
-              s.packageRefKey == pkgRefKey &&
-              s.unitId == targetUnitId) {
+          if (s.packageRefKey == pkgRefKey && s.unitId == targetUnitId) {
             matchedSubject = s;
             break;
           }
@@ -321,6 +320,7 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
           target: hostTarget,
           handle: resolvedHandle,
           decision: hostDecision,
+          spaceBinding: spaceBinding,
         );
         if (!ok) {
           throw const HostRpcException(
@@ -329,11 +329,11 @@ extension HostRpcDispatcherPermissions on HostRpcDispatcher {
           );
         }
         final hostCommitted = await controller.permissionsSetByHost(
-          contextDomainHex: ctxHex,
           packageRefKey: pkgRefKey,
           unitId: targetUnitId,
           target: hostTarget,
           decision: hostDecision,
+          spaceBinding: spaceBinding,
           nodeId: nodeId,
         );
         _applyPermissionProcessUpdates(hostCommitted.updates, desk);

@@ -15,7 +15,6 @@
       "zh": "绑定空间文件系统挂载的沙箱命令行终端"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -58,13 +57,12 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "files",
+              "path": "/",
               "mode": "rw"
             },
             "reason": {
-              "en": "Mount joined Space file volumes under /spaces/<spaceHex>/files",
-              "zh": "将已加入空间的文件卷挂载到 /spaces/<spaceHex>/files"
+              "en": "Mount authorized Space volumes under /spaces/<spaceHex>",
+              "zh": "将已授权空间卷挂载到 /spaces/<spaceHex>"
             }
           }
         ]

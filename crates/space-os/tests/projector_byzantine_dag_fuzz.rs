@@ -39,8 +39,8 @@ use peer_fabric::{
 };
 use space_os::{
     DirEntryName, DirOpV1, FileContentView, LogEventContent, LogMutationOp, LogPayloadV1,
-    NodeFlags, NodeKind, SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir,
-    project_file, project_log,
+    NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
+    project_log,
 };
 
 struct XorShift64(u64);
@@ -1086,9 +1086,15 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                     }
                 }
                 _ => {
-                    // Space rename
-                    let op = DirOpV1::RenameSpace {
-                        space_name: SpaceName::parse(format!("Space-{seed}-{step}")).expect("sn"),
+                    // Duplicate create on existing entry subkey with concurrent name
+                    let target_obj = ObjectId::from_bytes([(rng.next_u64() & 0xFF) as u8; 32]);
+                    let op = DirOpV1::CreateEntry {
+                        entry_subkey: claim,
+                        name: DirEntryName::parse(format!("dup-{seed}-{step}")).expect("dn"),
+                        target_domain: h.domain,
+                        target_object: target_obj,
+                        kind: NodeKind::File,
+                        flags: NodeFlags::NONE,
                     };
                     let _ = h
                         .append_signed(

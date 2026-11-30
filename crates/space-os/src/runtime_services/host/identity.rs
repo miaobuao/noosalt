@@ -353,12 +353,11 @@ pub(super) async fn ensure_root_space_initialized(
             .await
             .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
     }
-    let parts =
-        crate::vfs::ensure_domain_five_partitions(fabric, domain, Some(parsed_name), owner, None)
-            .await
-            .map_err(|e| ClientError::from_vfs("init domain five partitions", &e))?;
+    let layout = crate::vfs::ensure_volume_layout(fabric, domain, Some(parsed_name), owner, None)
+        .await
+        .map_err(|e| ClientError::from_vfs("init volume layout", &e))?;
 
-    Ok(parts.domain_root)
+    Ok(layout.domain_root)
 }
 
 pub async fn initialize_node_identity_from_prepared(

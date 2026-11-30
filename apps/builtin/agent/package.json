@@ -15,7 +15,6 @@
       "zh": "跨空间 AI 协作助手，支持端到端加密个人空间同步"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -27,9 +26,12 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
+              "path": "/data/.config/agent",
               "mode": "rw"
+            },
+            "reason": {
+              "en": "Sync Agent conversations, providers, and workspace configuration in your personal Space",
+              "zh": "在个人空间中跨设备同步智能体会话、模型配置与工作区偏好"
             }
           },
           {

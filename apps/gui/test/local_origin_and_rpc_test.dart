@@ -147,6 +147,7 @@ class _StubUiDelegate implements HostUiDelegate {
     required PermissionTargetDto target,
     PickedHandleDto? handle,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) async => true;
 
   @override
@@ -406,8 +407,8 @@ class _RpcTestGateway implements ClientGateway {
     pid: BigInt.from(1),
     kind: ProcessKindDto.gui,
     appId: 'sys.workbench',
+    personalSpaceHex: '11' * 32,
     name: {'en': 'Workbench'},
-    scope: DomainKindDto.space,
     uiKit: true,
     launchType: LaunchTypeDto.singleton,
     treeHashHex: '00',
@@ -443,8 +444,8 @@ class _RpcTestGateway implements ClientGateway {
       ppid: desktopPid,
       kind: ProcessKindDto.gui,
       appId: appId,
+      personalSpaceHex: '11' * 32,
       name: {'en': appId},
-      scope: DomainKindDto.space,
       uiKit: true,
       launchType: LaunchTypeDto.multiton,
       treeHashHex: '11',
@@ -2816,8 +2817,8 @@ void main() {
         pid: BigInt.from(1),
         kind: ProcessKindDto.gui,
         appId: 'sys.workbench',
+        personalSpaceHex: '11' * 32,
         name: {'en': 'Workbench'},
-        scope: DomainKindDto.home,
         uiKit: true,
         launchType: LaunchTypeDto.singleton,
         treeHashHex: '00',

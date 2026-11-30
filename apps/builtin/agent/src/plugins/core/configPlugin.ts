@@ -8,6 +8,12 @@ import {
   upsertMcpServer,
   upsertProvider,
 } from "../../config/agentConfigStore.ts";
+import {
+  getActiveAgentHomeRoot,
+  normalizeAgentHomeRoot,
+  resolveHomeBase,
+  setActiveAgentHomeRoot,
+} from "../../config/homeRoot.ts";
 import type {
   AgentThinkingLevel,
   LlmProviderProfile,
@@ -45,6 +51,8 @@ export class ConfigError extends Error {
 
 export interface ConfigService {
   hasHomeMount(): boolean;
+  getHomeRoot(): string | null;
+  setHomeRoot(root: string | null): void;
   setHasHomeMount(hasHome: boolean): void;
   getProviders(): LlmProviderProfile[];
   getMcpServers(): McpServerProfile[];
@@ -78,13 +86,18 @@ export function createConfigPlugin(
   opts?: {
     onChange?: () => void;
     initialHasHomeMount?: boolean;
+    initialHomeRoot?: string | null;
   },
 ): Plugin {
   return {
     id: "core:config",
     name: "E2EE Providers, MCP Servers & Models Catalog Plugin",
     setup(kernel) {
-      let hasHomeMount = Boolean(opts?.initialHasHomeMount);
+      let homeRoot: string | null =
+        normalizeAgentHomeRoot(opts?.initialHomeRoot) ??
+        (opts?.initialHasHomeMount ? getActiveAgentHomeRoot() : null);
+      if (homeRoot) setActiveAgentHomeRoot(homeRoot);
+      let hasHomeMount = Boolean(homeRoot ?? opts?.initialHasHomeMount);
       let providers: LlmProviderProfile[] = [];
       let mcpServers: McpServerProfile[] = [];
       let catalog: ModelsDevCatalogMap = {};
@@ -121,7 +134,7 @@ export function createConfigPlugin(
         if (!queryHandle) {
           queryHandle = createAgentQueryClient(
             api.vfs,
-            () => (hasHomeMount ? "/data/.cache" : "/var/.cache"),
+            () => (hasHomeMount ? `${resolveHomeBase(homeRoot)}/.cache` : "/var/.cache"),
           );
         }
         return queryHandle;
@@ -129,6 +142,13 @@ export function createConfigPlugin(
 
       const service: ConfigService = {
         hasHomeMount: () => hasHomeMount,
+        getHomeRoot: () => homeRoot ?? getActiveAgentHomeRoot(),
+        setHomeRoot(next) {
+          const normalized = normalizeAgentHomeRoot(next);
+          homeRoot = normalized;
+          setActiveAgentHomeRoot(normalized);
+          hasHomeMount = normalized !== null;
+        },
         setHasHomeMount(next) {
           if (hasHomeMount !== next) {
             hasHomeMount = next;

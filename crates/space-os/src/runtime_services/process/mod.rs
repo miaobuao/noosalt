@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
-use peer_fabric::{AccessDomainId, FabricFacade, ObjectId, Role, SpaceId};
+use peer_fabric::{AccessDomainId, FabricFacade, ObjectId, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     MountInfo, Namespace, ScopedFuture, StaticTreeBackend, VfsBackend, VfsError, VfsPath,
@@ -21,18 +21,17 @@ use tokio::sync::Mutex;
 
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
-    HttpEndpointScheme, ResourceRef,
+    HttpEndpointScheme, ResourceRef, SpaceBinding,
 };
 use crate::runtime_services::instances::{InstanceCloseReason, InstanceRegistry};
 use crate::runtime_services::manifest::{
-    DomainKind, GrantedCapability, KernelContract, LaunchType, PackageRef, UnitActivation,
-    UnitKind, UnitSpec, UnitTrigger,
+    GrantedCapability, LaunchType, PackageRef, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
 };
 use crate::runtime_services::model::{
     HandleResourceKindInfo, HttpSchemeKind, PermissionCommitInfo, PermissionDecisionKind,
     PermissionPersistenceKind, PermissionProcessUpdateInfo, PermissionQueryInfo,
-    PermissionStateKind, PermissionTargetInput, PickedHandleInfo, SubjectGrantItemInfo,
-    VfsMountInfo,
+    PermissionStateKind, PermissionTargetInput, PickedHandleInfo, SpaceBindingInfo,
+    SubjectGrantItemInfo, VfsMountInfo,
 };
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
@@ -148,10 +147,9 @@ pub struct LaunchedProcess {
     pub app_id: String,
     #[serde(default)]
     pub source_space_hex: Option<String>,
+    pub personal_space_hex: String,
     pub name: crate::runtime_services::manifest::LocalizedText,
     pub icon_data_url: Option<String>,
-    #[serde(default)]
-    pub scope: DomainKind,
     pub ui_kit: bool,
     pub launch_type: LaunchType,
     pub tree_hash_hex: String,
@@ -243,7 +241,6 @@ pub struct ResolvedUserlandProvider {
     pub app_id: String,
     pub source_space_hex: Option<String>,
     pub package_ref: PackageRef,
-    pub manifest_scope: DomainKind,
     pub unit: UnitSpec,
 }
 
@@ -367,18 +364,7 @@ impl ProcessManager {
         self.sys.backend()
     }
 
-    async fn space_is_ready(&self, space: SpaceId) -> bool {
-        self.fabric
-            .domain_info(space.default_domain())
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|info| info.crypto_ready && !info.domain_roots.is_empty())
-    }
-
-    async fn list_ready_root_spaces_with_access(
-        &self,
-    ) -> Result<Vec<(SpaceId, bool, bool)>, VfsError> {
+    async fn list_ready_root_spaces_with_access(&self) -> Result<Vec<(SpaceId, bool)>, VfsError> {
         let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
         let mut ready = Vec::new();
         for domain in domains {
@@ -389,12 +375,11 @@ impl ProcessManager {
                 && info.local_role.is_some()
                 && !info.parent_access_blocked
             {
-                let files_writable = matches!(info.local_role, Some(role) if role.can_edit());
-                let apps_writable = matches!(info.local_role, Some(Role::Owner | Role::Manager));
-                ready.push((SpaceId::from_domain(domain), files_writable, apps_writable));
+                let can_edit = matches!(info.local_role, Some(role) if role.can_edit());
+                ready.push((SpaceId::from_domain(domain), can_edit));
             }
         }
-        ready.sort_by_key(|(sp, _, _)| *sp);
+        ready.sort_by_key(|(sp, _)| *sp);
         Ok(ready)
     }
 
@@ -457,37 +442,14 @@ impl ProcessManager {
         Ok(to_kill)
     }
 
-    pub fn kill_processes_for_space(&self, space: SpaceId) -> Result<Vec<u64>, VfsError> {
-        let domain = space.default_domain();
-        let pids: Vec<u64> = {
-            let map = self
-                .processes
-                .read()
-                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
-            map.values()
-                .filter(|p| {
-                    !p.has_kernel_contract(KernelContract::Wm)
-                        && (p.space == Some(space) || p.context_domain == domain)
-                })
-                .map(|p| p.pid)
-                .collect()
-        };
-        let mut killed = Vec::new();
-        for pid in pids {
-            killed.extend(self.kill_process(pid)?);
-        }
-        Ok(killed)
-    }
-
-    pub fn list_processes(&self, space: SpaceId) -> Result<Vec<ProcessSummary>, VfsError> {
+    pub fn list_processes(&self) -> Result<Vec<ProcessSummary>, VfsError> {
         let map = self
             .processes
             .read()
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
-        let space_hex = hex::encode(space.as_bytes());
         let mut out = Vec::new();
         for p in map.values() {
-            if p.space == Some(space) && !p.namespace.is_invalidated() {
+            if !p.namespace.is_invalidated() {
                 let active_target = p
                     .open_handles
                     .read()
@@ -500,7 +462,7 @@ impl ProcessManager {
                     app_id: p.app_id.clone(),
                     source_space_hex: p.source_space.map(|s| hex::encode(s.as_bytes())),
                     name: p.name.clone(),
-                    space_hex: space_hex.clone(),
+                    space_hex: hex::encode(p.personal_space.as_bytes()),
                     active_target,
                 });
             }
@@ -685,12 +647,41 @@ fn permission_commit_info_from(
     }
 }
 
-fn subject_grant_item_cap(cap: GrantedCapability, state: GrantState) -> SubjectGrantItemInfo {
+fn space_binding_info_from(binding: &SpaceBinding) -> SpaceBindingInfo {
+    match binding {
+        SpaceBinding::All => SpaceBindingInfo::All,
+        SpaceBinding::Selected(_) => SpaceBindingInfo::Selected {
+            space_hexes: binding.selected_space_hexes(),
+        },
+    }
+}
+
+fn space_binding_from_info(info: &SpaceBindingInfo) -> Result<SpaceBinding, VfsError> {
+    match info {
+        SpaceBindingInfo::All => Ok(SpaceBinding::All),
+        SpaceBindingInfo::Selected { space_hexes } => SpaceBinding::from_parts(false, space_hexes),
+    }
+}
+
+fn subject_grant_item_cap(
+    cap: GrantedCapability,
+    state: GrantState,
+    space_binding: Option<&SpaceBinding>,
+) -> SubjectGrantItemInfo {
+    let sb = match &cap {
+        GrantedCapability::Vfs(crate::runtime_services::manifest::VfsGrant::Space(_)) => Some(
+            space_binding
+                .map(space_binding_info_from)
+                .unwrap_or(SpaceBindingInfo::All),
+        ),
+        _ => None,
+    };
     SubjectGrantItemInfo {
         target: PermissionTargetInput::Capability { key: cap.to_key() },
         state: grant_state_kind(state),
         persistence: grant_persistence_kind(state),
         handle: None,
+        space_binding: sb,
     }
 }
 

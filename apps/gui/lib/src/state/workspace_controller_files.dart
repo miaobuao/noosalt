@@ -500,7 +500,6 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
     BigInt? nodeId,
   }) =>
       gateway.procSpawnServiceUnit(
@@ -508,7 +507,6 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         appId: appId,
         sourceSpaceHex: sourceSpaceHex,
         unitId: unitId,
-        targetSpaceHex: targetSpaceHex,
       );
 
   Future<void> srvSendFrame(

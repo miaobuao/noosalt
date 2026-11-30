@@ -1436,11 +1436,32 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'pubsub-watch-parent-mount-bypass',
     layer: 'space-os',
-    invariant: 'pubsub.watch includeParent MUST require an active parent domain mount',
+    invariant: 'pubsub.watch includeParent MUST require at least one active mounted space domain',
     file: 'crates/space-os/src/runtime_services/service_bus/pubsub_builtin.rs',
-    before: 'let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);',
-    after: 'let has_parent_mount = true || proc_ref.has_domain_mount(conn.space.default_domain(), false);',
+    before: 'let has_any_mounted = proc_ref.has_any_mounted_domain();',
+    after: 'let has_any_mounted = true || proc_ref.has_any_mounted_domain();',
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
+  },
+  {
+    id: 'space-binding-isolation-bypass',
+    layer: 'space-os',
+    invariant: 'compute_desired_space_mounts MUST enforce SpaceBinding::allows so unbound Spaces are never mounted',
+    file: 'crates/space-os/src/runtime_services/process/mounts.rs',
+    before: `            if !binding.allows(sp) {
+                continue;
+            }`,
+    after: `            if false && !binding.allows(sp) {
+                continue;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'isolation_and_partitions',
+      'two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_binding_hot_remount',
+    ],
   },
   {
     id: 'vfs-readonly-mount-bypass',
@@ -1513,13 +1534,13 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'domains-app-tag-isolation-bypass',
     layer: 'space-os',
-    invariant: 'mount_child_domain MUST enforce matching PackageRef domain_local_key app_tag',
+    invariant: 'mount_child_domain MUST enforce matching PackageRef canonical_key app_tag',
     file: 'crates/space-os/src/runtime_services/process/mounts.rs',
-    before: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+    before: `        let expected_tag = proc_ref.package_ref.canonical_key();
         if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
             return Err(VfsError::PermissionDenied);
         }`,
-    after: `        let expected_tag = proc_ref.package_ref.domain_local_key();
+    after: `        let expected_tag = proc_ref.package_ref.canonical_key();
         if false && info.app_tag.as_deref() != Some(expected_tag.as_str()) {
             return Err(VfsError::PermissionDenied);
         }`,
@@ -1654,17 +1675,16 @@ export const CODE_SECURITY_MUTATIONS = [
     ],
   },
   {
-    id: 'cap-dual-redline-airgap-bypass',
+    id: 'cap-raw-root-data-path-classification-bypass',
     layer: 'space-os',
-    invariant: 'validate_capability_invariants MUST enforce the air-gap redline (AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS)',
+    invariant: 'GrantedCapability::security_flags MUST classify /data mounts as RAW_ROOT_STORAGE to prevent privilege isolation bypass',
     file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
-    before: `    if flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
-        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
-    {`,
-    after: `    if false
-        && flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
-        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
-    {`,
+    before: `            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+                CapabilitySecurityFlags::RAW_ROOT_STORAGE
+            }`,
+    after: `            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() => {
+                CapabilitySecurityFlags::RAW_ROOT_STORAGE
+            }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1710,7 +1730,7 @@ export const CODE_SECURITY_MUTATIONS = [
       'space-os',
       '--locked',
       '--lib',
-      'runtime_services::manifest::manifest_tests::three_plane_lattice_dual_redlines_and_kernel_contract_isolation',
+      'runtime_services::manifest::manifest_tests::three_plane_lattice_privilege_isolation_and_kernel_contract_isolation',
     ],
   },
   {
@@ -1734,25 +1754,27 @@ export const CODE_SECURITY_MUTATIONS = [
       'space-os',
       '--locked',
       '--lib',
-      'runtime_services::manifest::manifest_tests::three_plane_lattice_dual_redlines_and_kernel_contract_isolation',
+      'runtime_services::manifest::manifest_tests::three_plane_lattice_privilege_isolation_and_kernel_contract_isolation',
     ],
   },
   {
     id: 'open-root-space-partition-guard-bypass',
     layer: 'space-os',
-    invariant: 'resolve_open_inner MUST reject non-files root Space partitions from delegated intent:open handles',
+    invariant: 'resolve_open_inner MUST reject /.meta files from delegated intent:open handles',
     file: 'crates/space-os/src/runtime_services/process/portals.rs',
-    before: `                    if (in_spaces_tree || !is_own_data_mount)
-                        && space_path.strip_prefix(&files_partition).is_none()
-                    {
-                        return Err(VfsError::PermissionDenied);
-                    }`,
-    after: `                    if false
-                        && (in_spaces_tree || !is_own_data_mount)
-                        && space_path.strip_prefix(&files_partition).is_none()
-                    {
-                        return Err(VfsError::PermissionDenied);
-                    }`,
+    before: `                if source_resource.is_none()
+                    && parent_dom.is_none()
+                    && space_path.strip_prefix(&data_root).is_none()
+                {
+                    return Err(VfsError::PermissionDenied);
+                }`,
+    after: `                if false
+                    && source_resource.is_none()
+                    && parent_dom.is_none()
+                    && space_path.strip_prefix(&data_root).is_none()
+                {
+                    return Err(VfsError::PermissionDenied);
+                }`,
     cargoArgs: [
       'test',
       '-p',
@@ -1984,7 +2006,7 @@ export const CODE_SECURITY_MUTATIONS = [
       'space-os',
       '--locked',
       '--lib',
-      'runtime_services::service_bus::tests::userland_srv_prevents_binding_hijack_recursion_cross_space_and_headless_surface_launch',
+      'runtime_services::service_bus::tests::userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headless_surface_launch',
     ],
   },
 ];

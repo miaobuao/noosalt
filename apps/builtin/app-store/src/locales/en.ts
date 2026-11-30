@@ -3,7 +3,7 @@ export const storeEn = {
   packagesTab: "Discover",
   defaultsTab: "Defaults",
   installedPackages: "Installed Apps",
-  noSpacePackages: "No Space apps published in /space/apps yet.",
+  noSpacePackages: "No Space apps published in /data/apps yet.",
   statusNotInstalled: "Get",
   statusInstalled: "Installed",
   statusUpdate: "Update",

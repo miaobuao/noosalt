@@ -6,6 +6,7 @@ import {
   loadAndReconcilePlaces,
   mergePlacesDocuments,
   mutatePlacesDocument,
+  placesStorePath,
   removePinnedPlace,
   upsertPinnedPlace,
 } from "../src/storage/placesStore.ts";
@@ -31,7 +32,7 @@ const SPACE_A = "a".repeat(64);
 const SPACE_B = "b".repeat(64);
 
 function createMultiTipMemoryVfs() {
-  const dirs = new Set([`/spaces/${SPACE_A}/files`, `/spaces/${SPACE_B}/files`, "/data"]);
+  const dirs = new Set([`/spaces/${SPACE_A}/data`, `/spaces/${SPACE_B}/data`, `/spaces/${SPACE_A}/data/.config`, `/spaces/${SPACE_A}/data/.config/files`]);
   // path -> Map<versionHex, Uint8Array> (current active tips)
   const tipsByPath = new Map();
   let seq = 1;
@@ -214,13 +215,14 @@ test("placesStore deterministically merges concurrent multi-device tips via read
     1005,
   );
 
-  vfs.addConcurrentTip("/data/places.json", encoder.encode(JSON.stringify(docA)));
-  vfs.addConcurrentTip("/data/places.json", encoder.encode(JSON.stringify(docB)));
+  const placesPath = placesStorePath(SPACE_A);
+  vfs.addConcurrentTip(placesPath, encoder.encode(JSON.stringify(docA)));
+  vfs.addConcurrentTip(placesPath, encoder.encode(JSON.stringify(docB)));
 
-  assert.equal((await vfs.readTips("/data/places.json")).length, 2);
+  assert.equal((await vfs.readTips(placesPath)).length, 2);
 
-  const reconciled = await loadAndReconcilePlaces(vfs);
-  assert.equal((await vfs.readTips("/data/places.json")).length, 1, "loadAndReconcilePlaces must merge 2 tips into 1");
+  const reconciled = await loadAndReconcilePlaces(vfs, placesPath);
+  assert.equal((await vfs.readTips(placesPath)).length, 1, "loadAndReconcilePlaces must merge 2 tips into 1");
   const active = activePinnedPlaces(reconciled);
   assert.deepEqual(
     active.map((p) => `${p.spaceHex.slice(0, 4)}:${p.relativePath}`),
@@ -231,14 +233,18 @@ test("placesStore deterministically merges concurrent multi-device tips via read
   assert.deepEqual(mergePlacesDocuments([docA, docB]), mergePlacesDocuments([docB, docA]));
 
   // Tombstone unpin via mutatePlacesDocument, then re-pinning in same ms / behind skewed clock MUST succeed
-  const afterRemove = await mutatePlacesDocument(vfs, (cur) =>
-    removePinnedPlace(cur, SPACE_A, "/docs", 2000),
+  const afterRemove = await mutatePlacesDocument(
+    vfs,
+    (cur) => removePinnedPlace(cur, SPACE_A, "/docs", 2000),
+    placesPath,
   );
   assert.equal(activePinnedPlaces(afterRemove).length, 1);
   assert.equal(activePinnedPlaces(afterRemove)[0]?.relativePath, "/assets");
 
-  const afterRepin = await mutatePlacesDocument(vfs, (cur) =>
-    upsertPinnedPlace(cur, { spaceHex: SPACE_A, relativePath: "/docs", label: "Docs" }, 1999),
+  const afterRepin = await mutatePlacesDocument(
+    vfs,
+    (cur) => upsertPinnedPlace(cur, { spaceHex: SPACE_A, relativePath: "/docs", label: "Docs" }, 1999),
+    placesPath,
   );
   assert.equal(activePinnedPlaces(afterRepin).length, 2, "re-pinning after tombstone must bump logical timestamp");
 
@@ -249,20 +255,20 @@ test("placesStore deterministically merges concurrent multi-device tips via read
       throw new Error("transient storage I/O error");
     },
   };
-  await assert.rejects(() => loadAndReconcilePlaces(flakyVfs), /transient storage I\/O error/);
-  assert.equal(activePinnedPlaces(await loadAndReconcilePlaces(vfs)).length, 2);
+  await assert.rejects(() => loadAndReconcilePlaces(flakyVfs, placesPath), /transient storage I\/O error/);
+  assert.equal(activePinnedPlaces(await loadAndReconcilePlaces(vfs, placesPath)).length, 2);
 });
 
 test("crossSpaceTransfer streams nested directories across Space volumes and checks trust boundary", async () => {
   const vfs = createMultiTipMemoryVfs();
-  await vfs.mkdir(`/spaces/${SPACE_A}/files/project`);
-  await vfs.writeBytes(`/spaces/${SPACE_A}/files/project/report.bin`, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  await vfs.mkdir(`/spaces/${SPACE_A}/data/project`);
+  await vfs.writeBytes(`/spaces/${SPACE_A}/data/project/report.bin`, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
 
-  assert.deepEqual(parseVolumePath(`/spaces/${SPACE_A}/files/project/report.bin`), {
+  assert.deepEqual(parseVolumePath(`/spaces/${SPACE_A}/data/project/report.bin`), {
     spaceHex: SPACE_A,
-    mountRoot: `/spaces/${SPACE_A}/files`,
+    mountRoot: `/spaces/${SPACE_A}/data`,
     relativePath: "/project/report.bin",
-    canonicalPath: `/spaces/${SPACE_A}/files/project/report.bin`,
+    canonicalPath: `/spaces/${SPACE_A}/data/project/report.bin`,
   });
   assert.equal(shouldWarnTrustBoundary({ isPersonal: true }, { isPersonal: false }), true);
   assert.equal(shouldWarnTrustBoundary({ isPersonal: false }, { isPersonal: true }), false);
@@ -277,8 +283,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "copy",
-        sourcePath: `/spaces/${SPACE_A}/files/project`,
-        targetDir: `/spaces/${SPACE_B}/files`,
+        sourcePath: `/spaces/${SPACE_A}/data/project`,
+        targetDir: `/spaces/${SPACE_B}/data`,
         targetName: "../escape",
       }),
     /Invalid destination name/,
@@ -288,8 +294,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "copy",
-        sourcePath: `/spaces/${SPACE_A.toUpperCase()}/files/project/`,
-        targetDir: `/spaces/${SPACE_A}/files`,
+        sourcePath: `/spaces/${SPACE_A.toUpperCase()}/data/project/`,
+        targetDir: `/spaces/${SPACE_A}/data`,
       }),
     /into itself/,
   );
@@ -298,8 +304,8 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
       transferCrossSpaceEntry({
         vfs,
         mode: "move",
-        sourcePath: `/spaces/${SPACE_A}/files`,
-        targetDir: `/spaces/${SPACE_B}/files`,
+        sourcePath: `/spaces/${SPACE_A}/data`,
+        targetDir: `/spaces/${SPACE_B}/data`,
       }),
     /volume root/,
   );
@@ -308,39 +314,39 @@ test("crossSpaceTransfer streams nested directories across Space volumes and che
   const copyRes = await transferCrossSpaceEntry({
     vfs,
     mode: "copy",
-    sourcePath: `/spaces/${SPACE_A}/files/project`,
-    targetDir: `/spaces/${SPACE_B}/files`,
+    sourcePath: `/spaces/${SPACE_A}/data/project`,
+    targetDir: `/spaces/${SPACE_B}/data`,
   });
-  assert.equal(copyRes.destinationPath, `/spaces/${SPACE_B}/files/project`);
+  assert.equal(copyRes.destinationPath, `/spaces/${SPACE_B}/data/project`);
   assert.equal(copyRes.copiedFiles, 1);
   assert.equal(copyRes.transferredBytes, 9);
-  const dstTips = await vfs.readTips(`/spaces/${SPACE_B}/files/project/report.bin`);
+  const dstTips = await vfs.readTips(`/spaces/${SPACE_B}/data/project/report.bin`);
   assert.equal(dstTips.length, 1);
   const copiedBytes = await vfs.readVersionBytes(
-    `/spaces/${SPACE_B}/files/project/report.bin`,
+    `/spaces/${SPACE_B}/data/project/report.bin`,
     dstTips[0].versionHex,
   );
   assert.deepEqual(Array.from(copiedBytes), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
   // Original remains intact after copy
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/files/project/report.bin`)).length, 1);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/data/project/report.bin`)).length, 1);
 
   // Cross-space streaming move removes source after verified commit
   await transferCrossSpaceEntry({
     vfs,
     mode: "move",
-    sourcePath: `/spaces/${SPACE_A}/files/project`,
-    targetDir: `/spaces/${SPACE_B}/files`,
+    sourcePath: `/spaces/${SPACE_A}/data/project`,
+    targetDir: `/spaces/${SPACE_B}/data`,
     targetName: "moved-project",
   });
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_B}/files/moved-project/report.bin`)).length, 1);
-  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/files/project/report.bin`)).length, 0);
-  assert.equal(vfs.dirs.has(`/spaces/${SPACE_A}/files/project`), false);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_B}/data/moved-project/report.bin`)).length, 1);
+  assert.equal((await vfs.readTips(`/spaces/${SPACE_A}/data/project/report.bin`)).length, 0);
+  assert.equal(vfs.dirs.has(`/spaces/${SPACE_A}/data/project`), false);
 });
 
 test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / Save Both / Manual Merge", async () => {
   const vfs = createMultiTipMemoryVfs();
   const encoder = new TextEncoder();
-  const path = `/spaces/${SPACE_A}/files/notes.md`;
+  const path = `/spaces/${SPACE_A}/data/notes.md`;
 
   const v1 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device A\nline 3"));
   const v2 = vfs.addConcurrentTip(path, encoder.encode("line 1\nfrom device B\nline 3"));
@@ -400,7 +406,7 @@ test("fileConflict inspects 2 tips, computes line diff, and resolves via Keep / 
 
 test("physical root helpers classify partitions, external open eligibility, and writability", () => {
   assert.equal(parseSpaceHexFromMount(`/spaces/${SPACE_A}`), SPACE_A);
-  assert.equal(parseSpaceHexFromMount(`/spaces/${SPACE_A}/files`), SPACE_A);
+  assert.equal(parseSpaceHexFromMount(`/spaces/${SPACE_A}/data`), SPACE_A);
   assert.equal(parseSpaceHexFromMount("/local"), null);
 
   assert.deepEqual(parseSpacePath(`/spaces/${SPACE_A}`), {
@@ -409,15 +415,15 @@ test("physical root helpers classify partitions, external open eligibility, and 
     relativePath: "/",
     canonicalPath: `/spaces/${SPACE_A}`,
   });
-  assert.deepEqual(parseSpacePath(`/spaces/${SPACE_A}/etc/members/profiles.log`), {
+  assert.deepEqual(parseSpacePath(`/spaces/${SPACE_A}/.meta/members/profiles`), {
     spaceHex: SPACE_A,
-    partition: "etc",
-    relativePath: "/members/profiles.log",
-    canonicalPath: `/spaces/${SPACE_A}/etc/members/profiles.log`,
+    partition: ".meta",
+    relativePath: "/members/profiles",
+    canonicalPath: `/spaces/${SPACE_A}/.meta/members/profiles`,
   });
 
-  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/files/doc.md`), true);
-  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/etc/members/profiles.log`), false);
+  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/data/doc.md`), true);
+  assert.equal(isFilesPartitionPath(`/spaces/${SPACE_A}/.meta/members/profiles`), false);
   assert.equal(isFilesPartitionPath("/local/apps/packages.json"), false);
 
   const mounts = [
@@ -435,7 +441,7 @@ test("physical root helpers classify partitions, external open eligibility, and 
   assert.equal(isWritableVfsPath("/local", mounts, spaces), false);
   assert.equal(isWritableVfsPath("/local/apps", mounts, spaces), false);
   assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}`, mounts, spaces), false);
-  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/files`, mounts, spaces, false), true);
-  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/apps`, mounts, spaces, true), false);
-  assert.equal(isWritableVfsPath(`/spaces/${SPACE_B}/files`, mounts, spaces, false), false);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/data`, mounts, spaces, false), true);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_A}/.meta`, mounts, spaces, true), false);
+  assert.equal(isWritableVfsPath(`/spaces/${SPACE_B}/data`, mounts, spaces, false), false);
 });

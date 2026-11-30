@@ -232,6 +232,7 @@ abstract interface class ClientGateway {
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   });
 
   Future<PermissionCommitDto> permissionsRevokeSelf({
@@ -246,11 +247,11 @@ abstract interface class ClientGateway {
 
   Future<PermissionCommitDto> permissionsSetByHost({
     required BigInt nodeId,
-    required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
     required PermissionTargetDto target,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   });
 
   Future<OpenResolutionDto> sysResolveOpen({
@@ -644,7 +645,6 @@ abstract interface class ClientGateway {
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   });
 
   Future<void> srvSendFrame({
@@ -679,12 +679,6 @@ abstract interface class ClientGateway {
     required int port,
   });
 
-  Future<BigInt> mergeAppDataConflicts({
-    required BigInt nodeId,
-    required String domainHex,
-    required String domainLocalKey,
-  });
-
   Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
     required TargetKindDto target,
@@ -695,10 +689,9 @@ abstract interface class ClientGateway {
     required BigInt workbenchPid,
   });
 
-  Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+  Future<LaunchedInstanceResultDto> procSpawnInstance({
     required BigInt nodeId,
     required BigInt workbenchPid,
-    String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
     required LaunchOriginDto launchOrigin,
@@ -723,10 +716,9 @@ abstract interface class ClientGateway {
     required BigInt pid,
   });
 
-  Future<List<PackageSummaryDto>> procListInstalledInDomain({
+  Future<List<PackageSummaryDto>> procListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-    String? targetSpaceHex,
   });
 }
 
@@ -1041,11 +1033,13 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) => frb.permissionsCommitApproval(
     nodeId: nodeId,
     pid: pid,
     approvalId: approvalId,
     decision: decision,
+    spaceBinding: spaceBinding,
   );
 
   @override
@@ -1067,18 +1061,18 @@ class FrbClientGateway implements ClientGateway {
   @override
   Future<PermissionCommitDto> permissionsSetByHost({
     required BigInt nodeId,
-    required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
     required PermissionTargetDto target,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) => frb.permissionsSetByHost(
     nodeId: nodeId,
-    contextDomainHex: contextDomainHex,
     packageRefKey: packageRefKey,
     unitId: unitId,
     target: target,
     decision: decision,
+    spaceBinding: spaceBinding,
   );
 
   @override
@@ -1766,14 +1760,12 @@ class FrbClientGateway implements ClientGateway {
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   }) =>
       frb.procSpawnServiceUnit(
         nodeId: nodeId,
         appId: appId,
         sourceSpaceHex: sourceSpaceHex,
         unitId: unitId,
-        targetSpaceHex: targetSpaceHex,
       );
 
   @override
@@ -1841,18 +1833,6 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
-  Future<BigInt> mergeAppDataConflicts({
-    required BigInt nodeId,
-    required String domainHex,
-    required String domainLocalKey,
-  }) =>
-      frb.mergeAppDataConflicts(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        domainLocalKey: domainLocalKey,
-      );
-
-  @override
   Future<LaunchedProcessDto> procSpawnWorkbench({
     required BigInt nodeId,
     required TargetKindDto target,
@@ -1867,10 +1847,9 @@ class FrbClientGateway implements ClientGateway {
       frb.procSessionSnapshotJson(nodeId: nodeId, workbenchPid: workbenchPid);
 
   @override
-  Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+  Future<LaunchedInstanceResultDto> procSpawnInstance({
     required BigInt nodeId,
     required BigInt workbenchPid,
-    String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
     required LaunchOriginDto launchOrigin,
@@ -1878,10 +1857,9 @@ class FrbClientGateway implements ClientGateway {
     String? focusGrant,
     BigInt? seatEpoch,
   }) =>
-      frb.procSpawnInstanceInDomain(
+      frb.procSpawnInstance(
         nodeId: nodeId,
         workbenchPid: workbenchPid,
-        targetSpaceHex: targetSpaceHex,
         sourceSpaceHex: sourceSpaceHex,
         appId: appId,
         launchOrigin: launchOrigin,
@@ -1917,14 +1895,12 @@ class FrbClientGateway implements ClientGateway {
       frb.procListSpacesForPid(nodeId: nodeId, pid: pid);
 
   @override
-  Future<List<PackageSummaryDto>> procListInstalledInDomain({
+  Future<List<PackageSummaryDto>> procListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-    String? targetSpaceHex,
   }) =>
-      frb.procListInstalledInDomain(
+      frb.procListInstalled(
         nodeId: nodeId,
         pid: pid,
-        targetSpaceHex: targetSpaceHex,
       );
 }

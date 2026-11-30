@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  WORKBENCH_PREFS_PATH,
   applyPrefsToSpaces,
   emptyWorkbenchPrefsDocument,
   loadAndReconcileWorkbenchPrefs,
@@ -16,9 +15,11 @@ import {
   setSpaceGroupInPrefs,
   setSpaceOrderInPrefs,
   unpinFromDockInPrefs,
+  workbenchPrefsPath,
 } from "../src/storage/workbenchPrefs.ts";
 
 const PERSONAL = "0".repeat(64);
+const EXPECTED_PREFS_PATH = workbenchPrefsPath(PERSONAL);
 const TEAM_A = "a".repeat(64);
 const TEAM_B = "b".repeat(64);
 const TEAM_C = "c".repeat(64);
@@ -48,7 +49,7 @@ function createMockPrefsVfs(initialTips = []) {
     mergedWrites,
     writes,
     async readTips(path) {
-      assert.equal(path, WORKBENCH_PREFS_PATH);
+      assert.equal(path, EXPECTED_PREFS_PATH);
       return tips.map(({ versionHex, timestampMs }) => ({
         versionHex,
         authorHex: "0".repeat(64),
@@ -57,12 +58,12 @@ function createMockPrefsVfs(initialTips = []) {
       }));
     },
     async readVersionText(path, versionHex) {
-      assert.equal(path, WORKBENCH_PREFS_PATH);
+      assert.equal(path, EXPECTED_PREFS_PATH);
       if (!versions.has(versionHex)) throw new Error("missing version");
       return versions.get(versionHex);
     },
     async mergeWrite(path, parentVersionHexes, content) {
-      assert.equal(path, WORKBENCH_PREFS_PATH);
+      assert.equal(path, EXPECTED_PREFS_PATH);
       const text = typeof content === "string" ? content : new TextDecoder().decode(content);
       const nextHex = `p-${mergedWrites.length + 1}`.padEnd(64, "0");
       mergedWrites.push({ parentVersionHexes, text, nextHex });
@@ -71,7 +72,7 @@ function createMockPrefsVfs(initialTips = []) {
       return nextHex;
     },
     async writeText(path, text) {
-      assert.equal(path, WORKBENCH_PREFS_PATH);
+      assert.equal(path, EXPECTED_PREFS_PATH);
       writes.push(text);
       const nextHex = `w-${writes.length}`.padEnd(64, "0");
       versions.set(nextHex, text);
@@ -101,7 +102,7 @@ test("workbenchPrefs merges concurrent multi-device tips commutatively and resto
     { versionHex: "1".repeat(64), text: JSON.stringify(devA) },
     { versionHex: "2".repeat(64), text: JSON.stringify(devB) },
   ]);
-  const res = await loadAndReconcileWorkbenchPrefs(vfs);
+  const res = await loadAndReconcileWorkbenchPrefs(vfs, PERSONAL);
   assert.equal(res.reconciled, true);
   assert.equal(vfs.mergedWrites.length, 1);
   assert.deepEqual(res.doc.spaceOrder.order, [PERSONAL, TEAM_C, TEAM_B, TEAM_A]);
@@ -126,9 +127,9 @@ test("workbenchPrefs merges concurrent multi-device tips commutatively and resto
 
 test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and moveSpaceInOrder reorders cleanly", async () => {
   const vfs = createMockPrefsVfs();
-  await mutateWorkbenchPrefsDocument(vfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, "Alpha", 5000));
-  await mutateWorkbenchPrefsDocument(vfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, null, 5000));
-  const afterRestore = await mutateWorkbenchPrefsDocument(vfs, (d) =>
+  await mutateWorkbenchPrefsDocument(vfs, PERSONAL, (d) => setSpaceAliasInPrefs(d, TEAM_A, "Alpha", 5000));
+  await mutateWorkbenchPrefsDocument(vfs, PERSONAL, (d) => setSpaceAliasInPrefs(d, TEAM_A, null, 5000));
+  const afterRestore = await mutateWorkbenchPrefsDocument(vfs, PERSONAL, (d) =>
     setSpaceAliasInPrefs(d, TEAM_A, "Alpha Restored", 4900),
   );
   const entry = afterRestore.aliases.find((a) => a.spaceHex === TEAM_A);
@@ -160,7 +161,7 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
       throw new Error("must not write");
     },
   };
-  await assert.rejects(() => loadAndReconcileWorkbenchPrefs(failingVfs), /storage offline/);
+  await assert.rejects(() => loadAndReconcileWorkbenchPrefs(failingVfs, PERSONAL), /storage offline/);
 
   // Transient readTips error must ALSO propagate instead of overwriting prefs with empty doc.
   const failingTipsVfs = {
@@ -180,7 +181,7 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
     },
   };
   await assert.rejects(
-    () => mutateWorkbenchPrefsDocument(failingTipsVfs, (d) => setSpaceAliasInPrefs(d, TEAM_A, "X", 6000)),
+    () => mutateWorkbenchPrefsDocument(failingTipsVfs, PERSONAL, (d) => setSpaceAliasInPrefs(d, TEAM_A, "X", 6000)),
     /storage busy/,
   );
 
@@ -189,7 +190,7 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
     { versionHex: "1".repeat(64), text: JSON.stringify(setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_A, "A", 100)) },
     { versionHex: "2".repeat(64), text: JSON.stringify(setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_B, "B", 101)) },
   ]);
-  const mergedOut = await mutateWorkbenchPrefsDocument(multiVfs, (d) =>
+  const mergedOut = await mutateWorkbenchPrefsDocument(multiVfs, PERSONAL, (d) =>
     setSpaceAliasInPrefs(d, TEAM_C, "C", 102),
   );
   assert.equal(multiVfs.mergedWrites.length, 1);

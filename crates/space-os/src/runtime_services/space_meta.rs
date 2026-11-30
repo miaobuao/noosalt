@@ -7,27 +7,31 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
 use super::media::{SafeImageBounds, sanitize_raster};
+use crate::projectors::SpaceName;
 use crate::vfs::VersionedJson;
 
-pub const SPACE_MANIFEST_PATH: &str = "/etc/space.json";
-pub const SPACE_ICONS_DIR: &str = "/share/icons";
+pub const SPACE_MANIFEST_PATH: &str = "/.meta/info.json";
+pub const SPACE_ICONS_DIR: &str = "/.meta";
 
 const MANAGED_ICON_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "webp", "gif"];
 
-/// Space-level declarative manifest stored at `/etc/space.json` on the domain's physical root.
-/// Only stores metadata references (such as `icon` pointing to `/share/icons/...`),
-/// preserving unknown future keys via `extra` when updating `schema_version = 1`.
+/// Space-level declarative metadata stored at `/.meta/info.json` on the domain's physical root
+/// (`ManagersOnly`). Stores the Space display `name`, optional `icon` pointer (anchored under
+/// `/.meta/`), and preserves unknown future keys via `extra` when updating `schema_version = 1`.
 ///
 /// Deliberately does NOT implement `serde::Deserialize` directly so callers cannot bypass
 /// [`VersionedJson::decode_v1`] via raw `serde_json::from_slice`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SpaceManifest {
+    pub name: Option<String>,
     pub icon: Option<String>,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct SpaceManifestWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
     #[serde(flatten)]
@@ -36,12 +40,16 @@ struct SpaceManifestWire {
 
 impl SpaceManifest {
     pub fn parse_validated(bytes: &[u8]) -> Result<Self, VfsError> {
-        let wire: SpaceManifestWire = VersionedJson::decode_v1(bytes, "invalid space.json")
+        let wire: SpaceManifestWire = VersionedJson::decode_v1(bytes, "invalid .meta/info.json")
             .map_err(|e| match e {
                 err @ VfsError::VersionTooNew { .. } => err,
                 other => VfsError::InvalidInput(other.to_string()),
             })?;
+        let name = wire
+            .name
+            .and_then(|raw| SpaceName::parse(raw).ok().map(SpaceName::into_string));
         Ok(Self {
+            name,
             icon: wire.icon,
             extra: wire.extra,
         })
@@ -49,6 +57,7 @@ impl SpaceManifest {
 
     pub fn to_pretty_bytes(&self) -> Result<Vec<u8>, VfsError> {
         let wire = SpaceManifestWire {
+            name: self.name.clone(),
             icon: self.icon.clone(),
             extra: self.extra.clone(),
         };
@@ -56,8 +65,9 @@ impl SpaceManifest {
     }
 }
 
-/// Resolve a `space.json` `icon` field into a normalized path relative to the domain physical root.
-/// Accepts `/share/icons/logo.svg` or `share/icons/logo.webp` (strictly anchored inside `/share/`).
+/// Resolve a `/.meta/info.json` `icon` field into a normalized path relative to the domain physical root.
+/// Accepts `/.meta/icon.svg` or `.meta/icon.webp` (strictly anchored inside `/.meta/`, excluding
+/// `info.json` and `members/`).
 pub fn resolve_space_icon_path(raw: &str) -> Option<VfsPath> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -69,24 +79,29 @@ pub fn resolve_space_icon_path(raw: &str) -> Option<VfsPath> {
         format!("/{trimmed}")
     };
     let parsed = VfsPath::parse(&rel).ok()?;
-    let share_root = VfsPath::parse("/share").ok()?;
-    let under_share = parsed.strip_prefix(&share_root)?;
-    if under_share.is_root() {
-        None
-    } else {
-        Some(parsed)
+    let meta_root = VfsPath::parse(SPACE_ICONS_DIR).ok()?;
+    let under_meta = parsed.strip_prefix(&meta_root)?;
+    if under_meta.is_root() {
+        return None;
     }
+    let first_seg = under_meta.segments().next()?;
+    if first_seg == crate::vfs::META_INFO_FILE_NAME
+        || first_seg == crate::vfs::META_MEMBERS_DIR_NAME
+    {
+        return None;
+    }
+    Some(parsed)
 }
 
 fn is_managed_icon_path(path: &VfsPath) -> bool {
     let s = path.as_str();
-    let Some(file_name) = s.strip_prefix("/share/icons/") else {
+    let Some(file_name) = s.strip_prefix("/.meta/") else {
         return false;
     };
     !file_name.contains('/')
         && MANAGED_ICON_EXTENSIONS
             .iter()
-            .any(|ext| file_name == format!("logo.{ext}"))
+            .any(|ext| file_name == format!("icon.{ext}"))
 }
 
 fn skip_svg_prolog(mut s: &str) -> &str {
@@ -861,8 +876,52 @@ pub async fn resolve_space_icon_data_url(
     encoded
 }
 
-/// Write a validated Space icon into `/share/icons/logo.<ext>` and update
-/// `/etc/space.json` (`schema_version = 1`), cleaning up any stale managed logo file.
+/// Read the Space display name from `/.meta/info.json` (`ManagersOnly`).
+pub async fn read_space_name(backend: &dyn VfsBackend) -> Result<Option<String>, VfsError> {
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
+    let bytes = match backend.read(&manifest_path).await {
+        Ok(b) => b,
+        Err(VfsError::NotFound) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let manifest = SpaceManifest::parse_validated(&bytes)?;
+    Ok(manifest.name)
+}
+
+/// Update the Space display name inside `/.meta/info.json` (`ManagersOnly`), preserving `icon`
+/// and `extra` while failing closed on `VersionTooNew`.
+pub async fn set_space_name(
+    space: SpaceId,
+    backend: &dyn VfsBackend,
+    cache: &SpaceIconCache,
+    name: &SpaceName,
+) -> Result<(), VfsError> {
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
+    let mut manifest = match backend.read(&manifest_path).await {
+        Ok(existing) => match SpaceManifest::parse_validated(&existing) {
+            Ok(doc) => doc,
+            Err(err @ VfsError::VersionTooNew { .. }) => return Err(err),
+            Err(_) => SpaceManifest::default(),
+        },
+        Err(VfsError::NotFound) => SpaceManifest::default(),
+        Err(err) => return Err(err),
+    };
+    ensure_space_dir(backend, &VfsPath::parse(SPACE_ICONS_DIR)?).await?;
+    manifest.name = Some(name.as_str().to_owned());
+    let manifest_bytes = manifest.to_pretty_bytes()?;
+    let _ = backend
+        .write_with_policy(
+            &manifest_path,
+            &manifest_bytes,
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await?;
+    cache.invalidate(space);
+    Ok(())
+}
+
+/// Write a validated Space icon into `/.meta/icon.<ext>` and update
+/// `/.meta/info.json` (`schema_version = 1`), cleaning up any stale managed icon file.
 pub async fn set_space_icon(
     space: SpaceId,
     backend: &dyn VfsBackend,
@@ -876,7 +935,7 @@ pub async fn set_space_icon(
         base64::engine::general_purpose::STANDARD.encode(&sanitized_bytes)
     );
     let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
-    let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/logo.{ext}"))?;
+    let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/icon.{ext}"))?;
 
     let mut manifest = match backend.read(&manifest_path).await {
         Ok(existing) => match SpaceManifest::parse_validated(&existing) {
@@ -893,9 +952,7 @@ pub async fn set_space_icon(
         .and_then(resolve_space_icon_path)
         .filter(|prev| *prev != target_rel && is_managed_icon_path(prev));
 
-    ensure_space_dir(backend, &VfsPath::parse("/share")?).await?;
     ensure_space_dir(backend, &VfsPath::parse(SPACE_ICONS_DIR)?).await?;
-    ensure_space_dir(backend, &VfsPath::parse("/etc")?).await?;
 
     let _ = backend
         .write_with_policy(&target_rel, &sanitized_bytes, VfsWritePolicy::ManagersOnly)
@@ -923,8 +980,8 @@ pub async fn set_space_icon(
     Ok(data_url)
 }
 
-/// Clear the Space's configured icon from `/space/etc/space.json` and remove any
-/// managed logo file under `/space/share/icons/logo.<ext>`.
+/// Clear the Space's configured icon from `/.meta/info.json` and remove any
+/// managed icon file under `/.meta/icon.<ext>`.
 pub async fn clear_space_icon(
     space: SpaceId,
     backend: &dyn VfsBackend,
@@ -960,7 +1017,7 @@ pub async fn clear_space_icon(
         .and_then(resolve_space_icon_path)
         .filter(is_managed_icon_path);
 
-    if manifest.extra.is_empty() {
+    if manifest.name.is_none() && manifest.extra.is_empty() {
         match backend.remove(&manifest_path).await {
             Ok(()) | Err(VfsError::NotFound) => {}
             Err(err) => return Err(err),
@@ -1132,22 +1189,20 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn resolves_space_icon_paths_and_rejects_traversal() {
         assert_eq!(
-            resolve_space_icon_path("/share/icons/logo.svg")
-                .unwrap()
-                .as_str(),
-            "/share/icons/logo.svg"
+            resolve_space_icon_path("/.meta/icon.svg").unwrap().as_str(),
+            "/.meta/icon.svg"
         );
         assert_eq!(
-            resolve_space_icon_path("share/icons/arch.png")
-                .unwrap()
-                .as_str(),
-            "/share/icons/arch.png"
+            resolve_space_icon_path(".meta/arch.png").unwrap().as_str(),
+            "/.meta/arch.png"
         );
         assert!(resolve_space_icon_path("").is_none());
-        assert!(resolve_space_icon_path("/share").is_none());
-        assert!(resolve_space_icon_path("/space/share/icons/logo.svg").is_none());
+        assert!(resolve_space_icon_path("/.meta").is_none());
+        assert!(resolve_space_icon_path("/.meta/info.json").is_none());
+        assert!(resolve_space_icon_path("/.meta/members/profiles").is_none());
+        assert!(resolve_space_icon_path("/share/icons/logo.svg").is_none());
         assert!(resolve_space_icon_path("/etc/space.json").is_none());
-        assert!(resolve_space_icon_path("/share/../etc/passwd").is_none());
+        assert!(resolve_space_icon_path("/.meta/../data/passwd").is_none());
         assert!(resolve_space_icon_path("../secret.png").is_none());
     }
 
@@ -1159,20 +1214,25 @@ mod tests {
         let space = SpaceId::from_bytes([0x44; 32]);
 
         assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
+        assert_eq!(read_space_name(&mem).await.unwrap(), None);
 
         mem.mkdir_with_policy(
-            &VfsPath::parse("/etc").unwrap(),
+            &VfsPath::parse(SPACE_ICONS_DIR).unwrap(),
             VfsWritePolicy::ManagersOnly,
         )
         .await
         .unwrap();
         mem.write_with_policy(
             &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
-            br#"{"schema_version":1,"description":"Arch collab","theme":"cobalt"}"#,
+            br#"{"schema_version":1,"name":"Arch Studio","description":"Arch collab","theme":"cobalt"}"#,
             VfsWritePolicy::ManagersOnly,
         )
         .await
         .unwrap();
+        assert_eq!(
+            read_space_name(&mem).await.unwrap().as_deref(),
+            Some("Arch Studio")
+        );
 
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>"#;
         let svg_url = set_space_icon(space, &mem, &cache, "distro.svg", svg)
@@ -1188,7 +1248,8 @@ mod tests {
             .await
             .unwrap();
         let manifest = SpaceManifest::parse_validated(&manifest_raw).unwrap();
-        assert_eq!(manifest.icon.as_deref(), Some("/share/icons/logo.svg"));
+        assert_eq!(manifest.name.as_deref(), Some("Arch Studio"));
+        assert_eq!(manifest.icon.as_deref(), Some("/.meta/icon.svg"));
         assert_eq!(
             manifest.extra.get("description").and_then(|v| v.as_str()),
             Some("Arch collab")
@@ -1199,7 +1260,7 @@ mod tests {
             .unwrap();
         assert_ne!(png_url, svg_url);
         assert!(
-            mem.stat(&VfsPath::parse("/share/icons/logo.svg").unwrap())
+            mem.stat(&VfsPath::parse("/.meta/icon.svg").unwrap())
                 .await
                 .is_err()
         );
@@ -1208,10 +1269,23 @@ mod tests {
             Some(png_url)
         );
 
+        set_space_name(
+            space,
+            &mem,
+            &cache,
+            &SpaceName::parse("Design Lab").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_space_name(&mem).await.unwrap().as_deref(),
+            Some("Design Lab")
+        );
+
         clear_space_icon(space, &mem, &cache).await.unwrap();
         assert_eq!(resolve_space_icon_data_url(space, &mem, &cache).await, None);
         assert!(
-            mem.stat(&VfsPath::parse("/share/icons/logo.png").unwrap())
+            mem.stat(&VfsPath::parse("/.meta/icon.png").unwrap())
                 .await
                 .is_err()
         );
@@ -1221,6 +1295,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        assert_eq!(after_clear.name.as_deref(), Some("Design Lab"));
         assert_eq!(after_clear.icon, None);
         assert_eq!(
             after_clear.extra.get("theme").and_then(|v| v.as_str()),
@@ -1229,16 +1304,13 @@ mod tests {
 
         mem.write(
             &VfsPath::parse(SPACE_MANIFEST_PATH).unwrap(),
-            br#"{"schema_version":1,"icon":"/share/icons/custom.jpg"}"#,
+            br#"{"schema_version":1,"icon":"/.meta/custom.jpg"}"#,
         )
         .await
         .unwrap();
-        mem.write(
-            &VfsPath::parse("/share/icons/custom.jpg").unwrap(),
-            MINIMAL_JPEG,
-        )
-        .await
-        .unwrap();
+        mem.write(&VfsPath::parse("/.meta/custom.jpg").unwrap(), MINIMAL_JPEG)
+            .await
+            .unwrap();
         assert!(
             resolve_space_icon_data_url(space, &mem, &cache)
                 .await
@@ -1270,8 +1342,8 @@ mod tests {
         use std::num::NonZeroU64;
 
         let backend = space_vfs::MemoryBackend::new();
-        let etc = VfsPath::parse("/etc").unwrap();
-        backend.mkdir(&etc).await.unwrap();
+        let meta = VfsPath::parse(SPACE_ICONS_DIR).unwrap();
+        backend.mkdir(&meta).await.unwrap();
         let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).unwrap();
         let v2_bytes = br#"{"schema_version":2,"futureField":"keep-me"}"#;
         backend.write(&manifest_path, v2_bytes).await.unwrap();

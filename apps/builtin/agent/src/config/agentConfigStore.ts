@@ -388,8 +388,10 @@ interface VersionedConfigDoc<T> {
   items: T[];
 }
 
-function configRoot(hasHomeMount: boolean): string {
-  return hasHomeMount ? "/data/config" : "/var/config";
+import { resolveHomeBase } from "./homeRoot.ts";
+
+function configRoot(hasHomeMount: boolean, homeRoot?: string | null): string {
+  return hasHomeMount ? `${resolveHomeBase(homeRoot)}/config` : "/var/config";
 }
 
 function mergeByIdLww<T extends { id: string; updatedAtMs: number }>(

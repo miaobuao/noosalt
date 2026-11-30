@@ -50,13 +50,12 @@ struct LocalIndexDoc {
 }
 
 /// Typed storage partition key preventing cross-partition `:` delimiter collisions
-/// and isolating unit `/var` strictly by `(Actor, ContextDomain, PackageRef, UnitId)`.
+/// and isolating unit `/var` strictly by `(Actor, PackageRef, UnitId)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LocalFsPartition {
     UserLocal,
     UnitVar {
         actor: UserId,
-        context_domain: AccessDomainId,
         source_domain: Option<AccessDomainId>,
         package_id: String,
         unit_id: String,
@@ -70,26 +69,22 @@ impl LocalFsPartition {
             Self::UserLocal => "spacekernel-localfs-v1".to_owned(),
             Self::UnitVar {
                 actor,
-                context_domain,
                 source_domain: Some(src),
                 package_id,
                 unit_id,
             } => format!(
-                "spacekernel-var-v1:{}:{}:origin:{}:{package_id}:{unit_id}",
+                "spacekernel-var-v1:{}:origin:{}:{package_id}:{unit_id}",
                 hex::encode(actor.as_bytes()),
-                hex::encode(context_domain.as_bytes()),
                 hex::encode(src.as_bytes()),
             ),
             Self::UnitVar {
                 actor,
-                context_domain,
                 source_domain: None,
                 package_id,
                 unit_id,
             } => format!(
-                "spacekernel-var-v1:{}:{}:builtin:{package_id}:{unit_id}",
+                "spacekernel-var-v1:{}:builtin:{package_id}:{unit_id}",
                 hex::encode(actor.as_bytes()),
-                hex::encode(context_domain.as_bytes()),
             ),
             Self::Custom(prefix) => prefix.clone(),
         }
@@ -97,7 +92,7 @@ impl LocalFsPartition {
 }
 
 /// Encrypted device-local VFS backend backing `/local` (package registry, local bindings)
-/// and per-`(Actor, ContextDomain, PackageRef, UnitId)` `/var` partitions across Native and Web.
+/// and per-`(Actor, PackageRef, UnitId)` `/var` partitions across Native and Web.
 pub struct LocalFsBackend {
     fabric: Arc<dyn FabricFacade>,
     key_prefix: String,
@@ -124,7 +119,6 @@ impl LocalFsBackend {
     pub fn for_unit_var(
         fabric: Arc<dyn FabricFacade>,
         actor: UserId,
-        context_domain: AccessDomainId,
         source_domain: Option<AccessDomainId>,
         package_id: impl AsRef<str>,
         unit_id: impl AsRef<str>,
@@ -133,7 +127,6 @@ impl LocalFsBackend {
             fabric,
             LocalFsPartition::UnitVar {
                 actor,
-                context_domain,
                 source_domain,
                 package_id: package_id.as_ref().to_owned(),
                 unit_id: unit_id.as_ref().to_owned(),

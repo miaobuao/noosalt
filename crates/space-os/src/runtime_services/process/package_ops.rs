@@ -1,73 +1,56 @@
+use std::collections::BTreeMap;
+
 use peer_fabric::SpaceId;
-use space_vfs::VfsError;
+use space_vfs::{VfsError, VfsPath};
 
 use super::{
     PackageInstallOutcome, PackageUninstallOutcome, PackageUpdateOutcome, ProcessManager,
-    ResolvedUserlandProvider,
+    ResolvedUserlandProvider, space_binding_from_info,
 };
 use crate::runtime_services::bindings::{
     BindingEntry, BindingMatchKind, BindingScope, clear_binding, is_local_only_binding,
     list_bindings, normalize_binding_key, purge_all_space_bindings_for_package,
     purge_global_bindings_for_package, resolve_contract_binding, set_binding,
 };
+use crate::runtime_services::grants::{SpaceBinding, SubjectKey};
 use crate::runtime_services::manifest::{
-    ApprovedMount, DomainKind, KernelContract, PackageRef, SpaceScope, SpaceTreeNode, UnitKind,
-    validate_package_id,
+    GrantedCapability, KernelContract, PackageRef, SpaceMountGrant, UnitKind, UnitSubject,
+    VfsGrant, validate_package_id,
 };
-use crate::runtime_services::model::{ServiceProviderCandidateInfo, UnitKindInfo};
+use crate::runtime_services::model::{
+    ServiceProviderCandidateInfo, SpaceMountBindingInput, UnitKindInfo,
+};
 use crate::runtime_services::package::{
-    PackageAvailabilityScope, PackageSourceLocator, PackageSummary, UpdateIfNotExpandedOutcome,
-    inspect_source_package, install_from_source, is_package_installed_in_any_space,
-    list_installed_packages, list_installed_unit_sources, parse_source_package_path,
-    parse_space_id_hex, resolve_uninstall_source, uninstall_package, update_if_not_expanded,
+    PackageSourceLocator, PackageSummary, UpdateIfNotExpandedOutcome, inspect_source_package,
+    install_from_source, is_package_installed_in_any_space, list_installed_packages,
+    list_installed_unit_sources, parse_source_package_path, parse_space_id_hex,
+    resolve_uninstall_source, uninstall_package, update_if_not_expanded,
 };
+use crate::vfs::map_fabric_err;
 
 impl ProcessManager {
-    pub async fn list_installed_packages_in_domain_for_pid(
-        &self,
-        pid: u64,
-        target_space: Option<SpaceId>,
-    ) -> Result<Vec<PackageSummary>, VfsError> {
-        let proc_ref = self.process(pid)?;
-        let is_wm = proc_ref.has_kernel_contract(KernelContract::Wm);
-        if !is_wm && !proc_ref.has_pkg_read() {
-            return Err(VfsError::PermissionDenied);
-        }
-        let space = match target_space {
-            Some(sp) if is_wm => sp,
-            Some(_) => return Err(VfsError::PermissionDenied),
-            None => proc_ref.require_space()?,
-        };
-        self.list_installed_packages(space).await
-    }
-
-    pub(super) async fn list_installed_unlocked(
-        &self,
-        space: SpaceId,
-    ) -> Result<Vec<PackageSummary>, VfsError> {
-        list_installed_packages(&self.sys, &self.local_fs, space).await
-    }
-
-    pub async fn list_installed_packages(
-        &self,
-        space: SpaceId,
-    ) -> Result<Vec<PackageSummary>, VfsError> {
-        let _guard = self.registry_lock.lock().await;
-        self.list_installed_unlocked(space).await
-    }
-
     pub async fn list_installed_packages_for_pid(
         &self,
         pid: u64,
     ) -> Result<Vec<PackageSummary>, VfsError> {
-        let proc_ref = self.ensure_pkg_read(pid)?;
-        self.list_installed_packages(proc_ref.require_space()?)
-            .await
+        let proc_ref = self.process(pid)?;
+        if !(proc_ref.has_kernel_contract(KernelContract::Wm) || proc_ref.has_pkg_read()) {
+            return Err(VfsError::PermissionDenied);
+        }
+        self.list_installed_packages().await
+    }
+
+    pub(super) async fn list_installed_unlocked(&self) -> Result<Vec<PackageSummary>, VfsError> {
+        list_installed_packages(&self.sys, &self.local_fs).await
+    }
+
+    pub async fn list_installed_packages(&self) -> Result<Vec<PackageSummary>, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.list_installed_unlocked().await
     }
 
     pub async fn inspect_source_package(
         &self,
-        space: SpaceId,
         source_space_hex: Option<&str>,
         source_path: &str,
     ) -> Result<PackageSummary, VfsError> {
@@ -76,7 +59,6 @@ impl ProcessManager {
             &self.fabric,
             &self.sys,
             &self.local_fs,
-            space,
             source_space_hex,
             source_path,
         )
@@ -90,41 +72,33 @@ impl ProcessManager {
         source_path: &str,
     ) -> Result<PackageSummary, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        let own_space = proc_ref.require_space()?;
+        let apps_path = VfsPath::parse("/data/apps")?;
         if let Some(raw_src) = source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             let src_space = parse_space_id_hex(raw_src)?;
-            if src_space != own_space
-                && !(proc_ref.has_vfs_mount(SpaceScope::All, SpaceTreeNode::Apps, false)
-                    || proc_ref.has_pkg_manage())
+            if !proc_ref.has_domain_mount(src_space.default_domain(), false)
+                && !proc_ref.has_vfs_mount(&apps_path, false)
+                && !proc_ref.has_pkg_manage()
             {
                 return Err(VfsError::PermissionDenied);
             }
         }
-        self.inspect_source_package(own_space, source_space_hex, source_path)
+        self.inspect_source_package(source_space_hex, source_path)
             .await
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "explicit API/protocol parameters match bridge or workflow call contract"
-    )]
     pub async fn install_from_source(
         &self,
-        target_space: SpaceId,
         source_space: Option<SpaceId>,
         source_path: &str,
-        approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
-        availability: PackageAvailabilityScope,
+        space_bindings: Vec<SpaceMountBindingInput>,
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
         Box::pin(self.install_from_source_checked(
-            target_space,
             source_space,
             source_path,
-            approved_mounts,
             approved_capabilities,
-            availability,
+            space_bindings,
             installed_at_ms,
             None,
         ))
@@ -137,12 +111,10 @@ impl ProcessManager {
     )]
     pub async fn install_from_source_checked(
         &self,
-        target_space: SpaceId,
         source_space: Option<SpaceId>,
         source_path: &str,
-        approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
-        availability: PackageAvailabilityScope,
+        space_bindings: Vec<SpaceMountBindingInput>,
         installed_at_ms: u64,
         expected_source_hash_hex: Option<&str>,
     ) -> Result<PackageInstallOutcome, VfsError> {
@@ -157,23 +129,68 @@ impl ProcessManager {
                 }
                 None
             }
-            PackageSourceLocator::Space { .. } => Some(source_space.unwrap_or(target_space)),
+            PackageSourceLocator::Space { .. } => Some(source_space.ok_or_else(|| {
+                VfsError::InvalidInput(
+                    "Space-origin package install requires explicit source_space".into(),
+                )
+            })?),
         };
+        let mut parsed_bindings: BTreeMap<SpaceMountGrant, SpaceBinding> = BTreeMap::new();
+        for item in &space_bindings {
+            let cap = GrantedCapability::parse_key(&item.capability_key).ok_or_else(|| {
+                VfsError::InvalidInput(format!(
+                    "invalid space binding capability '{}'",
+                    item.capability_key
+                ))
+            })?;
+            let GrantedCapability::Vfs(VfsGrant::Space(mount)) = cap else {
+                return Err(VfsError::InvalidInput(format!(
+                    "space binding target '{}' is not a vfs:mount capability",
+                    item.capability_key
+                )));
+            };
+            parsed_bindings.insert(mount, space_binding_from_info(&item.binding)?);
+        }
         let _guard = self.registry_lock.lock().await;
         let summary = Box::pin(install_from_source(
             &self.fabric,
             &self.sys,
             &self.local_fs,
-            target_space,
             resolved_src_space,
             source_path,
-            approved_mounts,
             approved_capabilities,
-            availability,
             installed_at_ms,
             expected_source_hash_hex,
         ))
         .await?;
+        if !parsed_bindings.is_empty() {
+            let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
+            let pkg_ref = match resolved_src_space {
+                Some(sp) => PackageRef::domain(sp.default_domain(), &app_id),
+                None => PackageRef::bundled(&app_id),
+            };
+            for unit in &summary.units {
+                let mut unit_bindings = BTreeMap::new();
+                for cap_str in &unit.capabilities {
+                    if let Some(GrantedCapability::Vfs(VfsGrant::Space(mount))) =
+                        GrantedCapability::parse_key(cap_str)
+                        && let Some(binding) = parsed_bindings.get(&mount)
+                    {
+                        unit_bindings.insert(mount, binding.clone());
+                    }
+                }
+                if !unit_bindings.is_empty() {
+                    let subject = SubjectKey::from_unit_subject(&UnitSubject {
+                        actor,
+                        package_ref: pkg_ref.clone(),
+                        unit_id: unit.id.clone(),
+                    });
+                    self.grants
+                        .set_initial_space_bindings(&subject, &unit_bindings)
+                        .await?;
+                }
+            }
+        }
         let killed_pids = self.kill_processes_for_package(resolved_src_space, &app_id)?;
         Ok(PackageInstallOutcome {
             summary,
@@ -190,34 +207,21 @@ impl ProcessManager {
         pid: u64,
         source_space_hex: Option<&str>,
         source_path: &str,
-        approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
-        availability: PackageAvailabilityScope,
+        space_bindings: Vec<SpaceMountBindingInput>,
         installed_at_ms: u64,
         expected_source_hash_hex: Option<&str>,
     ) -> Result<PackageInstallOutcome, VfsError> {
-        let proc_ref = self.ensure_pkg_manage(pid)?;
-        let caller_space = proc_ref.require_space()?;
+        let _ = self.ensure_pkg_manage(pid)?;
         let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(parse_space_id_hex(raw)?),
             None => None,
         };
-        let target_space = match source_space {
-            Some(src)
-                if proc_ref.domain_kind == DomainKind::Home
-                    && availability == PackageAvailabilityScope::SpaceScoped =>
-            {
-                src
-            }
-            _ => caller_space,
-        };
         Box::pin(self.install_from_source_checked(
-            target_space,
             source_space,
             source_path,
-            approved_mounts,
             approved_capabilities,
-            availability,
+            space_bindings,
             installed_at_ms,
             expected_source_hash_hex,
         ))
@@ -226,7 +230,6 @@ impl ProcessManager {
 
     pub async fn update_if_not_expanded(
         &self,
-        target_space: SpaceId,
         source_space: Option<SpaceId>,
         source_path: &str,
         installed_at_ms: u64,
@@ -242,14 +245,17 @@ impl ProcessManager {
                 }
                 None
             }
-            PackageSourceLocator::Space { .. } => Some(source_space.unwrap_or(target_space)),
+            PackageSourceLocator::Space { .. } => Some(source_space.ok_or_else(|| {
+                VfsError::InvalidInput(
+                    "Space-origin package update requires explicit source_space".into(),
+                )
+            })?),
         };
         let _guard = self.registry_lock.lock().await;
         let outcome = Box::pin(update_if_not_expanded(
             &self.fabric,
             &self.sys,
             &self.local_fs,
-            target_space,
             resolved_src_space,
             source_path,
             installed_at_ms,
@@ -275,19 +281,12 @@ impl ProcessManager {
         source_path: &str,
         installed_at_ms: u64,
     ) -> Result<PackageUpdateOutcome, VfsError> {
-        let proc_ref = self.ensure_pkg_manage(pid)?;
-        let target_space = proc_ref.require_space()?;
+        let _ = self.ensure_pkg_manage(pid)?;
         let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(parse_space_id_hex(raw)?),
             None => None,
         };
-        Box::pin(self.update_if_not_expanded(
-            target_space,
-            source_space,
-            source_path,
-            installed_at_ms,
-        ))
-        .await
+        Box::pin(self.update_if_not_expanded(source_space, source_path, installed_at_ms)).await
     }
 
     pub async fn uninstall_package(
@@ -338,18 +337,10 @@ impl ProcessManager {
         source_space_hex: Option<&str>,
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
-        let proc_ref = self.ensure_pkg_manage(pid)?;
-        let own_space = proc_ref.require_space()?;
+        let _ = self.ensure_pkg_manage(pid)?;
         let source_space = {
             let _guard = self.registry_lock.lock().await;
-            resolve_uninstall_source(
-                &self.sys,
-                &self.local_fs,
-                own_space,
-                source_space_hex,
-                app_id,
-            )
-            .await?
+            resolve_uninstall_source(&self.sys, &self.local_fs, source_space_hex, app_id).await?
         };
         self.uninstall_package(source_space, app_id).await
     }
@@ -386,7 +377,7 @@ impl ProcessManager {
         if !(proc_ref.has_pkg_read() || proc_ref.has_kernel_contract(KernelContract::Wm)) {
             return Err(VfsError::PermissionDenied);
         }
-        self.list_bindings(proc_ref.require_space()?).await
+        self.list_bindings(proc_ref.personal_space).await
     }
 
     #[allow(
@@ -405,7 +396,7 @@ impl ProcessManager {
     ) -> Result<(), VfsError> {
         validate_package_id(target_package_id)?;
         let _guard = self.registry_lock.lock().await;
-        let installed = self.list_installed_unlocked(proc_space).await?;
+        let installed = self.list_installed_unlocked().await?;
         let req_src = target_source_space_hex
             .as_deref()
             .map(str::trim)
@@ -483,7 +474,7 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
         self.validate_and_set_binding(
-            proc_ref.require_space()?,
+            proc_ref.personal_space,
             scope,
             match_kind,
             key,
@@ -576,12 +567,12 @@ impl ProcessManager {
         if is_local_only_binding(match_kind, key) {
             return Err(VfsError::PermissionDenied);
         }
-        self.clear_binding(proc_ref.require_space()?, scope, match_kind, key)
+        self.clear_binding(proc_ref.personal_space, scope, match_kind, key)
             .await
     }
 
-    /// Lists all installed exported provider units visible in `space` for `contract`, annotated
-    /// with whether a local `Space > Global` contract binding currently selects them.
+    /// Lists all installed exported provider units for `contract`, annotated with whether a
+    /// local `Space > Global` contract binding currently selects them.
     pub async fn list_contract_provider_candidates(
         &self,
         space: SpaceId,
@@ -590,7 +581,7 @@ impl ProcessManager {
         let trimmed = contract.trim();
         let bindings = list_bindings(&self.local_fs, space).await?;
         let bound = resolve_contract_binding(&bindings, trimmed);
-        let installed = list_installed_packages(&self.sys, &self.local_fs, space).await?;
+        let installed = list_installed_packages(&self.sys, &self.local_fs).await?;
         let mut out = Vec::new();
         for pkg in installed {
             let pkg_ref = match pkg.source_space_hex.as_deref() {
@@ -611,7 +602,7 @@ impl ProcessManager {
                 out.push(ServiceProviderCandidateInfo {
                     app_id: pkg.app_id.clone(),
                     source_space_hex: pkg.source_space_hex.clone(),
-                    package_ref_key: pkg_ref.domain_local_key(),
+                    package_ref_key: pkg_ref.canonical_key(),
                     unit_id: unit.id,
                     unit_kind: match unit.kind {
                         UnitKind::Surface => UnitKindInfo::Surface,
@@ -634,7 +625,7 @@ impl ProcessManager {
         Ok(out)
     }
 
-    /// Resolves the authoritative provider unit for a userland `contract` in `space`:
+    /// Resolves the authoritative provider unit for a userland `contract`:
     /// 1. Honors local `Space > Global` `bindings` (never allowing an unbound new package to hijack
     ///    an existing binding).
     /// 2. Falls back ONLY when exactly 1 installed exported provider exists; refuses silently
@@ -647,7 +638,7 @@ impl ProcessManager {
         let trimmed = contract.trim();
         let bindings = list_bindings(&self.local_fs, space).await?;
         let bound = resolve_contract_binding(&bindings, trimmed).cloned();
-        let units = list_installed_unit_sources(&self.sys, &self.local_fs, space).await?;
+        let units = list_installed_unit_sources(&self.sys, &self.local_fs).await?;
         let mut matches: Vec<ResolvedUserlandProvider> = Vec::new();
         for src in units {
             let source_space = match src.source_space_hex.as_deref() {
@@ -666,7 +657,6 @@ impl ProcessManager {
                     app_id: src.app_id.clone(),
                     source_space_hex: src.source_space_hex.clone(),
                     package_ref: pkg_ref.clone(),
-                    manifest_scope: src.manifest.scope,
                     unit,
                 });
             }

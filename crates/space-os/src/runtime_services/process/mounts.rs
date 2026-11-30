@@ -3,79 +3,27 @@ use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, SpaceId};
 use space_vfs::{
-    Namespace, ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
-    VfsSegment,
+    Namespace, ReadOnlyBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsSegment,
 };
 
-use super::app_process::{all_spaces_label_prefix, all_spaces_mount_point, slice_backend_subtree};
+use super::app_process::{slice_backend_subtree, space_mount_point};
 use super::{
     AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, OpenTargetInfo, ProcessManager,
 };
-use crate::runtime_services::grants::{HandleGrant, HandleResourceKind, validate_handle_id};
+use crate::runtime_services::grants::{
+    HandleGrant, HandleResourceKind, SpaceBinding, validate_handle_id,
+};
 use crate::runtime_services::manifest::{
-    ApprovedMount, KernelContract, RequestedMount, SpaceTreeNodeKind, UnitKind, UnitSpec,
-    VfsMountMode,
+    KernelContract, SpaceMountGrant, UnitKind, UnitSpec, VfsMountMode,
 };
 use crate::runtime_services::open::OpenAction;
 use crate::runtime_services::package::ResolvedRunnablePackage;
 use crate::vfs::{
-    SpaceResourceBackend, SpaceVfsBackend, ensure_app_data_dir, ensure_etc_members_layout,
-    map_fabric_err, resolve_app_data_dir,
+    SpaceResourceBackend, SpaceVfsBackend, ensure_meta_members_layout, map_fabric_err,
 };
 
-pub(super) fn narrow_unit_mounts(
-    approved_mounts: &[ApprovedMount],
-    requested_mounts: &[RequestedMount],
-) -> Result<Vec<ApprovedMount>, VfsError> {
-    let mut narrowed = Vec::new();
-    let mut used_mount_points = BTreeSet::new();
-    for req in requested_mounts {
-        if !used_mount_points.insert(req.mount_point.clone()) {
-            continue;
-        }
-        let req_sub = VfsPath::parse(&req.space_subpath)?;
-        if let Some(granted) = approved_mounts
-            .iter()
-            .find(|g| g.mount_point == req.mount_point)
-        {
-            let granted_sub = VfsPath::parse(&granted.space_subpath)?;
-            let narrowed_subpath = if granted_sub.strip_prefix(&req_sub).is_some() {
-                Some(granted.space_subpath.clone())
-            } else if req_sub.strip_prefix(&granted_sub).is_some() {
-                Some(req.space_subpath.clone())
-            } else {
-                None
-            };
-            if let Some(space_subpath) = narrowed_subpath {
-                narrowed.push(ApprovedMount {
-                    mount_point: req.mount_point.clone(),
-                    space_subpath,
-                    writable: granted.writable && req.writable,
-                });
-            }
-        } else {
-            let mut covering_writable: Option<bool> = None;
-            for granted in approved_mounts {
-                let granted_sub = VfsPath::parse(&granted.space_subpath)?;
-                if req_sub.strip_prefix(&granted_sub).is_some() {
-                    let w = granted.writable && req.writable;
-                    covering_writable = Some(covering_writable.unwrap_or(false) || w);
-                }
-            }
-            if let Some(writable) = covering_writable {
-                narrowed.push(ApprovedMount {
-                    mount_point: req.mount_point.clone(),
-                    space_subpath: req.space_subpath.clone(),
-                    writable,
-                });
-            }
-        }
-    }
-    Ok(narrowed)
-}
-
 /// Narrow a package strictly to the specified `UnitSpec` so each unit runs with only its own
-/// declared capabilities, mounts, and entrypoint.
+/// declared capabilities and entrypoint.
 pub(super) fn narrow_package_to_unit(
     pkg: &mut ResolvedRunnablePackage,
     unit: UnitSpec,
@@ -84,7 +32,6 @@ pub(super) fn narrow_package_to_unit(
     let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
     pkg.approved_capabilities
         .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
-    pkg.approved_mounts = narrow_unit_mounts(&pkg.approved_mounts, &unit.requested_mounts())?;
     pkg.manifest.entry = unit.entry.clone();
     pkg.manifest.ui_kit = unit.ui_kit;
     pkg.manifest.launch_type = unit.launch_type;
@@ -92,7 +39,7 @@ pub(super) fn narrow_package_to_unit(
 }
 
 /// Narrow a GUI Surface process strictly to its target `Surface` Unit's declared
-/// capabilities and requested mounts so a Surface never inherits Service/Oneshot unit privileges.
+/// capabilities so a Surface never inherits Service/Oneshot unit privileges.
 pub(super) fn narrow_package_to_surface_unit(
     pkg: &mut ResolvedRunnablePackage,
     target_unit_id: Option<&str>,
@@ -115,163 +62,180 @@ pub(super) fn narrow_package_to_surface_unit(
     narrow_package_to_unit(pkg, unit)
 }
 
-impl ProcessManager {
-    async fn prepare_all_spaces_partition_mount(
-        &self,
-        sp: SpaceId,
-        node: SpaceTreeNodeKind,
-        writable: bool,
-        data_key: &str,
-    ) -> Result<Option<(VfsPath, Arc<dyn VfsBackend>, bool, String, BoundSpaceMount)>, VfsError>
-    {
-        let mp_str = all_spaces_mount_point(sp, node);
-        let mp = VfsPath::parse(&mp_str)?;
-        let sp_hex = hex::encode(sp.as_bytes());
-        let label = format!("{}:{sp_hex}", all_spaces_label_prefix(node));
-
-        match node {
-            SpaceTreeNodeKind::OwnData => {
-                let resolved_data =
-                    match resolve_app_data_dir(&self.fabric, sp.default_domain(), data_key).await {
-                        Ok(Some(res)) => Some(res),
-                        Ok(None) if writable => {
-                            match ensure_app_data_dir(&self.fabric, sp.default_domain(), data_key)
-                                .await
-                            {
-                                Ok(res) => Some(res),
-                                Err(VfsError::ReadOnly | VfsError::PermissionDenied) => None,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        Ok(None) | Err(_) => None,
-                    };
-                if let Some(res) = resolved_data {
-                    let data_backend = Arc::new(SpaceVfsBackend::new(
-                        Arc::clone(&self.fabric),
-                        sp.default_domain(),
-                        res.primary_object_id,
-                    ));
-                    let mount_backend: Arc<dyn VfsBackend> = if writable {
-                        Arc::clone(&data_backend) as Arc<dyn VfsBackend>
-                    } else {
-                        Arc::new(ReadOnlyBackend::new(
-                            Arc::clone(&data_backend) as Arc<dyn VfsBackend>
-                        ))
-                    };
-                    Ok(Some((
-                        mp,
-                        mount_backend,
-                        writable,
-                        label,
-                        BoundSpaceMount {
-                            backend: data_backend,
-                            mount_point: mp_str,
-                            space_subpath: "/".to_owned(),
-                            writable,
-                        },
-                    )))
-                } else {
-                    let space_backend =
-                        Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
-                    let sub_str = format!("/data/{data_key}");
-                    let sub_path = VfsPath::parse(&sub_str)?;
-                    let mount_backend: Arc<dyn VfsBackend> =
-                        Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
-                            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
-                            sub_path,
-                        ))));
-                    Ok(Some((
-                        mp,
-                        mount_backend,
-                        false,
-                        label,
-                        BoundSpaceMount {
-                            backend: space_backend,
-                            mount_point: mp_str,
-                            space_subpath: sub_str,
-                            writable: false,
-                        },
-                    )))
-                }
+/// Computes the canonical desired `/spaces/<hex>[<path>]` mount table from a process's
+/// granted `vfs:mount` entries, their `SpaceBinding`s, and the current ready root Spaces.
+pub(super) fn compute_desired_space_mounts(
+    grants: &[(SpaceMountGrant, SpaceBinding)],
+    ready_spaces: &[(SpaceId, bool)],
+) -> BTreeMap<String, (SpaceId, VfsPath, bool)> {
+    let mut desired: BTreeMap<String, (SpaceId, VfsPath, bool)> = BTreeMap::new();
+    for (grant, binding) in grants {
+        for &(sp, can_edit) in ready_spaces {
+            if !binding.allows(sp) {
+                continue;
             }
-            SpaceTreeNodeKind::Root
-            | SpaceTreeNodeKind::Files
-            | SpaceTreeNodeKind::Apps
-            | SpaceTreeNodeKind::Members => {
-                if node == SpaceTreeNodeKind::Members && writable {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort layout initialization before mounting writable etc/members"
-                    )]
-                    let _ = ensure_etc_members_layout(&self.fabric, sp.default_domain()).await;
-                }
-                let sub_str = match node {
-                    SpaceTreeNodeKind::Root => "/",
-                    SpaceTreeNodeKind::Files => "/files",
-                    SpaceTreeNodeKind::Apps => "/apps",
-                    SpaceTreeNodeKind::Members => "/etc/members",
-                    SpaceTreeNodeKind::OwnData => return Ok(None),
-                };
-                let sub_path = VfsPath::parse(sub_str)?;
-                let space_backend =
-                    Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
-                let mount_backend = slice_backend_subtree(
-                    Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
-                    (!sub_path.is_root()).then_some(sub_path),
-                    writable,
-                );
-                Ok(Some((
-                    mp,
-                    mount_backend,
-                    writable,
-                    label,
-                    BoundSpaceMount {
-                        backend: space_backend,
-                        mount_point: mp_str,
-                        space_subpath: sub_str.to_owned(),
-                        writable,
-                    },
-                )))
-            }
+            let mp_str = space_mount_point(sp, &grant.path);
+            let writable = grant.mode.is_writable() && can_edit;
+            desired
+                .entry(mp_str)
+                .and_modify(|(_, _, w)| *w |= writable)
+                .or_insert_with(|| (sp, grant.path.clone(), writable));
         }
     }
+    desired
+}
 
-    pub(super) async fn bind_all_spaces_partition_mount(
+impl ProcessManager {
+    pub(super) async fn prepare_space_path_mount(
+        &self,
+        sp: SpaceId,
+        subpath: &VfsPath,
+        writable: bool,
+    ) -> Result<(VfsPath, Arc<dyn VfsBackend>, bool, String, BoundSpaceMount), VfsError> {
+        let mp_str = space_mount_point(sp, subpath);
+        let mp = VfsPath::parse(&mp_str)?;
+        let sp_hex = hex::encode(sp.as_bytes());
+        let label = format!("space:{sp_hex}:{}", subpath.as_str());
+
+        if writable
+            && let Ok(meta_members) = VfsPath::parse("/.meta/members")
+            && subpath.strip_prefix(&meta_members).is_some()
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort layout initialization before mounting writable .meta/members"
+            )]
+            let _ = ensure_meta_members_layout(&self.fabric, sp.default_domain()).await;
+        }
+
+        let space_backend = Arc::new(SpaceVfsBackend::for_space(Arc::clone(&self.fabric), sp));
+        let mount_backend = slice_backend_subtree(
+            Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
+            (!subpath.is_root()).then(|| subpath.clone()),
+            writable,
+        );
+        Ok((
+            mp,
+            mount_backend,
+            writable,
+            label,
+            BoundSpaceMount {
+                backend: space_backend,
+                mount_point: mp_str,
+                space_subpath: subpath.as_str().to_owned(),
+                writable,
+            },
+        ))
+    }
+
+    pub(super) async fn bind_space_path_mount(
         &self,
         ns: &Namespace,
         sm: &mut Vec<BoundSpaceMount>,
         sp: SpaceId,
-        node: SpaceTreeNodeKind,
+        subpath: &VfsPath,
         writable: bool,
-        data_key: &str,
     ) -> Result<(), VfsError> {
-        if let Some((mp, mount_backend, eff_writable, label, bound)) = self
-            .prepare_all_spaces_partition_mount(sp, node, writable, data_key)
-            .await?
-        {
-            ns.bind(mp, mount_backend, eff_writable, label)?;
-            sm.push(bound);
-        }
+        let (mp, mount_backend, eff_writable, label, bound) =
+            self.prepare_space_path_mount(sp, subpath, writable).await?;
+        ns.bind(mp, mount_backend, eff_writable, label)?;
+        sm.push(bound);
         Ok(())
     }
 
-    /// Synchronizes `/spaces/<spaceHex>/{files,data,apps,etc/members}` mounts on all active
-    /// processes holding `vfs:mount(all_spaces, *, *)` grants.
-    /// Returns the PIDs whose mount table changed so callers can prune ephemeral/streaming state.
+    /// Reconciles all `/spaces/<spaceHex>[<path>]` mounts on a single live process against its
+    /// current `vfs:mount` grants and `SpaceBinding`s. Returns `true` if any mount changed.
+    pub(super) async fn reconcile_process_space_mounts(
+        &self,
+        proc_ref: &AppProcess,
+        ready_spaces: &[(SpaceId, bool)],
+    ) -> Result<bool, VfsError> {
+        if proc_ref.namespace.is_invalidated() {
+            return Ok(false);
+        }
+        let grants = proc_ref.space_mount_grants();
+        let desired = compute_desired_space_mounts(&grants, ready_spaces);
+
+        let mut unchanged: BTreeSet<String> = BTreeSet::new();
+        let mut changed = false;
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+
+            let existing_spaces: Vec<(String, bool)> = sm
+                .iter()
+                .filter(|m| m.mount_point.starts_with("/spaces/"))
+                .map(|m| (m.mount_point.clone(), m.writable))
+                .collect();
+
+            for (mp_str, cur_writable) in existing_spaces {
+                match desired.get(&mp_str) {
+                    Some(&(_, _, want_writable)) if want_writable == cur_writable => {
+                        unchanged.insert(mp_str);
+                    }
+                    _ => {
+                        let mp = VfsPath::parse(&mp_str)?;
+                        match proc_ref.namespace.unbind(&mp) {
+                            Ok(_) => {
+                                sm.retain(|m| m.mount_point != mp_str);
+                                changed = true;
+                            }
+                            Err(VfsError::SessionInvalidated) => return Ok(false),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut to_bind = Vec::new();
+        for (mp_str, (sp, subpath, writable)) in desired {
+            if unchanged.contains(&mp_str) {
+                continue;
+            }
+            to_bind.push(
+                self.prepare_space_path_mount(sp, &subpath, writable)
+                    .await?,
+            );
+        }
+
+        if !to_bind.is_empty() {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            for (mp, mount_backend, eff_writable, label, bound) in to_bind {
+                match proc_ref
+                    .namespace
+                    .bind(mp, mount_backend, eff_writable, label)
+                {
+                    Ok(()) => {
+                        sm.push(bound);
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        Ok(changed)
+    }
+
+    /// Synchronizes `/spaces/<spaceHex>[<path>]` mounts on all active processes holding
+    /// `vfs:mount` grants. Returns the PIDs whose mount table changed so callers can prune
+    /// ephemeral/streaming state.
     pub async fn refresh_cross_space_mounts(&self) -> Result<Vec<u64>, VfsError> {
-        let targets: Vec<_> = {
+        let targets: Vec<Arc<AppProcess>> = {
             let map = self
                 .processes
                 .read()
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
-                .filter_map(|p| {
-                    if p.namespace.is_invalidated() {
-                        return None;
-                    }
-                    let grants = p.all_spaces_mount_grants();
-                    (!grants.is_empty()).then(|| (Arc::clone(p), grants))
-                })
+                .filter(|p| !p.namespace.is_invalidated())
+                .cloned()
                 .collect()
         };
         if targets.is_empty() {
@@ -279,101 +243,11 @@ impl ProcessManager {
         }
         let ready_spaces = self.list_ready_root_spaces_with_access().await?;
         let mut updated_pids = Vec::new();
-        for (proc_ref, grants) in targets {
-            let data_key = proc_ref.package_ref.domain_local_key();
-            let mut desired: BTreeMap<String, (SpaceId, SpaceTreeNodeKind, bool)> = BTreeMap::new();
-            for &(node, grant_mode) in &grants {
-                for &(sp, files_w, apps_w) in &ready_spaces {
-                    let mp_str = all_spaces_mount_point(sp, node);
-                    let space_writable = match node {
-                        SpaceTreeNodeKind::Root
-                        | SpaceTreeNodeKind::Files
-                        | SpaceTreeNodeKind::OwnData
-                        | SpaceTreeNodeKind::Members => files_w,
-                        SpaceTreeNodeKind::Apps => apps_w,
-                    };
-                    let writable = grant_mode.is_writable() && space_writable;
-                    desired.insert(mp_str, (sp, node, writable));
-                }
-            }
-
-            let mut unchanged: BTreeSet<String> = BTreeSet::new();
-            let mut changed = false;
-            let mut process_dead = false;
+        for proc_ref in targets {
+            if self
+                .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
+                .await?
             {
-                let mut sm = proc_ref
-                    .space_mounts
-                    .write()
-                    .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-
-                let existing_spaces: Vec<(String, bool)> = sm
-                    .iter()
-                    .filter(|m| m.mount_point.starts_with("/spaces/"))
-                    .map(|m| (m.mount_point.clone(), m.writable))
-                    .collect();
-
-                for (mp_str, cur_writable) in existing_spaces {
-                    match desired.get(&mp_str) {
-                        Some(&(_, _, want_writable)) if want_writable == cur_writable => {
-                            unchanged.insert(mp_str);
-                        }
-                        _ => {
-                            let mp = VfsPath::parse(&mp_str)?;
-                            match proc_ref.namespace.unbind(&mp) {
-                                Ok(_) => {
-                                    sm.retain(|m| m.mount_point != mp_str);
-                                    changed = true;
-                                }
-                                Err(VfsError::SessionInvalidated) => {
-                                    process_dead = true;
-                                    break;
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                }
-            }
-            if process_dead {
-                continue;
-            }
-
-            let mut to_bind = Vec::new();
-            for (mp_str, (sp, partition, writable)) in desired {
-                if unchanged.contains(&mp_str) {
-                    continue;
-                }
-                if let Some(prepared) = self
-                    .prepare_all_spaces_partition_mount(sp, partition, writable, &data_key)
-                    .await?
-                {
-                    to_bind.push(prepared);
-                }
-            }
-
-            if !to_bind.is_empty() {
-                let mut sm = proc_ref
-                    .space_mounts
-                    .write()
-                    .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-                for (mp, mount_backend, eff_writable, label, bound) in to_bind {
-                    match proc_ref
-                        .namespace
-                        .bind(mp, mount_backend, eff_writable, label)
-                    {
-                        Ok(()) => {
-                            sm.push(bound);
-                            changed = true;
-                        }
-                        Err(VfsError::SessionInvalidated) => {
-                            process_dead = true;
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if changed && !process_dead {
                 updated_pids.push(proc_ref.pid);
             }
         }
@@ -494,7 +368,7 @@ impl ProcessManager {
                 oh_entry = Some(BoundOpenFile {
                     file_vfs_path: full_vfs_path.clone(),
                     source: BoundOpenSource::Space {
-                        space_path: VfsPath::parse(&format!("/files/{}", grant.display_name))?,
+                        space_path: VfsPath::parse(&format!("/data/{}", grant.display_name))?,
                         space_backend,
                         resource: res_backend,
                     },
@@ -584,22 +458,21 @@ impl ProcessManager {
         writable: bool,
     ) -> Result<(String, bool), VfsError> {
         let proc_ref = self.ensure_domains_read(pid)?;
-        let own_space = proc_ref.require_space()?;
         let info = self
             .fabric
             .domain_info(child_domain)
             .await
             .map_err(map_fabric_err)?
             .ok_or(VfsError::NotFound)?;
-        let allowed_parent = info.parent_domain == Some(own_space.default_domain())
-            || (proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
-                && info
-                    .parent_domain
-                    .is_some_and(|parent| proc_ref.has_domain_mount(parent, false)));
+        let allowed_parent = info.parent_domain.is_some_and(|parent| {
+            parent == proc_ref.personal_space.default_domain()
+                || proc_ref.has_domain_mount(parent, false)
+                || proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
+        });
         if !allowed_parent {
             return Err(VfsError::PermissionDenied);
         }
-        let expected_tag = proc_ref.package_ref.domain_local_key();
+        let expected_tag = proc_ref.package_ref.canonical_key();
         if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
             return Err(VfsError::PermissionDenied);
         }

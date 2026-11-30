@@ -24,13 +24,12 @@ use space_os::projectors::{
 };
 use space_os::runtime_services::instances::LaunchOrigin;
 use space_os::runtime_services::manifest::{
-    ApprovedMount, CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, KernelContract,
+    CAP_SRV_CONNECT, CAP_VFS_MOUNT, CONTRACT_SURFACE_WM, KernelContract,
 };
 const PKG_WORKBENCH: &str = "sys.workbench";
 use space_os::runtime_services::media::{
     ContentDigest, MediaError, SafeImageBounds, SafeRasterMime, read_safe_image, sanitize_raster,
 };
-use space_os::runtime_services::package::PackageAvailabilityScope;
 use space_os::runtime_services::process::{ProcessManager, TargetKind};
 use space_os::runtime_services::sys_tree::SysTree;
 use space_os::vfs::{QuarantineReason, SpaceVfsBackend};
@@ -71,7 +70,6 @@ async fn make_desktop_sys_tree() -> Arc<SysTree> {
         "version": "1.0.0",
         "spaceApp": {
             "schemaVersion": 1,
-            "scope": "home",
             "displayName": { "en": "Workbench" },
             "icon": "assets/icon.webp",
             "units": [
@@ -317,16 +315,13 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
         VfsWritePolicy::Group([0x99; 32]),
     ] {
         let err = carol_vfs
-            .mkdir_with_policy(
-                &VfsPath::parse("/files/carol-locked").expect("p"),
-                tightened,
-            )
+            .mkdir_with_policy(&VfsPath::parse("/data/carol-locked").expect("p"), tightened)
             .await
             .expect_err("editor tightening subdir must fail");
         assert_eq!(err, VfsError::PermissionDenied);
         let log_err = carol_vfs
             .create_log_with_policy(
-                &VfsPath::parse("/files/carol-log-locked").expect("p"),
+                &VfsPath::parse("/data/carol-log-locked").expect("p"),
                 VfsLogFlags::default(),
                 tightened,
             )
@@ -337,12 +332,12 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
 
     // Ordinary Editor CAN create normal DomainEditors subdirs & logs.
     carol_vfs
-        .mkdir(&VfsPath::parse("/files/carol-shared").expect("p"))
+        .mkdir(&VfsPath::parse("/data/carol-shared").expect("p"))
         .await
         .expect("editor normal mkdir");
     carol_vfs
         .create_log(
-            &VfsPath::parse("/files/carol-shared/log").expect("p"),
+            &VfsPath::parse("/data/carol-shared/log").expect("p"),
             VfsLogFlags::default(),
         )
         .await
@@ -352,21 +347,21 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
     let bob_vfs = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), space);
     bob_vfs
         .mkdir_with_policy(
-            &VfsPath::parse("/files/official").expect("p"),
+            &VfsPath::parse("/data/official").expect("p"),
             VfsWritePolicy::ManagersOnly,
         )
         .await
         .expect("manager tightened ManagersOnly dir");
     bob_vfs
         .mkdir_with_policy(
-            &VfsPath::parse("/files/bob-owned").expect("p"),
+            &VfsPath::parse("/data/bob-owned").expect("p"),
             VfsWritePolicy::AuthorOnly,
         )
         .await
         .expect("manager tightened AuthorOnly dir");
     bob_vfs
         .create_log_with_policy(
-            &VfsPath::parse("/files/official-log").expect("p"),
+            &VfsPath::parse("/data/official-log").expect("p"),
             VfsLogFlags::default(),
             VfsWritePolicy::ManagersOnly,
         )
@@ -396,7 +391,7 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
     let alice_vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
     for vfs in [&alice_vfs, &bob_vfs, &carol_vfs] {
         let entries = vfs
-            .readdir(&VfsPath::parse("/files").expect("p"))
+            .readdir(&VfsPath::parse("/data").expect("p"))
             .await
             .expect("readdir /files");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -413,17 +408,17 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
             "historical manager log must survive demotion"
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/files/official").expect("p"))
+            vfs.stat(&VfsPath::parse("/data/official").expect("p"))
                 .await
                 .is_ok()
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/files/bob-owned").expect("p"))
+            vfs.stat(&VfsPath::parse("/data/bob-owned").expect("p"))
                 .await
                 .is_ok()
         );
         assert!(
-            vfs.stat(&VfsPath::parse("/files/official-log").expect("p"))
+            vfs.stat(&VfsPath::parse("/data/official-log").expect("p"))
                 .await
                 .is_ok()
         );
@@ -432,7 +427,7 @@ async fn write_side_monotonicity_rejects_editor_tightening_and_allows_manager_ev
     // 5. After demotion to Editor, Bob can NO LONGER create new tightened containers.
     let err = bob_vfs
         .mkdir_with_policy(
-            &VfsPath::parse("/files/post-demotion").expect("p"),
+            &VfsPath::parse("/data/post-demotion").expect("p"),
             VfsWritePolicy::AuthorOnly,
         )
         .await
@@ -460,18 +455,18 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     let alice_vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
     alice_vfs
         .mkdir_with_policy(
-            &VfsPath::parse("/files/owner-official").expect("p"),
+            &VfsPath::parse("/data/owner-official").expect("p"),
             VfsWritePolicy::ManagersOnly,
         )
         .await
         .expect("owner official dir");
     let owner_official_ref = alice_vfs
-        .resolve_object_ref(&VfsPath::parse("/files/owner-official").expect("p"))
+        .resolve_object_ref(&VfsPath::parse("/data/owner-official").expect("p"))
         .await
         .expect("resolve official");
     share_domain_to_peers(&alice, &[&carol], domain).await;
 
-    let files_dir = handle.files_dir;
+    let files_dir = handle.data_dir;
     let carol_id = carol.user.user_id();
 
     // Attack A: Modified client creates `TYPE_CORE_DIR` with `WritePolicy::Direct(AuthorOnly)`!
@@ -612,17 +607,17 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
 
     // 1. Ordinary `readdir` and `walk` MUST quarantine all 5 malicious entries!
     let visible = alice_vfs
-        .readdir(&VfsPath::parse("/files").expect("p"))
+        .readdir(&VfsPath::parse("/data").expect("p"))
         .await
         .expect("readdir");
     let visible_names: Vec<&str> = visible.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(visible_names, vec!["owner-official"]);
     for forged in [
-        "/files/squatted-direct",
-        "/files/squatted-log-direct",
-        "/files/squatted-tight",
-        "/files/squatted-type",
-        "/files/stolen-official",
+        "/data/squatted-direct",
+        "/data/squatted-log-direct",
+        "/data/squatted-tight",
+        "/data/squatted-type",
+        "/data/stolen-official",
     ] {
         assert_eq!(
             alice_vfs.stat(&VfsPath::parse(forged).expect("p")).await,
@@ -646,7 +641,7 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
         .expect("promote carol");
     assert_eq!(
         alice_vfs
-            .stat(&VfsPath::parse("/files/squatted-tight").expect("p"))
+            .stat(&VfsPath::parse("/data/squatted-tight").expect("p"))
             .await,
         Err(VfsError::NotFound),
         "later promotion must not retroactively unquarantine forged tightened dir"
@@ -655,41 +650,41 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     // 3. `AlreadyExists` alignment: creating/renaming legitimate containers at the squatted paths
     //    MUST succeed and resolve cleanly without `AlreadyExists` or `Conflict`!
     alice_vfs
-        .mkdir(&VfsPath::parse("/files/squatted-tight").expect("p"))
+        .mkdir(&VfsPath::parse("/data/squatted-tight").expect("p"))
         .await
         .expect("mkdir over quarantined tight name must succeed");
     alice_vfs
-        .mkdir(&VfsPath::parse("/files/squatted-direct").expect("p"))
+        .mkdir(&VfsPath::parse("/data/squatted-direct").expect("p"))
         .await
         .expect("mkdir over quarantined direct dir must succeed");
     alice_vfs
         .create_log(
-            &VfsPath::parse("/files/squatted-log-direct").expect("p"),
+            &VfsPath::parse("/data/squatted-log-direct").expect("p"),
             VfsLogFlags::default(),
         )
         .await
         .expect("create_log over quarantined direct log must succeed");
     alice_vfs
-        .write(&VfsPath::parse("/files/tmp-src.txt").expect("p"), b"ok")
+        .write(&VfsPath::parse("/data/tmp-src.txt").expect("p"), b"ok")
         .await
         .expect("write tmp");
     alice_vfs
         .rename(
-            &VfsPath::parse("/files/tmp-src.txt").expect("p"),
-            &VfsPath::parse("/files/squatted-type").expect("p"),
+            &VfsPath::parse("/data/tmp-src.txt").expect("p"),
+            &VfsPath::parse("/data/squatted-type").expect("p"),
         )
         .await
         .expect("rename over quarantined type mismatch must succeed");
     assert_eq!(
         alice_vfs
-            .read(&VfsPath::parse("/files/squatted-type").expect("p"))
+            .read(&VfsPath::parse("/data/squatted-type").expect("p"))
             .await
             .expect("read renamed legit file"),
         b"ok"
     );
     assert!(
         alice_vfs
-            .stat(&VfsPath::parse("/files/squatted-tight").expect("p"))
+            .stat(&VfsPath::parse("/data/squatted-tight").expect("p"))
             .await
             .is_ok()
     );
@@ -711,13 +706,13 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
     let carol_vfs = SpaceVfsBackend::for_space(Arc::clone(&carol.facade), space);
     assert_eq!(
         carol_vfs
-            .list_quarantined_entries(&VfsPath::parse("/files").expect("p"))
+            .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
             .await,
         Err(VfsError::PermissionDenied)
     );
 
     let quarantined = alice_vfs
-        .list_quarantined_entries(&VfsPath::parse("/files").expect("p"))
+        .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
         .await
         .expect("owner lists quarantined");
     assert_eq!(quarantined.len(), 5);
@@ -741,13 +736,13 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
 
     for q in &quarantined {
         alice_vfs
-            .remove_quarantined_entry(&VfsPath::parse("/files").expect("p"), &q.entry_hex)
+            .remove_quarantined_entry(&VfsPath::parse("/data").expect("p"), &q.entry_hex)
             .await
             .expect("owner removes quarantined entry");
     }
     assert!(
         alice_vfs
-            .list_quarantined_entries(&VfsPath::parse("/files").expect("p"))
+            .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
             .await
             .expect("empty quarantined")
             .is_empty()
@@ -773,7 +768,7 @@ async fn partial_replica_missing_genesis_fails_closed_in_walk_readdir_and_alread
     append_raw_dir_entry(
         &alice,
         domain,
-        handle.files_dir,
+        handle.data_dir,
         "partial-dir",
         ghost_obj,
         NodeKind::Dir,
@@ -784,29 +779,29 @@ async fn partial_replica_missing_genesis_fails_closed_in_walk_readdir_and_alread
     let vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
     // Must fail closed: hidden in readdir, NotFound on stat/walk, not blocking mkdir!
     assert!(
-        vfs.readdir(&VfsPath::parse("/files").expect("p"))
+        vfs.readdir(&VfsPath::parse("/data").expect("p"))
             .await
             .expect("readdir")
             .is_empty()
     );
     assert_eq!(
-        vfs.stat(&VfsPath::parse("/files/partial-dir").expect("p"))
+        vfs.stat(&VfsPath::parse("/data/partial-dir").expect("p"))
             .await,
         Err(VfsError::NotFound)
     );
     let quarantined = vfs
-        .list_quarantined_entries(&VfsPath::parse("/files").expect("p"))
+        .list_quarantined_entries(&VfsPath::parse("/data").expect("p"))
         .await
         .expect("list quarantined");
     assert_eq!(quarantined.len(), 1);
     assert_eq!(quarantined[0].reason, QuarantineReason::MissingGenesis);
 
     // Aligned AlreadyExists: creating a legitimate dir with the same name succeeds and resolves!
-    vfs.mkdir(&VfsPath::parse("/files/partial-dir").expect("p"))
+    vfs.mkdir(&VfsPath::parse("/data/partial-dir").expect("p"))
         .await
         .expect("mkdir over missing-genesis entry must succeed");
     assert!(
-        vfs.stat(&VfsPath::parse("/files/partial-dir").expect("p"))
+        vfs.stat(&VfsPath::parse("/data/partial-dir").expect("p"))
             .await
             .is_ok()
     );
@@ -880,11 +875,19 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .await
         .expect("create space");
 
-    // Install a minimal Space-scoped app mounting `/space` so `read_safe_image` runs through real
+    // Install a minimal Space app mounting `/data` so `read_safe_image` runs through real
     // process VFS namespace permissions with ZERO hardcoded path hooks!
+    let space_hex = hex::encode(space.as_bytes());
     let app_id = "org.example.mediareader";
     let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
-    let app_root = VfsPath::parse(&format!("/apps/{app_id}")).expect("p");
+    backend
+        .mkdir_with_policy(
+            &VfsPath::parse("/data/apps").expect("p"),
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir apps");
+    let app_root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
     backend
         .mkdir_with_policy(&app_root, VfsWritePolicy::ManagersOnly)
         .await
@@ -908,11 +911,8 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
                 {
                     "id": CAP_VFS_MOUNT,
                     "arguments": {
-                        "scope": "current_space",
-                        "node": "files",
-                        "mode": "rw",
-                        "mountPoint": "/space",
-                        "subpath": "/"
+                        "path": "/data",
+                        "mode": "rw"
                     },
                     "reason": { "en": "Read media" }
                 }
@@ -928,7 +928,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .expect("write pkg");
     backend
         .write(
-            &VfsPath::parse(&format!("/apps/{app_id}/assets/icon.webp")).expect("p"),
+            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
             TEST_ICON_WEBP,
         )
         .await
@@ -943,16 +943,10 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     alice
         .pm
         .install_from_source(
-            space,
             Some(space),
             app_id,
-            vec![ApprovedMount {
-                mount_point: "/space".to_owned(),
-                space_subpath: "/".to_owned(),
-                writable: true,
-            }],
-            vec!["vfs:mount:current_space:files:rw".to_owned()],
-            PackageAvailabilityScope::SpaceScoped,
+            vec!["vfs:mount:rw:/data".to_owned()],
+            vec![],
             1_000,
         )
         .await
@@ -964,10 +958,9 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .expect("wb");
     let (proc_info, _) = alice
         .pm
-        .spawn_instance_in_domain(
+        .spawn_instance(
             wb.pid,
-            Some(space),
-            None,
+            Some(&space_hex),
             app_id,
             LaunchOrigin::Launcher,
             None,
@@ -977,6 +970,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .await
         .expect("spawn");
     let pid = proc_info.expect("launched").pid;
+    let space_data = format!("/spaces/{space_hex}/data");
 
     // 1. Sanitize dirty GIF -> strips comment, preserves NETSCAPE2.0 loop, produces unsalted BLAKE3.
     let dirty_gif = build_gif(128, 128, 3);
@@ -990,7 +984,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     // Write valid GIF under an opaque `.bin` extension; `read_safe_image` sniffs authoritative MIME.
     backend
         .write(
-            &VfsPath::parse("/files/opaque.bin").expect("p"),
+            &VfsPath::parse("/data/opaque.bin").expect("p"),
             &safe_gif.bytes,
         )
         .await
@@ -998,7 +992,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     let loaded = read_safe_image(
         &alice.pm,
         pid,
-        "/space/opaque.bin",
+        &format!("{space_data}/opaque.bin"),
         SafeImageBounds::AVATAR_DEFAULT,
     )
     .await
@@ -1009,17 +1003,14 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
 
     // 2. SVG disguised with `.png` extension MUST be hard-rejected.
     backend
-        .write(
-            &VfsPath::parse("/files/fake.png").expect("p"),
-            TEST_ICON_SVG,
-        )
+        .write(&VfsPath::parse("/data/fake.png").expect("p"), TEST_ICON_SVG)
         .await
         .expect("write fake svg");
     assert!(
         read_safe_image(
             &alice.pm,
             pid,
-            "/space/fake.png",
+            &format!("{space_data}/fake.png"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await
@@ -1033,14 +1024,14 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         Err(MediaError::UnsupportedAnimatedPng)
     );
     backend
-        .write(&VfsPath::parse("/files/anim.png").expect("p"), &apng)
+        .write(&VfsPath::parse("/data/anim.png").expect("p"), &apng)
         .await
         .expect("write apng");
     assert!(
         read_safe_image(
             &alice.pm,
             pid,
-            "/space/anim.png",
+            &format!("{space_data}/anim.png"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await
@@ -1050,14 +1041,14 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     // 4. 121-frame GIF bomb and >512 KiB file MUST be hard-rejected before decoding.
     let bomb_gif = build_gif(64, 64, 121);
     backend
-        .write(&VfsPath::parse("/files/bomb.gif").expect("p"), &bomb_gif)
+        .write(&VfsPath::parse("/data/bomb.gif").expect("p"), &bomb_gif)
         .await
         .expect("write bomb gif");
     assert!(
         read_safe_image(
             &alice.pm,
             pid,
-            "/space/bomb.gif",
+            &format!("{space_data}/bomb.gif"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await
@@ -1068,7 +1059,7 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
     oversized_png.resize(513 * 1024, 0);
     backend
         .write(
-            &VfsPath::parse("/files/huge.png").expect("p"),
+            &VfsPath::parse("/data/huge.png").expect("p"),
             &oversized_png,
         )
         .await
@@ -1077,19 +1068,19 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         read_safe_image(
             &alice.pm,
             pid,
-            "/space/huge.png",
+            &format!("{space_data}/huge.png"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await
         .is_err()
     );
 
-    // 5. VFS mount permission boundary: reading outside `/space` (e.g. `/apps/...`) fails closed.
+    // 5. VFS mount permission boundary: reading outside `/spaces/<hex>/data` (e.g. `/.meta/info.json`) fails closed.
     assert!(
         read_safe_image(
             &alice.pm,
             pid,
-            &format!("/apps/{app_id}/assets/icon.webp"),
+            &format!("/spaces/{space_hex}/.meta/info.json"),
             SafeImageBounds::AVATAR_DEFAULT,
         )
         .await

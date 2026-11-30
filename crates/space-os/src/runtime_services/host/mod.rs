@@ -34,16 +34,15 @@ pub use crate::runtime_services::shell::{
 pub use crate::runtime_services::storage::{reclaim_storage, set_storage_quota, storage_overview};
 
 pub use apps::{
-    bindings_clear_privileged_contract, bindings_set_privileged_contract, merge_app_data_conflicts,
+    bindings_clear_privileged_contract, bindings_set_privileged_contract,
     permissions_commit_approval, permissions_list_for_actor, permissions_prepare_request,
     permissions_query, permissions_revoke_self, permissions_set_by_host,
     portal_grant_picked_host_file, portal_grant_picked_space_handle,
     portal_list_space_picker_entries, proc_check_http_target, proc_close_instance, proc_kill,
-    proc_list_installed_in_domain, proc_list_spaces_for_pid, proc_report_surface_crashed,
-    proc_session_snapshot_json, proc_spawn_instance_in_domain, proc_spawn_service_unit,
-    proc_spawn_workbench, srv_set_contract_binding_by_host, sys_abort_save_as, sys_begin_save_as,
-    sys_commit_open, sys_commit_save_as, sys_commit_save_as_stream, sys_resolve_open,
-    sys_write_save_as_chunk,
+    proc_list_installed, proc_list_spaces_for_pid, proc_report_surface_crashed,
+    proc_session_snapshot_json, proc_spawn_instance, proc_spawn_service_unit, proc_spawn_workbench,
+    srv_set_contract_binding_by_host, sys_abort_save_as, sys_begin_save_as, sys_commit_open,
+    sys_commit_save_as, sys_commit_save_as_stream, sys_resolve_open, sys_write_save_as_chunk,
 };
 pub use identity::{
     approve_pairing, create_pairing_offer, create_recovery_assist_bundle,

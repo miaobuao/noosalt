@@ -33,14 +33,14 @@ use std::sync::Arc;
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlId,
     DomainControlOp, DomainGenesisSpec, EphemeralPublishRequest, FabricError, FabricEvent,
-    FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
-    ObjectGenesisV1, ObjectId, RecordPayloadV1, Role, TypeId, UserId, WireValue, WritePolicy,
+    FabricFacade, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
+    Role, TypeId, UserId, WritePolicy,
 };
 use space_vfs::{Namespace, VfsError, VfsPath};
 use tokio::sync::broadcast;
 
-use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
-use crate::vfs::{SpaceVfsBackend, ensure_domain_five_partitions};
+use crate::projectors::{SpaceName, TYPE_CORE_DIR};
+use crate::vfs::{SpaceVfsBackend, ensure_volume_layout};
 
 pub use driver::{
     OpenNodeRequest, OpenedPlatformNode, PlatformRuntimeDriver, platform_driver,
@@ -79,7 +79,7 @@ impl std::error::Error for SpaceOsError {}
 pub struct SpaceHandle {
     pub domain: AccessDomainId,
     pub root_dir: ObjectId,
-    pub files_dir: ObjectId,
+    pub data_dir: ObjectId,
     pub mount_path: VfsPath,
 }
 
@@ -100,7 +100,8 @@ impl SpaceOs {
         &self.namespace
     }
 
-    /// Creates a new root Space (`AccessDomain` + root `core.dir@1`) and mounts it in VFS.
+    /// Creates a new root Space (`AccessDomain` + two-root `data/` + `.meta/` layout)
+    /// and mounts its `data/` directory at `mount_point`.
     pub async fn create_space(
         &self,
         domain: AccessDomainId,
@@ -121,7 +122,7 @@ impl SpaceOs {
             .await?;
 
         let user = self.fabric.local_user().await?;
-        let parts = ensure_domain_five_partitions(
+        let layout = ensure_volume_layout(
             &self.fabric,
             domain,
             Some(parsed_name),
@@ -129,35 +130,27 @@ impl SpaceOs {
             Some(creation_nonce),
         )
         .await?;
-        self.mount_space(domain, parts.files_dir, mount_path.clone())?;
+        self.mount_space(domain, layout.data_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain,
-            root_dir: parts.domain_root,
-            files_dir: parts.files_dir,
+            root_dir: layout.domain_root,
+            data_dir: layout.data_dir,
             mount_path,
         })
     }
 
-    /// `sys.domains@1::createChild` — creates a managed child `AccessDomain` anchored
+    /// `kernel.domains@1::createChild` — creates a managed child `AccessDomain` anchored
     /// to `parent_domain`, initializes its root `core.dir@1`, and mounts it at `mount_point`.
     pub async fn create_child_domain(
         &self,
         parent_domain: AccessDomainId,
         child_domain: AccessDomainId,
-        label: &str,
+        _label: &str,
         mount_point: &str,
         initial_members: BTreeMap<UserId, GrantableRole>,
         creation_nonce: [u8; 32],
     ) -> Result<SpaceHandle, SpaceOsError> {
         let mount_path = VfsPath::parse(mount_point)?;
-        let parsed_name = if label.trim().is_empty() {
-            None
-        } else {
-            Some(
-                SpaceName::parse(label)
-                    .map_err(|_| VfsError::InvalidInput("invalid child domain label".into()))?,
-            )
-        };
         self.fabric
             .create_domain(DomainGenesisSpec {
                 domain: child_domain,
@@ -166,14 +159,12 @@ impl SpaceOs {
             })
             .await?;
 
-        let root_dir = self
-            .init_root_dir(child_domain, parsed_name, creation_nonce)
-            .await?;
+        let root_dir = self.init_root_dir(child_domain, creation_nonce).await?;
         self.mount_space(child_domain, root_dir, mount_path.clone())?;
         Ok(SpaceHandle {
             domain: child_domain,
             root_dir,
-            files_dir: root_dir,
+            data_dir: root_dir,
             mount_path,
         })
     }
@@ -181,15 +172,9 @@ impl SpaceOs {
     async fn init_root_dir(
         &self,
         domain: AccessDomainId,
-        space_name: Option<SpaceName>,
         creation_nonce: [u8; 32],
     ) -> Result<ObjectId, SpaceOsError> {
         let user = self.fabric.local_user().await?;
-        let init_op = DirOpV1::InitializeSpace { space_name };
-        let payload = RecordPayloadV1::Inline(
-            InlinePayload::new(init_op.to_canonical_bytes())
-                .map_err(|e| VfsError::Backend(format!("init_root_dir payload: {e:?}")))?,
-        );
         let dir_type = TypeId::new(TYPE_CORE_DIR).map_err(|e| VfsError::Backend(e.to_string()))?;
         let spec = ObjectGenesisV1 {
             type_id: dir_type,
@@ -201,11 +186,11 @@ impl SpaceOs {
             flags: ObjectFlags::NONE,
             creator_user: user,
             creation_nonce,
-            initial_content_root: Some(payload.content_root()),
+            initial_content_root: None,
         };
         let (root_dir, _) = self
             .fabric
-            .create_object(domain, spec, Some(payload), BoundedCanonicalSet::empty())
+            .create_object(domain, spec, None, BoundedCanonicalSet::empty())
             .await?;
         self.fabric
             .apply_domain_control(

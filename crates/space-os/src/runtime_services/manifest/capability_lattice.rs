@@ -16,25 +16,11 @@ const MAX_CONTRACT_ID_LEN: usize = 128;
 /// Axis 1: local authenticated account identity (never self-reported by user-space).
 pub type Actor = UserId;
 
-/// Axis 2: execution context domain (collaborative Space domain or personal Home domain).
-pub type ContextDomain = AccessDomainId;
-
-/// Homogeneous domain role for a `ContextDomain`.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum DomainKind {
-    #[default]
-    Space,
-    Home,
-}
-
-/// Axis 3: stable, globally unambiguous package provenance identity.
+/// Axis 2: stable, globally unambiguous package provenance identity.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PackageRef {
     Bundled { id: String },
-    Domain { source: ContextDomain, id: String },
+    Domain { source: AccessDomainId, id: String },
 }
 
 impl PackageRef {
@@ -42,7 +28,7 @@ impl PackageRef {
         Self::Bundled { id: id.into() }
     }
 
-    pub fn domain(source: ContextDomain, id: impl Into<String>) -> Self {
+    pub fn domain(source: AccessDomainId, id: impl Into<String>) -> Self {
         Self::Domain {
             source,
             id: id.into(),
@@ -55,17 +41,18 @@ impl PackageRef {
         }
     }
 
-    pub fn source_domain(&self) -> Option<ContextDomain> {
+    pub fn source_domain(&self) -> Option<AccessDomainId> {
         match self {
             Self::Bundled { .. } => None,
             Self::Domain { source, .. } => Some(*source),
         }
     }
 
-    /// Canonical domain-local partition / subdomain tag key:
+    /// Canonical package provenance key used for subdomain `app_tag` ownership,
+    /// `GrantStore` subjects, and instance metadata:
     /// - Distribution-bundled source packages: `bundled:<pkgId>` (<= 136 bytes)
     /// - Space-origin packages: `origin:<64-hex-source-domain>:<pkgId>` (<= 200 bytes)
-    pub fn domain_local_key(&self) -> String {
+    pub fn canonical_key(&self) -> String {
         match self {
             Self::Bundled { id } => format!("bundled:{id}"),
             Self::Domain { source, id } => {
@@ -75,11 +62,10 @@ impl PackageRef {
     }
 }
 
-/// Full four-tuple authoritative subject for per-unit local state and capability grants.
+/// Authoritative three-tuple subject for per-unit local state and capability grants.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UnitSubject {
     pub actor: Actor,
-    pub context_domain: ContextDomain,
     pub package_ref: PackageRef,
     pub unit_id: String,
 }
@@ -92,112 +78,8 @@ pub enum CapabilityTier {
 }
 
 // =============================================================================
-// Plane 1: Data Plane — Orthogonal Space VFS Lattice (`SpaceScope × SpaceTreeNode × Mode`) + `/local`
+// Plane 1: Data Plane — Path-Based Space VFS Lattice (`VfsPath × VfsMountMode`) + `/local`
 // =============================================================================
-
-/// Orthogonal Space scope (`Current < All`).
-/// For `scope: "home"` packages, `Current` is the user's personal Home domain; `All` covers
-/// every joined Space plus Home and is restricted to `scope: "home"` packages.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-pub enum SpaceScope {
-    #[default]
-    #[serde(rename = "current_space")]
-    Current,
-    #[serde(rename = "all_spaces")]
-    All,
-}
-
-impl SpaceScope {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "current_space" => Some(Self::Current),
-            "all_spaces" => Some(Self::All),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Current => "current_space",
-            Self::All => "all_spaces",
-        }
-    }
-}
-
-/// Manifest selector for the Space VFS tree node (`{ files, own_data, apps, members } < root`).
-/// Coarse `/etc` is intentionally unrepresentable so sensitive system metadata stays isolated.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SpaceTreeNodeKind {
-    Files,
-    OwnData,
-    Apps,
-    Members,
-    Root,
-}
-
-impl SpaceTreeNodeKind {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "files" => Some(Self::Files),
-            "own_data" => Some(Self::OwnData),
-            "apps" => Some(Self::Apps),
-            "members" => Some(Self::Members),
-            "root" => Some(Self::Root),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Files => "files",
-            Self::OwnData => "own_data",
-            Self::Apps => "apps",
-            Self::Members => "members",
-            Self::Root => "root",
-        }
-    }
-}
-
-/// Validated Space VFS tree node forming a flat-plus-prefix lattice under `Root`.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum SpaceTreeNode {
-    /// `/files` (whole partition when `subpath` is `None`, or a normalized non-root subpath).
-    Files {
-        subpath: Option<VfsPath>,
-    },
-    OwnData,
-    Apps,
-    Members,
-    /// Full 5-partition domain root (strict upper bound over all child nodes).
-    Root,
-}
-
-impl SpaceTreeNode {
-    pub fn kind(&self) -> SpaceTreeNodeKind {
-        match self {
-            Self::Files { .. } => SpaceTreeNodeKind::Files,
-            Self::OwnData => SpaceTreeNodeKind::OwnData,
-            Self::Apps => SpaceTreeNodeKind::Apps,
-            Self::Members => SpaceTreeNodeKind::Members,
-            Self::Root => SpaceTreeNodeKind::Root,
-        }
-    }
-
-    pub fn is_covered_by(&self, older: &Self) -> bool {
-        match (self, older) {
-            (_, Self::Root) => true,
-            (Self::Files { subpath: a }, Self::Files { subpath: b }) => match (a, b) {
-                (_, None) => true,
-                (None, Some(_)) => false,
-                (Some(pa), Some(pb)) => pa.strip_prefix(pb).is_some(),
-            },
-            (a, b) => a == b,
-        }
-    }
-}
 
 /// Access mode of a VFS mount (`Ro < Rw`).
 #[derive(
@@ -231,44 +113,40 @@ impl VfsMountMode {
     }
 }
 
-/// Product-lattice Space VFS mount grant (`SpaceScope × SpaceTreeNode × VfsMountMode`).
+/// Product-lattice Space VFS mount grant (`VfsPath × VfsMountMode`).
+///
+/// Manifest declares only the normalized in-volume path prefix and access mode;
+/// which Spaces receive this mount is governed independently by the user's
+/// `SpaceBinding` (`All | Selected`) in `GrantStore`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SpaceMountGrant {
-    pub scope: SpaceScope,
-    pub node: SpaceTreeNode,
+    pub path: VfsPath,
     pub mode: VfsMountMode,
 }
 
 impl SpaceMountGrant {
+    pub fn new(path: VfsPath, mode: VfsMountMode) -> Self {
+        Self { path, mode }
+    }
+
     pub fn is_covered_by(&self, older: &Self) -> bool {
-        self.scope <= older.scope && self.node.is_covered_by(&older.node) && self.mode <= older.mode
+        self.mode <= older.mode && self.path.strip_prefix(&older.path).is_some()
     }
 
     pub fn tier(&self) -> CapabilityTier {
-        match (&self.scope, &self.node, self.mode) {
-            (SpaceScope::Current, SpaceTreeNode::OwnData, _) => CapabilityTier::Tier0,
-            (SpaceScope::Current | SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro) => {
-                CapabilityTier::Tier1
-            }
-            _ => CapabilityTier::Tier2,
+        if self.mode == VfsMountMode::Ro && self.path.as_str() == "/.meta/members" {
+            CapabilityTier::Tier1
+        } else {
+            CapabilityTier::Tier2
         }
     }
 
     pub fn to_key(&self) -> String {
-        match &self.node {
-            SpaceTreeNode::Files { subpath: Some(sub) } => format!(
-                "{CAP_VFS_MOUNT}:{}:files:{}:{}",
-                self.scope.as_str(),
-                self.mode.as_str(),
-                sub.as_str()
-            ),
-            _ => format!(
-                "{CAP_VFS_MOUNT}:{}:{}:{}",
-                self.scope.as_str(),
-                self.node.kind().as_str(),
-                self.mode.as_str()
-            ),
-        }
+        format!(
+            "{CAP_VFS_MOUNT}:{}:{}",
+            self.mode.as_str(),
+            self.path.as_str()
+        )
     }
 }
 
@@ -771,16 +649,14 @@ pub enum GrantedCapability {
     Io(IoGrant),
 }
 
-/// Orthogonal single-dimension security attribute bitset for dual-redline enforcement.
+/// Orthogonal single-dimension security attribute bitset for privilege isolation enforcement.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CapabilitySecurityFlags(u8);
 
 impl CapabilitySecurityFlags {
     pub const NONE: Self = Self(0);
-    pub const AMBIENT_BULK_DATA: Self = Self(1 << 0);
-    pub const NETWORK_EGRESS: Self = Self(1 << 1);
-    pub const RAW_ROOT_STORAGE: Self = Self(1 << 2);
-    pub const HOST_CONTROL_PLANE: Self = Self(1 << 3);
+    pub const RAW_ROOT_STORAGE: Self = Self(1 << 0);
+    pub const HOST_CONTROL_PLANE: Self = Self(1 << 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -796,8 +672,8 @@ impl GrantedCapability {
         Self::Srv(SrvGrant::Kernel(contract))
     }
 
-    pub fn vfs_space(scope: SpaceScope, node: SpaceTreeNode, mode: VfsMountMode) -> Self {
-        Self::Vfs(VfsGrant::Space(SpaceMountGrant { scope, node, mode }))
+    pub fn vfs_space(path: VfsPath, mode: VfsMountMode) -> Self {
+        Self::Vfs(VfsGrant::Space(SpaceMountGrant { path, mode }))
     }
 
     pub fn parse_key(raw: &str) -> Option<Self> {
@@ -805,31 +681,13 @@ impl GrantedCapability {
             return Some(Self::Vfs(VfsGrant::LocalRead));
         }
         if let Some(rest) = raw.strip_prefix("vfs:mount:") {
-            let mut parts = rest.splitn(4, ':');
-            let scope = SpaceScope::parse(parts.next()?)?;
-            let node_kind = SpaceTreeNodeKind::parse(parts.next()?)?;
-            let mode = VfsMountMode::parse(parts.next()?)?;
-            let extra = parts.next();
-            let node = match (node_kind, extra) {
-                (SpaceTreeNodeKind::Files, None) => SpaceTreeNode::Files { subpath: None },
-                (SpaceTreeNodeKind::Files, Some(sub_raw)) => {
-                    let sub = VfsPath::parse(sub_raw).ok()?;
-                    if sub.is_root() || sub.as_str() != sub_raw {
-                        return None;
-                    }
-                    SpaceTreeNode::Files { subpath: Some(sub) }
-                }
-                (SpaceTreeNodeKind::OwnData, None) => SpaceTreeNode::OwnData,
-                (SpaceTreeNodeKind::Apps, None) => SpaceTreeNode::Apps,
-                (SpaceTreeNodeKind::Members, None) => SpaceTreeNode::Members,
-                (SpaceTreeNodeKind::Root, None) => SpaceTreeNode::Root,
-                _ => return None,
-            };
-            return Some(Self::Vfs(VfsGrant::Space(SpaceMountGrant {
-                scope,
-                node,
-                mode,
-            })));
+            let (mode_raw, path_raw) = rest.split_once(':')?;
+            let mode = VfsMountMode::parse(mode_raw)?;
+            let path = VfsPath::parse(path_raw).ok()?;
+            if path.as_str() != path_raw {
+                return None;
+            }
+            return Some(Self::Vfs(VfsGrant::Space(SpaceMountGrant { path, mode })));
         }
         if let Some(rest) = raw.strip_prefix("srv:connect:") {
             return SrvGrant::parse_contract(rest).ok().map(Self::Srv);
@@ -876,28 +734,16 @@ impl GrantedCapability {
     /// Single-dimension security property flags enforced by [`validate_capability_invariants`].
     pub fn security_flags(&self) -> CapabilitySecurityFlags {
         match self {
-            Self::Vfs(VfsGrant::LocalRead) => CapabilitySecurityFlags::AMBIENT_BULK_DATA
-                .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE),
-            Self::Vfs(VfsGrant::Space(m)) => {
-                let mut f = CapabilitySecurityFlags::NONE;
-                if matches!(m.node, SpaceTreeNode::Root) {
-                    f = f
-                        .union(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
-                        .union(CapabilitySecurityFlags::RAW_ROOT_STORAGE);
-                } else if m.scope == SpaceScope::All {
-                    f = f.union(CapabilitySecurityFlags::AMBIENT_BULK_DATA);
-                }
-                f
+            Self::Vfs(VfsGrant::LocalRead) => CapabilitySecurityFlags::RAW_ROOT_STORAGE,
+            Self::Vfs(VfsGrant::Space(m)) if m.path.is_root() || m.path.as_str() == "/data" => {
+                CapabilitySecurityFlags::RAW_ROOT_STORAGE
             }
-            Self::Srv(SrvGrant::Kernel(KernelContract::DomainsAllRead)) => {
-                CapabilitySecurityFlags::AMBIENT_BULK_DATA
-            }
+            Self::Vfs(VfsGrant::Space(_)) => CapabilitySecurityFlags::NONE,
             Self::Srv(SrvGrant::Kernel(KernelContract::Wm | KernelContract::DomainsGovernance)) => {
                 CapabilitySecurityFlags::HOST_CONTROL_PLANE
             }
             Self::Srv(_) => CapabilitySecurityFlags::NONE,
-            Self::Io(IoGrant::Http(_)) => CapabilitySecurityFlags::NETWORK_EGRESS,
-            Self::Io(IoGrant::Media(_) | IoGrant::Shell) => CapabilitySecurityFlags::NONE,
+            Self::Io(_) => CapabilitySecurityFlags::NONE,
         }
     }
 
@@ -937,52 +783,17 @@ pub fn capability_tier(key: &str) -> Option<CapabilityTier> {
     GrantedCapability::parse_key(key).map(|g| g.tier())
 }
 
-/// Enforces structural scope bounds and the two orthogonal security redlines across manifest
-/// validation, installation approval, process spawning, and runtime `GrantStore` mutations:
-/// 1. **Air-Gap Redline**: `!(AMBIENT_BULK_DATA && NETWORK_EGRESS)`
-/// 2. **Privilege Isolation Redline**: `!(RAW_ROOT_STORAGE && HOST_CONTROL_PLANE)`
+/// Enforces the privilege isolation invariant across manifest validation, installation approval,
+/// process spawning, and runtime `GrantStore` mutations:
+/// `!(RAW_ROOT_STORAGE && HOST_CONTROL_PLANE)`.
 pub fn validate_capability_invariants(
     grants: &BTreeSet<GrantedCapability>,
-    manifest_scope: DomainKind,
 ) -> Result<(), VfsError> {
     let mut flags = CapabilitySecurityFlags::NONE;
     for grant in grants {
-        match grant {
-            GrantedCapability::Vfs(VfsGrant::LocalRead) => {
-                if manifest_scope != DomainKind::Home {
-                    return Err(VfsError::InvalidInput(
-                        "vfs:local is restricted to home-scoped packages".into(),
-                    ));
-                }
-            }
-            GrantedCapability::Vfs(VfsGrant::Space(m)) => {
-                if m.scope == SpaceScope::All && manifest_scope != DomainKind::Home {
-                    return Err(VfsError::InvalidInput(format!(
-                        "vfs:mount(all_spaces, {}) is restricted to home-scoped packages",
-                        m.node.kind().as_str()
-                    )));
-                }
-            }
-            GrantedCapability::Srv(SrvGrant::Kernel(KernelContract::DomainsAllRead))
-                if manifest_scope != DomainKind::Home =>
-            {
-                return Err(VfsError::InvalidInput(
-                    "kernel.domains.all.read@1 is restricted to home-scoped packages".into(),
-                ));
-            }
-            _ => {}
-        }
         flags = flags.union(grant.security_flags());
     }
 
-    if flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
-        && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
-    {
-        return Err(VfsError::InvalidInput(
-            "air-gap invariant violation: cannot combine ambient bulk data access with network egress (io:http)"
-                .into(),
-        ));
-    }
     if flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
         && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
     {

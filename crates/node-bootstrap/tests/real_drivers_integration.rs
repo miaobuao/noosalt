@@ -227,7 +227,7 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     // Verify file content survived SQLite crash/restart intact!
     node2
         .os
-        .mount_space(domain, space.files_dir, VfsPath::parse("/").expect("root"))
+        .mount_space(domain, space.data_dir, VfsPath::parse("/").expect("root"))
         .expect("mount");
     let ns2 = node2.os.namespace();
     let read_back = ns2

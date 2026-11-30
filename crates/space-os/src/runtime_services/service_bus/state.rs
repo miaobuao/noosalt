@@ -31,9 +31,8 @@ pub(super) fn stamp_caller_identity(
         pid: proc_ref.pid,
         app_id: proc_ref.app_id.clone(),
         source_space_hex: proc_ref.source_space.map(|s| hex::encode(s.as_bytes())),
-        package_ref_key: proc_ref.package_ref.domain_local_key(),
+        package_ref_key: proc_ref.package_ref.canonical_key(),
         unit_id: proc_ref.unit_id.clone(),
-        context_domain_hex: hex::encode(proc_ref.context_domain.as_bytes()),
         instance_id: pm.instance_id_for_pid(proc_ref.pid),
     }
 }
@@ -500,12 +499,7 @@ impl ServiceBusState {
                             false
                         }
                     }
-                    EphemeralSubScope::DomainWide => {
-                        let is_parent = proc_ref
-                            .space
-                            .is_some_and(|s| s.default_domain() == sub.domain);
-                        is_parent || proc_ref.has_domain_mount(sub.domain, false)
-                    }
+                    EphemeralSubScope::DomainWide => proc_ref.has_domain_mount(sub.domain, false),
                 });
             }
         }
@@ -585,9 +579,7 @@ impl ServiceBusState {
                                 {
                                     continue;
                                 }
-                                if sub.domain != entry.space.default_domain()
-                                    && !proc_ref.has_domain_mount(sub.domain, false)
-                                {
+                                if !proc_ref.has_domain_mount(sub.domain, false) {
                                     continue;
                                 }
                                 None
@@ -620,9 +612,7 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
-                    let matches_domain = ((sub.include_parent
-                        && entry.space.default_domain() == *domain)
-                        || sub.domains.contains(domain))
+                    let matches_domain = (sub.include_parent || sub.domains.contains(domain))
                         && proc_ref.has_domain_mount(*domain, false);
                     if !matches_domain {
                         continue;
@@ -654,9 +644,7 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
-                    let matches_domain = ((sub.include_parent
-                        && entry.space.default_domain() == *domain)
-                        || sub.domains.contains(domain))
+                    let matches_domain = (sub.include_parent || sub.domains.contains(domain))
                         && proc_ref.has_domain_mount(*domain, false);
                     if !matches_domain {
                         continue;
@@ -687,10 +675,7 @@ impl ServiceBusState {
                     let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
                         continue;
                     };
-                    if sub.include_parent
-                        && entry.space.default_domain() == *parent_domain
-                        && proc_ref.has_domain_mount(entry.space.default_domain(), false)
-                    {
+                    if sub.include_parent && proc_ref.has_domain_mount(*parent_domain, false) {
                         let event_json = encode_event_wire(&ServiceBusEventWire::DomainsChanged {
                             parent_domain_hex: hex::encode(parent_domain.as_bytes()),
                             published_at_ms: ts,

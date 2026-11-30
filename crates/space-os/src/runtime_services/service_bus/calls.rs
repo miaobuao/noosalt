@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::FabricFacade;
 use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
@@ -585,16 +585,11 @@ pub async fn srv_list_contract_providers(
     contract: String,
 ) -> Result<Vec<ServiceProviderCandidateInfo>, ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_vfs(node_id)?;
         let caller = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("srv.listContractProviders process", &e))?;
-        let actor = fabric
-            .local_user()
-            .await
-            .map_err(|e| ClientError::from_fabric("srv.listContractProviders actor", &e))?;
-        let target_space = caller.space.unwrap_or_else(|| SpaceId::personal(actor));
-        pm.list_contract_provider_candidates(target_space, &contract)
+        pm.list_contract_provider_candidates(caller.personal_space, &contract)
             .await
             .map_err(|e| ClientError::from_vfs("srv.listContractProviders", &e))
     })

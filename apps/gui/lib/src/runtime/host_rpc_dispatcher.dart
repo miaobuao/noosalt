@@ -173,6 +173,7 @@ abstract interface class HostUiDelegate {
     required PermissionTargetDto target,
     PickedHandleDto? handle,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   });
 
   Future<PortalPickResult?> pickPortalHandles({
@@ -382,19 +383,22 @@ class HostRpcDispatcher {
     OpenTargetDto? launchTarget,
   }) {
     final target = launchTarget ?? _children[proc.pid]?.initialTarget;
+    final envWithPersonal = Map<String, Object?>.of(_env)
+      ..['personalSpaceHex'] = proc.personalSpaceHex;
     return <String, Object?>{
       'abiVersion': 1,
       'pid': proc.pid.toInt(),
       'ppid': proc.ppid?.toInt(),
       'appId': proc.appId,
       'sourceSpaceHex': proc.sourceSpaceHex,
+      'personalSpaceHex': proc.personalSpaceHex,
       'name': proc.name,
       'iconDataUrl': proc.iconDataUrl,
       'kind': _processKindWire(proc.kind),
       'mounts': mountsToList(proc.mounts),
       'capabilities': proc.capabilities,
       if (target != null) 'launchTarget': openTargetToMap(target),
-      'env': _env,
+      'env': envWithPersonal,
       'tokens': _tokens,
     };
   }
@@ -410,9 +414,9 @@ class HostRpcDispatcher {
     'kind': _processKindWire(p.kind),
     'appId': p.appId,
     'sourceSpaceHex': p.sourceSpaceHex,
+    'personalSpaceHex': p.personalSpaceHex,
     'name': p.name,
     'iconDataUrl': p.iconDataUrl,
-    'scope': _domainKindWire(p.scope),
     'uiKit': p.uiKit,
     'launchType': _launchTypeWire(p.launchType),
     'treeHashHex': p.treeHashHex,

@@ -1,3 +1,7 @@
+import {
+  extractAgentHomeSubpath,
+  isAnyScratchPath,
+} from "../../config/homeRoot.ts";
 import type {
   ApprovalResolution,
   PlanApprovalResolution,
@@ -195,11 +199,13 @@ export const permissionPlugin: Plugin = {
       const rawPath = typeof args.path === "string" ? args.path.trim() : "";
       if (!rawPath) return false;
       const normalized = `/${rawPath.replace(/^\/+/, "").split("/").filter(Boolean).join("/")}`;
+      const home = extractAgentHomeSubpath(normalized);
+      if (!home) return false;
       return (
-        normalized === "/data/extensions" ||
-        normalized.startsWith("/data/extensions/") ||
-        normalized === "/data/skills" ||
-        normalized.startsWith("/data/skills/")
+        home.subpath === "/extensions" ||
+        home.subpath.startsWith("/extensions/") ||
+        home.subpath === "/skills" ||
+        home.subpath.startsWith("/skills/")
       );
     };
 
@@ -223,11 +229,7 @@ export const permissionPlugin: Plugin = {
         : resolved.primaryRoot
           ? `${resolved.primaryRoot.replace(/\/+$/, "")}/${rawPath.split("/").filter(Boolean).join("/")}`
           : `/${rawPath.split("/").filter(Boolean).join("/")}`;
-      if (
-        !absPath.startsWith("/open/") &&
-        !absPath.startsWith("/data/scratch/") &&
-        !absPath.startsWith("/var/scratch/")
-      ) {
+      if (!absPath.startsWith("/open/") && !isAnyScratchPath(absPath)) {
         return false;
       }
       return !resolved.mountedRoots.some((root) => {

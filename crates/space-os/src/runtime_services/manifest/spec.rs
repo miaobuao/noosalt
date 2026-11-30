@@ -6,14 +6,17 @@ use space_vfs::{VfsError, VfsPath};
 
 use super::{
     CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT, CAP_VFS_LOCAL, CAP_VFS_MOUNT,
-    CONTRACT_BUILDER_STATIC, DomainKind, GrantedCapability, HttpHostPattern, IoGrant,
-    LocalizedText, MediaDeviceScope, SpaceMountGrant, SpaceScope, SpaceTreeNode, SpaceTreeNodeKind,
-    SrvGrant, VfsGrant, VfsMountMode,
+    CONTRACT_BUILDER_STATIC, GrantedCapability, HttpHostPattern, IoGrant, LocalizedText,
+    MediaDeviceScope, SpaceMountGrant, SrvGrant, VfsGrant, VfsMountMode,
 };
 use crate::vfs::SchemaVersionV1;
 
 fn default_builder_contract() -> String {
     CONTRACT_BUILDER_STATIC.to_owned()
+}
+
+fn default_mount_path() -> String {
+    "/".to_owned()
 }
 
 fn default_max_files() -> u32 {
@@ -103,15 +106,19 @@ pub enum UnitTrigger {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpaceMountArgs {
-    #[serde(default)]
-    pub scope: SpaceScope,
-    pub node: SpaceTreeNodeKind,
+    #[serde(default = "default_mount_path")]
+    pub path: String,
     #[serde(default)]
     pub mode: VfsMountMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpath: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mount_point: Option<String>,
+}
+
+impl Default for SpaceMountArgs {
+    fn default() -> Self {
+        Self {
+            path: default_mount_path(),
+            mode: VfsMountMode::Ro,
+        }
+    }
 }
 
 /// Typed argument payload for `srv:connect`.
@@ -268,7 +275,7 @@ impl<'de> Deserialize<'de> for CapabilityGrantSpec {
         let raw = RawCapabilityEnvelope::deserialize(deserializer)?;
         let id = raw.id.trim();
         let kind = match id {
-            CAP_VFS_MOUNT => CapabilityKind::VfsMount(parse_required_args(id, raw.arguments)?),
+            CAP_VFS_MOUNT => CapabilityKind::VfsMount(parse_optional_args(id, raw.arguments)?),
             CAP_VFS_LOCAL => {
                 reject_unexpected_args(id, raw.arguments)?;
                 CapabilityKind::VfsLocal
@@ -302,26 +309,10 @@ impl CapabilityGrantSpec {
     pub fn expanded_grants(&self) -> Result<Vec<GrantedCapability>, VfsError> {
         match &self.kind {
             CapabilityKind::VfsMount(args) => {
-                let node = match args.node {
-                    SpaceTreeNodeKind::Files => {
-                        let subpath = match args.subpath.as_deref() {
-                            Some(raw) => {
-                                let p = VfsPath::parse(raw)?;
-                                (!p.is_root()).then_some(p)
-                            }
-                            None => None,
-                        };
-                        SpaceTreeNode::Files { subpath }
-                    }
-                    SpaceTreeNodeKind::OwnData => SpaceTreeNode::OwnData,
-                    SpaceTreeNodeKind::Apps => SpaceTreeNode::Apps,
-                    SpaceTreeNodeKind::Members => SpaceTreeNode::Members,
-                    SpaceTreeNodeKind::Root => SpaceTreeNode::Root,
-                };
+                let path = VfsPath::parse(&args.path)?;
                 Ok(vec![GrantedCapability::Vfs(VfsGrant::Space(
                     SpaceMountGrant {
-                        scope: args.scope,
-                        node,
+                        path,
                         mode: args.mode,
                     },
                 ))])
@@ -359,42 +350,6 @@ impl CapabilityGrantSpec {
             CapabilityKind::IoShell => Ok(vec![GrantedCapability::Io(IoGrant::Shell)]),
         }
     }
-
-    pub fn current_space_files_mount(&self) -> Option<RequestedMount> {
-        let CapabilityKind::VfsMount(args) = &self.kind else {
-            return None;
-        };
-        if args.scope != SpaceScope::Current || args.node != SpaceTreeNodeKind::Files {
-            return None;
-        }
-        Some(RequestedMount {
-            mount_point: args
-                .mount_point
-                .clone()
-                .unwrap_or_else(|| "/space".to_owned()),
-            space_subpath: args.subpath.clone().unwrap_or_else(|| "/".to_owned()),
-            writable: args.mode.is_writable(),
-            reason: self.reason.clone(),
-        })
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequestedMount {
-    pub mount_point: String,
-    pub space_subpath: String,
-    pub writable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<LocalizedText>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovedMount {
-    pub mount_point: String,
-    pub space_subpath: String,
-    pub writable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -486,35 +441,6 @@ impl UnitSpec {
             .into_iter()
             .collect()
     }
-
-    pub fn requested_mounts(&self) -> Vec<RequestedMount> {
-        self.capabilities
-            .iter()
-            .filter_map(CapabilityGrantSpec::current_space_files_mount)
-            .collect()
-    }
-
-    pub fn has_own_data_mount(&self) -> Option<VfsMountMode> {
-        let mut best: Option<VfsMountMode> = None;
-        for cap in &self.capabilities {
-            if let Ok(grants) = cap.expanded_grants() {
-                for grant in grants {
-                    if let GrantedCapability::Vfs(VfsGrant::Space(SpaceMountGrant {
-                        scope: SpaceScope::Current,
-                        node: SpaceTreeNode::OwnData,
-                        mode,
-                    })) = grant
-                    {
-                        best = Some(match best {
-                            Some(prev) => prev.max(mode),
-                            None => mode,
-                        });
-                    }
-                }
-            }
-        }
-        best
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -537,8 +463,6 @@ pub struct AppManifest {
     pub version: String,
     pub icon: String,
     #[serde(default)]
-    pub scope: DomainKind,
-    #[serde(default)]
     pub description: Option<LocalizedText>,
     pub entry: String,
     #[serde(default)]
@@ -551,8 +475,6 @@ pub struct AppManifest {
     // Derived summary caches for convenient callers:
     #[serde(default)]
     pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub requested_mounts: Vec<RequestedMount>,
     #[serde(default)]
     pub file_handlers: Vec<FileHandlerSpec>,
     #[serde(default)]

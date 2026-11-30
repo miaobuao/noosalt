@@ -56,11 +56,7 @@ extension _HostRpcDispatcherSrv on HostRpcDispatcher {
     switch (approval) {
       case null:
         return <String, Object?>{'status': 'cancelled'};
-      case PackageApproved(
-        :final mounts,
-        :final capabilities,
-        :final availability,
-      ):
+      case PackageApproved(:final capabilities, :final spaceBindings):
         final commitResp = await _callKernelSrv(
           pid,
           'kernel.pkg.manage@1',
@@ -68,11 +64,14 @@ extension _HostRpcDispatcherSrv on HostRpcDispatcher {
           <String, Object?>{
             'sourcePath': sourcePath,
             'sourceSpaceHex': ?sourceSpaceHex,
-            'approvedMounts': mounts.map(_mountSpecToMap).toList(),
             'approvedCapabilities': capabilities,
-            'availability': availability == PackageAvailabilityDto.global
-                ? 'Global'
-                : 'SpaceScoped',
+            'spaceBindings': [
+              for (final b in spaceBindings)
+                <String, Object?>{
+                  'capabilityKey': b.capabilityKey,
+                  'binding': _spaceBindingToWire(b.binding),
+                },
+            ],
             'installedAtMs': DateTime.now().millisecondsSinceEpoch,
             'expectedSourceHashHex': ?summary.sourceHashHex,
           },
@@ -178,7 +177,6 @@ extension _HostRpcDispatcherSrv on HostRpcDispatcher {
                 UnitKindDto.service => 'service',
                 UnitKindDto.oneshot => 'oneshot',
               },
-              'contextDomainHex': inst.contextDomainHex,
               'contracts': inst.contracts,
             },
         ];

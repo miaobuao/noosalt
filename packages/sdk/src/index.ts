@@ -2,8 +2,6 @@ import type {
   KernelContract,
   SpaceKernelApi,
   SpaceKernelErrorCode,
-  SpaceScope,
-  SpaceTreeNodeKind,
   VfsMountMode,
 } from "./types.ts";
 
@@ -35,12 +33,11 @@ export function srvConnectCapKey<C extends KernelContract | string>(
   return `srv:connect:${contract}`;
 }
 
-export function vfsMountCapKey<
-  S extends SpaceScope,
-  N extends SpaceTreeNodeKind,
-  M extends VfsMountMode,
->(scope: S, node: N, mode: M): `vfs:mount:${S}:${N}:${M}` {
-  return `vfs:mount:${scope}:${node}:${mode}`;
+export function vfsMountCapKey<M extends VfsMountMode, P extends string>(
+  mode: M,
+  path: P,
+): `vfs:mount:${M}:${P}` {
+  return `vfs:mount:${mode}:${path}`;
 }
 
 export const CAP_SRV_WM = "srv:connect:kernel.wm@1" as const;
@@ -76,19 +73,12 @@ export const CAP_IO_MEDIA_MICROPHONE = "io:media:microphone" as const;
 export const CAP_IO_SHELL = "io:shell" as const;
 
 export const CAP_VFS_LOCAL = "vfs:local" as const;
-export const CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW =
-  "vfs:mount:current_space:own_data:rw" as const;
-export const CAP_VFS_MOUNT_CURRENT_MEMBERS_RO =
-  "vfs:mount:current_space:members:ro" as const;
-export const CAP_VFS_MOUNT_CURRENT_ROOT_RW =
-  "vfs:mount:current_space:root:rw" as const;
-export const CAP_VFS_MOUNT_ALL_FILES_RW = "vfs:mount:all_spaces:files:rw" as const;
-export const CAP_VFS_MOUNT_ALL_ROOT_RW = "vfs:mount:all_spaces:root:rw" as const;
-export const CAP_VFS_MOUNT_ALL_OWN_DATA_RW =
-  "vfs:mount:all_spaces:own_data:rw" as const;
-export const CAP_VFS_MOUNT_ALL_APPS_RW = "vfs:mount:all_spaces:apps:rw" as const;
-export const CAP_VFS_MOUNT_ALL_MEMBERS_RW = "vfs:mount:all_spaces:members:rw" as const;
-export const CAP_VFS_MOUNT_ALL_MEMBERS_RO = "vfs:mount:all_spaces:members:ro" as const;
+export const CAP_VFS_MOUNT_ROOT_RW = "vfs:mount:rw:/" as const;
+export const CAP_VFS_MOUNT_DATA_RW = "vfs:mount:rw:/data" as const;
+export const CAP_VFS_MOUNT_APPS_RW = "vfs:mount:rw:/data/apps" as const;
+export const CAP_VFS_MOUNT_META_RW = "vfs:mount:rw:/.meta" as const;
+export const CAP_VFS_MOUNT_MEMBERS_RW = "vfs:mount:rw:/.meta/members" as const;
+export const CAP_VFS_MOUNT_MEMBERS_RO = "vfs:mount:ro:/.meta/members" as const;
 
 export class SpaceKernelError extends Error {
   readonly code: SpaceKernelErrorCode;

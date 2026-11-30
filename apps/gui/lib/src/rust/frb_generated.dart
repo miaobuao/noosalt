@@ -77,7 +77,7 @@ class GuiBridgeLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 350086803;
+  int get rustContentHash => 2036909505;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -216,12 +216,6 @@ abstract class GuiBridgeLibApi extends BaseApi {
 
   Future<List<SpaceSummaryDto>> crateApiListSpaces({required BigInt nodeId});
 
-  Future<BigInt> crateApiMergeAppDataConflicts({
-    required BigInt nodeId,
-    required String domainHex,
-    required String domainLocalKey,
-  });
-
   Future<NodeStatusDto> crateApiNodeStatus({required BigInt nodeId});
 
   Future<AccountsWorkspaceDto> crateApiOpenAccountsWorkspace({
@@ -231,14 +225,12 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required bool noRelay,
   });
 
-  Future<PackageAvailabilityDto>
-  crateApiDtoRuntimePackageAvailabilityDtoDefault();
-
   Future<PermissionCommitDto> crateApiPermissionsCommitApproval({
     required BigInt nodeId,
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   });
 
   Future<List<SubjectPermissionsDto>> crateApiPermissionsListForActor({
@@ -265,11 +257,11 @@ abstract class GuiBridgeLibApi extends BaseApi {
 
   Future<PermissionCommitDto> crateApiPermissionsSetByHost({
     required BigInt nodeId,
-    required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
     required PermissionTargetDto target,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   });
 
   Future<PickedHandleOutcomeDto> crateApiPortalGrantPickedHostFile({
@@ -322,10 +314,9 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt pid,
   });
 
-  Future<List<PackageSummaryDto>> crateApiProcListInstalledInDomain({
+  Future<List<PackageSummaryDto>> crateApiProcListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-    String? targetSpaceHex,
   });
 
   Future<List<SpaceSummaryDto>> crateApiProcListSpacesForPid({
@@ -343,10 +334,9 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required BigInt workbenchPid,
   });
 
-  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstanceInDomain({
+  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstance({
     required BigInt nodeId,
     required BigInt workbenchPid,
-    String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
     required LaunchOriginDto launchOrigin,
@@ -360,7 +350,6 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   });
 
   Future<LaunchedProcessDto> crateApiProcSpawnWorkbench({
@@ -1864,43 +1853,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       const TaskConstMeta(debugName: "list_spaces", argNames: ["nodeId"]);
 
   @override
-  Future<BigInt> crateApiMergeAppDataConflicts({
-    required BigInt nodeId,
-    required String domainHex,
-    required String domainLocalKey,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_u_64(nodeId, serializer);
-          sse_encode_String(domainHex, serializer);
-          sse_encode_String(domainLocalKey, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 32,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_u_64,
-          decodeErrorData: sse_decode_client_error_dto,
-        ),
-        constMeta: kCrateApiMergeAppDataConflictsConstMeta,
-        argValues: [nodeId, domainHex, domainLocalKey],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiMergeAppDataConflictsConstMeta =>
-      const TaskConstMeta(
-        debugName: "merge_app_data_conflicts",
-        argNames: ["nodeId", "domainHex", "domainLocalKey"],
-      );
-
-  @override
   Future<NodeStatusDto> crateApiNodeStatus({required BigInt nodeId}) {
     return handler.executeNormal(
       NormalTask(
@@ -1910,7 +1862,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 32,
             port: port_,
           );
         },
@@ -1946,7 +1898,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 33,
             port: port_,
           );
         },
@@ -1968,42 +1920,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  Future<PackageAvailabilityDto>
-  crateApiDtoRuntimePackageAvailabilityDtoDefault() {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 35,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_package_availability_dto,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiDtoRuntimePackageAvailabilityDtoDefaultConstMeta,
-        argValues: [],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiDtoRuntimePackageAvailabilityDtoDefaultConstMeta =>
-      const TaskConstMeta(
-        debugName: "package_availability_dto_default",
-        argNames: [],
-      );
-
-  @override
   Future<PermissionCommitDto> crateApiPermissionsCommitApproval({
     required BigInt nodeId,
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2013,10 +1935,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_u_64(pid, serializer);
           sse_encode_String(approvalId, serializer);
           sse_encode_permission_decision_dto(decision, serializer);
+          sse_encode_opt_box_autoadd_space_binding_dto(
+            spaceBinding,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 34,
             port: port_,
           );
         },
@@ -2025,7 +1951,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiPermissionsCommitApprovalConstMeta,
-        argValues: [nodeId, pid, approvalId, decision],
+        argValues: [nodeId, pid, approvalId, decision, spaceBinding],
         apiImpl: this,
       ),
     );
@@ -2034,7 +1960,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiPermissionsCommitApprovalConstMeta =>
       const TaskConstMeta(
         debugName: "permissions_commit_approval",
-        argNames: ["nodeId", "pid", "approvalId", "decision"],
+        argNames: ["nodeId", "pid", "approvalId", "decision", "spaceBinding"],
       );
 
   @override
@@ -2049,7 +1975,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 35,
             port: port_,
           );
         },
@@ -2086,7 +2012,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 36,
             port: port_,
           );
         },
@@ -2123,7 +2049,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 37,
             port: port_,
           );
         },
@@ -2159,7 +2085,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 38,
             port: port_,
           );
         },
@@ -2183,26 +2109,29 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   @override
   Future<PermissionCommitDto> crateApiPermissionsSetByHost({
     required BigInt nodeId,
-    required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
     required PermissionTargetDto target,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
-          sse_encode_String(contextDomainHex, serializer);
           sse_encode_String(packageRefKey, serializer);
           sse_encode_String(unitId, serializer);
           sse_encode_box_autoadd_permission_target_dto(target, serializer);
           sse_encode_permission_decision_dto(decision, serializer);
+          sse_encode_opt_box_autoadd_space_binding_dto(
+            spaceBinding,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 39,
             port: port_,
           );
         },
@@ -2213,11 +2142,11 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
         constMeta: kCrateApiPermissionsSetByHostConstMeta,
         argValues: [
           nodeId,
-          contextDomainHex,
           packageRefKey,
           unitId,
           target,
           decision,
+          spaceBinding,
         ],
         apiImpl: this,
       ),
@@ -2229,11 +2158,11 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
         debugName: "permissions_set_by_host",
         argNames: [
           "nodeId",
-          "contextDomainHex",
           "packageRefKey",
           "unitId",
           "target",
           "decision",
+          "spaceBinding",
         ],
       );
 
@@ -2255,7 +2184,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 40,
             port: port_,
           );
         },
@@ -2302,7 +2231,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 41,
             port: port_,
           );
         },
@@ -2357,7 +2286,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 44,
+            funcId: 42,
             port: port_,
           );
         },
@@ -2395,7 +2324,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 43,
             port: port_,
           );
         },
@@ -2436,7 +2365,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 46,
+            funcId: 44,
             port: port_,
           );
         },
@@ -2473,7 +2402,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 45,
             port: port_,
           );
         },
@@ -2507,7 +2436,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 46,
             port: port_,
           );
         },
@@ -2526,10 +2455,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       const TaskConstMeta(debugName: "proc_kill", argNames: ["nodeId", "pid"]);
 
   @override
-  Future<List<PackageSummaryDto>> crateApiProcListInstalledInDomain({
+  Future<List<PackageSummaryDto>> crateApiProcListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-    String? targetSpaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2537,11 +2465,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(pid, serializer);
-          sse_encode_opt_String(targetSpaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 49,
+            funcId: 47,
             port: port_,
           );
         },
@@ -2549,18 +2476,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeSuccessData: sse_decode_list_package_summary_dto,
           decodeErrorData: sse_decode_client_error_dto,
         ),
-        constMeta: kCrateApiProcListInstalledInDomainConstMeta,
-        argValues: [nodeId, pid, targetSpaceHex],
+        constMeta: kCrateApiProcListInstalledConstMeta,
+        argValues: [nodeId, pid],
         apiImpl: this,
       ),
     );
   }
 
-  TaskConstMeta get kCrateApiProcListInstalledInDomainConstMeta =>
-      const TaskConstMeta(
-        debugName: "proc_list_installed_in_domain",
-        argNames: ["nodeId", "pid", "targetSpaceHex"],
-      );
+  TaskConstMeta get kCrateApiProcListInstalledConstMeta => const TaskConstMeta(
+    debugName: "proc_list_installed",
+    argNames: ["nodeId", "pid"],
+  );
 
   @override
   Future<List<SpaceSummaryDto>> crateApiProcListSpacesForPid({
@@ -2576,7 +2502,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 48,
             port: port_,
           );
         },
@@ -2611,7 +2537,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 49,
             port: port_,
           );
         },
@@ -2646,7 +2572,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 50,
             port: port_,
           );
         },
@@ -2668,10 +2594,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstanceInDomain({
+  Future<LaunchedInstanceResultDto> crateApiProcSpawnInstance({
     required BigInt nodeId,
     required BigInt workbenchPid,
-    String? targetSpaceHex,
     String? sourceSpaceHex,
     required String appId,
     required LaunchOriginDto launchOrigin,
@@ -2685,7 +2610,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(nodeId, serializer);
           sse_encode_u_64(workbenchPid, serializer);
-          sse_encode_opt_String(targetSpaceHex, serializer);
           sse_encode_opt_String(sourceSpaceHex, serializer);
           sse_encode_String(appId, serializer);
           sse_encode_launch_origin_dto(launchOrigin, serializer);
@@ -2695,7 +2619,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 51,
             port: port_,
           );
         },
@@ -2703,11 +2627,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeSuccessData: sse_decode_launched_instance_result_dto,
           decodeErrorData: sse_decode_client_error_dto,
         ),
-        constMeta: kCrateApiProcSpawnInstanceInDomainConstMeta,
+        constMeta: kCrateApiProcSpawnInstanceConstMeta,
         argValues: [
           nodeId,
           workbenchPid,
-          targetSpaceHex,
           sourceSpaceHex,
           appId,
           launchOrigin,
@@ -2720,21 +2643,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     );
   }
 
-  TaskConstMeta get kCrateApiProcSpawnInstanceInDomainConstMeta =>
-      const TaskConstMeta(
-        debugName: "proc_spawn_instance_in_domain",
-        argNames: [
-          "nodeId",
-          "workbenchPid",
-          "targetSpaceHex",
-          "sourceSpaceHex",
-          "appId",
-          "launchOrigin",
-          "sourceSurface",
-          "focusGrant",
-          "seatEpoch",
-        ],
-      );
+  TaskConstMeta get kCrateApiProcSpawnInstanceConstMeta => const TaskConstMeta(
+    debugName: "proc_spawn_instance",
+    argNames: [
+      "nodeId",
+      "workbenchPid",
+      "sourceSpaceHex",
+      "appId",
+      "launchOrigin",
+      "sourceSurface",
+      "focusGrant",
+      "seatEpoch",
+    ],
+  );
 
   @override
   Future<LaunchedProcessDto> crateApiProcSpawnServiceUnit({
@@ -2742,7 +2663,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -2752,11 +2672,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_String(appId, serializer);
           sse_encode_opt_String(sourceSpaceHex, serializer);
           sse_encode_String(unitId, serializer);
-          sse_encode_opt_String(targetSpaceHex, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 52,
             port: port_,
           );
         },
@@ -2765,7 +2684,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiProcSpawnServiceUnitConstMeta,
-        argValues: [nodeId, appId, sourceSpaceHex, unitId, targetSpaceHex],
+        argValues: [nodeId, appId, sourceSpaceHex, unitId],
         apiImpl: this,
       ),
     );
@@ -2774,13 +2693,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   TaskConstMeta get kCrateApiProcSpawnServiceUnitConstMeta =>
       const TaskConstMeta(
         debugName: "proc_spawn_service_unit",
-        argNames: [
-          "nodeId",
-          "appId",
-          "sourceSpaceHex",
-          "unitId",
-          "targetSpaceHex",
-        ],
+        argNames: ["nodeId", "appId", "sourceSpaceHex", "unitId"],
       );
 
   @override
@@ -2797,7 +2710,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 53,
             port: port_,
           );
         },
@@ -2827,7 +2740,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 54,
             port: port_,
           );
         },
@@ -2857,7 +2770,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 55,
             port: port_,
           );
         },
@@ -2893,7 +2806,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 56,
             port: port_,
           );
         },
@@ -2928,7 +2841,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 57,
             port: port_,
           );
         },
@@ -2968,7 +2881,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 60,
+            funcId: 58,
             port: port_,
           );
         },
@@ -3002,7 +2915,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 59,
             port: port_,
           );
         },
@@ -3038,7 +2951,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 60,
             port: port_,
           );
         },
@@ -3078,7 +2991,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 61,
             port: port_,
           );
         },
@@ -3110,7 +3023,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 62,
             port: port_,
           );
         },
@@ -3141,7 +3054,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 63,
             port: port_,
           );
         },
@@ -3176,7 +3089,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 64,
             port: port_,
           );
         },
@@ -3210,7 +3123,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 65,
             port: port_,
           );
         },
@@ -3248,7 +3161,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 66,
             port: port_,
           );
         },
@@ -3282,7 +3195,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 69,
+            funcId: 67,
             port: port_,
           );
         },
@@ -3322,7 +3235,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 70,
+            funcId: 68,
             port: port_,
           );
         },
@@ -3358,7 +3271,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 71,
+            funcId: 69,
             port: port_,
           );
         },
@@ -3398,7 +3311,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 72,
+            funcId: 70,
             port: port_,
           );
         },
@@ -3438,7 +3351,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 71,
             port: port_,
           );
         },
@@ -3474,7 +3387,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 72,
             port: port_,
           );
         },
@@ -3512,7 +3425,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 73,
             port: port_,
           );
         },
@@ -3546,7 +3459,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 74,
             port: port_,
           );
         },
@@ -3595,7 +3508,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 77,
+            funcId: 75,
             port: port_,
           );
         },
@@ -3651,7 +3564,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 76,
             port: port_,
           );
         },
@@ -3689,7 +3602,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 79,
+            funcId: 77,
             port: port_,
           );
         },
@@ -3725,7 +3638,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 80,
+            funcId: 78,
             port: port_,
           );
         },
@@ -3761,7 +3674,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 81,
+            funcId: 79,
             port: port_,
           );
         },
@@ -3798,7 +3711,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 82,
+            funcId: 80,
             port: port_,
           );
         },
@@ -3834,7 +3747,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 83,
+            funcId: 81,
             port: port_,
           );
         },
@@ -3872,7 +3785,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 84,
+            funcId: 82,
             port: port_,
           );
         },
@@ -3911,7 +3824,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 83,
             port: port_,
           );
         },
@@ -3955,7 +3868,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 86,
+            funcId: 84,
             port: port_,
           );
         },
@@ -4008,7 +3921,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 87,
+            funcId: 85,
             port: port_,
           );
         },
@@ -4038,7 +3951,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 88,
+            funcId: 86,
             port: port_,
           );
         },
@@ -4072,7 +3985,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 89,
+            funcId: 87,
             port: port_,
           );
         },
@@ -4114,7 +4027,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 90,
+            funcId: 88,
             port: port_,
           );
         },
@@ -4177,7 +4090,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 91,
+            funcId: 89,
             port: port_,
           );
         },
@@ -4237,7 +4150,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 92,
+            funcId: 90,
             port: port_,
           );
         },
@@ -4287,7 +4200,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 93,
+            funcId: 91,
             port: port_,
           );
         },
@@ -4328,7 +4241,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 94,
+            funcId: 92,
             port: port_,
           );
         },
@@ -4368,7 +4281,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 95,
+            funcId: 93,
             port: port_,
           );
         },
@@ -4399,7 +4312,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 96,
+            funcId: 94,
             port: port_,
           );
         },
@@ -4434,7 +4347,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 97,
+            funcId: 95,
             port: port_,
           );
         },
@@ -4471,7 +4384,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 98,
+            funcId: 96,
             port: port_,
           );
         },
@@ -4509,7 +4422,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 99,
+            funcId: 97,
             port: port_,
           );
         },
@@ -4549,7 +4462,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 100,
+            funcId: 98,
             port: port_,
           );
         },
@@ -4585,7 +4498,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 101,
+            funcId: 99,
             port: port_,
           );
         },
@@ -4621,7 +4534,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 102,
+            funcId: 100,
             port: port_,
           );
         },
@@ -4659,7 +4572,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 103,
+            funcId: 101,
             port: port_,
           );
         },
@@ -4695,7 +4608,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 104,
+            funcId: 102,
             port: port_,
           );
         },
@@ -4729,7 +4642,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 105,
+            funcId: 103,
             port: port_,
           );
         },
@@ -4769,7 +4682,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 106,
+            funcId: 104,
             port: port_,
           );
         },
@@ -4810,7 +4723,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 107,
+            funcId: 105,
             port: port_,
           );
         },
@@ -4854,7 +4767,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 108,
+            funcId: 106,
             port: port_,
           );
         },
@@ -4908,7 +4821,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 109,
+            funcId: 107,
             port: port_,
           );
         },
@@ -4944,7 +4857,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 110,
+            funcId: 108,
             port: port_,
           );
         },
@@ -4986,7 +4899,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 111,
+            funcId: 109,
             port: port_,
           );
         },
@@ -5026,7 +4939,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 112,
+            funcId: 110,
             port: port_,
           );
         },
@@ -5062,7 +4975,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 113,
+            funcId: 111,
             port: port_,
           );
         },
@@ -5100,7 +5013,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 114,
+            funcId: 112,
             port: port_,
           );
         },
@@ -5136,7 +5049,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 115,
+            funcId: 113,
             port: port_,
           );
         },
@@ -5172,7 +5085,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 116,
+            funcId: 114,
             port: port_,
           );
         },
@@ -5210,7 +5123,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 117,
+            funcId: 115,
             port: port_,
           );
         },
@@ -5246,7 +5159,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 118,
+            funcId: 116,
             port: port_,
           );
         },
@@ -5284,7 +5197,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 119,
+            funcId: 117,
             port: port_,
           );
         },
@@ -5324,7 +5237,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 120,
+            funcId: 118,
             port: port_,
           );
         },
@@ -5364,7 +5277,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 121,
+            funcId: 119,
             port: port_,
           );
         },
@@ -5404,7 +5317,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 122,
+            funcId: 120,
             port: port_,
           );
         },
@@ -5441,7 +5354,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 123,
+              funcId: 121,
               port: port_,
             );
           },
@@ -5573,19 +5486,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       path: dco_decode_String(arr[0]),
       mime: dco_decode_String(arr[1]),
       bytes: dco_decode_list_prim_u_8_strict(arr[2]),
-    );
-  }
-
-  @protected
-  AppMountSpecDto dco_decode_app_mount_spec_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
-    return AppMountSpecDto(
-      mountPoint: dco_decode_String(arr[0]),
-      spaceSubpath: dco_decode_String(arr[1]),
-      writable: dco_decode_bool(arr[2]),
     );
   }
 
@@ -5788,6 +5688,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SpaceBindingDto dco_decode_box_autoadd_space_binding_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_space_binding_dto(raw);
+  }
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -5928,12 +5834,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   DeviceStatusDto dco_decode_device_status_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return DeviceStatusDto.values[raw as int];
-  }
-
-  @protected
-  DomainKindDto dco_decode_domain_kind_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return DomainKindDto.values[raw as int];
   }
 
   @protected
@@ -6139,9 +6039,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       kind: dco_decode_process_kind_dto(arr[2]),
       appId: dco_decode_String(arr[3]),
       sourceSpaceHex: dco_decode_opt_String(arr[4]),
-      name: dco_decode_Map_String_String_None(arr[5]),
-      iconDataUrl: dco_decode_opt_String(arr[6]),
-      scope: dco_decode_domain_kind_dto(arr[7]),
+      personalSpaceHex: dco_decode_String(arr[5]),
+      name: dco_decode_Map_String_String_None(arr[6]),
+      iconDataUrl: dco_decode_opt_String(arr[7]),
       uiKit: dco_decode_bool(arr[8]),
       launchType: dco_decode_launch_type_dto(arr[9]),
       treeHashHex: dco_decode_String(arr[10]),
@@ -6170,12 +6070,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   List<AppBundleFileDto> dco_decode_list_app_bundle_file_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_app_bundle_file_dto).toList();
-  }
-
-  @protected
-  List<AppMountSpecDto> dco_decode_list_app_mount_spec_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_app_mount_spec_dto).toList();
   }
 
   @protected
@@ -6714,6 +6608,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SpaceBindingDto? dco_decode_opt_box_autoadd_space_binding_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_space_binding_dto(raw);
+  }
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_16(raw);
@@ -6763,12 +6663,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return PackageAvailabilityDto.values[raw as int];
-  }
-
-  @protected
   PackageInstallStatusDto dco_decode_package_install_status_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return PackageInstallStatusDto.values[raw as int];
@@ -6778,8 +6672,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   PackageSummaryDto dco_decode_package_summary_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 27)
-      throw Exception('unexpected arr length: expect 27 but see ${arr.length}');
+    if (arr.length != 22)
+      throw Exception('unexpected arr length: expect 22 but see ${arr.length}');
     return PackageSummaryDto(
       appId: dco_decode_String(arr[0]),
       sourceSpaceHex: dco_decode_opt_String(arr[1]),
@@ -6787,29 +6681,24 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       version: dco_decode_String(arr[3]),
       entry: dco_decode_String(arr[4]),
       iconDataUrl: dco_decode_opt_String(arr[5]),
-      scope: dco_decode_domain_kind_dto(arr[6]),
-      description: dco_decode_opt_Map_String_String_None(arr[7]),
-      uiKit: dco_decode_bool(arr[8]),
-      launchType: dco_decode_launch_type_dto(arr[9]),
-      availability: dco_decode_package_availability_dto(arr[10]),
-      sourcePath: dco_decode_String(arr[11]),
-      installStatus: dco_decode_package_install_status_dto(arr[12]),
-      installedHashHex: dco_decode_opt_String(arr[13]),
-      sourceHashHex: dco_decode_opt_String(arr[14]),
-      permissionSetHashHex: dco_decode_opt_String(arr[15]),
-      httpHosts: dco_decode_list_String(arr[16]),
-      requestedMounts: dco_decode_list_app_mount_spec_dto(arr[17]),
-      approvedMounts: dco_decode_list_app_mount_spec_dto(arr[18]),
-      mountReasons: dco_decode_Map_String_Map_String_String_None_None(arr[19]),
-      requestedCapabilities: dco_decode_list_String(arr[20]),
-      approvedCapabilities: dco_decode_list_String(arr[21]),
+      description: dco_decode_opt_Map_String_String_None(arr[6]),
+      uiKit: dco_decode_bool(arr[7]),
+      launchType: dco_decode_launch_type_dto(arr[8]),
+      sourcePath: dco_decode_String(arr[9]),
+      installStatus: dco_decode_package_install_status_dto(arr[10]),
+      installedHashHex: dco_decode_opt_String(arr[11]),
+      sourceHashHex: dco_decode_opt_String(arr[12]),
+      permissionSetHashHex: dco_decode_opt_String(arr[13]),
+      httpHosts: dco_decode_list_String(arr[14]),
+      requestedCapabilities: dco_decode_list_String(arr[15]),
+      approvedCapabilities: dco_decode_list_String(arr[16]),
       capabilityReasons: dco_decode_Map_String_Map_String_String_None_None(
-        arr[22],
+        arr[17],
       ),
-      fileHandlers: dco_decode_list_file_handler_dto(arr[23]),
-      services: dco_decode_list_service_spec_dto(arr[24]),
-      provides: dco_decode_list_String(arr[25]),
-      units: dco_decode_list_unit_summary_dto(arr[26]),
+      fileHandlers: dco_decode_list_file_handler_dto(arr[18]),
+      services: dco_decode_list_service_spec_dto(arr[19]),
+      provides: dco_decode_list_String(arr[20]),
+      units: dco_decode_list_unit_summary_dto(arr[21]),
     );
   }
 
@@ -7129,8 +7018,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ServiceBusDirectiveDto dco_decode_service_bus_directive_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12)
-      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return ServiceBusDirectiveDto(
       kind: dco_decode_service_bus_directive_kind_dto(arr[0]),
       requestId: dco_decode_opt_String(arr[1]),
@@ -7139,11 +7028,10 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourceSpaceHex: dco_decode_opt_String(arr[4]),
       unitId: dco_decode_opt_String(arr[5]),
       unitKind: dco_decode_opt_box_autoadd_unit_kind_dto(arr[6]),
-      targetSpaceHex: dco_decode_opt_String(arr[7]),
-      callerPid: dco_decode_opt_box_autoadd_u_64(arr[8]),
-      callerIsGui: dco_decode_opt_box_autoadd_bool(arr[9]),
-      workerPid: dco_decode_opt_box_autoadd_u_64(arr[10]),
-      reason: dco_decode_opt_String(arr[11]),
+      callerPid: dco_decode_opt_box_autoadd_u_64(arr[7]),
+      callerIsGui: dco_decode_opt_box_autoadd_bool(arr[8]),
+      workerPid: dco_decode_opt_box_autoadd_u_64(arr[9]),
+      reason: dco_decode_opt_String(arr[10]),
     );
   }
 
@@ -7250,8 +7138,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ServiceInstanceInfoDto dco_decode_service_instance_info_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return ServiceInstanceInfoDto(
       instanceId: dco_decode_String(arr[0]),
       pid: dco_decode_u_64(arr[1]),
@@ -7259,8 +7147,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourceSpaceHex: dco_decode_opt_String(arr[3]),
       unitId: dco_decode_String(arr[4]),
       unitKind: dco_decode_unit_kind_dto(arr[5]),
-      contextDomainHex: dco_decode_String(arr[6]),
-      contracts: dco_decode_list_String(arr[7]),
+      contracts: dco_decode_list_String(arr[6]),
     );
   }
 
@@ -7379,6 +7266,24 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SpaceBindingDto dco_decode_space_binding_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return SpaceBindingDto(
+      kind: dco_decode_space_binding_kind_dto(arr[0]),
+      spaceHexes: dco_decode_list_String(arr[1]),
+    );
+  }
+
+  @protected
+  SpaceBindingKindDto dco_decode_space_binding_kind_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return SpaceBindingKindDto.values[raw as int];
+  }
+
+  @protected
   SpacePickerEntryDto dco_decode_space_picker_entry_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -7481,8 +7386,8 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   SubjectGrantItemDto dco_decode_subject_grant_item_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
     return SubjectGrantItemDto(
       target: dco_decode_permission_target_dto(arr[0]),
       state: dco_decode_permission_state_dto(arr[1]),
@@ -7490,6 +7395,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
         arr[2],
       ),
       handle: dco_decode_opt_box_autoadd_picked_handle_dto(arr[3]),
+      spaceBinding: dco_decode_opt_box_autoadd_space_binding_dto(arr[4]),
     );
   }
 
@@ -7497,19 +7403,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   SubjectPermissionsDto dco_decode_subject_permissions_dto(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return SubjectPermissionsDto(
       actorHex: dco_decode_String(arr[0]),
-      contextDomainHex: dco_decode_String(arr[1]),
-      packageRefKey: dco_decode_String(arr[2]),
-      appId: dco_decode_String(arr[3]),
-      sourceSpaceHex: dco_decode_opt_String(arr[4]),
-      unitId: dco_decode_String(arr[5]),
-      appName: dco_decode_Map_String_String_None(arr[6]),
-      iconDataUrl: dco_decode_opt_String(arr[7]),
-      scope: dco_decode_domain_kind_dto(arr[8]),
-      entries: dco_decode_list_subject_grant_item_dto(arr[9]),
+      packageRefKey: dco_decode_String(arr[1]),
+      appId: dco_decode_String(arr[2]),
+      sourceSpaceHex: dco_decode_opt_String(arr[3]),
+      unitId: dco_decode_String(arr[4]),
+      appName: dco_decode_Map_String_String_None(arr[5]),
+      iconDataUrl: dco_decode_opt_String(arr[6]),
+      entries: dco_decode_list_subject_grant_item_dto(arr[7]),
     );
   }
 
@@ -7924,19 +7828,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  AppMountSpecDto sse_decode_app_mount_spec_dto(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_mountPoint = sse_decode_String(deserializer);
-    var var_spaceSubpath = sse_decode_String(deserializer);
-    var var_writable = sse_decode_bool(deserializer);
-    return AppMountSpecDto(
-      mountPoint: var_mountPoint,
-      spaceSubpath: var_spaceSubpath,
-      writable: var_writable,
-    );
-  }
-
-  @protected
   ApproverPairingDto sse_decode_approver_pairing_dto(
     SseDeserializer deserializer,
   ) {
@@ -8168,6 +8059,14 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SpaceBindingDto sse_decode_box_autoadd_space_binding_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_space_binding_dto(deserializer));
+  }
+
+  @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_u_16(deserializer));
@@ -8329,13 +8228,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return DeviceStatusDto.values[inner];
-  }
-
-  @protected
-  DomainKindDto sse_decode_domain_kind_dto(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return DomainKindDto.values[inner];
   }
 
   @protected
@@ -8582,9 +8474,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_kind = sse_decode_process_kind_dto(deserializer);
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
+    var var_personalSpaceHex = sse_decode_String(deserializer);
     var var_name = sse_decode_Map_String_String_None(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
-    var var_scope = sse_decode_domain_kind_dto(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
     var var_launchType = sse_decode_launch_type_dto(deserializer);
     var var_treeHashHex = sse_decode_String(deserializer);
@@ -8600,9 +8492,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       kind: var_kind,
       appId: var_appId,
       sourceSpaceHex: var_sourceSpaceHex,
+      personalSpaceHex: var_personalSpaceHex,
       name: var_name,
       iconDataUrl: var_iconDataUrl,
-      scope: var_scope,
       uiKit: var_uiKit,
       launchType: var_launchType,
       treeHashHex: var_treeHashHex,
@@ -8651,20 +8543,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var ans_ = <AppBundleFileDto>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_app_bundle_file_dto(deserializer));
-    }
-    return ans_;
-  }
-
-  @protected
-  List<AppMountSpecDto> sse_decode_list_app_mount_spec_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <AppMountSpecDto>[];
-    for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_app_mount_spec_dto(deserializer));
     }
     return ans_;
   }
@@ -9535,6 +9413,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  SpaceBindingDto? sse_decode_opt_box_autoadd_space_binding_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_space_binding_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -9619,15 +9510,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  PackageAvailabilityDto sse_decode_package_availability_dto(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return PackageAvailabilityDto.values[inner];
-  }
-
-  @protected
   PackageInstallStatusDto sse_decode_package_install_status_dto(
     SseDeserializer deserializer,
   ) {
@@ -9647,22 +9529,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_version = sse_decode_String(deserializer);
     var var_entry = sse_decode_String(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
-    var var_scope = sse_decode_domain_kind_dto(deserializer);
     var var_description = sse_decode_opt_Map_String_String_None(deserializer);
     var var_uiKit = sse_decode_bool(deserializer);
     var var_launchType = sse_decode_launch_type_dto(deserializer);
-    var var_availability = sse_decode_package_availability_dto(deserializer);
     var var_sourcePath = sse_decode_String(deserializer);
     var var_installStatus = sse_decode_package_install_status_dto(deserializer);
     var var_installedHashHex = sse_decode_opt_String(deserializer);
     var var_sourceHashHex = sse_decode_opt_String(deserializer);
     var var_permissionSetHashHex = sse_decode_opt_String(deserializer);
     var var_httpHosts = sse_decode_list_String(deserializer);
-    var var_requestedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
-    var var_approvedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
-    var var_mountReasons = sse_decode_Map_String_Map_String_String_None_None(
-      deserializer,
-    );
     var var_requestedCapabilities = sse_decode_list_String(deserializer);
     var var_approvedCapabilities = sse_decode_list_String(deserializer);
     var var_capabilityReasons =
@@ -9678,20 +9553,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       version: var_version,
       entry: var_entry,
       iconDataUrl: var_iconDataUrl,
-      scope: var_scope,
       description: var_description,
       uiKit: var_uiKit,
       launchType: var_launchType,
-      availability: var_availability,
       sourcePath: var_sourcePath,
       installStatus: var_installStatus,
       installedHashHex: var_installedHashHex,
       sourceHashHex: var_sourceHashHex,
       permissionSetHashHex: var_permissionSetHashHex,
       httpHosts: var_httpHosts,
-      requestedMounts: var_requestedMounts,
-      approvedMounts: var_approvedMounts,
-      mountReasons: var_mountReasons,
       requestedCapabilities: var_requestedCapabilities,
       approvedCapabilities: var_approvedCapabilities,
       capabilityReasons: var_capabilityReasons,
@@ -10072,7 +9942,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
     var var_unitId = sse_decode_opt_String(deserializer);
     var var_unitKind = sse_decode_opt_box_autoadd_unit_kind_dto(deserializer);
-    var var_targetSpaceHex = sse_decode_opt_String(deserializer);
     var var_callerPid = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_callerIsGui = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_workerPid = sse_decode_opt_box_autoadd_u_64(deserializer);
@@ -10085,7 +9954,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourceSpaceHex: var_sourceSpaceHex,
       unitId: var_unitId,
       unitKind: var_unitKind,
-      targetSpaceHex: var_targetSpaceHex,
       callerPid: var_callerPid,
       callerIsGui: var_callerIsGui,
       workerPid: var_workerPid,
@@ -10235,7 +10103,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
     var var_unitId = sse_decode_String(deserializer);
     var var_unitKind = sse_decode_unit_kind_dto(deserializer);
-    var var_contextDomainHex = sse_decode_String(deserializer);
     var var_contracts = sse_decode_list_String(deserializer);
     return ServiceInstanceInfoDto(
       instanceId: var_instanceId,
@@ -10244,7 +10111,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourceSpaceHex: var_sourceSpaceHex,
       unitId: var_unitId,
       unitKind: var_unitKind,
-      contextDomainHex: var_contextDomainHex,
       contracts: var_contracts,
     );
   }
@@ -10376,6 +10242,23 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return ShellPtyStatusDto.values[inner];
+  }
+
+  @protected
+  SpaceBindingDto sse_decode_space_binding_dto(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_kind = sse_decode_space_binding_kind_dto(deserializer);
+    var var_spaceHexes = sse_decode_list_String(deserializer);
+    return SpaceBindingDto(kind: var_kind, spaceHexes: var_spaceHexes);
+  }
+
+  @protected
+  SpaceBindingKindDto sse_decode_space_binding_kind_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return SpaceBindingKindDto.values[inner];
   }
 
   @protected
@@ -10525,11 +10408,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       deserializer,
     );
     var var_handle = sse_decode_opt_box_autoadd_picked_handle_dto(deserializer);
+    var var_spaceBinding = sse_decode_opt_box_autoadd_space_binding_dto(
+      deserializer,
+    );
     return SubjectGrantItemDto(
       target: var_target,
       state: var_state,
       persistence: var_persistence,
       handle: var_handle,
+      spaceBinding: var_spaceBinding,
     );
   }
 
@@ -10539,25 +10426,21 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_actorHex = sse_decode_String(deserializer);
-    var var_contextDomainHex = sse_decode_String(deserializer);
     var var_packageRefKey = sse_decode_String(deserializer);
     var var_appId = sse_decode_String(deserializer);
     var var_sourceSpaceHex = sse_decode_opt_String(deserializer);
     var var_unitId = sse_decode_String(deserializer);
     var var_appName = sse_decode_Map_String_String_None(deserializer);
     var var_iconDataUrl = sse_decode_opt_String(deserializer);
-    var var_scope = sse_decode_domain_kind_dto(deserializer);
     var var_entries = sse_decode_list_subject_grant_item_dto(deserializer);
     return SubjectPermissionsDto(
       actorHex: var_actorHex,
-      contextDomainHex: var_contextDomainHex,
       packageRefKey: var_packageRefKey,
       appId: var_appId,
       sourceSpaceHex: var_sourceSpaceHex,
       unitId: var_unitId,
       appName: var_appName,
       iconDataUrl: var_iconDataUrl,
-      scope: var_scope,
       entries: var_entries,
     );
   }
@@ -11013,17 +10896,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  void sse_encode_app_mount_spec_dto(
-    AppMountSpecDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.mountPoint, serializer);
-    sse_encode_String(self.spaceSubpath, serializer);
-    sse_encode_bool(self.writable, serializer);
-  }
-
-  @protected
   void sse_encode_approver_pairing_dto(
     ApproverPairingDto self,
     SseSerializer serializer,
@@ -11273,6 +11145,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_box_autoadd_space_binding_dto(
+    SpaceBindingDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_space_binding_dto(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_16(self, serializer);
@@ -11424,15 +11305,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_device_status_dto(
     DeviceStatusDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
-  void sse_encode_domain_kind_dto(
-    DomainKindDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -11646,9 +11518,9 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_process_kind_dto(self.kind, serializer);
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
+    sse_encode_String(self.personalSpaceHex, serializer);
     sse_encode_Map_String_String_None(self.name, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
-    sse_encode_domain_kind_dto(self.scope, serializer);
     sse_encode_bool(self.uiKit, serializer);
     sse_encode_launch_type_dto(self.launchType, serializer);
     sse_encode_String(self.treeHashHex, serializer);
@@ -11690,18 +11562,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_app_bundle_file_dto(item, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_list_app_mount_spec_dto(
-    List<AppMountSpecDto> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    for (final item in self) {
-      sse_encode_app_mount_spec_dto(item, serializer);
     }
   }
 
@@ -12480,6 +12340,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_space_binding_dto(
+    SpaceBindingDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_space_binding_dto(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -12562,15 +12435,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
-  void sse_encode_package_availability_dto(
-    PackageAvailabilityDto self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
   void sse_encode_package_install_status_dto(
     PackageInstallStatusDto self,
     SseSerializer serializer,
@@ -12591,23 +12455,15 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.version, serializer);
     sse_encode_String(self.entry, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
-    sse_encode_domain_kind_dto(self.scope, serializer);
     sse_encode_opt_Map_String_String_None(self.description, serializer);
     sse_encode_bool(self.uiKit, serializer);
     sse_encode_launch_type_dto(self.launchType, serializer);
-    sse_encode_package_availability_dto(self.availability, serializer);
     sse_encode_String(self.sourcePath, serializer);
     sse_encode_package_install_status_dto(self.installStatus, serializer);
     sse_encode_opt_String(self.installedHashHex, serializer);
     sse_encode_opt_String(self.sourceHashHex, serializer);
     sse_encode_opt_String(self.permissionSetHashHex, serializer);
     sse_encode_list_String(self.httpHosts, serializer);
-    sse_encode_list_app_mount_spec_dto(self.requestedMounts, serializer);
-    sse_encode_list_app_mount_spec_dto(self.approvedMounts, serializer);
-    sse_encode_Map_String_Map_String_String_None_None(
-      self.mountReasons,
-      serializer,
-    );
     sse_encode_list_String(self.requestedCapabilities, serializer);
     sse_encode_list_String(self.approvedCapabilities, serializer);
     sse_encode_Map_String_Map_String_String_None_None(
@@ -12917,7 +12773,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
     sse_encode_opt_String(self.unitId, serializer);
     sse_encode_opt_box_autoadd_unit_kind_dto(self.unitKind, serializer);
-    sse_encode_opt_String(self.targetSpaceHex, serializer);
     sse_encode_opt_box_autoadd_u_64(self.callerPid, serializer);
     sse_encode_opt_box_autoadd_bool(self.callerIsGui, serializer);
     sse_encode_opt_box_autoadd_u_64(self.workerPid, serializer);
@@ -13035,7 +12890,6 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
     sse_encode_String(self.unitId, serializer);
     sse_encode_unit_kind_dto(self.unitKind, serializer);
-    sse_encode_String(self.contextDomainHex, serializer);
     sse_encode_list_String(self.contracts, serializer);
   }
 
@@ -13134,6 +12988,25 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_shell_pty_status_dto(
     ShellPtyStatusDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_space_binding_dto(
+    SpaceBindingDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_space_binding_kind_dto(self.kind, serializer);
+    sse_encode_list_String(self.spaceHexes, serializer);
+  }
+
+  @protected
+  void sse_encode_space_binding_kind_dto(
+    SpaceBindingKindDto self,
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -13245,6 +13118,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       serializer,
     );
     sse_encode_opt_box_autoadd_picked_handle_dto(self.handle, serializer);
+    sse_encode_opt_box_autoadd_space_binding_dto(self.spaceBinding, serializer);
   }
 
   @protected
@@ -13254,14 +13128,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.actorHex, serializer);
-    sse_encode_String(self.contextDomainHex, serializer);
     sse_encode_String(self.packageRefKey, serializer);
     sse_encode_String(self.appId, serializer);
     sse_encode_opt_String(self.sourceSpaceHex, serializer);
     sse_encode_String(self.unitId, serializer);
     sse_encode_Map_String_String_None(self.appName, serializer);
     sse_encode_opt_String(self.iconDataUrl, serializer);
-    sse_encode_domain_kind_dto(self.scope, serializer);
     sse_encode_list_subject_grant_item_dto(self.entries, serializer);
   }
 

@@ -44,7 +44,11 @@ import {
   type SpaceChannelSummary,
 } from "./chatModel.ts";
 
-export const SPACE_CHANNELS_ROOT = "/data/channels";
+export const SPACE_CHANNELS_ROOT = "/data/Chats";
+
+export function spaceChannelsRoot(spaceHex: string): string {
+  return `/spaces/${spaceHex.trim().toLowerCase()}/data/Chats`;
+}
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const textDecoder = new TextDecoder();
 const HEX_64_RE = /^[0-9a-f]{64}$/;
@@ -314,7 +318,7 @@ export async function listDirectMessageSpaces(params: {
     if (sp.isPersonal || sp.memberCount !== 2) continue;
     const hex = String(sp.spaceHex || "").trim().toLowerCase();
     if (!HEX_64_RE.test(hex)) continue;
-    const channelsRoot = `/spaces/${hex}/data/channels`;
+    const channelsRoot = spaceChannelsRoot(hex);
     await ensureGeneralChannel(vfs, sp.canWrite, channelsRoot, defaultChannelTitle);
     const rootPath = `${channelsRoot}/general`;
     let createdAtMs = 0;

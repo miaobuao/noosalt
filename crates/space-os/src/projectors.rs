@@ -561,12 +561,6 @@ pub enum DirOpV1 {
     RemoveEntry {
         entry_subkey: SubkeyClaimV1,
     },
-    InitializeSpace {
-        space_name: Option<SpaceName>,
-    },
-    RenameSpace {
-        space_name: SpaceName,
-    },
 }
 
 impl WireValue for DirOpV1 {
@@ -603,18 +597,6 @@ impl WireValue for DirOpV1 {
                 encoder.unsigned(2);
                 entry_subkey.encode(encoder);
             }
-            Self::InitializeSpace { space_name } => {
-                encoder.array(3);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(3);
-                encoder.text(space_name.as_deref().unwrap_or(""));
-            }
-            Self::RenameSpace { space_name } => {
-                encoder.array(3);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(4);
-                encoder.text(space_name.as_str());
-            }
         }
     }
 
@@ -637,18 +619,6 @@ impl WireValue for DirOpV1 {
             }),
             (2, 3) => Ok(Self::RemoveEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
-            }),
-            (3, 3) => {
-                let raw = decoder.text(SpaceName::MAX_BYTES)?;
-                let space_name = if raw.is_empty() {
-                    None
-                } else {
-                    Some(SpaceName::parse(raw)?)
-                };
-                Ok(Self::InitializeSpace { space_name })
-            }
-            (4, 3) => Ok(Self::RenameSpace {
-                space_name: SpaceName::parse(decoder.text(SpaceName::MAX_BYTES)?)?,
             }),
             _ => Err(DecodeError::InvalidValue),
         }
@@ -684,7 +654,6 @@ pub struct DirEntryView {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirProjection {
-    pub space_name: Option<SpaceName>,
     pub entries: Vec<DirEntryView>,
 }
 
@@ -719,8 +688,6 @@ pub fn project_dir(
     let scope_by_rid: BTreeMap<RecordId, RefScope> =
         records.iter().map(|r| (r.record_id, r.scope)).collect();
 
-    let mut space_names: Vec<(u64, RecordId, SpaceName)> = Vec::new();
-    let mut space_superseded: BTreeSet<RecordId> = BTreeSet::new();
     let mut meta_by_subkey: BTreeMap<SubkeyId, EntryMeta> = BTreeMap::new();
     // Active (name-bearing) records per entry subkey
     let mut versions_by_subkey: BTreeMap<SubkeyId, BTreeMap<RecordId, DirVersion>> =
@@ -760,17 +727,6 @@ pub fn project_dir(
         let retained_refs = rec.plaintext.retained_refs().as_slice().to_vec();
 
         match op {
-            DirOpV1::InitializeSpace { space_name } => {
-                if let Some(name) = space_name {
-                    space_names.push((h, rec.record_id, name));
-                }
-            }
-            DirOpV1::RenameSpace { space_name: name } => {
-                for &p in rec.signed.context.parents.iter() {
-                    space_superseded.insert(p);
-                }
-                space_names.push((h, rec.record_id, name));
-            }
             DirOpV1::CreateEntry {
                 entry_subkey,
                 name,
@@ -855,12 +811,6 @@ pub fn project_dir(
         }
     }
 
-    let space_name = space_names
-        .into_iter()
-        .filter(|(_, rid, _)| !space_superseded.contains(rid))
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, _, n)| n);
-
     let mut entries = Vec::new();
     for (sid, meta) in meta_by_subkey {
         let sup = superseded_by_subkey.get(&sid);
@@ -911,10 +861,7 @@ pub fn project_dir(
             .then_with(|| a.subkey_id.cmp(&b.subkey_id))
     });
 
-    DirProjection {
-        space_name,
-        entries,
-    }
+    DirProjection { entries }
 }
 
 // ==================== 3. core.log@1 Projector (Monotonic Redact-Wins) ====================

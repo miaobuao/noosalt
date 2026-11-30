@@ -19,9 +19,9 @@ class HostLaunchedProcess {
   final int? ppid;
   final String appId;
   final String? sourceSpaceHex;
+  final String personalSpaceHex;
   final Map<String, String> name;
   final String? iconDataUrl;
-  final String scope;
   final bool uiKit;
   final String launchType;
   final String treeHashHex;
@@ -37,9 +37,9 @@ class HostLaunchedProcess {
     required this.ppid,
     required this.appId,
     required this.sourceSpaceHex,
+    required this.personalSpaceHex,
     required this.name,
     required this.iconDataUrl,
-    required this.scope,
     required this.uiKit,
     required this.launchType,
     required this.treeHashHex,

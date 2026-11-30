@@ -45,6 +45,7 @@ import {
   type WorkspaceFolderRef,
 } from "../domain/types";
 import { buildScratchDirPath } from "../config/workspaceStore";
+import { findAgentHomeMount, setActiveAgentHomeRoot } from "../config/homeRoot";
 import { isWorkspaceHandleMount } from "../context/workspaceContext";
 import type {
   WorkspaceModalState,
@@ -454,13 +455,14 @@ export function useAgentState() {
       .join("|"),
   );
   const mountsReady = createMemo(() => Array.isArray(meta().mounts));
-  const hasHomeMount = createMemo(() =>
-    (meta().mounts ?? []).some((m) => m.mountPoint === "/data" && m.writable),
+  const homeMountInfo = createMemo(() =>
+    findAgentHomeMount(meta().mounts, meta().env?.personalSpaceHex),
   );
-  const hasScratchMount = createMemo(() =>
-    (meta().mounts ?? []).some(
-      (m) => (m.mountPoint === "/data" || m.mountPoint === "/var") && m.writable,
-    ),
+  const hasHomeMount = createMemo(() => Boolean(homeMountInfo()?.writable));
+  const hasScratchMount = createMemo(
+    () =>
+      hasHomeMount() ||
+      (meta().mounts ?? []).some((m) => m.mountPoint === "/var" && m.writable),
   );
   const spaceNamesByHex = createMemo<Record<string, string>>(() => {
     const map: Record<string, string> = {};
@@ -2493,8 +2495,12 @@ export function useAgentState() {
       if (disposed) return;
 
       setSidebarPrefOpen(prefs.sidebarOpen);
-      const hasHome = (initMeta.mounts ?? []).some((m) => m.mountPoint === "/data");
-      k.require(TOKENS.config).setHasHomeMount(hasHome);
+      const initHomeMount = findAgentHomeMount(
+        initMeta.mounts,
+        initMeta.env?.personalSpaceHex,
+      );
+      const hasHome = Boolean(initHomeMount?.writable);
+      k.require(TOKENS.config).setHomeRoot(hasHome ? initHomeMount!.mountPoint : null);
       if (!userSelectedStorage) {
         const target: SessionStorageMode = hasHome ? "home" : "local";
         k.require(TOKENS.threads).setStorageMode(target);
@@ -2630,21 +2636,24 @@ export function useAgentState() {
     });
   });
 
-  let prevHomeMounted: boolean | null = null;
+  let prevHomeRoot: string | null | undefined = undefined;
   createEffect(() => {
     const ready = mountsReady();
-    const home = hasHomeMount();
+    const mount = homeMountInfo();
+    const homeRoot = mount?.writable ? mount.mountPoint : null;
+    const home = homeRoot !== null;
     const k = kernel();
     if (!ready) return;
     untrack(() => {
-      const flipped = prevHomeMounted !== null && prevHomeMounted !== home;
-      prevHomeMounted = home;
+      const flipped = prevHomeRoot !== undefined && prevHomeRoot !== homeRoot;
+      prevHomeRoot = homeRoot;
+      setActiveAgentHomeRoot(homeRoot);
       if (!k) {
         if (!userSelectedStorage) setStorageMode(home ? "home" : "local");
         return;
       }
       const cfg = k.require(TOKENS.config);
-      cfg.setHasHomeMount(home);
+      cfg.setHomeRoot(homeRoot);
       if (flipped) {
         void cfg.refreshAll().then(() => syncConfigSignals(k));
         void k.optional(TOKENS.skills)?.refresh();

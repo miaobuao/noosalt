@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class ActiveOpenPreferenceDto {
   final BindingScopeDto scope;
@@ -53,31 +53,6 @@ class AppBundleFileDto {
           bytes == other.bytes;
 }
 
-class AppMountSpecDto {
-  final String mountPoint;
-  final String spaceSubpath;
-  final bool writable;
-
-  const AppMountSpecDto({
-    required this.mountPoint,
-    required this.spaceSubpath,
-    required this.writable,
-  });
-
-  @override
-  int get hashCode =>
-      mountPoint.hashCode ^ spaceSubpath.hashCode ^ writable.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AppMountSpecDto &&
-          runtimeType == other.runtimeType &&
-          mountPoint == other.mountPoint &&
-          spaceSubpath == other.spaceSubpath &&
-          writable == other.writable;
-}
-
 enum BindingMatchKindDto { contract, extension_, mimeExact, mimeFamily }
 
 enum BindingScopeDto { global, space }
@@ -112,8 +87,6 @@ class CommittedOpenDto {
           pid == other.pid &&
           target == other.target;
 }
-
-enum DomainKindDto { space, home }
 
 class FileHandlerDto {
   final String id;
@@ -222,9 +195,9 @@ class LaunchedProcessDto {
   final ProcessKindDto kind;
   final String appId;
   final String? sourceSpaceHex;
+  final String personalSpaceHex;
   final Map<String, String> name;
   final String? iconDataUrl;
-  final DomainKindDto scope;
   final bool uiKit;
   final LaunchTypeDto launchType;
   final String treeHashHex;
@@ -241,9 +214,9 @@ class LaunchedProcessDto {
     required this.kind,
     required this.appId,
     this.sourceSpaceHex,
+    required this.personalSpaceHex,
     required this.name,
     this.iconDataUrl,
-    required this.scope,
     required this.uiKit,
     required this.launchType,
     required this.treeHashHex,
@@ -262,9 +235,9 @@ class LaunchedProcessDto {
       kind.hashCode ^
       appId.hashCode ^
       sourceSpaceHex.hashCode ^
+      personalSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
-      scope.hashCode ^
       uiKit.hashCode ^
       launchType.hashCode ^
       treeHashHex.hashCode ^
@@ -285,9 +258,9 @@ class LaunchedProcessDto {
           kind == other.kind &&
           appId == other.appId &&
           sourceSpaceHex == other.sourceSpaceHex &&
+          personalSpaceHex == other.personalSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
-          scope == other.scope &&
           uiKit == other.uiKit &&
           launchType == other.launchType &&
           treeHashHex == other.treeHashHex &&
@@ -446,14 +419,6 @@ class OpenTargetDto {
           writable == other.writable;
 }
 
-enum PackageAvailabilityDto {
-  global,
-  spaceScoped;
-
-  static Future<PackageAvailabilityDto> default_() => GuiBridgeLib.instance.api
-      .crateApiDtoRuntimePackageAvailabilityDtoDefault();
-}
-
 enum PackageInstallStatusDto { notInstalled, installed, updateAvailable }
 
 class PackageSummaryDto {
@@ -463,20 +428,15 @@ class PackageSummaryDto {
   final String version;
   final String entry;
   final String? iconDataUrl;
-  final DomainKindDto scope;
   final Map<String, String>? description;
   final bool uiKit;
   final LaunchTypeDto launchType;
-  final PackageAvailabilityDto availability;
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
   final String? installedHashHex;
   final String? sourceHashHex;
   final String? permissionSetHashHex;
   final List<String> httpHosts;
-  final List<AppMountSpecDto> requestedMounts;
-  final List<AppMountSpecDto> approvedMounts;
-  final Map<String, Map<String, String>> mountReasons;
   final List<String> requestedCapabilities;
   final List<String> approvedCapabilities;
   final Map<String, Map<String, String>> capabilityReasons;
@@ -492,20 +452,15 @@ class PackageSummaryDto {
     required this.version,
     required this.entry,
     this.iconDataUrl,
-    required this.scope,
     this.description,
     required this.uiKit,
     required this.launchType,
-    required this.availability,
     required this.sourcePath,
     required this.installStatus,
     this.installedHashHex,
     this.sourceHashHex,
     this.permissionSetHashHex,
     required this.httpHosts,
-    required this.requestedMounts,
-    required this.approvedMounts,
-    required this.mountReasons,
     required this.requestedCapabilities,
     required this.approvedCapabilities,
     required this.capabilityReasons,
@@ -523,20 +478,15 @@ class PackageSummaryDto {
       version.hashCode ^
       entry.hashCode ^
       iconDataUrl.hashCode ^
-      scope.hashCode ^
       description.hashCode ^
       uiKit.hashCode ^
       launchType.hashCode ^
-      availability.hashCode ^
       sourcePath.hashCode ^
       installStatus.hashCode ^
       installedHashHex.hashCode ^
       sourceHashHex.hashCode ^
       permissionSetHashHex.hashCode ^
       httpHosts.hashCode ^
-      requestedMounts.hashCode ^
-      approvedMounts.hashCode ^
-      mountReasons.hashCode ^
       requestedCapabilities.hashCode ^
       approvedCapabilities.hashCode ^
       capabilityReasons.hashCode ^
@@ -556,20 +506,15 @@ class PackageSummaryDto {
           version == other.version &&
           entry == other.entry &&
           iconDataUrl == other.iconDataUrl &&
-          scope == other.scope &&
           description == other.description &&
           uiKit == other.uiKit &&
           launchType == other.launchType &&
-          availability == other.availability &&
           sourcePath == other.sourcePath &&
           installStatus == other.installStatus &&
           installedHashHex == other.installedHashHex &&
           sourceHashHex == other.sourceHashHex &&
           permissionSetHashHex == other.permissionSetHashHex &&
           httpHosts == other.httpHosts &&
-          requestedMounts == other.requestedMounts &&
-          approvedMounts == other.approvedMounts &&
-          mountReasons == other.mountReasons &&
           requestedCapabilities == other.requestedCapabilities &&
           approvedCapabilities == other.approvedCapabilities &&
           capabilityReasons == other.capabilityReasons &&
@@ -867,6 +812,26 @@ class ServiceSpecDto {
           triggers == other.triggers;
 }
 
+class SpaceBindingDto {
+  final SpaceBindingKindDto kind;
+  final List<String> spaceHexes;
+
+  const SpaceBindingDto({required this.kind, required this.spaceHexes});
+
+  @override
+  int get hashCode => kind.hashCode ^ spaceHexes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpaceBindingDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          spaceHexes == other.spaceHexes;
+}
+
+enum SpaceBindingKindDto { all, selected }
+
 class SpacePickerEntryDto {
   final String name;
   final String path;
@@ -900,17 +865,23 @@ class SubjectGrantItemDto {
   final PermissionStateDto state;
   final PermissionPersistenceDto? persistence;
   final PickedHandleDto? handle;
+  final SpaceBindingDto? spaceBinding;
 
   const SubjectGrantItemDto({
     required this.target,
     required this.state,
     this.persistence,
     this.handle,
+    this.spaceBinding,
   });
 
   @override
   int get hashCode =>
-      target.hashCode ^ state.hashCode ^ persistence.hashCode ^ handle.hashCode;
+      target.hashCode ^
+      state.hashCode ^
+      persistence.hashCode ^
+      handle.hashCode ^
+      spaceBinding.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -920,45 +891,40 @@ class SubjectGrantItemDto {
           target == other.target &&
           state == other.state &&
           persistence == other.persistence &&
-          handle == other.handle;
+          handle == other.handle &&
+          spaceBinding == other.spaceBinding;
 }
 
 class SubjectPermissionsDto {
   final String actorHex;
-  final String contextDomainHex;
   final String packageRefKey;
   final String appId;
   final String? sourceSpaceHex;
   final String unitId;
   final Map<String, String> appName;
   final String? iconDataUrl;
-  final DomainKindDto scope;
   final List<SubjectGrantItemDto> entries;
 
   const SubjectPermissionsDto({
     required this.actorHex,
-    required this.contextDomainHex,
     required this.packageRefKey,
     required this.appId,
     this.sourceSpaceHex,
     required this.unitId,
     required this.appName,
     this.iconDataUrl,
-    required this.scope,
     required this.entries,
   });
 
   @override
   int get hashCode =>
       actorHex.hashCode ^
-      contextDomainHex.hashCode ^
       packageRefKey.hashCode ^
       appId.hashCode ^
       sourceSpaceHex.hashCode ^
       unitId.hashCode ^
       appName.hashCode ^
       iconDataUrl.hashCode ^
-      scope.hashCode ^
       entries.hashCode;
 
   @override
@@ -967,14 +933,12 @@ class SubjectPermissionsDto {
       other is SubjectPermissionsDto &&
           runtimeType == other.runtimeType &&
           actorHex == other.actorHex &&
-          contextDomainHex == other.contextDomainHex &&
           packageRefKey == other.packageRefKey &&
           appId == other.appId &&
           sourceSpaceHex == other.sourceSpaceHex &&
           unitId == other.unitId &&
           appName == other.appName &&
           iconDataUrl == other.iconDataUrl &&
-          scope == other.scope &&
           entries == other.entries;
 }
 

@@ -1,5 +1,6 @@
 import {
   isSpaceKernelError,
+  personalConfigPath,
   type BindingEntry,
   type BindingMatchKind,
   type CallOptions,
@@ -12,7 +13,10 @@ import {
   type VfsWriteSession,
 } from "@spacekernel/sdk";
 
-export const STORE_SYNC_PATH = "/data/store-sync.json";
+export function storeSyncPath(personalSpaceHex: string): string {
+  return personalConfigPath(personalSpaceHex, "app-store", "store-sync.json");
+}
+
 export const PRIVILEGED_SURFACE_WM = "sys.surface.wm@1";
 export const PRIVILEGED_SURFACE_FILES = "sys.surface.files@1";
 
@@ -595,28 +599,26 @@ export interface LoadStoreSyncResult {
 
 async function readAndMergeStoreSyncTips(
   vfs: StoreSyncVfsAdapter,
+  personalSpaceHex: string,
   opts?: CallOptions,
-): Promise<{ doc: StoreSyncDocument; tips: VfsFileTip[] }> {
+): Promise<{ doc: StoreSyncDocument; tips: VfsFileTip[]; path: string }> {
+  const path = storeSyncPath(personalSpaceHex);
   let tips: VfsFileTip[];
   try {
-    tips = await vfs.readTips(STORE_SYNC_PATH, opts);
+    tips = await vfs.readTips(path, opts);
   } catch (err) {
     if (hasErrorCode(err, "NotFound")) {
-      return { doc: emptyStoreSyncDocument(), tips: [] };
+      return { doc: emptyStoreSyncDocument(), tips: [], path };
     }
     throw err;
   }
   if (!tips || tips.length === 0) {
-    return { doc: emptyStoreSyncDocument(), tips: [] };
+    return { doc: emptyStoreSyncDocument(), tips: [], path };
   }
 
   const docs: StoreSyncDocument[] = [];
   for (const tip of tips) {
-    const rawText = await vfs.readVersionText(
-      STORE_SYNC_PATH,
-      tip.versionHex,
-      opts,
-    );
+    const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
     try {
       docs.push(parseStoreSyncDocument(JSON.parse(rawText)));
     } catch {
@@ -624,18 +626,23 @@ async function readAndMergeStoreSyncTips(
     }
   }
 
-  return { doc: mergeStoreSyncDocuments(docs), tips };
+  return { doc: mergeStoreSyncDocuments(docs), tips, path };
 }
 
 export async function loadAndReconcileStoreSync(
   vfs: StoreSyncVfsAdapter,
+  personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadStoreSyncResult> {
-  const { doc: merged, tips } = await readAndMergeStoreSyncTips(vfs, opts);
+  const { doc: merged, tips, path } = await readAndMergeStoreSyncTips(
+    vfs,
+    personalSpaceHex,
+    opts,
+  );
   if (tips.length > 1) {
     const parentHexes = tips.map((t) => t.versionHex);
     const mergedHex = await vfs.mergeWrite(
-      STORE_SYNC_PATH,
+      path,
       parentHexes,
       JSON.stringify(merged, null, 2),
       opts,
@@ -650,21 +657,26 @@ export async function loadAndReconcileStoreSync(
 
 export async function mutateStoreSyncDocument(
   vfs: StoreSyncVfsAdapter,
+  personalSpaceHex: string,
   mutator: (current: StoreSyncDocument) => StoreSyncDocument,
   opts?: CallOptions,
 ): Promise<StoreSyncDocument> {
-  const { doc: current, tips } = await readAndMergeStoreSyncTips(vfs, opts);
+  const { doc: current, tips, path } = await readAndMergeStoreSyncTips(
+    vfs,
+    personalSpaceHex,
+    opts,
+  );
   const next = mutator(current);
   const serialized = JSON.stringify(next, null, 2);
   if (tips.length > 0) {
     await vfs.mergeWrite(
-      STORE_SYNC_PATH,
+      path,
       tips.map((t) => t.versionHex),
       serialized,
       opts,
     );
   } else {
-    await vfs.writeText(STORE_SYNC_PATH, serialized, opts);
+    await vfs.writeText(path, serialized, opts);
   }
   return next;
 }
@@ -677,7 +689,7 @@ export interface PublishPackageResult {
 
 /**
  * Publishes a Space application bundle by streaming its directory tree from
- * `/spaces/<sourceSpaceHex>/apps/<dirName>` into `/spaces/<targetSpaceHex>/apps/<dirName>`.
+ * `/spaces/<sourceSpaceHex>/data/apps/<dirName>` into `/spaces/<targetSpaceHex>/data/apps/<dirName>`.
  */
 export async function publishPackageBetweenSpaces(
   vfs: PublishVfsAdapter,
@@ -719,11 +731,11 @@ export async function publishPackageBetweenSpaces(
       Math.floor(input.maxTotalBytes ?? MAX_PUBLISH_TOTAL_BYTES),
     ),
   );
-  const srcRoot = `/spaces/${srcHex}/apps/${dirName}`;
-  const dstRoot = `/spaces/${dstHex}/apps/${dirName}`;
+  const srcRoot = `/spaces/${srcHex}/data/apps/${dirName}`;
+  const dstRoot = `/spaces/${dstHex}/data/apps/${dirName}`;
 
   if (!input.overwrite) {
-    const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}/apps`, opts);
+    const existingTargetEntries = await vfs.readdir(`/spaces/${dstHex}/data/apps`, opts);
     if (existingTargetEntries.some((e) => e.name === dirName)) {
       throw new PublishPackageError(
         "already_exists",

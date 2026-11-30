@@ -15,7 +15,6 @@
       "zh": "管理已安装的空间应用与默认文件及契约打开方式"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -39,21 +38,23 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
+              "path": "/data/.config/app-store",
               "mode": "rw"
+            },
+            "reason": {
+              "en": "Sync your installed application catalog across devices via your personal Space",
+              "zh": "通过个人空间跨设备同步你的已安装应用清单"
             }
           },
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "apps",
+              "path": "/data/apps",
               "mode": "rw"
             },
             "reason": {
-              "en": "Scan joined Space apps/ directories to discover and publish applications",
-              "zh": "扫描已加入空间的应用目录以发现和发布应用"
+              "en": "Scan joined Space /data/apps directories to discover and publish applications",
+              "zh": "扫描已加入空间的 /data/apps 目录以发现和发布应用"
             }
           },
           {

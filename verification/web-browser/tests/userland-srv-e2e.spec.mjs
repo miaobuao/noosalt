@@ -123,7 +123,6 @@ function makeProviderManifest(appId, displayName) {
         displayName: { en: displayName, zh: displayName },
         description: { en: `${displayName} service`, zh: `${displayName} 服务` },
         icon: "assets/icon.svg",
-        scope: "space",
         units: [
           {
             id: "svc",
@@ -151,7 +150,6 @@ function makeCallerManifest() {
         displayName: { en: "Echo Caller", zh: "服务调用测试" },
         description: { en: "Space-scoped caller surface", zh: "空间调用方测试应用" },
         icon: "assets/icon.svg",
-        scope: "space",
         units: [
           {
             id: "main",
@@ -162,7 +160,7 @@ function makeCallerManifest() {
             capabilities: [
               {
                 id: "vfs:mount",
-                arguments: { scope: "current_space", node: "files", mode: "rw" },
+                arguments: { path: "/data", mode: "rw" },
                 reason: { en: "Read and write files to share over /srv", zh: "读写文件并通过 /srv 共享句柄" },
               },
               {
@@ -231,9 +229,11 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const srvSpaceHex = await membersFrame.locator("body").evaluate(async (_el, peer) => {
     const spaces = await globalThis.spacekernel.spaces.list();
     const shared = spaces.find((s) => !s.isPersonal && s.name === "SrvSpace");
+    const personal = spaces.find((s) => s.isPersonal);
     if (!shared) throw new Error("SrvSpace not found in spaces.list");
+    if (!personal) throw new Error("Personal Space not found in spaces.list");
     await globalThis.spacekernel.vfs.writeText(
-      "/data/member_aliases.json",
+      `/spaces/${personal.spaceHex}/data/.config/members/aliases.json`,
       JSON.stringify({ version: 1, aliases: { [peer]: { alias: "Peer Private Alias", updatedAtMs: 1 } } }),
     );
     return shared.spaceHex;
@@ -289,7 +289,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const { filesFrame } = await getWorkbenchAndFilesFrames(page, "SrvSpace");
   const backdropResult = await filesFrame.locator("body").evaluate(
     async (_el, { spaceHex, pngBytes }) => {
-      const targetPath = `/spaces/${spaceHex}/files/backdrop.png`;
+      const targetPath = `/spaces/${spaceHex}/data/backdrop.png`;
       await globalThis.spacekernel.vfs.writeBytes(targetPath, new Uint8Array(pngBytes));
       const conn = await globalThis.spacekernel.srv.connect({
         kind: "contract",
@@ -332,7 +332,8 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
           await globalThis.spacekernel.vfs.writeText(`${dir}/${rel}`, text);
         }
       };
-      const base = `/spaces/${spaceHex}/apps`;
+      const base = `/spaces/${spaceHex}/data/apps`;
+      await globalThis.spacekernel.vfs.mkdir(base, { writePolicy: "managers_only" }).catch(() => {});
       await writeApp(`${base}/org.e2e.alpha`, {
         "package.json": alphaPkg,
         "worker.js": alphaWorker,
@@ -384,11 +385,9 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     await sleep(120);
   }
 
-  // 6. Launch Space-scoped org.e2e.caller -> test unified Grant Sheet, Alpha provider,
+  // 6. Launch org.e2e.caller -> test unified Grant Sheet, Alpha provider,
   //    handle isolation & auto-unmount, streaming chunks, and AbortSignal cancellation.
-  const { appFrame: callerFrame } = await launchApp(page, workbenchFrame, "org.e2e.caller", {
-    spaceName: "SrvSpace",
-  });
+  const { appFrame: callerFrame } = await launchApp(page, workbenchFrame, "org.e2e.caller");
   await callerFrame.locator('[data-testid="caller-ready"]').waitFor({ state: "visible", timeout: 15000 });
   await callerFrame.locator("body").evaluate(async () => {
     const deadline = Date.now() + 10000;
@@ -417,8 +416,9 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   const grantAlpha = await grantAlphaPromise;
   assert.equal(grantAlpha.state, "granted");
 
-  const alphaRun = await callerFrame.locator("body").evaluate(async () => {
-    await globalThis.spacekernel.vfs.writeText("/space/secret.txt", "zero-copy-secret");
+  const alphaRun = await callerFrame.locator("body").evaluate(async (_el, spaceHex) => {
+    const secretPath = `/spaces/${spaceHex}/data/secret.txt`;
+    await globalThis.spacekernel.vfs.writeText(secretPath, "zero-copy-secret");
     const conn = await globalThis.spacekernel.srv.connect({
       kind: "contract",
       contract: "org.e2e.echo@1",
@@ -428,7 +428,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
       const inspected = await conn.call(
         "inspectHandle",
         {},
-        { handles: [{ path: "/space/secret.txt", writable: false, scope: "call" }] },
+        { handles: [{ path: secretPath, writable: false, scope: "call" }] },
       );
       const afterUnmount = await conn.call("readRawPath", {
         path: inspected.data.handlePath,
@@ -466,7 +466,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     } finally {
       await conn.close();
     }
-  });
+  }, srvSpaceHex);
 
   assert.equal(alphaRun.ping.provider, "alpha");
   assert.equal(alphaRun.ping.callerAppId, "org.e2e.caller");
@@ -489,7 +489,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   await page.getByRole("button", { name: "Apply", exact: true }).click();
   await sleep(150);
 
-  await launchApp(page, workbenchFrame, "org.e2e.caller", { spaceName: "SrvSpace" });
+  await launchApp(page, workbenchFrame, "org.e2e.caller");
   const revokedErr = await callerFrame.locator("body").evaluate(async () => {
     try {
       await globalThis.spacekernel.srv.connect({
@@ -512,7 +512,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
   await page.getByRole("button", { name: "Apply", exact: true }).click();
   await sleep(150);
 
-  await launchApp(page, workbenchFrame, "org.e2e.caller", { spaceName: "SrvSpace" });
+  await launchApp(page, workbenchFrame, "org.e2e.caller");
   const grantBetaPromise = callerFrame.locator("body").evaluate(() =>
     globalThis.spacekernel.permissions.request({
       kind: "capability",
@@ -565,7 +565,7 @@ test("durable /open/<handle> directory picker survives folder rename and full br
     const spaces = await globalThis.spacekernel.spaces.list();
     const shared = spaces.find((s) => !s.isPersonal && s.name === "HandleSpace");
     if (!shared) throw new Error("HandleSpace not found");
-    const dir = `/spaces/${shared.spaceHex}/files/notes-v1`;
+    const dir = `/spaces/${shared.spaceHex}/data/notes-v1`;
     await globalThis.spacekernel.vfs.mkdir(dir);
     await globalThis.spacekernel.vfs.writeText(`${dir}/keep.txt`, "persisted-across-reload");
     return shared.spaceHex;
@@ -611,8 +611,8 @@ test("durable /open/<handle> directory picker survives folder rename and full br
   await launchApp(page, workbenchFrame, "sys.files");
   await filesFrame.locator("body").evaluate(async (_el, spHex) => {
     await globalThis.spacekernel.vfs.rename(
-      `/spaces/${spHex}/files/notes-v1`,
-      `/spaces/${spHex}/files/notes-renamed`,
+      `/spaces/${spHex}/data/notes-v1`,
+      `/spaces/${spHex}/data/notes-renamed`,
     );
   }, spaceHex);
 

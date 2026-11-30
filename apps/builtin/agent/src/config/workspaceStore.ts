@@ -14,6 +14,7 @@ import {
 } from "../domain/types.ts";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../storage/spaceSyncedFile.ts";
 import { generateUuid } from "../utils/id.ts";
+import { extractAgentHomeSubpath, resolveHomeBase } from "./homeRoot.ts";
 
 export const WORKSPACES_SCHEMA_VERSION = 1 as const;
 
@@ -37,12 +38,12 @@ export class WorkspaceStoreVersionError extends Error {
   }
 }
 
-export function workspaceConfigDir(hasHomeMount: boolean): string {
-  return hasHomeMount ? "/data/config" : "/var/config";
+export function workspaceConfigDir(hasHomeMount: boolean, homeRoot?: string | null): string {
+  return hasHomeMount ? `${resolveHomeBase(homeRoot)}/config` : "/var/config";
 }
 
-export function workspaceConfigPath(hasHomeMount: boolean): string {
-  return `${workspaceConfigDir(hasHomeMount)}/workspaces.json`;
+export function workspaceConfigPath(hasHomeMount: boolean, homeRoot?: string | null): string {
+  return `${workspaceConfigDir(hasHomeMount, homeRoot)}/workspaces.json`;
 }
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
@@ -67,7 +68,7 @@ export function sanitizeSlug(raw: string, fallback = "folder"): string {
 }
 
 /**
- * Generates a deterministic, single-segment directory path under `/data/scratch/`
+ * Generates a deterministic, single-segment directory path under `<homeRoot>/scratch/`
  * (or `/var/scratch/` in local-only mode) for an unattached (scratch) conversation,
  * mirroring T3 Code's per-thread scratch directories.
  */
@@ -75,13 +76,15 @@ export function buildScratchDirPath(
   threadId: string,
   tsMs = Date.now(),
   base: "data" | "var" = "data",
+  homeRoot?: string | null,
 ): string {
   const date = new Date(Number.isFinite(tsMs) ? tsMs : Date.now());
   const yyyy = String(date.getUTCFullYear());
   const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(date.getUTCDate()).padStart(2, "0");
   const suffix = sanitizeSlug(threadId.replace(/^thr_/, "").slice(0, 12), "chat");
-  return `/${base}/scratch/${yyyy}-${mm}-${dd}-${suffix}`;
+  const root = base === "var" ? "/var" : resolveHomeBase(homeRoot);
+  return `${root}/scratch/${yyyy}-${mm}-${dd}-${suffix}`;
 }
 
 export function isScratchDirPath(raw: string | null | undefined): boolean {
@@ -91,12 +94,16 @@ export function isScratchDirPath(raw: string | null | undefined): boolean {
 
 export function normalizeScratchPath(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  for (const prefix of ["/data/scratch/", "/var/scratch/"]) {
-    if (trimmed.startsWith(prefix)) {
-      const rest = trimmed.slice(prefix.length);
-      if (!rest || rest.includes("/") || rest === "." || rest === "..") return null;
-      return `${prefix}${rest}`;
-    }
+  if (trimmed.startsWith("/var/scratch/")) {
+    const rest = trimmed.slice("/var/scratch/".length);
+    if (!rest || rest.includes("/") || rest === "." || rest === "..") return null;
+    return `/var/scratch/${rest}`;
+  }
+  const home = extractAgentHomeSubpath(trimmed);
+  if (home && home.subpath.startsWith("/scratch/")) {
+    const rest = home.subpath.slice("/scratch/".length);
+    if (!rest || rest.includes("/") || rest === "." || rest === "..") return null;
+    return `${home.root}/scratch/${rest}`;
   }
   return null;
 }

@@ -9,25 +9,6 @@ use space_vfs::{
 
 use super::AppManifest;
 
-const RESERVED_APP_PREFIXES: &[&str] = &[
-    "/sys", "/local", "/open", "/app", "/var", "/dev", "/data", "/spaces", "/domains", "/ctx",
-    "/etc", "/home",
-];
-
-pub fn validate_app_mount_point(mount_point: &str) -> Result<VfsPath, VfsError> {
-    let mp = VfsPath::parse(mount_point)?;
-    if mp.is_root() {
-        return Err(VfsError::PermissionDenied);
-    }
-    for reserved in RESERVED_APP_PREFIXES {
-        let res_path = VfsPath::parse(reserved)?;
-        if mp.strip_prefix(&res_path).is_some() {
-            return Err(VfsError::PermissionDenied);
-        }
-    }
-    Ok(mp)
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VfsError>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]

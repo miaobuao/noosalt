@@ -18,8 +18,8 @@ use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::member_profiles;
 use crate::runtime_services::model::*;
 use crate::runtime_services::space_meta::{
-    SpaceIconCache, clear_space_icon as clear_space_icon_vfs, resolve_space_icon_data_url,
-    set_space_icon as set_space_icon_vfs,
+    SpaceIconCache, clear_space_icon as clear_space_icon_vfs, read_space_name,
+    resolve_space_icon_data_url, set_space_icon as set_space_icon_vfs,
 };
 use crate::vfs::SpaceVfsBackend;
 
@@ -33,8 +33,7 @@ pub(in crate::runtime_services) async fn build_space_info(
     let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space);
     let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
     let name = if info.crypto_ready && !info.domain_roots.is_empty() {
-        backend
-            .space_name()
+        read_space_name(&backend)
             .await
             .ok()
             .flatten()
@@ -136,11 +135,6 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
                 "personal home space cannot be removed",
             ));
         }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of processes bound to a removed space"
-        )]
-        let _ = pm.kill_processes_for_space(space);
         icon_cache.invalidate(space);
         fabric
             .forget_domain_tree(space.default_domain())

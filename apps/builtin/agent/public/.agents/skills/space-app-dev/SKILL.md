@@ -47,7 +47,6 @@ The kernel validates `package.json` with `deny_unknown_fields` on `spaceApp`, `u
   - `displayName`: **Required `LocalizedText` object** (NEVER a plain string!), e.g. `{ "en": "Kanban", "zh": "看板" }`.
   - `description`: Optional `LocalizedText` object.
   - `icon`: Required relative path inside the package, e.g. `"assets/icon.svg"`. Supported extensions: `.svg`, `.png`, `.webp`, `.jpg`, `.jpeg`, `.gif`.
-  - `scope`: `"space"` (default — runs inside any collaborative or personal Space) or `"home"` (personal Home-scoped; can only be installed in the user's Personal Space). Use `"space"` unless building a personal cross-Space tool.
   - **Unit declaration (mutually exclusive — NEVER combine `units` with top-level single-unit fields)**:
     - **Recommended (`units` array)**: `units: [ { ... } ]` (non-empty).
     - **Single-surface shorthand**: Top-level `entry` (plus optional `uiKit`, `launchType`, `role`, `exported`, `provides`, `capabilities`, `triggers`), which expands into a single `surface` unit named `"main"`.
@@ -97,12 +96,8 @@ Every capability entry in `capabilities[]` is `{ "id": "...", "arguments"?: { ..
 
 | `id` | `arguments` | Mount / Effect | Tier & `reason` |
 | --- | --- | --- | --- |
-| `vfs:mount` | `{ "scope": "current_space", "node": "own_data", "mode": "ro" \| "rw" }` | Mounts app-private E2EE synced `/data` (required to use `/data`!). | Tier-0 (`reason` optional) |
-| `vfs:mount` | `{ "scope": "current_space", "node": "files", "mode": "ro" \| "rw", "subpath"?: "/", "mountPoint"?: "/space" }` | Mounts Space `/files` at `/space` (or custom non-reserved `mountPoint`). | Tier-2 (**`reason` required**) |
-| `vfs:mount` | `{ "scope": "current_space", "node": "members", "mode": "ro" \| "rw" }` | Mounts Space member profiles/avatars under `/etc/members`. | `ro`: Tier-1; `rw`: Tier-2 (`reason` required) |
-| `vfs:mount` | `{ "scope": "current_space", "node": "apps" \| "root", "mode": "ro" \| "rw" }` | Mounts Space `/apps` or full 5-partition root. | Tier-2 (**`reason` required**) |
-| `vfs:mount` | `{ "scope": "all_spaces", "node": "...", "mode": "ro" \| "rw" }` | `scope: "home"` packages ONLY. Mounts `/spaces/<hex>/...`. | Tier-2 (**`reason` required**) |
-| `vfs:local` | *(FORBIDDEN — omit `arguments`)* | `scope: "home"` only; read-only `/local`. | Tier-2 (**`reason` required**) |
+| `vfs:mount` | `{ "path"?: "/data/...", "mode"?: "ro" \| "rw" }` | Mounts the declared subpath across user-bound Spaces at `/spaces/<spaceHex>[<path>]`. `path` defaults to `"/"`, `mode` defaults to `"ro"`. Use `"/data/.config/<app>"` for app settings, `"/data/<folder>"` for user data, `"/.meta/members"` for member profiles, or `"/"` for full volume access. | `"/.meta/members"` (`ro`): Tier-1; all other `vfs:mount`: Tier-2 (**`reason` required**) |
+| `vfs:local` | *(FORBIDDEN — omit `arguments`)* | Read-only device-local state under `/local`. | Tier-2 (**`reason` required**) |
 | `srv:connect` | `{ "contracts": [ ... ] }` (non-empty) | Connects to kernel services/portals or userland `/srv` contracts. | See contract tiers below |
 | `io:http` | `{ "hosts": ["api.example.com", "*.example.org"] }` (or `["*"]` for public HTTPS) | Host-proxied `api.http`. No raw IPs, no `localhost`, no scheme/port/path. | Tier-2 (**`reason` required**) |
 | `io:media` | `{ "scope": "microphone" }` (optional) | Microphone capture via `api.media`. | Tier-2 (**`reason` required**) |
@@ -114,8 +109,7 @@ Every capability entry in `capabilities[]` is `{ "id": "...", "arguments"?: { ..
 - **Tier-2 (`reason` REQUIRED)**: `"kernel.spaces.read@1"`, `"kernel.domains.all.read@1"`, `"kernel.domains.governance@1"`, `"kernel.pkg.manage@1"`, `"kernel.host.prefs.read@1"`, `"kernel.host.prefs.write@1"`, `"kernel.host.assets.read@1"`, `"kernel.host.assets.write@1"`, `"kernel.wm@1"`, `"kernel.portal.security.space@1"`, `"kernel.portal.security.account@1"`, and **any userland contract** (`"org.team.svc@1"` or `"*"`).
 
 ### Hard Security Invariants (Validator Rejects Violations)
-- **Air-Gap Redline**: NEVER combine `io:http` with `vfs:local`, `vfs:mount(node: "root")`, `vfs:mount(scope: "all_spaces")`, or `kernel.domains.all.read@1`.
-- **No reserved custom `mountPoint`**: Custom `mountPoint` on `vfs:mount(current_space, files)` cannot start with `/sys`, `/local`, `/open`, `/app`, `/var`, `/dev`, `/data`, `/spaces`, `/domains`, `/ctx`, `/etc`, or `/home`.
+- **Privilege Isolation Redline**: NEVER combine raw root storage (`vfs:local`, `vfs:mount("/")`, `vfs:mount("/data")`) with host control-plane contracts (`kernel.wm@1` or `kernel.domains.governance@1`).
 - **Headless unit restriction**: `service` / `oneshot` units cannot request UI/control-plane capabilities (`kernel.portal.*`, `kernel.wm@1`, `kernel.host.*`, `kernel.spaces.read@1`, `io:media`).
 
 ## 5. Safe SVG Icon Rules
@@ -143,7 +137,7 @@ const offBack = api.nav.onBack(() => { /* handle mobile/system back */ });
 ```
 
 ### Virtual Filesystem (`api.vfs`)
-Remember: `/data/*` exists only if `vfs:mount(current_space, own_data)` is declared; `/space/*` exists only if `vfs:mount(current_space, files)` is declared; `/var/*` is always available for device-local scratch/cache (never synced); `/open/<handleId>` holds files/folders opened via `launchTarget` or `portal.pick`.
+Remember: each Space volume has two physical roots (`data/` for user files & app folders, `.meta/` for Space metadata & members). Authorized Space mounts appear at `/spaces/<spaceHex>[<path>]`; `/var/*` is always available for device-local scratch/cache (never synced); `/open/<handleId>` holds files/folders opened via `launchTarget` or `portal.pick`.
 
 - `await api.vfs.stat(path)` -> `{ path, kind: "File"|"Directory"|"AppendLog", size, readonly, versionHex?, writePolicy? }`
 - `await api.vfs.readdir(path)` -> `Array<{ name, kind, size, readonly, writePolicy? }>`
@@ -247,7 +241,6 @@ Streaming: `await api.http.stream(req, (chunkUint8Array) => { ... })` -> `{ stat
     "displayName": { "en": "Tasks", "zh": "任务看板" },
     "description": { "en": "Collaborative Space task tracker", "zh": "空间协作任务清单" },
     "icon": "assets/icon.svg",
-    "scope": "space",
     "units": [
       {
         "id": "main",
@@ -258,7 +251,11 @@ Streaming: `await api.http.stream(req, (chunkUint8Array) => { ... })` -> `{ stat
         "capabilities": [
           {
             "id": "vfs:mount",
-            "arguments": { "scope": "current_space", "node": "own_data", "mode": "rw" }
+            "arguments": { "path": "/data/Tasks", "mode": "rw" },
+            "reason": {
+              "en": "Read and update shared task boards in authorized Spaces",
+              "zh": "在已授权空间中读写协作任务看板数据"
+            }
           },
           {
             "id": "srv:connect",
@@ -405,7 +402,7 @@ jq -e --arg id "$DIR_NAME" '
 Also verify:
 1. Every `entry` file and `spaceApp.icon` file exists and is non-empty inside `<pkgDir>`.
 2. Zero inline `<script>...</script>` blocks in HTML, zero non-module `<script src=...>`, zero `import ... from "@spacekernel/sdk"`, zero `localStorage` or raw `fetch()`, and zero `on*=` inline handlers.
-3. Every Tier-2 capability (`vfs:mount` on `files`/`apps`/`root`/`all_spaces`, `io:http`, `io:media`, `io:shell`, `vfs:local`, userland `srv:connect`) has a localized `reason` object, and `io:http` is never combined with ambient bulk data capabilities.
+3. Every Tier-2 capability (`vfs:mount` other than `/.meta/members` ro, `io:http`, `io:media`, `io:shell`, `vfs:local`, userland `srv:connect`) has a localized `reason` object, and raw root storage (`vfs:local`, `vfs:mount("/")`, `vfs:mount("/data")`) is never combined with `kernel.wm@1` or `kernel.domains.governance@1`.
 
 ### Handing Off to the User for Installation
 Agent's workspace (`/open/*` or `/(data|var)/scratch/*`) is isolated from the Space's `/apps` partition, which requires `ManagersOnly` write policy for App Store discovery. After creating `<app-id>/` in the workspace, tell the user:

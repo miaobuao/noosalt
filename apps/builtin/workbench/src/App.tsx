@@ -6,8 +6,8 @@ import {
   SpaceKernelError,
   createAvatarLoader,
   getSpaceKernel,
-  homeAvatarPath,
   isSpaceKernelError,
+  memberAvatarPath,
   resolveHostAssetMedia,
   type CompositorEvent,
   type CompositorFrameCommit,
@@ -215,8 +215,13 @@ export default function App() {
         setSelfAvatarUrl(null);
         return;
       }
+      const pHex = personalSpaceHex();
+      if (!pHex) {
+        setSelfAvatarUrl(null);
+        return;
+      }
       const url = await avatarLoader.load({
-        path: homeAvatarPath(avatar.fileName),
+        path: memberAvatarPath(pHex, avatar.fileName),
         avatar,
         expectedUserHex: env().userHex ?? null,
       });
@@ -280,7 +285,7 @@ export default function App() {
     );
     const pinKey = dockPinKey({
       appId: inst.appId,
-      spaceHex: inst.domainKind === "space" ? inst.domainId.toLowerCase() : null,
+      spaceHex: null,
     });
     const el =
       bySurface ??
@@ -301,7 +306,11 @@ export default function App() {
   );
 
   const personalSpaceHex = createMemo(
-    () => spaces().find((s) => s.isPersonal)?.spaceHex ?? spaces()[0]?.spaceHex ?? null,
+    () =>
+      env().personalSpaceHex?.trim().toLowerCase() ||
+      spaces().find((s) => s.isPersonal)?.spaceHex ||
+      spaces()[0]?.spaceHex ||
+      null,
   );
 
   const instancesBySurface = createMemo(() => {
@@ -326,7 +335,7 @@ export default function App() {
     ];
     for (const hex of order) {
       for (const pkg of byDomain[hex] ?? []) {
-        if (!isLaunchableApp(pkg) || pkg.scope !== "home" || seen.has(pkg.appId)) continue;
+        if (!isLaunchableApp(pkg) || seen.has(pkg.appId)) continue;
         seen.add(pkg.appId);
         out.push(pkg);
       }
@@ -786,32 +795,20 @@ export default function App() {
   }
 
   async function refreshPackagesForSpaces(targetSpaces: readonly SpaceStatusSummary[]): Promise<void> {
-    if (targetSpaces.length === 0) return;
-    const results = await Promise.all(
-      targetSpaces.map(async (sp) => {
-        try {
-          const list = await api.pkg.listInstalled({ spaceHex: sp.spaceHex });
-          return [sp.spaceHex, list] as const;
-        } catch {
-          return null;
-        }
-      }),
-    );
-    setSpaceAppsByDomain((prev) => {
-      let changed = false;
-      const next: Record<string, PackageSummary[]> = { ...prev };
-      for (const entry of results) {
-        if (!entry) continue;
-        next[entry[0]] = entry[1];
-        changed = true;
-      }
-      return changed ? next : prev;
-    });
+    try {
+      const list = await api.pkg.listInstalled();
+      const key = personalSpaceHex() ?? targetSpaces[0]?.spaceHex ?? "global";
+      setSpaceAppsByDomain({ [key]: list });
+    } catch {
+      // Keep existing installed package list on transient RPC failure.
+    }
   }
 
   async function refreshWorkbenchPrefs(): Promise<void> {
+    const pHex = personalSpaceHex();
+    if (!pHex) return;
     try {
-      const res = await loadAndReconcileWorkbenchPrefs(api.vfs);
+      const res = await loadAndReconcileWorkbenchPrefs(api.vfs, pHex);
       setWorkbenchPrefs(res.doc);
     } catch {
       // Keep cached preferences on transient VFS failure.
@@ -821,10 +818,12 @@ export default function App() {
   function enqueuePrefsMutation(
     mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
   ): void {
+    const pHex = personalSpaceHex();
     setWorkbenchPrefs((prev) => mutator(prev));
+    if (!pHex) return;
     prefsWriteQueue = prefsWriteQueue
       .then(async () => {
-        const updated = await mutateWorkbenchPrefsDocument(api.vfs, mutator);
+        const updated = await mutateWorkbenchPrefsDocument(api.vfs, pHex, mutator);
         setWorkbenchPrefs((prev) => mergeWorkbenchPrefsDocuments([prev, updated]));
       })
       .catch(() => {
@@ -1283,17 +1282,7 @@ export default function App() {
     if (!launchDomainHex) return;
 
     if (!opts?.split && !opts?.pin) {
-      const normalizedSpaceHex = spaceHex ? spaceHex.toLowerCase() : null;
-      const existing = windowInstances().find((inst) => {
-        if (inst.appId !== appId) return false;
-        if (normalizedSpaceHex === null) {
-          return inst.domainKind === "home";
-        }
-        return (
-          inst.domainKind === "space" &&
-          inst.domainId.toLowerCase() === normalizedSpaceHex
-        );
-      });
+      const existing = windowInstances().find((inst) => inst.appId === appId);
       if (existing) {
         handleFocusSurface(existing.surfaceId, originRect);
         return;
@@ -1638,16 +1627,11 @@ export default function App() {
           try {
             const surfaceRemap = new Map<SurfaceId, SurfaceId>();
             const launchedById = new Map<string, InstanceRecord>();
-            const currentSpaces = spacesByHex();
             const fallbackHomeHex = personalSpaceHex();
             for (const oldSid of toRestore) {
               const desc = persisted.windows[oldSid];
               if (!desc) continue;
-              if (desc.domainKind === "space") {
-                if (!currentSpaces.has(desc.domainId.toLowerCase())) continue;
-              }
-              const domainHex =
-                desc.domainKind === "space" ? desc.domainId : fallbackHomeHex;
+              const domainHex = fallbackHomeHex;
               if (!domainHex) continue;
               try {
                 const res = await api.wm.launch({

@@ -101,7 +101,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
         sourceSpaceHex: dir.sourceSpaceHex,
         unitId: dir.unitId,
         unitKind: unitKind,
-        targetSpaceHex: dir.targetSpaceHex,
         callerPid: dir.callerPid?.toInt(),
         callerIsGui: dir.callerIsGui ?? false,
         workerPid: dir.workerPid?.toInt(),
@@ -242,9 +241,9 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
       ppid: dto.ppid?.toInt(),
       appId: dto.appId,
       sourceSpaceHex: dto.sourceSpaceHex,
+      personalSpaceHex: dto.personalSpaceHex,
       name: dto.name,
       iconDataUrl: dto.iconDataUrl,
-      scope: dto.scope == DomainKindDto.home ? 'home' : 'space',
       uiKit: dto.uiKit,
       launchType: switch (dto.launchType) {
         LaunchTypeDto.singleton => 'singleton',
@@ -309,10 +308,9 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     String? domainHex,
     String? sourceSpaceHex,
   }) async {
-    final res = await controller.gateway.procSpawnInstanceInDomain(
+    final res = await controller.gateway.procSpawnInstance(
       nodeId: nodeId,
       workbenchPid: BigInt.from(workbenchPid),
-      targetSpaceHex: domainHex,
       sourceSpaceHex: sourceSpaceHex,
       appId: appId,
       launchOrigin: LaunchOriginDto.launcher,
@@ -334,12 +332,7 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
         eventMap['surfaceId']?.toString() ??
         eventMap['surface_id']?.toString() ??
         'surf-$instanceId';
-    final domainId =
-        domainHex ??
-        instMap['contextDomainHex']?.toString() ??
-        eventMap['domainId']?.toString() ??
-        eventMap['domain_id']?.toString() ??
-        '';
+    final domainId = domainHex ?? '';
     final procDto = launched;
     if (procDto != null) {
       _rpcDispatcher.registerChildProcess(
@@ -350,14 +343,11 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
         _domainByPid[procDto.pid.toInt()] = domainId;
       }
     }
-    final instDomainKind = instMap['domainKind']?.toString();
     return HostLaunchedInstanceResult(
       instanceId: instanceId,
       surfaceId: surfaceId,
       domainId: domainId,
-      domainKind: procDto != null
-          ? (procDto.scope == DomainKindDto.home ? 'home' : 'space')
-          : (instDomainKind == 'home' || domainId.isEmpty ? 'home' : 'space'),
+      domainKind: 'global',
       reusedExisting: procDto == null,
       process: procDto != null ? _mapProcess(procDto) : null,
     );
@@ -419,10 +409,9 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     required int workbenchPid,
     required String domainHex,
   }) async {
-    final list = await controller.gateway.procListInstalledInDomain(
+    final list = await controller.gateway.procListInstalled(
       nodeId: nodeId,
       pid: BigInt.from(workbenchPid),
-      targetSpaceHex: domainHex,
     );
     return [
       for (final p in list)
@@ -433,7 +422,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
           'version': p.version,
           'entry': p.entry,
           'iconDataUrl': p.iconDataUrl,
-          'scope': p.scope == DomainKindDto.home ? 'home' : 'space',
           'description': p.description,
           'uiKit': p.uiKit,
           'launchType': switch (p.launchType) {
@@ -451,9 +439,6 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
           'sourceHashHex': p.sourceHashHex,
           'permissionSetHashHex': p.permissionSetHashHex,
           'httpHosts': p.httpHosts,
-          'requestedMounts': const <Object?>[],
-          'approvedMounts': const <Object?>[],
-          'mountReasons': p.mountReasons,
           'requestedCapabilities': p.requestedCapabilities,
           'approvedCapabilities': p.approvedCapabilities,
           'capabilityReasons': p.capabilityReasons,
@@ -491,22 +476,14 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   }) async {
     final launched = await controller.procSpawnServiceUnit(
       appId: appId,
       sourceSpaceHex: sourceSpaceHex,
       unitId: unitId,
-      targetSpaceHex: targetSpaceHex,
       nodeId: nodeId,
     );
-    _rpcDispatcher.registerChildProcess(
-      launched,
-      domainHex: targetSpaceHex,
-    );
-    if (targetSpaceHex != null && targetSpaceHex.isNotEmpty) {
-      _domainByPid[launched.pid.toInt()] = targetSpaceHex;
-    }
+    _rpcDispatcher.registerChildProcess(launched);
     return _mapProcess(launched);
   }
 

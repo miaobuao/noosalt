@@ -748,7 +748,7 @@ export function ConversationFeed(props: ConversationFeedProps) {
       payload: {
         planId,
         title: title || "Proposed Plan",
-        path: path || active?.path || "/data/plans/plan.md",
+        path: path || active?.path || "/var/plans/plan.md",
         markdown,
         toolCallId: tc.id,
       },

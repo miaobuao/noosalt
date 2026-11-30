@@ -3,6 +3,8 @@ import {
   resolveLocalizedText,
   type HostPermissionDecision,
   type PermissionTarget,
+  type SpaceBinding,
+  type SpaceStatusSummary,
   type SubjectGrantItem,
   type SubjectPermissions,
 } from "@spacekernel/sdk";
@@ -13,6 +15,7 @@ export interface PermissionsSectionProps {
   dict: SettingsDict;
   locale: string;
   subjects: SubjectPermissions[];
+  spaces: SpaceStatusSummary[];
   loading: boolean;
   busyKey: string | null;
   error: string | null;
@@ -21,11 +24,12 @@ export interface PermissionsSectionProps {
     subject: SubjectPermissions,
     target: PermissionTarget,
     decision: HostPermissionDecision,
+    spaceBinding?: SpaceBinding,
   ) => void;
 }
 
 function targetUniqueKey(subject: SubjectPermissions, target: PermissionTarget): string {
-  const base = `${subject.contextDomainHex}|${subject.packageRefKey}|${subject.unitId}`;
+  const base = `${subject.packageRefKey}|${subject.unitId}`;
   if (target.kind === "capability") return `${base}|cap:${target.key}`;
   if (target.kind === "httpEndpoint") {
     return `${base}|http:${target.scheme ?? "https"}://${target.host}:${target.port}`;
@@ -33,20 +37,44 @@ function targetUniqueKey(subject: SubjectPermissions, target: PermissionTarget):
   return `${base}|handle:${target.handleId}`;
 }
 
+function parseVfsMountKey(key: string): { mode: "ro" | "rw"; path: string } | null {
+  if (key.startsWith("vfs:mount:rw:")) {
+    return { mode: "rw", path: key.slice("vfs:mount:rw:".length) || "/" };
+  }
+  if (key.startsWith("vfs:mount:ro:")) {
+    return { mode: "ro", path: key.slice("vfs:mount:ro:".length) || "/" };
+  }
+  return null;
+}
+
+function defaultSpaceBindingForMount(
+  mountPath: string,
+  spaces: SpaceStatusSummary[],
+): SpaceBinding {
+  if (mountPath.startsWith("/data/.config/")) {
+    const personal = spaces.find((s) => s.isPersonal);
+    if (personal) {
+      return { kind: "selected", spaceHexes: [personal.spaceHex.toLowerCase()] };
+    }
+  }
+  return { kind: "all" };
+}
+
 function formatCapabilityLabel(dict: SettingsDict, key: string): string {
   if (key.startsWith("io:http:")) {
     const host = key.slice("io:http:".length);
     return host === "*" ? dict.permCapHttpAny : dict.permCapHttpHost(host);
   }
-  if (key.startsWith("vfs:mount:current_space:files:")) return dict.permCapFilesCurrent;
-  if (key.startsWith("vfs:mount:all_spaces:files:")) return dict.permCapFilesAll;
-  if (key.startsWith("vfs:mount:current_space:own_data:")) return dict.permCapOwnDataCurrent;
-  if (key.startsWith("vfs:mount:all_spaces:own_data:")) return dict.permCapOwnDataAll;
-  if (key.startsWith("vfs:mount:current_space:members:") || key.startsWith("vfs:mount:all_spaces:members:")) {
-    return dict.permCapMembers;
+  const mount = parseVfsMountKey(key);
+  if (mount) {
+    const rw = mount.mode === "rw";
+    if (mount.path === "/") return dict.permCapMountRoot(rw);
+    if (mount.path === "/data") return dict.permCapMountData(rw);
+    if (mount.path === "/.meta") return dict.permCapMountMeta(rw);
+    if (mount.path === "/.meta/members") return dict.permCapMembers;
+    if (mount.path === "/data/apps") return dict.permCapSpaceApps;
+    return dict.permCapMountPath(mount.path, rw);
   }
-  if (key.startsWith("vfs:mount:") && key.includes(":root:")) return dict.permCapSpaceRoot;
-  if (key.startsWith("vfs:mount:") && key.includes(":apps:")) return dict.permCapSpaceApps;
   switch (key) {
     case "io:shell":
       return dict.permCapShell;
@@ -231,11 +259,7 @@ export function PermissionsSection(props: PermissionsSectionProps) {
                               {displayName()}
                             </div>
                             <div class="flex items-center gap-1.5 text-[0.71875rem] text-ui-muted">
-                              <span>
-                                {subject.scope === "home"
-                                  ? props.dict.permScopeHome
-                                  : props.dict.permScopeSpace}
-                              </span>
+                              <span class="ns-mono truncate">{subject.appId}</span>
                               <Show when={subject.unitId !== "main"}>
                                 <span>· {subject.unitId}</span>
                               </Show>
@@ -254,6 +278,28 @@ export function PermissionsSection(props: PermissionsSectionProps) {
                             const currentDecision = () => decisionForState(entry.state);
                             const key = targetUniqueKey(subject, entry.target);
                             const isBusy = () => props.busyKey === key;
+                            const mountInfo = () =>
+                              entry.target.kind === "capability"
+                                ? parseVfsMountKey(entry.target.key)
+                                : null;
+                            const effectiveBinding = (): SpaceBinding =>
+                              entry.spaceBinding ??
+                              defaultSpaceBindingForMount(
+                                mountInfo()?.path ?? "/",
+                                props.spaces,
+                              );
+                            const selectedHexSet = () => {
+                              const b = effectiveBinding();
+                              return b.kind === "selected"
+                                ? new Set(b.spaceHexes.map((h) => h.toLowerCase()))
+                                : new Set<string>();
+                            };
+                            const bindingSummary = () => {
+                              const b = effectiveBinding();
+                              if (b.kind === "all") return props.dict.permSpaceBindingAll;
+                              if (b.spaceHexes.length === 0) return props.dict.permSpaceBindingNone;
+                              return props.dict.permSpaceBindingCount(b.spaceHexes.length);
+                            };
                             return (
                               <div
                                 data-permission-row={
@@ -263,93 +309,204 @@ export function PermissionsSection(props: PermissionsSectionProps) {
                                       ? entry.target.handleId
                                       : `${entry.target.host}:${entry.target.port}`
                                 }
-                                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 max-[640px]:flex-col max-[640px]:items-stretch"
+                                class="flex flex-col gap-2.5 px-4 py-3"
                               >
-                                <div class="flex min-w-0 flex-1 items-start gap-2.5">
-                                  <Show when={entry.target.kind === "handle"}>
-                                    <FolderIcon
-                                      size={15}
-                                      class="mt-0.5 shrink-0 text-ui-primary"
-                                    />
-                                  </Show>
-                                  <div class="min-w-0 flex-1">
-                                    <div class="flex flex-wrap items-center gap-1.5">
-                                      <span class="truncate text-[0.8125rem] font-medium text-ui-ink">
-                                        {desc().title}
-                                      </span>
-                                      <Show when={desc().badge}>
-                                        {(b) => (
-                                          <span class="rounded bg-ui-surface-high px-1.5 py-px text-[0.65625rem] font-medium text-ui-muted">
-                                            {b()}
+                                <div class="flex flex-wrap items-center justify-between gap-3 max-[640px]:flex-col max-[640px]:items-stretch">
+                                  <div class="flex min-w-0 flex-1 items-start gap-2.5">
+                                    <Show when={entry.target.kind === "handle" || mountInfo() !== null}>
+                                      <FolderIcon
+                                        size={15}
+                                        class="mt-0.5 shrink-0 text-ui-primary"
+                                      />
+                                    </Show>
+                                    <div class="min-w-0 flex-1">
+                                      <div class="flex flex-wrap items-center gap-1.5">
+                                        <span class="truncate text-[0.8125rem] font-medium text-ui-ink">
+                                          {desc().title}
+                                        </span>
+                                        <Show when={desc().badge}>
+                                          {(b) => (
+                                            <span class="rounded bg-ui-surface-high px-1.5 py-px text-[0.65625rem] font-medium text-ui-muted">
+                                              {b()}
+                                            </span>
+                                          )}
+                                        </Show>
+                                        <Show when={mountInfo() && entry.state === "granted"}>
+                                          <span class="rounded bg-ui-primary-container/70 px-1.5 py-px text-[0.65625rem] font-medium text-ui-on-primary-container">
+                                            {bindingSummary()}
                                           </span>
+                                        </Show>
+                                        <Show when={entry.persistence === "session"}>
+                                          <span class="rounded bg-ui-primary-container/70 px-1.5 py-px text-[0.65625rem] font-medium text-ui-on-primary-container">
+                                            {props.dict.permSessionBadge}
+                                          </span>
+                                        </Show>
+                                      </div>
+                                      <Show when={desc().subtitle}>
+                                        {(sub) => (
+                                          <div class="mt-0.5 text-[0.71875rem] text-ui-muted">
+                                            {sub()}
+                                          </div>
                                         )}
                                       </Show>
-                                      <Show when={entry.persistence === "session"}>
-                                        <span class="rounded bg-ui-primary-container/70 px-1.5 py-px text-[0.65625rem] font-medium text-ui-on-primary-container">
-                                          {props.dict.permSessionBadge}
-                                        </span>
-                                      </Show>
                                     </div>
-                                    <Show when={desc().subtitle}>
-                                      {(sub) => (
-                                        <div class="mt-0.5 text-[0.71875rem] text-ui-muted">
-                                          {sub()}
-                                        </div>
-                                      )}
-                                    </Show>
+                                  </div>
+
+                                  <div
+                                    role="group"
+                                    class="inline-flex shrink-0 overflow-hidden rounded-lg border border-ui-border bg-ui-surface max-[640px]:self-end"
+                                  >
+                                    {(
+                                      [
+                                        {
+                                          id: "grant_persistent" as const,
+                                          label: props.dict.permDecisionAllow,
+                                        },
+                                        {
+                                          id: "prompt" as const,
+                                          label: props.dict.permDecisionAsk,
+                                        },
+                                        {
+                                          id: "deny" as const,
+                                          label: props.dict.permDecisionDeny,
+                                        },
+                                      ] as const
+                                    ).map((opt) => {
+                                      const active = () => currentDecision() === opt.id;
+                                      return (
+                                        <button
+                                          type="button"
+                                          disabled={isBusy()}
+                                          aria-pressed={active()}
+                                          class={cn(
+                                            "cursor-pointer border-r border-ui-border/60 px-2.5 py-1 text-[0.71875rem] font-medium transition-colors last:border-r-0 disabled:cursor-not-allowed disabled:opacity-50",
+                                            active()
+                                              ? opt.id === "deny"
+                                                ? "bg-ui-error-container text-ui-error font-semibold"
+                                                : opt.id === "grant_persistent"
+                                                  ? "bg-ui-primary-container text-ui-on-primary-container font-semibold"
+                                                  : "bg-ui-surface-high text-ui-ink font-semibold"
+                                              : "bg-transparent text-ui-muted hover:bg-ui-surface-high/60 hover:text-ui-ink",
+                                          )}
+                                          onClick={() => {
+                                            if (active() || isBusy()) return;
+                                            props.onUpdateDecision(
+                                              subject,
+                                              entry.target,
+                                              opt.id,
+                                              opt.id === "grant_persistent" && mountInfo()
+                                                ? effectiveBinding()
+                                                : undefined,
+                                            );
+                                          }}
+                                        >
+                                          {opt.label}
+                                        </button>
+                                      );
+                                    })}
                                   </div>
                                 </div>
 
-                                <div
-                                  role="group"
-                                  class="inline-flex shrink-0 overflow-hidden rounded-lg border border-ui-border bg-ui-surface max-[640px]:self-end"
-                                >
-                                  {(
-                                    [
-                                      {
-                                        id: "grant_persistent" as const,
-                                        label: props.dict.permDecisionAllow,
-                                      },
-                                      {
-                                        id: "prompt" as const,
-                                        label: props.dict.permDecisionAsk,
-                                      },
-                                      {
-                                        id: "deny" as const,
-                                        label: props.dict.permDecisionDeny,
-                                      },
-                                    ] as const
-                                  ).map((opt) => {
-                                    const active = () => currentDecision() === opt.id;
-                                    return (
-                                      <button
-                                        type="button"
-                                        disabled={isBusy()}
-                                        aria-pressed={active()}
-                                        class={cn(
-                                          "cursor-pointer border-r border-ui-border/60 px-2.5 py-1 text-[0.71875rem] font-medium transition-colors last:border-r-0 disabled:cursor-not-allowed disabled:opacity-50",
-                                          active()
-                                            ? opt.id === "deny"
-                                              ? "bg-ui-error-container text-ui-error font-semibold"
-                                              : opt.id === "grant_persistent"
-                                                ? "bg-ui-primary-container text-ui-on-primary-container font-semibold"
-                                                : "bg-ui-surface-high text-ui-ink font-semibold"
-                                            : "bg-transparent text-ui-muted hover:bg-ui-surface-high/60 hover:text-ui-ink",
-                                        )}
-                                        onClick={() => {
-                                          if (active() || isBusy()) return;
-                                          props.onUpdateDecision(
-                                            subject,
-                                            entry.target,
-                                            opt.id,
-                                          );
-                                        }}
-                                      >
-                                        {opt.label}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
+                                <Show when={mountInfo() && entry.state === "granted"}>
+                                  <div
+                                    data-testid={`space-binding-${subject.appId}-${mountInfo()!.path}`}
+                                    class="flex flex-col gap-2 rounded-xl border border-ui-border/60 bg-ui-surface/70 px-3 py-2"
+                                  >
+                                    <div class="flex flex-wrap items-center justify-between gap-2">
+                                      <span class="text-[0.71875rem] font-medium text-ui-muted">
+                                        {props.dict.permSpaceBindingLabel}
+                                      </span>
+                                      <div class="inline-flex overflow-hidden rounded-md border border-ui-border bg-ui-surface">
+                                        <button
+                                          type="button"
+                                          disabled={isBusy()}
+                                          aria-pressed={effectiveBinding().kind === "all"}
+                                          class={cn(
+                                            "cursor-pointer border-r border-ui-border/60 px-2 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:opacity-50",
+                                            effectiveBinding().kind === "all"
+                                              ? "bg-ui-primary-container text-ui-on-primary-container font-semibold"
+                                              : "text-ui-muted hover:bg-ui-surface-high/60 hover:text-ui-ink",
+                                          )}
+                                          onClick={() => {
+                                            if (effectiveBinding().kind === "all" || isBusy()) return;
+                                            props.onUpdateDecision(
+                                              subject,
+                                              entry.target,
+                                              "grant_persistent",
+                                              { kind: "all" },
+                                            );
+                                          }}
+                                        >
+                                          {props.dict.permSpaceBindingAll}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isBusy()}
+                                          aria-pressed={effectiveBinding().kind === "selected"}
+                                          class={cn(
+                                            "cursor-pointer px-2 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:opacity-50",
+                                            effectiveBinding().kind === "selected"
+                                              ? "bg-ui-primary-container text-ui-on-primary-container font-semibold"
+                                              : "text-ui-muted hover:bg-ui-surface-high/60 hover:text-ui-ink",
+                                          )}
+                                          onClick={() => {
+                                            if (effectiveBinding().kind === "selected" || isBusy()) return;
+                                            const personal = props.spaces.find((s) => s.isPersonal);
+                                            const initial = personal
+                                              ? [personal.spaceHex.toLowerCase()]
+                                              : props.spaces.slice(0, 1).map((s) => s.spaceHex.toLowerCase());
+                                            props.onUpdateDecision(
+                                              subject,
+                                              entry.target,
+                                              "grant_persistent",
+                                              { kind: "selected", spaceHexes: initial },
+                                            );
+                                          }}
+                                        >
+                                          {props.dict.permSpaceBindingSelected}
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <Show when={effectiveBinding().kind === "selected" && props.spaces.length > 0}>
+                                      <div class="flex flex-wrap gap-1.5">
+                                        <For each={props.spaces}>
+                                          {(sp) => {
+                                            const hex = sp.spaceHex.toLowerCase();
+                                            const checked = () => selectedHexSet().has(hex);
+                                            return (
+                                              <button
+                                                type="button"
+                                                disabled={isBusy()}
+                                                aria-pressed={checked()}
+                                                class={cn(
+                                                  "cursor-pointer rounded-full border px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:opacity-50",
+                                                  checked()
+                                                    ? "border-ui-primary/50 bg-ui-primary-container text-ui-on-primary-container"
+                                                    : "border-ui-border bg-ui-surface text-ui-muted hover:border-ui-primary/30 hover:text-ui-ink",
+                                                )}
+                                                onClick={() => {
+                                                  if (isBusy()) return;
+                                                  const next = new Set(selectedHexSet());
+                                                  if (next.has(hex)) next.delete(hex);
+                                                  else next.add(hex);
+                                                  props.onUpdateDecision(
+                                                    subject,
+                                                    entry.target,
+                                                    "grant_persistent",
+                                                    { kind: "selected", spaceHexes: Array.from(next) },
+                                                  );
+                                                }}
+                                              >
+                                                {sp.name || sp.spaceHex.slice(0, 8)}
+                                              </button>
+                                            );
+                                          }}
+                                        </For>
+                                      </div>
+                                    </Show>
+                                  </div>
+                                </Show>
                               </div>
                             );
                           }}

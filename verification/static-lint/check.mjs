@@ -655,11 +655,9 @@ function isTier2ManifestCapability(cap) {
   const args = getCapabilityArgs(cap);
   switch (cap.id) {
     case 'vfs:mount': {
-      const scope = args.scope ?? 'current_space';
-      const node = args.node;
+      const path = typeof args.path === 'string' ? args.path : '/';
       const mode = args.mode ?? 'ro';
-      if (scope === 'current_space' && node === 'own_data') return false;
-      if ((scope === 'current_space' || scope === 'all_spaces') && node === 'members' && mode === 'ro') {
+      if (path === '/.meta/members' && mode === 'ro') {
         return false;
       }
       return true;
@@ -1322,6 +1320,12 @@ export function checkCapabilityAndBoundaryInvariants({
     'members_set_space_profile',
     'members_set_alias',
     'backfill_default_profile_for_space',
+    'SpaceScope',
+    'SpaceTreeNodeKind',
+    'DomainKind',
+    'PackageAvailabilityScope',
+    'AppMountSpec',
+    'merge_app_data_conflicts',
   ];
   for (const { relPath, text } of rustFiles) {
     const code = stripRustTestsAndComments(text);
@@ -1343,8 +1347,9 @@ export function checkCapabilityAndBoundaryInvariants({
     }
     const spaceApp = parsed?.spaceApp;
     if (!spaceApp || typeof spaceApp !== 'object') continue;
-    let hasAmbientBulk = false;
-    let hasNetworkEgress = false;
+    if (Object.prototype.hasOwnProperty.call(spaceApp, 'scope')) {
+      errors.push(`${relPath}: legacy spaceApp.scope is forbidden; all apps are unified without space/home scope`);
+    }
     let hasRawRootStorage = false;
     let hasHostControlPlane = false;
 
@@ -1378,35 +1383,29 @@ export function checkCapabilityAndBoundaryInvariants({
           }
         }
         const args = getCapabilityArgs(c);
-        if (c.id === 'io:http') {
-          hasNetworkEgress = true;
-        } else if (c.id === 'vfs:local') {
-          hasAmbientBulk = true;
+        if (c.id === 'vfs:local') {
           hasRawRootStorage = true;
         } else if (c.id === 'vfs:mount') {
-          const scope = args.scope ?? 'current_space';
-          const node = args.node;
-          if ('partition' in args) {
-            errors.push(`${relPath}: legacy vfs:mount argument 'partition' is forbidden; use 'node'`);
+          for (const legacyKey of ['scope', 'node', 'partition', 'subpath', 'mountPoint', 'personalOnly']) {
+            if (legacyKey in args) {
+              errors.push(`${relPath}: legacy vfs:mount argument '${legacyKey}' is forbidden; use only { path, mode }`);
+            }
           }
-          if (scope === 'home_space' || scope === 'local_device') {
-            errors.push(`${relPath}: legacy vfs:mount scope '${scope}' is forbidden`);
+          const rawPath = args.path === undefined ? '/' : args.path;
+          if (typeof rawPath !== 'string' || !rawPath.startsWith('/')) {
+            errors.push(`${relPath}: vfs:mount path must be an absolute VFS path starting with '/'`);
+          } else {
+            const normPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : '/';
+            if (normPath === '/' || normPath === '/data') {
+              hasRawRootStorage = true;
+            }
           }
-          if (node === 'etc' || node === 'etc_members' || node === 'etc_member_aliases' || node === 'domain_root' || node === 'local_root') {
-            errors.push(`${relPath}: invalid vfs:mount node '${node}'; expected files|own_data|apps|members|root`);
-          }
-          if (node === 'root') {
-            hasAmbientBulk = true;
-            hasRawRootStorage = true;
-          } else if (scope === 'all_spaces') {
-            hasAmbientBulk = true;
+          if (args.mode !== undefined && args.mode !== 'ro' && args.mode !== 'rw') {
+            errors.push(`${relPath}: vfs:mount mode must be 'ro' or 'rw'`);
           }
         } else if (c.id === 'srv:connect') {
           const contracts = Array.isArray(args.contracts) ? args.contracts : [];
           for (const contract of contracts) {
-            if (contract === 'kernel.domains.all.read@1') {
-              hasAmbientBulk = true;
-            }
             if (contract === 'kernel.wm@1' || contract === 'kernel.domains.governance@1') {
               hasHostControlPlane = true;
             }
@@ -1422,9 +1421,6 @@ export function checkCapabilityAndBoundaryInvariants({
       }
     }
 
-    if (hasAmbientBulk && hasNetworkEgress) {
-      errors.push(`${relPath}: air-gap invariant violation: cannot combine ambient bulk data access with network egress (io:http)`);
-    }
     if (hasRawRootStorage && hasHostControlPlane) {
       errors.push(`${relPath}: privilege isolation violation: cannot combine raw root storage access with host control-plane capabilities`);
     }

@@ -7,11 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use peer_fabric::WireValue;
 use proptest::prelude::*;
 use space_os::runtime_services::manifest::{
-    AppManifest, ContractId, ContractPattern, DomainKind, GrantedCapability, HttpHostPattern,
-    IoGrant, KernelContract, SpaceScope, SpaceTreeNode, SrvGrant, VfsGrant, VfsMountMode,
-    http_host_matches_pattern, topic_pattern_matches, validate_app_mount_point,
-    validate_capability_invariants, validate_event_topic, validate_http_host_pattern,
-    validate_package_id, validate_semver,
+    AppManifest, ContractId, ContractPattern, GrantedCapability, HttpHostPattern, IoGrant,
+    KernelContract, SrvGrant, VfsGrant, VfsMountMode, http_host_matches_pattern,
+    topic_pattern_matches, validate_capability_invariants, validate_event_topic,
+    validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use space_os::runtime_services::model::{
     ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, UiScalePct,
@@ -22,8 +21,9 @@ use space_os::runtime_services::space_meta::{
 };
 use space_os::{
     AccessDomainId, DirEntryName, DirOpV1, LogMutationOp, LogPayloadV1, NodeFlags, NodeKind,
-    ObjectId, SpaceName, SubkeyClaimV1, UserId,
+    ObjectId, SubkeyClaimV1, UserId,
 };
+use space_vfs::VfsPath;
 
 struct SplitMix64(u64);
 
@@ -153,13 +153,6 @@ fn projector_and_preferences_wire_malleability_fuzz() {
         DirOpV1::RemoveEntry {
             entry_subkey: subkey,
         },
-        DirOpV1::InitializeSpace {
-            space_name: Some(SpaceName::parse("Design Team").expect("space name")),
-        },
-        DirOpV1::InitializeSpace { space_name: None },
-        DirOpV1::RenameSpace {
-            space_name: SpaceName::parse("Research Lab").expect("space name"),
-        },
     ];
     for op in &dir_ops {
         mutate_and_check_canonical(op, &mut rng);
@@ -200,31 +193,20 @@ fn projector_and_preferences_wire_malleability_fuzz() {
 fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     let cap_http = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
     let cap_domain_all = GrantedCapability::kernel_srv(KernelContract::DomainsAllRead);
-    let cap_all_files = GrantedCapability::vfs_space(
-        SpaceScope::All,
-        SpaceTreeNode::Files { subpath: None },
-        VfsMountMode::Rw,
-    );
-    let cap_cur_files = GrantedCapability::vfs_space(
-        SpaceScope::Current,
-        SpaceTreeNode::Files { subpath: None },
-        VfsMountMode::Ro,
-    );
-    let cap_all_own_data =
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::OwnData, VfsMountMode::Rw);
-    let cap_cur_own_data = GrantedCapability::vfs_space(
-        SpaceScope::Current,
-        SpaceTreeNode::OwnData,
-        VfsMountMode::Rw,
-    );
-    let cap_all_apps =
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Apps, VfsMountMode::Rw);
-    let cap_all_members_ro =
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Members, VfsMountMode::Ro);
-    let cap_cur_root =
-        GrantedCapability::vfs_space(SpaceScope::Current, SpaceTreeNode::Root, VfsMountMode::Ro);
-    let cap_all_root =
-        GrantedCapability::vfs_space(SpaceScope::All, SpaceTreeNode::Root, VfsMountMode::Rw);
+    let cap_root_ro = GrantedCapability::vfs_space(VfsPath::parse("/").unwrap(), VfsMountMode::Ro);
+    let cap_root_rw = GrantedCapability::vfs_space(VfsPath::parse("/").unwrap(), VfsMountMode::Rw);
+    let cap_data_ro =
+        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Ro);
+    let cap_data_rw =
+        GrantedCapability::vfs_space(VfsPath::parse("/data").unwrap(), VfsMountMode::Rw);
+    let cap_chats_rw =
+        GrantedCapability::vfs_space(VfsPath::parse("/data/Chats").unwrap(), VfsMountMode::Rw);
+    let cap_apps_rw =
+        GrantedCapability::vfs_space(VfsPath::parse("/data/apps").unwrap(), VfsMountMode::Rw);
+    let cap_members_ro =
+        GrantedCapability::vfs_space(VfsPath::parse("/.meta/members").unwrap(), VfsMountMode::Ro);
+    let cap_meta_rw =
+        GrantedCapability::vfs_space(VfsPath::parse("/.meta").unwrap(), VfsMountMode::Rw);
     let cap_local_read = GrantedCapability::Vfs(VfsGrant::LocalRead);
     let cap_wm = GrantedCapability::kernel_srv(KernelContract::Wm);
     let cap_space_gov = GrantedCapability::kernel_srv(KernelContract::DomainsGovernance);
@@ -236,14 +218,14 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
     let all_caps = [
         cap_http.clone(),
         cap_domain_all.clone(),
-        cap_all_files.clone(),
-        cap_cur_files.clone(),
-        cap_all_own_data.clone(),
-        cap_cur_own_data.clone(),
-        cap_all_apps.clone(),
-        cap_all_members_ro.clone(),
-        cap_cur_root.clone(),
-        cap_all_root.clone(),
+        cap_root_ro.clone(),
+        cap_root_rw.clone(),
+        cap_data_ro.clone(),
+        cap_data_rw.clone(),
+        cap_chats_rw.clone(),
+        cap_apps_rw.clone(),
+        cap_members_ro.clone(),
+        cap_meta_rw.clone(),
         cap_local_read.clone(),
         cap_wm.clone(),
         cap_space_gov.clone(),
@@ -259,38 +241,26 @@ fn capability_mutual_exclusion_exhaustive_subset_matrix() {
         );
     }
 
-    for scope in [DomainKind::Home, DomainKind::Space] {
-        for mask in 0u32..(1u32 << all_caps.len()) {
-            let mut set = BTreeSet::new();
-            for (bit, cap) in all_caps.iter().enumerate() {
-                if (mask & (1u32 << bit)) != 0 {
-                    set.insert(cap.clone());
-                }
+    for mask in 0u32..(1u32 << all_caps.len()) {
+        let mut set = BTreeSet::new();
+        for (bit, cap) in all_caps.iter().enumerate() {
+            if (mask & (1u32 << bit)) != 0 {
+                set.insert(cap.clone());
             }
-            let has_http = set.contains(&cap_http);
-            let has_domain_all = set.contains(&cap_domain_all);
-            let has_all_any = set.contains(&cap_all_files)
-                || set.contains(&cap_all_own_data)
-                || set.contains(&cap_all_apps)
-                || set.contains(&cap_all_members_ro)
-                || set.contains(&cap_all_root);
-            let has_raw_root = set.contains(&cap_cur_root)
-                || set.contains(&cap_all_root)
-                || set.contains(&cap_local_read);
-            let has_ambient_bulk = has_all_any || has_raw_root || has_domain_all;
-            let has_control_plane = set.contains(&cap_wm) || set.contains(&cap_space_gov);
-
-            let scope_ok = scope == DomainKind::Home
-                || !(has_all_any || set.contains(&cap_local_read) || has_domain_all);
-            let expected_ok =
-                scope_ok && !(has_ambient_bulk && has_http) && !(has_raw_root && has_control_plane);
-
-            assert_eq!(
-                validate_capability_invariants(&set, scope).is_ok(),
-                expected_ok,
-                "mismatch for scope {scope:?}, cap set {set:?}"
-            );
         }
+        let has_raw_root = set.contains(&cap_root_ro)
+            || set.contains(&cap_root_rw)
+            || set.contains(&cap_data_ro)
+            || set.contains(&cap_data_rw)
+            || set.contains(&cap_local_read);
+        let has_control_plane = set.contains(&cap_wm) || set.contains(&cap_space_gov);
+        let expected_ok = !(has_raw_root && has_control_plane);
+
+        assert_eq!(
+            validate_capability_invariants(&set).is_ok(),
+            expected_ok,
+            "mismatch for cap set {set:?}"
+        );
     }
 }
 
@@ -342,21 +312,11 @@ proptest! {
     }
 
     #[test]
-    fn proptest_app_mount_point_package_id_semver_and_icon_sniffer_never_panic(
+    fn proptest_package_id_semver_and_icon_sniffer_never_panic(
         raw in "[a-zA-Z0-9./\\\\\\-_+* \x00\x1f]{0,80}",
         icon_bytes in proptest::collection::vec(any::<u8>(), 0..256),
         ext in prop_oneof![Just("icon.svg"), Just("icon.png"), Just("icon.jpg"), Just("icon.webp"), Just("icon.txt")]
     ) {
-        if let Ok(mp) = validate_app_mount_point(&raw) {
-            prop_assert!(!mp.is_root());
-            for reserved in [
-                "/sys", "/local", "/open", "/app", "/var", "/dev", "/data", "/spaces", "/domains",
-                "/ctx", "/etc", "/home",
-            ] {
-                let res_path = space_vfs::VfsPath::parse(reserved).unwrap();
-                prop_assert!(mp.strip_prefix(&res_path).is_none(), "reserved mount escaped: {mp}");
-            }
-        }
         let _ = validate_package_id(&raw);
         let _ = validate_semver(&raw);
 

@@ -338,7 +338,6 @@ pub struct ServiceCallerIdentity {
     pub source_space_hex: Option<String>,
     pub package_ref_key: String,
     pub unit_id: String,
-    pub context_domain_hex: String,
     pub instance_id: Option<String>,
 }
 
@@ -350,7 +349,6 @@ pub struct ServiceInstanceInfo {
     pub source_space_hex: Option<String>,
     pub unit_id: String,
     pub unit_kind: UnitKindInfo,
-    pub context_domain_hex: String,
     pub contracts: Vec<String>,
 }
 
@@ -407,7 +405,6 @@ pub enum ServiceBusDirective {
         source_space_hex: Option<String>,
         unit_id: String,
         unit_kind: UnitKindInfo,
-        target_space_hex: Option<String>,
         caller_pid: u64,
         caller_is_gui: bool,
     },
@@ -585,13 +582,6 @@ pub struct VfsMountInfo {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AppMountSpec {
-    pub mount_point: String,
-    pub space_subpath: String,
-    pub writable: bool,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetKindInfo {
     SessionGraphical,
@@ -609,12 +599,6 @@ pub enum LaunchTypeKind {
     Singleton,
     Specified,
     Multiton,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DomainKindInfo {
-    Space,
-    Home,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -668,13 +652,6 @@ pub struct ServiceSpecInfo {
     pub triggers: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PackageAvailabilityKind {
-    Global,
-    #[default]
-    SpaceScoped,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageSummaryInfo {
     pub app_id: String,
@@ -683,20 +660,15 @@ pub struct PackageSummaryInfo {
     pub version: String,
     pub entry: String,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindInfo,
     pub description: Option<BTreeMap<String, String>>,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeKind,
-    pub availability: PackageAvailabilityKind,
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
     pub installed_hash_hex: Option<String>,
     pub source_hash_hex: Option<String>,
     pub permission_set_hash_hex: Option<String>,
     pub http_hosts: Vec<String>,
-    pub requested_mounts: Vec<AppMountSpec>,
-    pub approved_mounts: Vec<AppMountSpec>,
-    pub mount_reasons: BTreeMap<String, BTreeMap<String, String>>,
     pub requested_capabilities: Vec<String>,
     pub approved_capabilities: Vec<String>,
     pub capability_reasons: BTreeMap<String, BTreeMap<String, String>>,
@@ -758,9 +730,9 @@ pub struct LaunchedProcessInfo {
     pub kind: ProcessKindInfo,
     pub app_id: String,
     pub source_space_hex: Option<String>,
+    pub personal_space_hex: String,
     pub name: BTreeMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindInfo,
     pub ui_kit: bool,
     pub launch_type: LaunchTypeKind,
     pub tree_hash_hex: String,
@@ -1209,25 +1181,37 @@ pub struct PermissionCommitInfo {
     pub updates: Vec<PermissionProcessUpdateInfo>,
 }
 
+/// User-controlled Space binding attached to a `vfs:mount` capability grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SpaceBindingInfo {
+    All,
+    Selected { space_hexes: Vec<String> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceMountBindingInput {
+    pub capability_key: String,
+    pub binding: SpaceBindingInfo,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectGrantItemInfo {
     pub target: PermissionTargetInput,
     pub state: PermissionStateKind,
     pub persistence: Option<PermissionPersistenceKind>,
     pub handle: Option<PickedHandleInfo>,
+    pub space_binding: Option<SpaceBindingInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectPermissionsInfo {
     pub actor_hex: String,
-    pub context_domain_hex: String,
     pub package_ref_key: String,
     pub app_id: String,
     pub source_space_hex: Option<String>,
     pub unit_id: String,
     pub app_name: BTreeMap<String, String>,
     pub icon_data_url: Option<String>,
-    pub scope: DomainKindInfo,
     pub entries: Vec<SubjectGrantItemInfo>,
 }
 

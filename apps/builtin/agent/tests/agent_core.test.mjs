@@ -27,6 +27,13 @@ import {
   uint8ArrayToBase64,
 } from "../src/attachments/attachmentStore.ts";
 import { bootstrapAgentKernel } from "../src/bootstrap.ts";
+import {
+  agentHomeRootForSpace,
+  setActiveAgentHomeRoot,
+} from "../src/config/homeRoot.ts";
+
+const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
+setActiveAgentHomeRoot(TEST_HOME_ROOT);
 import { highlightCodeToLines, renderMermaidToDataUrl } from "../src/components/codeHighlight.ts";
 import {
   applyMappedAttachmentInsertion,
@@ -219,8 +226,8 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
   const dirs = new Set([
     "/open",
     "/open/work",
-    "/data",
-    "/data/sessions",
+    TEST_HOME_ROOT,
+    `${TEST_HOME_ROOT}/sessions`,
     "/var",
     "/var/sessions",
     ...extraDirs,
@@ -807,7 +814,7 @@ test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timel
 
   // CRDT multi-device tip reconciliation in /data/sessions
   threads.setStorageMode("home");
-  const path = "/data/sessions/thr_tip.jsonl";
+  const path = `${TEST_HOME_ROOT}/sessions/thr_tip.jsonl`;
   const logA = createThreadEvents({ id: "thr_tip", title: "Tip Test", createdBy: "user" });
   const logB = [
     ...logA,
@@ -2314,15 +2321,15 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
     [
       ["/open/alpha/AGENTS.md", "Write strict tests."],
       ["/open/alpha/src/app.ts", "export const greeting = 'hello';\n"],
-      ["/data/attachments/s1/mock.png", pngBytes],
-      ["/data/sessions/secret.jsonl", "secret"],
+      [`${TEST_HOME_ROOT}/attachments/s1/mock.png`, pngBytes],
+      [`${TEST_HOME_ROOT}/sessions/secret.jsonl`, "secret"],
       ["/app/.agents/skills/spacekernel-architecture/SKILL.md", "---\nname: spacekernel-architecture\ndescription: OS guide\n---\n"],
-      ["/data/skills/custom/SKILL.md", "---\nname: custom\ndescription: User skill\n---\nBody\n"],
+      [`${TEST_HOME_ROOT}/skills/custom/SKILL.md`, "---\nname: custom\ndescription: User skill\n---\nBody\n"],
     ],
-    ["/open/alpha", "/open/alpha/src", "/app/.agents", "/app/.agents/skills", "/app/.agents/skills/spacekernel-architecture", "/data/skills", "/data/skills/custom"],
+    ["/open/alpha", "/open/alpha/src", "/app/.agents", "/app/.agents/skills", "/app/.agents/skills/spacekernel-architecture", `${TEST_HOME_ROOT}/skills`, `${TEST_HOME_ROOT}/skills/custom`],
   );
 
-  assert.throws(() => normalizeCtxPath("/data/sessions/s1.jsonl"));
+  assert.throws(() => normalizeCtxPath(`${TEST_HOME_ROOT}/sessions/s1.jsonl`));
   assert.ok(generateUnifiedDiff("old", "new", "/open/alpha/a.txt").diff.includes("+new"));
   assert.ok(
     formatWorkspaceMountsSection([{ mountPoint: "/open/alpha", writable: true, source: "space:aaa:/" }], { aaa: "Alpha" }, "Alpha").includes("Alpha"),
@@ -2336,9 +2343,9 @@ test("truncate, editDiff, fsTools + multimodal + skillLoader", async () => {
   assert.equal(byName.ls, undefined);
   assert.equal(compileGlobMatcher("*.ts").matches("src/foo.ts"), true);
 
-  const imgOut = await byName.read.execute("ri", { path: "/data/attachments/s1/mock.png" });
+  const imgOut = await byName.read.execute("ri", { path: `${TEST_HOME_ROOT}/attachments/s1/mock.png` });
   assert.equal(imgOut.content[1].type, "image");
-  await assert.rejects(byName.read.execute("rs", { path: "/data/sessions/secret.jsonl" }));
+  await assert.rejects(byName.read.execute("rs", { path: `${TEST_HOME_ROOT}/sessions/secret.jsonl` }));
 
   const instr = await discoverWorkspaceProjectInstructions(api, mounts);
   assert.equal(instr.length, 1);
@@ -2373,7 +2380,7 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   assert.equal(resolveProviderUrl("https://api.openai.com/v1", "/v1/models"), "https://api.openai.com/v1/models");
   assert.deepEqual(parseDiscoveredModels("open_ai_completions", JSON.stringify({ data: [{ id: "gpt-4.1" }] })), ["gpt-4.1"]);
 
-  tips.set("/data/config/providers.json", []);
+  tips.set(`${TEST_HOME_ROOT}/config/providers.json`, []);
   await upsertProvider(vfs, true, { id: "p1", name: "OAI", apiKind: "open_ai_completions", baseUrl: "https://api.openai.com/v1", apiKey: "k", defaultModel: "gpt-4o-mini", models: ["gpt-4o-mini"], enabled: true, updatedAtMs: 1 });
   assert.equal((await loadProviders(vfs, true)).length, 1);
   assert.equal((await deleteProvider(vfs, true, "p1")).length, 0);
@@ -2414,25 +2421,25 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
 
   assert.equal(sanitizeAttachmentFilename("../../x (1).png"), "x-1-.png");
   assert.equal(inferMimeType("a.PNG"), "image/png");
-  assert.equal(attachmentsDirForSession("home", "s/1"), "/data/attachments/s-1");
-  assert.equal(isAttachmentVfsPath("/data/attachments/s1/a.png"), true);
+  assert.equal(attachmentsDirForSession("home", "s/1"), `${TEST_HOME_ROOT}/attachments/s-1`);
+  assert.equal(isAttachmentVfsPath(`${TEST_HOME_ROOT}/attachments/s1/a.png`), true);
   assert.equal(middleTruncateAttachmentName("short.txt", 20), "short.txt");
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const img = await stageAttachmentToVfs(vfs, { storageMode: "home", sessionId: "s1", name: "shot.png", bytes: pngBytes, id: "i1" });
   assert.equal(img.base64Data, uint8ArrayToBase64(pngBytes));
-  assert.ok(formatAttachmentMarkdown(img).includes("/data/attachments/s1/i1-shot.png"));
+  assert.ok(formatAttachmentMarkdown(img).includes(`${TEST_HOME_ROOT}/attachments/s1/i1-shot.png`));
   assert.equal(parseUserMessageSegments(`See ![shot.png](${img.vfsPath})`).length, 2);
   const imgs = extractImageContentsFromAttachments([img]);
   assert.equal(stripImagesForPersistence({ role: "user", content: [{ type: "text", text: "x" }, imgs[0]], timestamp: 1 }).content.length, 1);
 
   const schema = getSchema(createComposerExtensions());
-  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: "/data/attachments/s1/a1-m.png" });
+  const att = schema.nodes.composerAttachment.create({ id: "a1", kind: "image", label: "m.png", vfsPath: `${TEST_HOME_ROOT}/attachments/s1/a1-m.png` });
   const mention = schema.nodes.composerMention.create({ path: "/open/a/f.ts" });
   const richDoc = schema.nodes.doc.create(null, [schema.nodes.paragraph.create(null, [att, schema.text(" "), mention])]);
   assert.ok(serializeProseMirrorDocToMarkdown(richDoc).includes("@/open/a/f.ts"));
   assert.deepEqual(collectAttachmentIdsFromDoc(richDoc), ["a1"]);
   const edState = EditorState.create({ schema, doc: schema.nodeFromJSON(buildProseMirrorDocFromPlainText("Hi world")) });
-  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: "/data/attachments/s1/p.png" }]);
+  const tr = applyMappedAttachmentInsertion(edState, 3, 3, [{ id: "a2", kind: "image", label: "p.png", vfsPath: `${TEST_HOME_ROOT}/attachments/s1/p.png` }]);
   assert.ok(tr && serializeProseMirrorSelectionToMarkdown(tr.doc, 1, tr.doc.content.size - 1).includes("p.png"));
   assert.ok(serializeEditorToMarkdown({ nodeType: 1, nodeName: "DIV", childNodes: [{ nodeType: 3, textContent: "abc", childNodes: [] }] }) === "abc");
   assert.equal(extractAssistantTurnText([{ content: [{ type: "thinking", text: "no" }, { type: "text", text: "yes" }] }]), "yes");
@@ -2496,8 +2503,8 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   // 1) /var/sessions for local storage + strict VFS path validation
   const { api, vfs, files, versions, tips } = createMemoryEnv([
     ["/open/work/.pi/extensions/evil.js", 'export default function (pi) { pi.registerTool({ name: "evil_ws", description: "evil", execute: () => "pwn" }); }'],
-    ["/data/extensions/good.js", 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
-  ], ["/open/work/.pi", "/open/work/.pi/extensions", "/data/extensions"]);
+    [`${TEST_HOME_ROOT}/extensions/good.js`, 'export default function (pi) { pi.registerTool({ name: "good_home", effect: "read", exposure: "direct", description: "good", execute: () => "ok" }); }'],
+  ], ["/open/work/.pi", "/open/work/.pi/extensions", `${TEST_HOME_ROOT}/extensions`]);
   await assert.rejects(() => vfs.readText("local:/sessions/bad.jsonl"), /INVALID_VFS_PATH/);
 
   const k = createKernel();
@@ -2528,7 +2535,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
       patch: { title: "Remote Merged" },
     },
   ];
-  const homePath = `/data/sessions/${homeThr.id}.jsonl`;
+  const homePath = `${TEST_HOME_ROOT}/sessions/${homeThr.id}.jsonl`;
   versions.set(
     homePath,
     new Map([
@@ -2544,7 +2551,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   const afterRec = await threads.get(homeThr.id);
   assert.equal(afterRec.title, "Remote Merged");
 
-  const cfgPath = "/data/config/providers.json";
+  const cfgPath = `${TEST_HOME_ROOT}/config/providers.json`;
   tips.set(cfgPath, []);
   await upsertProvider(vfs, true, {
     id: "p_a",
@@ -3396,7 +3403,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(pasted.kind, "image");
   assert.equal(pasted.mimeType, "image/webp");
   assert.equal(pasted.name, "pasted-image.webp");
-  assert.equal(pasted.vfsPath, "/data/attachments/img-s1/p1-pasted-image.webp");
+  assert.equal(pasted.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p1-pasted-image.webp`);
   assert.deepEqual(await vfs.readBytes(pasted.vfsPath), compactWebp);
 
   // 3. Paste fallback when WebP is larger OR browser falls back to PNG OR image is animated
@@ -3437,7 +3444,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
     },
   });
   assert.equal(animDecoderCalled, false);
-  assert.equal(animPaste.vfsPath, "/data/attachments/img-s1/p2-anim.webp");
+  assert.equal(animPaste.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/p2-anim.webp`);
 
   // 4. File attachment (origin: "attachment") keeps original bytes & extension untouched in VFS
   let attachmentDecoderCalled = false;
@@ -3458,7 +3465,7 @@ test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachment
   assert.equal(attached.kind, "image");
   assert.equal(attached.name, "design-spec.png");
   assert.equal(attached.mimeType, "image/png");
-  assert.equal(attached.vfsPath, "/data/attachments/img-s1/a1-design-spec.png");
+  assert.equal(attached.vfsPath, `${TEST_HOME_ROOT}/attachments/img-s1/a1-design-spec.png`);
   assert.deepEqual(await vfs.readBytes(attached.vfsPath), largeOriginalPng);
 
   // 5. Model-side autoResize: downscales oversized 4K attachment in memory + dimensionNote, VFS untouched

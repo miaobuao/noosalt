@@ -321,11 +321,6 @@ String _launchTypeWire(LaunchTypeDto m) => switch (m) {
   LaunchTypeDto.multiton => 'multiton',
 };
 
-String _domainKindWire(DomainKindDto k) => switch (k) {
-  DomainKindDto.space => 'space',
-  DomainKindDto.home => 'home',
-};
-
 String _processKindWire(ProcessKindDto k) => switch (k) {
   ProcessKindDto.gui => 'Gui',
   ProcessKindDto.service => 'Service',
@@ -441,20 +436,6 @@ PackageSummaryDto _packageSummaryFromJson(Map<String, dynamic> m) {
       ? raw.map((e) => e.toString()).toList()
       : const <String>[];
 
-  List<AppMountSpecDto> mountList(Object? raw) {
-    if (raw is! List) return const <AppMountSpecDto>[];
-    return raw
-        .whereType<Map<Object?, Object?>>()
-        .map(
-          (e) => AppMountSpecDto(
-            mountPoint: e['mountPoint']?.toString() ?? '',
-            spaceSubpath: e['spaceSubpath']?.toString() ?? '/',
-            writable: e['writable'] == true,
-          ),
-        )
-        .toList();
-  }
-
   LaunchTypeDto parseLaunch(Object? raw) => switch (raw?.toString()) {
     'specified' => LaunchTypeDto.specified,
     'multiton' => LaunchTypeDto.multiton,
@@ -469,14 +450,8 @@ PackageSummaryDto _packageSummaryFromJson(Map<String, dynamic> m) {
     entry: m['entry']?.toString() ?? '',
     description: m['description'] is Map ? strMap(m['description']) : null,
     iconDataUrl: _optionalTrimmedString(m['iconDataUrl']),
-    scope: m['scope']?.toString() == 'home'
-        ? DomainKindDto.home
-        : DomainKindDto.space,
     uiKit: m['uiKit'] == true,
     launchType: parseLaunch(m['launchType']),
-    availability: m['availability']?.toString() == 'Global'
-        ? PackageAvailabilityDto.global
-        : PackageAvailabilityDto.spaceScoped,
     sourcePath: m['sourcePath']?.toString() ?? '',
     installStatus: switch (m['installStatus']?.toString()) {
       'Installed' => PackageInstallStatusDto.installed,
@@ -487,9 +462,6 @@ PackageSummaryDto _packageSummaryFromJson(Map<String, dynamic> m) {
     sourceHashHex: _optionalTrimmedString(m['sourceHashHex']),
     permissionSetHashHex: _optionalTrimmedString(m['permissionSetHashHex']),
     httpHosts: strList(m['httpHosts']),
-    requestedMounts: mountList(m['requestedMounts']),
-    approvedMounts: mountList(m['approvedMounts']),
-    mountReasons: nestedStrMap(m['mountReasons']),
     requestedCapabilities: strList(m['requestedCapabilities']),
     approvedCapabilities: strList(m['approvedCapabilities']),
     capabilityReasons: nestedStrMap(m['capabilityReasons']),
@@ -580,11 +552,53 @@ Map<String, Object?> _nativeShellPtyStatusMap(
   },
 };
 
-Map<String, Object?> _mountSpecToMap(AppMountSpecDto m) => {
-  'mountPoint': m.mountPoint,
-  'spaceSubpath': m.spaceSubpath,
-  'writable': m.writable,
-};
+Map<String, Object?> _spaceBindingToWire(SpaceBindingDto binding) =>
+    switch (binding.kind) {
+      SpaceBindingKindDto.all => const <String, Object?>{'kind': 'all'},
+      SpaceBindingKindDto.selected => <String, Object?>{
+        'kind': 'selected',
+        'spaceHexes': List<String>.of(binding.spaceHexes),
+      },
+    };
+
+SpaceBindingDto? _parseOptionalSpaceBinding(Object? raw) {
+  if (raw == null) return null;
+  if (raw is! Map) {
+    throw const HostRpcException(
+      ClientErrorCodeDto.invalidInput,
+      'spaceBinding must be an object',
+    );
+  }
+  final kind = raw['kind']?.toString().trim().toLowerCase() ?? '';
+  switch (kind) {
+    case 'all':
+      return const SpaceBindingDto(
+        kind: SpaceBindingKindDto.all,
+        spaceHexes: <String>[],
+      );
+    case 'selected':
+      final rawList = raw['spaceHexes'];
+      if (rawList is! List) {
+        throw const HostRpcException(
+          ClientErrorCodeDto.invalidInput,
+          'selected spaceBinding requires spaceHexes list',
+        );
+      }
+      final hexes = <String>[
+        for (final item in rawList)
+          if (item.toString().trim().isNotEmpty) item.toString().trim(),
+      ];
+      return SpaceBindingDto(
+        kind: SpaceBindingKindDto.selected,
+        spaceHexes: hexes,
+      );
+    default:
+      throw HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        'unsupported spaceBinding kind: $kind',
+      );
+  }
+}
 
 String _openActionWire(OpenActionDto a) => switch (a) {
   OpenActionDto.view => 'view',
@@ -896,12 +910,6 @@ extension HostRpcDispatcherSharedHelpers on HostRpcDispatcher {
     LaunchedProcessDto targetApp,
     String? requestedSpaceHex,
   ) {
-    if (requestedSpaceHex == null && targetApp.scope != DomainKindDto.space) {
-      throw const HostRpcException(
-        ClientErrorCodeDto.permissionDenied,
-        'home-scoped process must specify a collaborative target spaceHex',
-      );
-    }
     if (requestedSpaceHex != null &&
         !targetApp.capabilities.contains(capSpacesRead) &&
         !targetApp.capabilities.contains(capDomainReadAllSpaces)) {
@@ -1019,9 +1027,9 @@ extension HostRpcDispatcherSharedHelpers on HostRpcDispatcher {
       kind: cur.kind,
       appId: cur.appId,
       sourceSpaceHex: cur.sourceSpaceHex,
+      personalSpaceHex: cur.personalSpaceHex,
       name: cur.name,
       iconDataUrl: cur.iconDataUrl,
-      scope: cur.scope,
       uiKit: cur.uiKit,
       launchType: cur.launchType,
       treeHashHex: cur.treeHashHex,
