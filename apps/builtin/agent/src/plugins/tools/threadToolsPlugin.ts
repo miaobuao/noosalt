@@ -513,7 +513,7 @@ export const threadToolsPlugin: Plugin = {
         name: "delegate_task",
         label: "delegate_task",
         description:
-          "Start an isolated subagent thread. Subagents start with zero parent history and cannot exceed caller's policy or depth ceiling.",
+          "Start an isolated subagent thread. Subagents start with zero parent history and cannot exceed caller's policy or depth ceiling. Skip delegation for ordinary single-step lookups.",
         parameters: obj({
           task: str({ description: "Self-contained instructions and context paths for the child agent" }),
           title: opt(str({ description: "Short descriptive task title" })),
@@ -555,7 +555,7 @@ export const threadToolsPlugin: Plugin = {
         name: "task_status",
         label: "task_status",
         description:
-          "Check task workState (`working` | `waiting_for_children` | `result_available`), pending request flag, and final output.",
+          "Check task workState (`working` | `waiting_for_children` | `result_available`), pending request flag, and final output. Do not poll async tasks in a loop while working.",
         parameters: obj({ taskId: str({ description: "Task ID returned by delegate_task" }) }),
         execute: async (_id, params: Record<string, unknown>) => {
           const res = await delegation.taskStatus(ctx.threadId, String(params.taskId ?? ""));
