@@ -196,6 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
+          cargo fetch --locked
           cargo deny --offline --locked check bans licenses sources
           ast-grep scan
           node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
@@ -435,6 +436,10 @@ jobs:
       - name: Extract prepared assets
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build gui-bridge Rust library (Windows)
+        shell: bash
+        run: cargo build -p gui-bridge --locked --release
 
       - name: Build Windows release bundle
         shell: bash
