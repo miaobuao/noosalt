@@ -176,13 +176,22 @@ export const settingsEn = {
   permUpdateError: "Unable to update permission.",
   permCapHttpAny: "Outbound network access",
   permCapHttpHost: (host: string) => `Connect to ${host}`,
-  permCapFilesCurrent: "Current Space files",
-  permCapFilesAll: "All Space files",
-  permCapOwnDataCurrent: "App private data (current Space)",
-  permCapOwnDataAll: "App private data (all Spaces)",
+  permCapMountRoot: (rw: boolean): string =>
+    rw ? "Space root directory (read & write)" : "Space root directory (read-only)",
+  permCapMountData: (rw: boolean): string =>
+    rw ? "Space files & folders (read & write)" : "Space files & folders (read-only)",
+  permCapMountMeta: (rw: boolean): string =>
+    rw ? "Space metadata & members (read & write)" : "Space metadata & members (read-only)",
+  permCapMountPath: (path: string, rw: boolean): string =>
+    rw ? `Mount ${path} (read & write)` : `Mount ${path} (read-only)`,
   permCapMembers: "Member profiles",
   permCapSpaceRoot: "Space root directory",
-  permCapSpaceApps: "Installed Space apps",
+  permCapSpaceApps: "Space apps directory",
+  permSpaceBindingLabel: "Authorized Spaces",
+  permSpaceBindingAll: "All Spaces",
+  permSpaceBindingSelected: "Selected Spaces",
+  permSpaceBindingCount: (n: number) => (n === 1 ? "1 Space" : `${n} Spaces`),
+  permSpaceBindingNone: "No Spaces selected",
   permCapShell: "Sandboxed command runner",
   permCapMicrophone: "Microphone recording",
   permCapLocalStorage: "Local device cache",

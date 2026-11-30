@@ -9,21 +9,21 @@ use super::{
     AppProcess, ProcessManager, grant_persistence_kind, grant_state_kind, host_grant_decision_from,
     http_endpoint_scheme_from, http_scheme_kind_from, parse_package_ref_key_display,
     permission_commit_info_from, permission_query_info_from, picked_handle_info_from,
-    subject_grant_item_cap, vfs_mount_info_from,
+    space_binding_from_info, subject_grant_item_cap, vfs_mount_info_from,
 };
 use crate::runtime_services::grants::{
     GrantPersistence, GrantState, GrantTarget, HandleGrant, HostGrantDecision, HttpEndpointGrant,
-    PendingApprovalKind, SubjectKey, validate_handle_id,
+    PendingApprovalKind, SpaceBinding, SubjectKey, validate_handle_id,
 };
 use crate::runtime_services::manifest::{
-    DomainKind, GrantedCapability, KernelContract, PackageRef, SpaceMountGrant, SpaceScope,
-    SpaceTreeNode, SpaceTreeNodeKind, UnitSubject, VfsGrant, parse_capability_set,
+    GrantedCapability, KernelContract, PackageRef, UnitSubject, VfsGrant, parse_capability_set,
     validate_capability_invariants,
 };
 use crate::runtime_services::model::{
-    DomainKindInfo, HttpHostPolicyDecision, PermissionCommitInfo, PermissionDecisionKind,
+    HttpHostPolicyDecision, PermissionCommitInfo, PermissionDecisionKind,
     PermissionProcessUpdateInfo, PermissionQueryInfo, PermissionRequestOutcomeInfo,
-    PermissionStateKind, PermissionTargetInput, SubjectGrantItemInfo, SubjectPermissionsInfo,
+    PermissionStateKind, PermissionTargetInput, SpaceBindingInfo, SubjectGrantItemInfo,
+    SubjectPermissionsInfo,
 };
 use crate::runtime_services::package::parse_space_id_hex;
 use crate::vfs::map_fabric_err;
@@ -98,7 +98,8 @@ impl ProcessManager {
         let space = match target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let target = parse_space_id_hex(raw)?;
-                if proc_ref.space != Some(target)
+                if target != proc_ref.personal_space
+                    && !proc_ref.has_domain_mount(target.default_domain(), false)
                     && !proc_ref.has_kernel_contract(KernelContract::SpacesRead)
                     && !proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
                 {
@@ -106,7 +107,7 @@ impl ProcessManager {
                 }
                 target
             }
-            None => proc_ref.require_space()?,
+            None => proc_ref.personal_space,
         };
         if !allow_personal && space == SpaceId::personal(proc_ref.actor) {
             return Err(VfsError::PermissionDenied);
@@ -176,7 +177,6 @@ impl ProcessManager {
             for proc_ref in map.values() {
                 let pk = proc_ref.subject_key();
                 if pk.actor_hex == subject.actor_hex
-                    && pk.context_domain_hex == subject.context_domain_hex
                     && pk.package_ref_key == subject.package_ref_key
                 {
                     combined.extend(proc_ref.capability_set_snapshot());
@@ -362,12 +362,10 @@ impl ProcessManager {
         let subject = proc_ref.subject_key();
         let kind = match target {
             GrantTarget::Capability(cap) => {
-                // Pre-check dual redlines before ever presenting a prompt to the user.
+                // Pre-check privilege isolation invariant before ever presenting a prompt to the user.
                 let mut candidate = self.package_effective_caps_for_subject(&subject, None);
                 candidate.insert(cap.clone());
-                if let Err(err) =
-                    validate_capability_invariants(&candidate, proc_ref.manifest_scope)
-                {
+                if let Err(err) = validate_capability_invariants(&candidate) {
                     return Ok(PermissionRequestOutcomeInfo {
                         state: PermissionStateKind::Denied,
                         persistence: None,
@@ -397,8 +395,9 @@ impl ProcessManager {
         target: &GrantTarget,
         state: GrantState,
         handle_opt: Option<&HandleGrant>,
+        space_binding_opt: Option<&SpaceBinding>,
     ) -> Result<Vec<PermissionProcessUpdateInfo>, VfsError> {
-        let matching: Vec<Arc<AppProcess>> = {
+        let matching: Vec<Arc<super::AppProcess>> = {
             let map = self
                 .processes
                 .read()
@@ -407,6 +406,15 @@ impl ProcessManager {
                 .filter(|p| &p.subject_key() == subject && !p.namespace.is_invalidated())
                 .cloned()
                 .collect()
+        };
+        let needs_space_reconcile = matches!(
+            target,
+            GrantTarget::Capability(GrantedCapability::Vfs(VfsGrant::Space(_)))
+        );
+        let ready_spaces = if needs_space_reconcile && !matching.is_empty() {
+            self.list_ready_root_spaces_with_access().await?
+        } else {
+            Vec::new()
         };
         let mut updates = Vec::with_capacity(matching.len());
         for proc_ref in matching {
@@ -423,19 +431,33 @@ impl ProcessManager {
                         if let Ok(mut caps) = proc_ref.capabilities.write() {
                             caps.insert(cap.clone());
                         }
-                        if matches!(cap, GrantedCapability::Vfs(VfsGrant::LocalRead))
-                            && proc_ref.domain_kind == DomainKind::Home
-                        {
-                            let local_ro = slice_backend_subtree(
-                                Arc::clone(&self.local_fs) as Arc<dyn VfsBackend>,
-                                None,
-                                false,
-                            );
-                            let local_path = VfsPath::parse("/local")?;
-                            let _ = proc_ref.namespace.unbind(&local_path)?;
-                            proc_ref
-                                .namespace
-                                .bind(local_path, local_ro, false, "local-root")?;
+                        match cap {
+                            GrantedCapability::Vfs(VfsGrant::LocalRead) => {
+                                let local_ro = slice_backend_subtree(
+                                    Arc::clone(&self.local_fs) as Arc<dyn VfsBackend>,
+                                    None,
+                                    false,
+                                );
+                                let local_path = VfsPath::parse("/local")?;
+                                let _ = proc_ref.namespace.unbind(&local_path)?;
+                                proc_ref.namespace.bind(
+                                    local_path,
+                                    local_ro,
+                                    false,
+                                    "local-root",
+                                )?;
+                            }
+                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => {
+                                if let Some(binding) = space_binding_opt
+                                    && let Ok(mut bindings) = proc_ref.space_bindings.write()
+                                {
+                                    bindings.insert(mount.clone(), binding.clone());
+                                }
+                                let _ = self
+                                    .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
+                                    .await?;
+                            }
+                            _ => {}
                         }
                     } else {
                         if let Ok(mut caps) = proc_ref.capabilities.write() {
@@ -445,8 +467,15 @@ impl ProcessManager {
                             GrantedCapability::Vfs(VfsGrant::LocalRead) => {
                                 let _ = proc_ref.namespace.unbind(&VfsPath::parse("/local")?)?;
                             }
-                            GrantedCapability::Vfs(VfsGrant::Space(m)) => {
-                                Self::unbind_revoked_space_mount(&proc_ref, m)?;
+                            GrantedCapability::Vfs(VfsGrant::Space(mount)) => {
+                                if matches!(state, GrantState::Denied)
+                                    && let Ok(mut bindings) = proc_ref.space_bindings.write()
+                                {
+                                    bindings.remove(mount);
+                                }
+                                let _ = self
+                                    .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
+                                    .await?;
                             }
                             _ => {}
                         }
@@ -486,113 +515,6 @@ impl ProcessManager {
         Ok(updates)
     }
 
-    fn unbind_revoked_space_mount(
-        proc_ref: &AppProcess,
-        revoked: &SpaceMountGrant,
-    ) -> Result<(), VfsError> {
-        match revoked.scope {
-            SpaceScope::All => {
-                let mounts = proc_ref.namespace.mounts()?;
-                let suffix = match revoked.node.kind() {
-                    SpaceTreeNodeKind::Files => Some("/files"),
-                    SpaceTreeNodeKind::OwnData => Some("/data"),
-                    SpaceTreeNodeKind::Apps => Some("/apps"),
-                    SpaceTreeNodeKind::Members => Some("/etc/members"),
-                    SpaceTreeNodeKind::Root => None,
-                };
-                for m in mounts {
-                    let is_spaces = m.mount_point.as_str().starts_with("/spaces/");
-                    if !is_spaces {
-                        continue;
-                    }
-                    let matches_node = match suffix {
-                        Some(s) => m.mount_point.as_str().ends_with(s),
-                        None => m.mount_point.segments().count() == 2,
-                    };
-                    if matches_node {
-                        let _ = proc_ref.namespace.unbind(&m.mount_point)?;
-                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                            sm.retain(|b| b.mount_point != m.mount_point.as_str());
-                        }
-                    }
-                }
-                if revoked.node.kind() == SpaceTreeNodeKind::Members
-                    && proc_ref.domain_kind == DomainKind::Home
-                {
-                    let _ = proc_ref.namespace.unbind(&VfsPath::parse("/home/etc")?)?;
-                    if proc_ref
-                        .vfs_mount_mode(SpaceScope::Current, SpaceTreeNodeKind::Members)
-                        .is_none()
-                    {
-                        let _ = proc_ref
-                            .namespace
-                            .unbind(&VfsPath::parse("/home/etc/members")?)?;
-                    }
-                }
-            }
-            SpaceScope::Current => {
-                let mp = match &revoked.node {
-                    SpaceTreeNode::OwnData => Some("/data"),
-                    SpaceTreeNode::Root => Some("/space-root"),
-                    SpaceTreeNode::Members => Some("/etc/members"),
-                    SpaceTreeNode::Files { .. } | SpaceTreeNode::Apps => None,
-                };
-                if let Some(p) = mp {
-                    let _ = proc_ref.namespace.unbind(&VfsPath::parse(p)?)?;
-                    if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                        sm.retain(|b| b.mount_point != p);
-                    }
-                }
-                if matches!(revoked.node, SpaceTreeNode::Files { .. }) {
-                    let files_prefix = VfsPath::parse("/files")?;
-                    let to_unbind: Vec<String> = proc_ref
-                        .space_mounts
-                        .read()
-                        .ok()
-                        .map(|sm| {
-                            sm.iter()
-                                .filter(|b| {
-                                    if b.mount_point.starts_with("/open/")
-                                        || b.mount_point.starts_with("/spaces/")
-                                        || b.mount_point.starts_with("/domains/")
-                                        || b.mount_point == "/data"
-                                        || b.mount_point == "/space-root"
-                                        || b.mount_point == "/etc/members"
-                                        || b.mount_point == "/home/etc/members"
-                                    {
-                                        return false;
-                                    }
-                                    let sub = VfsPath::parse(&b.space_subpath)
-                                        .ok()
-                                        .and_then(|p| {
-                                            p.strip_prefix(&files_prefix)
-                                                .map(|rel| (!rel.is_root()).then_some(rel))
-                                        })
-                                        .flatten();
-                                    !proc_ref.has_vfs_mount(
-                                        SpaceScope::Current,
-                                        SpaceTreeNode::Files { subpath: sub },
-                                        false,
-                                    )
-                                })
-                                .map(|b| b.mount_point.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for p in to_unbind {
-                        if let Ok(vp) = VfsPath::parse(&p) {
-                            let _ = proc_ref.namespace.unbind(&vp)?;
-                        }
-                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
-                            sm.retain(|b| b.mount_point != p);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Commits a host-confirmed L5 Unified Grant Sheet verdict by consuming the single-use
     /// kernel `PendingHostApproval` token.
     pub async fn permissions_commit_approval(
@@ -600,6 +522,7 @@ impl ProcessManager {
         pid: u64,
         approval_id: &str,
         decision: PermissionDecisionKind,
+        space_binding: Option<&SpaceBindingInfo>,
     ) -> Result<PermissionCommitInfo, VfsError> {
         let proc_ref = self.process(pid)?;
         let subject = proc_ref.subject_key();
@@ -609,6 +532,7 @@ impl ProcessManager {
         let host_dec = host_grant_decision_from(decision);
         match ticket.kind {
             PendingApprovalKind::Capability(cap) => {
+                let parsed_binding = space_binding.map(space_binding_from_info).transpose()?;
                 let effective = self.package_effective_caps_for_subject(&subject, None);
                 let state = self
                     .grants
@@ -618,7 +542,7 @@ impl ProcessManager {
                         host_dec,
                         Some(pid),
                         &effective,
-                        proc_ref.manifest_scope,
+                        parsed_binding.clone(),
                     )
                     .await?;
                 let updates = self
@@ -627,6 +551,7 @@ impl ProcessManager {
                         &GrantTarget::Capability(cap),
                         state,
                         None,
+                        parsed_binding.as_ref(),
                     )
                     .await?;
                 Ok(permission_commit_info_from(state, None, updates))
@@ -641,6 +566,7 @@ impl ProcessManager {
                         &subject,
                         &GrantTarget::HttpEndpoint(ep),
                         state,
+                        None,
                         None,
                     )
                     .await?;
@@ -660,6 +586,7 @@ impl ProcessManager {
                         &GrantTarget::Handle(handle_id),
                         state,
                         Some(&grant),
+                        None,
                     )
                     .await?;
                 let persistent = matches!(
@@ -701,6 +628,7 @@ impl ProcessManager {
                         &GrantTarget::Handle(handle_id),
                         GrantState::Denied,
                         None,
+                        None,
                     )
                     .await?;
                 Ok(permission_commit_info_from(
@@ -725,27 +653,26 @@ impl ProcessManager {
                         HostGrantDecision::Prompt,
                         Some(pid),
                         &BTreeSet::new(),
-                        proc_ref.manifest_scope,
+                        None,
                     )
                     .await?;
                 let updates = self
-                    .apply_hot_grant_to_live_processes(&subject, &target, state, None)
+                    .apply_hot_grant_to_live_processes(&subject, &target, state, None, None)
                     .await?;
                 Ok(permission_commit_info_from(state, None, updates))
             }
         }
     }
 
-    /// Lists all subjects and their capabilities, HTTP endpoints, and `/open/<handle>` grants
-    /// for the local actor (used by Settings Permissions view and trusted L5 host).
+    /// Lists all subjects and their capabilities, Space bindings, HTTP endpoints, and
+    /// `/open/<handle>` grants for the local actor (used by Settings Permissions view and host).
     pub async fn permissions_list_for_actor(
         &self,
     ) -> Result<Vec<SubjectPermissionsInfo>, VfsError> {
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let actor_hex = hex::encode(actor.as_bytes());
-        let personal = SpaceId::personal(actor);
         let stored = self.grants.list_for_actor(actor).await?;
-        let installed = self.list_installed_packages(personal).await?;
+        let installed = self.list_installed_packages().await?;
         let mut by_subject: BTreeMap<SubjectKey, SubjectPermissionsInfo> = BTreeMap::new();
 
         for pkg in &installed {
@@ -756,14 +683,12 @@ impl ProcessManager {
                 }
                 None => PackageRef::bundled(&pkg.app_id),
             };
-            let ctx_domain = personal.default_domain();
             let approved_set =
                 parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
                     .unwrap_or_default();
             for unit in &pkg.units {
                 let subject = SubjectKey::from_unit_subject(&UnitSubject {
                     actor,
-                    context_domain: ctx_domain,
                     package_ref: pkg_ref.clone(),
                     unit_id: unit.id.clone(),
                 });
@@ -797,12 +722,24 @@ impl ProcessManager {
                                 GrantState::Denied
                             }
                         });
-                    entries.push(subject_grant_item_cap(cap, state));
+                    let binding = match &cap {
+                        GrantedCapability::Vfs(VfsGrant::Space(m)) => {
+                            snap.and_then(|s| s.space_bindings.get(m))
+                        }
+                        _ => None,
+                    };
+                    entries.push(subject_grant_item_cap(cap, state, binding));
                 }
                 if let Some(s) = snap {
                     for (cap, st) in &s.capabilities {
                         if !seen_caps.contains(cap) {
-                            entries.push(subject_grant_item_cap(cap.clone(), *st));
+                            let binding = match cap {
+                                GrantedCapability::Vfs(VfsGrant::Space(m)) => {
+                                    s.space_bindings.get(m)
+                                }
+                                _ => None,
+                            };
+                            entries.push(subject_grant_item_cap(cap.clone(), *st, binding));
                         }
                     }
                     for (ep, st) in &s.http_endpoints {
@@ -815,6 +752,7 @@ impl ProcessManager {
                             state: grant_state_kind(*st),
                             persistence: grant_persistence_kind(*st),
                             handle: None,
+                            space_binding: None,
                         });
                     }
                     for (hid, (grant, st)) in &s.handles {
@@ -831,6 +769,7 @@ impl ProcessManager {
                             state: grant_state_kind(*st),
                             persistence: grant_persistence_kind(*st),
                             handle: Some(picked_handle_info_from(grant, persistent, None)),
+                            space_binding: None,
                         });
                     }
                 }
@@ -838,58 +777,30 @@ impl ProcessManager {
                     subject.clone(),
                     SubjectPermissionsInfo {
                         actor_hex: actor_hex.clone(),
-                        context_domain_hex: subject.context_domain_hex.clone(),
                         package_ref_key: subject.package_ref_key.clone(),
                         app_id: pkg.app_id.clone(),
                         source_space_hex: pkg.source_space_hex.clone(),
                         unit_id: unit.id.clone(),
                         app_name: pkg.name.clone(),
                         icon_data_url: pkg.icon_data_url.clone(),
-                        scope: match pkg.scope {
-                            DomainKind::Home => DomainKindInfo::Home,
-                            DomainKind::Space => DomainKindInfo::Space,
-                        },
                         entries,
                     },
                 );
             }
         }
 
-        // Also collect installed packages from every Space referenced in `stored` so Space-scoped
-        // apps surface their localized display name and icon in Settings Permissions.
-        let mut all_installed = installed.clone();
-        let mut extra_spaces = BTreeSet::new();
-        for subject in stored.keys() {
-            let (_, src_hex) = parse_package_ref_key_display(&subject.package_ref_key);
-            if let Some(hex_str) = src_hex {
-                extra_spaces.insert(hex_str);
-            }
-            extra_spaces.insert(subject.context_domain_hex.clone());
-        }
-        for sp_hex in extra_spaces {
-            if let Ok(sp_id) = parse_space_id_hex(&sp_hex)
-                && sp_id != personal
-                && let Ok(space_pkgs) = self.list_installed_packages(sp_id).await
-            {
-                for p in space_pkgs {
-                    if !all_installed
-                        .iter()
-                        .any(|e| e.app_id == p.app_id && e.source_space_hex == p.source_space_hex)
-                    {
-                        all_installed.push(p);
-                    }
-                }
-            }
-        }
-
-        // Also surface any Space-context subject grants stored in GrantStore (e.g. per-Space handles/HTTP).
+        // Also surface any stored subjects whose package is no longer in the registry.
         for (subject, snap) in stored {
             if by_subject.contains_key(&subject) {
                 continue;
             }
             let mut entries = Vec::new();
             for (cap, st) in snap.capabilities {
-                entries.push(subject_grant_item_cap(cap, st));
+                let binding = match &cap {
+                    GrantedCapability::Vfs(VfsGrant::Space(m)) => snap.space_bindings.get(m),
+                    _ => None,
+                };
+                entries.push(subject_grant_item_cap(cap, st, binding));
             }
             for (ep, st) in snap.http_endpoints {
                 entries.push(SubjectGrantItemInfo {
@@ -901,6 +812,7 @@ impl ProcessManager {
                     state: grant_state_kind(st),
                     persistence: grant_persistence_kind(st),
                     handle: None,
+                    space_binding: None,
                 });
             }
             for (hid, (grant, st)) in snap.handles {
@@ -915,11 +827,12 @@ impl ProcessManager {
                     state: grant_state_kind(st),
                     persistence: grant_persistence_kind(st),
                     handle: Some(picked_handle_info_from(&grant, persistent, None)),
+                    space_binding: None,
                 });
             }
             let (app_id, source_space_hex) =
                 parse_package_ref_key_display(&subject.package_ref_key);
-            let pkg_meta = all_installed
+            let pkg_meta = installed
                 .iter()
                 .find(|p| p.app_id == app_id && p.source_space_hex == source_space_hex);
             let mut fallback_name = BTreeMap::new();
@@ -928,19 +841,12 @@ impl ProcessManager {
                 subject.clone(),
                 SubjectPermissionsInfo {
                     actor_hex: subject.actor_hex,
-                    context_domain_hex: subject.context_domain_hex,
                     package_ref_key: subject.package_ref_key,
                     app_id,
                     source_space_hex,
                     unit_id: subject.unit_id,
                     app_name: pkg_meta.map(|p| p.name.clone()).unwrap_or(fallback_name),
                     icon_data_url: pkg_meta.and_then(|p| p.icon_data_url.clone()),
-                    scope: pkg_meta
-                        .map(|p| match p.scope {
-                            DomainKind::Home => DomainKindInfo::Home,
-                            DomainKind::Space => DomainKindInfo::Space,
-                        })
-                        .unwrap_or(DomainKindInfo::Space),
                     entries,
                 },
             );
@@ -950,18 +856,18 @@ impl ProcessManager {
     }
 
     /// Trusted host-confirmed permission mutation (e.g. from Settings after L5 confirmation).
-    /// Enforces dual redlines, persists to `GrantStore`, and immediately hot-updates / revokes
-    /// all live processes matching `subject`.
+    /// Enforces privilege isolation, persists to `GrantStore`, and immediately hot-updates /
+    /// remounts / revokes all live processes matching `subject`.
     pub async fn permissions_set_by_host(
         &self,
-        context_domain_hex: &str,
         package_ref_key: &str,
         unit_id: &str,
         input: &PermissionTargetInput,
         decision: PermissionDecisionKind,
+        space_binding: Option<&SpaceBindingInfo>,
     ) -> Result<PermissionCommitInfo, VfsError> {
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let subject = SubjectKey::from_raw(actor, context_domain_hex, package_ref_key, unit_id)?;
+        let subject = SubjectKey::from_raw(actor, package_ref_key, unit_id)?;
         let target = Self::parse_permission_target(input)?;
         let host_dec = host_grant_decision_from(decision);
         if matches!(host_dec, HostGrantDecision::GrantSession) {
@@ -971,20 +877,13 @@ impl ProcessManager {
         }
         match target.clone() {
             GrantTarget::Capability(cap) => {
-                // Determine package manifest scope & declared capability ceiling.
+                let parsed_binding = space_binding.map(space_binding_from_info).transpose()?;
                 let (app_id, source_space_hex) =
                     parse_package_ref_key_display(&subject.package_ref_key);
-                let personal = SpaceId::personal(actor);
-                let lookup_space = source_space_hex
-                    .as_deref()
-                    .and_then(|h| parse_space_id_hex(h).ok())
-                    .or_else(|| parse_space_id_hex(&subject.context_domain_hex).ok())
-                    .unwrap_or(personal);
-                let installed = self.list_installed_packages(lookup_space).await?;
+                let installed = self.list_installed_packages().await?;
                 let matched_pkg = installed
                     .iter()
                     .find(|p| p.app_id == app_id && p.source_space_hex == source_space_hex);
-                let manifest_scope = matched_pkg.map(|p| p.scope).unwrap_or(DomainKind::Space);
                 if matches!(host_dec, HostGrantDecision::GrantPersistent)
                     && let Some(pkg) = matched_pkg
                 {
@@ -1018,10 +917,23 @@ impl ProcessManager {
                 let effective = self.package_effective_caps_for_subject(&subject, Some(&base_caps));
                 let state = self
                     .grants
-                    .set_capability_grant(&subject, cap, host_dec, None, &effective, manifest_scope)
+                    .set_capability_grant(
+                        &subject,
+                        cap,
+                        host_dec,
+                        None,
+                        &effective,
+                        parsed_binding.clone(),
+                    )
                     .await?;
                 let updates = self
-                    .apply_hot_grant_to_live_processes(&subject, &target, state, None)
+                    .apply_hot_grant_to_live_processes(
+                        &subject,
+                        &target,
+                        state,
+                        None,
+                        parsed_binding.as_ref(),
+                    )
                     .await?;
                 Ok(permission_commit_info_from(state, None, updates))
             }
@@ -1046,6 +958,7 @@ impl ProcessManager {
                         &GrantTarget::Handle(handle_id),
                         state,
                         Some(&grant),
+                        None,
                     )
                     .await?;
                 let persistent = matches!(

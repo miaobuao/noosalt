@@ -15,7 +15,6 @@
       "zh": "跨空间文件管理器，支持常用位置、流式传输与冲突处理"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -51,21 +50,12 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "current_space",
-              "node": "own_data",
-              "mode": "rw"
-            }
-          },
-          {
-            "id": "vfs:mount",
-            "arguments": {
-              "scope": "all_spaces",
-              "node": "root",
+              "path": "/",
               "mode": "rw"
             },
             "reason": {
-              "en": "Browse and manage Space volumes and their underlying partitions across joined Spaces",
-              "zh": "浏览与管理已加入空间卷及其底层分区"
+              "en": "Browse and manage files, folders, and Places bookmarks across authorized Spaces",
+              "zh": "浏览并管理已授权空间中的文件、目录与常用位置书签"
             }
           },
           {

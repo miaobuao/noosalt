@@ -287,6 +287,40 @@
   "capVfsMountAppsAll": "跨空间访问应用包目录",
   "capVfsMountMembersRead": "查看成员资料与头像",
   "capVfsMountMembersWrite": "修改你的成员资料与头像",
+  "capVfsMountSpaceRootRo": "只读访问空间全部文件与元信息",
+  "capVfsMountSpaceRootRw": "读写空间全部文件与元信息",
+  "capVfsMountSpaceDataRo": "只读访问空间文件与应用数据",
+  "capVfsMountSpaceDataRw": "读写空间文件与应用数据",
+  "capVfsMountSpaceMetaRo": "只读查看空间信息与成员资料",
+  "capVfsMountSpaceMetaRw": "编辑空间信息与成员资料",
+  "capVfsMountPathRo": "只读访问目录 {path}",
+  "@capVfsMountPathRo": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "capVfsMountPathRw": "读写目录 {path}",
+  "@capVfsMountPathRw": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "spaceBindingLabel": "授权空间范围",
+  "spaceBindingAll": "全部空间",
+  "spaceBindingSelected": "指定空间",
+  "spaceBindingPersonalTag": "个人",
+  "spaceBindingSummarySelected": "已选 {count} 个空间",
+  "@spaceBindingSummarySelected": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "capVfsMountAliasesRead": "查看你的私密成员备注",
   "capVfsMountAliasesWrite": "编辑你的私密成员备注",
   "capMediaMicrophone": "使用麦克风录制语音",

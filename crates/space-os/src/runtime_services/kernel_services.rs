@@ -28,14 +28,16 @@ use super::host::get_node_service_bus;
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
 use super::host_assets;
-use super::manifest::{ApprovedMount, KernelContract};
+use super::manifest::KernelContract;
 use super::media::{self, SafeImageBounds};
 use super::model::{
     BinaryAttachment, HostAssetInfo, PendingHostApprovalPrompt, ServiceCallResponse,
+    SpaceBindingInfo, SpaceMountBindingInput,
 };
-use super::package::{PackageAvailabilityScope, PackageSummary, UpdateIfNotExpandedOutcome};
+use super::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use super::process::{AppProcess, ProcessManager};
 use super::service_bus::ServiceConnectionRecord;
+use super::space_meta;
 use super::streaming::StreamingSessionRegistry;
 use crate::vfs::SpaceVfsBackend;
 
@@ -607,7 +609,7 @@ pub(crate) async fn handle_domains_governance_call(
                 .audience
                 .ok_or_else(|| ClientError::invalid_input("audience is required"))?;
             let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
-            let hint_space_name = backend.space_name().await.ok().flatten();
+            let hint_space_name = space_meta::read_space_name(&backend).await.ok().flatten();
             let domain = space.default_domain();
             let (inv_id, bundle) = fabric
                 .create_invitation(
@@ -793,21 +795,38 @@ pub(crate) async fn handle_domains_governance_call(
 // =============================================================================
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WireApprovedMount {
-    mount_point: NonEmptyStr,
-    #[serde(default, deserialize_with = "de_opt_non_empty")]
-    space_subpath: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
-    writable: bool,
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum WireSpaceBinding {
+    All,
+    Selected {
+        #[serde(default, rename = "spaceHexes", deserialize_with = "de_null_default")]
+        space_hexes: Vec<SpaceHex>,
+    },
 }
 
-impl From<WireApprovedMount> for ApprovedMount {
-    fn from(m: WireApprovedMount) -> Self {
+impl From<WireSpaceBinding> for SpaceBindingInfo {
+    fn from(b: WireSpaceBinding) -> Self {
+        match b {
+            WireSpaceBinding::All => Self::All,
+            WireSpaceBinding::Selected { space_hexes } => Self::Selected {
+                space_hexes: space_hexes.into_iter().map(|s| s.to_string()).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireSpaceMountBinding {
+    capability_key: NonEmptyStr,
+    binding: WireSpaceBinding,
+}
+
+impl From<WireSpaceMountBinding> for SpaceMountBindingInput {
+    fn from(m: WireSpaceMountBinding) -> Self {
         Self {
-            mount_point: m.mount_point.into_inner(),
-            space_subpath: m.space_subpath.unwrap_or_else(|| "/".to_owned()),
-            writable: m.writable,
+            capability_key: m.capability_key.into_inner(),
+            binding: m.binding.into(),
         }
     }
 }
@@ -829,11 +848,9 @@ struct InstallCommitParams {
     #[serde(default, deserialize_with = "de_opt_non_empty")]
     expected_source_hash_hex: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
-    approved_mounts: Vec<WireApprovedMount>,
-    #[serde(default, deserialize_with = "de_null_default")]
     approved_capabilities: Vec<String>,
     #[serde(default, deserialize_with = "de_null_default")]
-    availability: PackageAvailabilityScope,
+    space_bindings: Vec<WireSpaceMountBinding>,
     #[serde(default)]
     installed_at_ms: Option<u64>,
 }
@@ -998,17 +1015,16 @@ pub(crate) async fn handle_pkg_call(
                 Some(appr_id),
                 &(),
             )?;
-            let approved_mounts: Vec<ApprovedMount> =
-                p.approved_mounts.into_iter().map(Into::into).collect();
+            let space_bindings: Vec<SpaceMountBindingInput> =
+                p.space_bindings.into_iter().map(Into::into).collect();
             let installed_at_ms = p.installed_at_ms.unwrap_or_else(now_epoch_ms);
             let outcome = pm
                 .install_from_source_for_pid(
                     conn.pid,
                     src_space.as_deref(),
                     &p.source_path,
-                    approved_mounts,
                     p.approved_capabilities,
-                    p.availability,
+                    space_bindings,
                     installed_at_ms,
                     p.expected_source_hash_hex.as_deref(),
                 )
@@ -1425,8 +1441,8 @@ pub(crate) async fn handle_spaces_read_call(
         let name = if space == personal {
             "Personal".to_owned()
         } else {
-            SpaceVfsBackend::for_space(Arc::clone(fabric), space)
-                .space_name()
+            let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
+            space_meta::read_space_name(&backend)
                 .await
                 .ok()
                 .flatten()
@@ -1596,10 +1612,9 @@ mod tests {
             .mkdir(&VfsPath::parse("/apps").expect("p"))
             .await
             .expect("mkdir");
-        for (app_id, scope, provides, caps) in [
+        for (app_id, provides, caps) in [
             (
                 "org.example.wm",
-                "home",
                 vec![CONTRACT_SURFACE_WM],
                 vec![serde_json::json!({
                     "id": CAP_SRV_CONNECT,
@@ -1609,11 +1624,11 @@ mod tests {
             ),
             (
                 "org.example.gov",
-                "space",
                 vec![],
                 vec![serde_json::json!({
                     "id": CAP_SRV_CONNECT,
                     "arguments": { "contracts": [
+                        KernelContract::SpacesRead.as_str(),
                         KernelContract::DomainsGovernance.as_str(),
                         KernelContract::HostAssetsRead.as_str(),
                         KernelContract::HostAssetsWrite.as_str(),
@@ -1623,7 +1638,6 @@ mod tests {
             ),
             (
                 "org.example.wildcard",
-                "space",
                 vec![],
                 vec![serde_json::json!({
                     "id": CAP_SRV_CONNECT,
@@ -1662,7 +1676,6 @@ mod tests {
                         "version": "1.0.0",
                         "spaceApp": {
                             "schemaVersion": 1,
-                            "scope": scope,
                             "displayName": { "en": app_id },
                             "icon": "assets/icon.webp",
                             "entry": "index.html",
@@ -1686,9 +1699,8 @@ mod tests {
             .await
             .expect("spawn wm");
         let (gov_launched, _) = pm
-            .spawn_instance_in_domain(
+            .spawn_instance(
                 wm.pid,
-                Some(space),
                 None,
                 "org.example.gov",
                 LaunchOrigin::Launcher,
@@ -1699,9 +1711,8 @@ mod tests {
             .await
             .expect("spawn gov");
         let (wild_launched, _) = pm
-            .spawn_instance_in_domain(
+            .spawn_instance(
                 wm.pid,
-                Some(space),
                 None,
                 "org.example.wildcard",
                 LaunchOrigin::Launcher,
@@ -1725,9 +1736,9 @@ mod tests {
     fn typed_wire_codec_rejects_unknown_fields_bad_enums_and_zero_bounds() {
         assert_eq!(
             decode_params::<InstallCommitParams>(
-                r#"{"sourcePath":"org.a","availability":"Glboal"}"#
+                r#"{"sourcePath":"org.a","spaceBindings":[{"capabilityKey":"vfs:mount:ro:/","binding":{"kind":"bogus"}}]}"#
             )
-            .expect_err("typo availability must fail closed instead of silently defaulting")
+            .expect_err("invalid space binding kind must fail closed")
             .code,
             ClientErrorCode::InvalidInput
         );
@@ -1799,6 +1810,8 @@ mod tests {
         .expect_err("wildcard caller must be rejected before issuing any approval");
         assert_eq!(denied.code, ClientErrorCode::PermissionDenied);
 
+        let space_hex = hex::encode(space.as_bytes());
+        let prep_params = serde_json::json!({ "spaceHex": space_hex }).to_string();
         let gov_conn = ServiceConnectionRecord {
             connection_id: "srv-gov".to_owned(),
             pid: gov_pid,
@@ -1806,10 +1819,16 @@ mod tests {
             app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
-        let prep_resp =
-            handle_domains_governance_call(&fabric, &pm, &gov_conn, "createInvitation", "{}", None)
-                .await
-                .expect("prepare createInvitation");
+        let prep_resp = handle_domains_governance_call(
+            &fabric,
+            &pm,
+            &gov_conn,
+            "createInvitation",
+            &prep_params,
+            None,
+        )
+        .await
+        .expect("prepare createInvitation");
         assert_eq!(
             prep_resp.result_json, "null",
             "approval token must never leak in result_json"
@@ -1828,6 +1847,7 @@ mod tests {
         );
 
         let smuggled_json = serde_json::json!({
+            "spaceHex": space_hex,
             "approvalId": appr_id,
             "role": "Editor",
             "audience": { "kind": "open", "maxUses": 1 },
@@ -1853,13 +1873,18 @@ mod tests {
             "smuggled json approvalId must never commit any grant"
         );
 
-        let commit_json = r#"{"role":"Editor","audience":{"kind":"open","maxUses":1}}"#;
+        let commit_json = serde_json::json!({
+            "spaceHex": space_hex,
+            "role": "Editor",
+            "audience": { "kind": "open", "maxUses": 1 }
+        })
+        .to_string();
         let forged_err = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "createInvitation",
-            commit_json,
+            &commit_json,
             Some("appr_forged"),
         )
         .await
@@ -1871,7 +1896,7 @@ mod tests {
             &pm,
             &gov_conn,
             "createInvitation",
-            commit_json,
+            &commit_json,
             Some(&appr_id),
         )
         .await
@@ -1894,14 +1919,18 @@ mod tests {
             &pm,
             &gov_conn,
             "createInvitation",
-            commit_json,
+            &commit_json,
             Some(&appr_id),
         )
         .await
         .expect_err("replayed approvalId must fail closed");
         assert_eq!(replay_err.code, ClientErrorCode::PermissionDenied);
 
-        let rev_prep_json = serde_json::json!({ "grantIdHex": inv_hex }).to_string();
+        let rev_prep_json = serde_json::json!({
+            "spaceHex": space_hex,
+            "grantIdHex": inv_hex
+        })
+        .to_string();
         let rev_prep_resp = handle_domains_governance_call(
             &fabric,
             &pm,
@@ -1917,7 +1946,11 @@ mod tests {
             .expect("rev approval")
             .approval_id;
 
-        let tampered_rev_json = serde_json::json!({ "grantIdHex": "aa".repeat(32) }).to_string();
+        let tampered_rev_json = serde_json::json!({
+            "spaceHex": space_hex,
+            "grantIdHex": "aa".repeat(32)
+        })
+        .to_string();
         let tamper_err = handle_domains_governance_call(
             &fabric,
             &pm,

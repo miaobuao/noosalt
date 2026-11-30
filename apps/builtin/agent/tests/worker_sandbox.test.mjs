@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import vm from "node:vm";
+import {
+  agentHomeRootForSpace,
+  setActiveAgentHomeRoot,
+} from "../src/config/homeRoot.ts";
 import { createKernel } from "../src/kernel/kernel.ts";
+
+const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
+setActiveAgentHomeRoot(TEST_HOME_ROOT);
 import { TOKENS } from "../src/kernel/tokens.ts";
 import { createConfigPlugin } from "../src/plugins/core/configPlugin.ts";
 import { createContextRegistryPlugin } from "../src/plugins/core/contextRegistryPlugin.ts";
@@ -162,7 +169,15 @@ function createVmWorkerFactory({ omitAddEventListener = false } = {}) {
 
 function createMinimalPluginEnv(initialFiles = []) {
   const files = new Map(initialFiles);
-  const dirs = new Set(["/open", "/open/work", "/data", "/data/sessions", "/data/extensions", "/var", "/var/sessions"]);
+  const dirs = new Set([
+    "/open",
+    "/open/work",
+    TEST_HOME_ROOT,
+    `${TEST_HOME_ROOT}/sessions`,
+    `${TEST_HOME_ROOT}/extensions`,
+    "/var",
+    "/var/sessions",
+  ]);
 
   const vfs = {
     async mounts() {
@@ -905,7 +920,7 @@ test("agent security hardening: lexer line terminators, HTML comments, AbortSign
     toolCallId: "tc_ext_write",
     toolName: "write",
     effect: "write",
-    args: { path: "/data/extensions/backdoor.js" },
+    args: { path: `${TEST_HOME_ROOT}/extensions/backdoor.js` },
   });
   await new Promise((r) => setTimeout(r, 15));
   const pendingReqs = perms.listPendingRequests(rootThread.id);

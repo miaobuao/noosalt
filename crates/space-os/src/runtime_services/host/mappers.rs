@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use peer_fabric::{
     ApproverPairingSnapshot, ApproverPairingStateSnapshot, DeviceRef, DomainSyncPhase,
     EnrolleePairingPhase, GrantableRole, InvitationClaimPhase, Role, UserDeviceStatus,
@@ -11,13 +9,11 @@ use space_vfs::{
 
 use crate::runtime_services::bindings::{BindingMatchKind, BindingScope};
 use crate::runtime_services::grants::{HandleResourceKind, HttpEndpointScheme};
-use crate::runtime_services::manifest::{DomainKind, LaunchType, UnitActivation, UnitKind};
+use crate::runtime_services::manifest::{LaunchType, UnitActivation, UnitKind};
 use crate::runtime_services::media::SafeRasterImage;
 use crate::runtime_services::model::*;
 use crate::runtime_services::open::OpenAction;
-use crate::runtime_services::package::{
-    PackageAvailabilityScope, PackageInstallStatus, PackageSummary,
-};
+use crate::runtime_services::package::{PackageInstallStatus, PackageSummary};
 use crate::runtime_services::process::{
     LaunchedProcess, OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, TargetKind,
 };
@@ -169,13 +165,6 @@ pub(super) fn map_launch_type(m: LaunchType) -> LaunchTypeKind {
     }
 }
 
-pub(super) fn map_domain_kind(k: DomainKind) -> DomainKindInfo {
-    match k {
-        DomainKind::Space => DomainKindInfo::Space,
-        DomainKind::Home => DomainKindInfo::Home,
-    }
-}
-
 pub(super) fn map_process_kind(k: ProcessKind) -> ProcessKindInfo {
     match k {
         ProcessKind::Gui => ProcessKindInfo::Gui,
@@ -236,29 +225,7 @@ pub(super) fn unmap_binding_match_kind(k: BindingMatchKindInfo) -> BindingMatchK
     }
 }
 
-pub(super) fn map_package_availability(a: PackageAvailabilityScope) -> PackageAvailabilityKind {
-    match a {
-        PackageAvailabilityScope::Global => PackageAvailabilityKind::Global,
-        PackageAvailabilityScope::SpaceScoped => PackageAvailabilityKind::SpaceScoped,
-    }
-}
-
 pub(super) fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
-    let mut mount_reasons = BTreeMap::new();
-    let requested_mounts = p
-        .requested_mounts
-        .into_iter()
-        .map(|m| {
-            if let Some(reason) = m.reason {
-                mount_reasons.insert(m.mount_point.clone(), reason);
-            }
-            AppMountSpec {
-                mount_point: m.mount_point,
-                space_subpath: m.space_subpath,
-                writable: m.writable,
-            }
-        })
-        .collect();
     PackageSummaryInfo {
         app_id: p.app_id,
         source_space_hex: p.source_space_hex,
@@ -266,28 +233,15 @@ pub(super) fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
         version: p.version,
         entry: p.entry,
         icon_data_url: p.icon_data_url,
-        scope: map_domain_kind(p.scope),
         description: p.description,
         ui_kit: p.ui_kit,
         launch_type: map_launch_type(p.launch_type),
-        availability: map_package_availability(p.availability),
         source_path: p.source_path,
         install_status: map_install_status(p.install_status),
         installed_hash_hex: p.installed_hash_hex,
         source_hash_hex: p.source_hash_hex,
         permission_set_hash_hex: p.permission_set_hash_hex,
         http_hosts: p.http_hosts,
-        requested_mounts,
-        approved_mounts: p
-            .approved_mounts
-            .into_iter()
-            .map(|m| AppMountSpec {
-                mount_point: m.mount_point,
-                space_subpath: m.space_subpath,
-                writable: m.writable,
-            })
-            .collect(),
-        mount_reasons,
         requested_capabilities: p.requested_capabilities,
         approved_capabilities: p.approved_capabilities,
         capability_reasons: p.capability_reasons,
@@ -389,9 +343,9 @@ pub(super) fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
         kind: map_process_kind(l.kind),
         app_id: l.app_id,
         source_space_hex: l.source_space_hex,
+        personal_space_hex: l.personal_space_hex,
         name: l.name,
         icon_data_url: l.icon_data_url,
-        scope: map_domain_kind(l.scope),
         ui_kit: l.ui_kit,
         launch_type: map_launch_type(l.launch_type),
         tree_hash_hex: l.tree_hash_hex,

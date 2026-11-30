@@ -5,7 +5,7 @@ export const storeZh: StoreDict = {
   packagesTab: "探索",
   defaultsTab: "默认绑定",
   installedPackages: "已安装应用",
-  noSpacePackages: "当前空间 /space/apps 下暂无应用包。",
+  noSpacePackages: "当前空间 /data/apps 下暂无应用包。",
   statusNotInstalled: "获取",
   statusInstalled: "已安装",
   statusUpdate: "可更新",

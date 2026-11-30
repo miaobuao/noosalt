@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -8,49 +8,43 @@ use space_vfs::{
     VfsPath,
 };
 
-use super::app_process::{
-    all_spaces_mount_grants_in, http_hosts_in, slice_backend_subtree, vfs_mount_mode_in,
+use super::app_process::{http_hosts_in, slice_backend_subtree, space_mount_grants_in};
+use super::mounts::{
+    compute_desired_space_mounts, narrow_package_to_surface_unit, narrow_package_to_unit,
 };
-use super::mounts::{narrow_package_to_surface_unit, narrow_package_to_unit, narrow_unit_mounts};
 use super::{
     AppBundleFile, AppProcess, BoundOpenFile, BoundOpenSource, BoundSpaceMount, ExistingOpenHandle,
     LaunchedProcess, ProcessKind, ProcessManager, TargetKind, UnitTriggerMatch,
 };
 use crate::runtime_services::bindings::{list_bindings, resolve_contract_binding};
-use crate::runtime_services::grants::{GrantState, HandleGrant, SubjectKey};
+use crate::runtime_services::grants::{GrantState, HandleGrant, SpaceBinding, SubjectKey};
 use crate::runtime_services::instances::{
     CompleteResumeOutcome, HideDuringResumeOutcome, InstanceCloseReason, LaunchOrigin,
     MatchExistingOutcome, SessionSnapshot, VisibleResumeOutcome, WmEvent,
 };
 use crate::runtime_services::manifest::{
-    CONTRACT_SURFACE_WM, DomainKind, GrantedCapability, KernelContract, PackageRef, SpaceScope,
-    SpaceTreeNode, SpaceTreeNodeKind, UnitKind, UnitSpec, UnitSubject, UnitTrigger, VfsGrant,
-    VfsMountMode, collect_tree_entries, guess_bundle_mime, load_safe_icon_data_url,
-    parse_capability_set, topic_pattern_matches, validate_app_mount_point,
+    CONTRACT_SURFACE_WM, GrantedCapability, KernelContract, PackageRef, UnitKind, UnitSpec,
+    UnitSubject, UnitTrigger, VfsGrant, collect_tree_entries, guess_bundle_mime,
+    load_safe_icon_data_url, parse_capability_set, topic_pattern_matches,
     validate_capability_invariants, validate_event_topic, validate_package_id,
 };
 use crate::runtime_services::package::{
-    PackageAvailabilityScope, ResolvedRunnablePackage, list_installed_unit_sources,
-    ready_personal_space, resolve_bundled_contract_provider, resolve_cold_boot_global_package,
-    resolve_installed_contract_provider, resolve_runnable_package,
+    ResolvedRunnablePackage, list_installed_unit_sources, ready_personal_space,
+    resolve_bundled_contract_provider, resolve_installed_contract_provider,
+    resolve_runnable_package,
 };
-use crate::vfs::{
-    LocalFsBackend, SpaceVfsBackend, anchor_files_subpath, ensure_app_data_dir,
-    ensure_etc_members_layout, map_fabric_err, resolve_app_data_dir,
-};
+use crate::vfs::{LocalFsBackend, map_fabric_err};
 
 pub(super) struct SpawnProcessOptions {
     pub(super) ppid: Option<u64>,
     pub(super) kind: ProcessKind,
     pub(super) unit: UnitSpec,
-    pub(super) can_write_space: bool,
     pub(super) safe_mode: bool,
 }
 
 impl ProcessManager {
     pub(super) async fn build_and_register_process(
         &self,
-        space: Option<SpaceId>,
         pkg: ResolvedRunnablePackage,
         opts: SpawnProcessOptions,
     ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
@@ -58,42 +52,18 @@ impl ProcessManager {
             ppid,
             kind,
             unit,
-            can_write_space,
             safe_mode,
         } = opts;
         let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let home_space = SpaceId::personal(actor);
-        // Defense-in-depth (uniform across all package origins): `DomainKind::Home` packages
-        // may ONLY execute when sourced from Personal Space or explicitly installed with
-        // `Global` availability.
-        if pkg.manifest.scope == DomainKind::Home
-            && pkg.source_space != Some(home_space)
-            && pkg.availability != PackageAvailabilityScope::Global
-        {
-            return Err(VfsError::PermissionDenied);
-        }
-        let (context_space, context_domain, domain_kind, can_write_context) =
-            if pkg.manifest.scope == DomainKind::Home || space.is_none() {
-                let home_ready = ready_personal_space(&self.fabric).await?.is_some();
-                (
-                    home_space,
-                    home_space.default_domain(),
-                    DomainKind::Home,
-                    home_ready,
-                )
-            } else {
-                let s = space.ok_or(VfsError::PermissionDenied)?;
-                (s, s.default_domain(), DomainKind::Space, can_write_space)
-            };
+        let personal_space = SpaceId::personal(actor);
+        let personal_space_hex = hex::encode(personal_space.as_bytes());
 
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let package_ref = pkg.package_ref();
         let unit_id = unit.id.clone();
         let declared_caps = unit.granted_capabilities()?;
-        let space_hex = hex::encode(context_space.as_bytes());
         let subject_key = SubjectKey::from_unit_subject(&UnitSubject {
             actor,
-            context_domain,
             package_ref: package_ref.clone(),
             unit_id: unit_id.clone(),
         });
@@ -101,12 +71,11 @@ impl ProcessManager {
         let var_backend = Arc::new(LocalFsBackend::for_unit_var(
             Arc::clone(&self.fabric),
             actor,
-            context_domain,
             package_ref.source_domain(),
             &pkg.app_id,
             &unit_id,
         ));
-        let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
+        let dev_backend = Arc::new(DevBackend::new(pid, &personal_space_hex, &pkg.app_id));
 
         let mut granted_caps =
             parse_capability_set(pkg.approved_capabilities.iter().map(String::as_str))
@@ -125,8 +94,7 @@ impl ProcessManager {
                 }
             }
         }
-        validate_capability_invariants(&granted_caps, pkg.manifest.scope)
-            .map_err(|_| VfsError::PermissionDenied)?;
+        validate_capability_invariants(&granted_caps).map_err(|_| VfsError::PermissionDenied)?;
         let http_hosts = http_hosts_in(&granted_caps);
         let ns = Arc::new(Namespace::new());
 
@@ -153,64 +121,6 @@ impl ProcessManager {
             format!("var:{}:{unit_id}", pkg.app_id),
         )?;
         ns.bind(VfsPath::parse("/dev")?, dev_backend, true, "dev")?;
-
-        let mut effective_mounts: Vec<BoundSpaceMount> =
-            Vec::with_capacity(pkg.approved_mounts.len() + 2);
-
-        // Isolated per-package `/data` backed by `data/<domainLocalKey>` via `explicit_root`:
-        if let Some(own_data_mode) = vfs_mount_mode_in(
-            &granted_caps,
-            SpaceScope::Current,
-            SpaceTreeNodeKind::OwnData,
-        ) {
-            let data_key = package_ref.domain_local_key();
-            let resolved_data =
-                match resolve_app_data_dir(&self.fabric, context_domain, &data_key).await {
-                    Ok(Some(res)) => Some(res),
-                    Ok(None) if can_write_context => {
-                        ensure_app_data_dir(&self.fabric, context_domain, &data_key)
-                            .await
-                            .ok()
-                    }
-                    Ok(None) | Err(_) => None,
-                };
-            if let Some(res) = resolved_data {
-                let eff_writable = own_data_mode.is_writable() && can_write_context;
-                let data_backend = Arc::new(SpaceVfsBackend::new(
-                    Arc::clone(&self.fabric),
-                    context_domain,
-                    res.primary_object_id,
-                ));
-                let mount_backend: Arc<dyn VfsBackend> = if eff_writable {
-                    Arc::clone(&data_backend) as Arc<dyn VfsBackend>
-                } else {
-                    Arc::new(ReadOnlyBackend::new(
-                        Arc::clone(&data_backend) as Arc<dyn VfsBackend>
-                    ))
-                };
-                ns.bind(
-                    VfsPath::parse("/data")?,
-                    mount_backend,
-                    eff_writable,
-                    format!("data:{data_key}"),
-                )?;
-                effective_mounts.push(BoundSpaceMount {
-                    backend: data_backend,
-                    mount_point: "/data".to_owned(),
-                    space_subpath: "/".to_owned(),
-                    writable: eff_writable,
-                });
-            } else {
-                let empty_ro: Arc<dyn VfsBackend> =
-                    Arc::new(ReadOnlyBackend::new(Arc::new(MemoryBackend::new())));
-                ns.bind(
-                    VfsPath::parse("/data")?,
-                    empty_ro,
-                    false,
-                    format!("data-uninitialized:{data_key}"),
-                )?;
-            }
-        }
 
         let app_backend = pkg.app_backend;
         let mut raw_files = Vec::new();
@@ -249,175 +159,8 @@ impl ProcessManager {
             format!("app:{}", pkg.app_id),
         )?;
 
-        if vfs_mount_mode_in(&granted_caps, SpaceScope::Current, SpaceTreeNodeKind::Files).is_some()
-            && !pkg.approved_mounts.is_empty()
-            && self.space_is_ready(context_space).await
-        {
-            let space_backend = Arc::new(SpaceVfsBackend::for_space(
-                Arc::clone(&self.fabric),
-                context_space,
-            ));
-            for mut m in pkg.approved_mounts {
-                let mp = validate_app_mount_point(&m.mount_point)?;
-                let requested_sub = VfsPath::parse(&m.space_subpath)?;
-                let req_sub = (!requested_sub.is_root()).then_some(requested_sub.clone());
-                let covered_rw = granted_caps.iter().any(|g| {
-                    GrantedCapability::vfs_space(
-                        SpaceScope::Current,
-                        SpaceTreeNode::Files {
-                            subpath: req_sub.clone(),
-                        },
-                        VfsMountMode::Rw,
-                    )
-                    .is_runtime_granted_by(g)
-                });
-                let covered_ro = covered_rw
-                    || granted_caps.iter().any(|g| {
-                        GrantedCapability::vfs_space(
-                            SpaceScope::Current,
-                            SpaceTreeNode::Files {
-                                subpath: req_sub.clone(),
-                            },
-                            VfsMountMode::Ro,
-                        )
-                        .is_runtime_granted_by(g)
-                    });
-                if !covered_ro {
-                    continue;
-                }
-                m.writable = m.writable && covered_rw && can_write_context;
-                let anchored_sub = anchor_files_subpath(&requested_sub)?;
-                let sub = slice_backend_subtree(
-                    space_backend.clone() as Arc<dyn VfsBackend>,
-                    Some(anchored_sub.clone()),
-                    m.writable,
-                );
-                ns.bind(mp, sub, m.writable, format!("grant:{}", m.space_subpath))?;
-                effective_mounts.push(BoundSpaceMount {
-                    backend: Arc::clone(&space_backend),
-                    mount_point: m.mount_point,
-                    space_subpath: anchored_sub.as_str().to_owned(),
-                    writable: m.writable,
-                });
-            }
-        }
-
-        // Current-space full 5-partition domain root (`/space-root`):
-        if let Some(root_mode) =
-            vfs_mount_mode_in(&granted_caps, SpaceScope::Current, SpaceTreeNodeKind::Root)
-            && self.space_is_ready(context_space).await
-        {
-            let eff_w = root_mode.is_writable() && can_write_context;
-            let space_backend = Arc::new(SpaceVfsBackend::for_space(
-                Arc::clone(&self.fabric),
-                context_space,
-            ));
-            let sliced = slice_backend_subtree(
-                Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
-                None,
-                eff_w,
-            );
-            ns.bind(VfsPath::parse("/space-root")?, sliced, eff_w, "space-root")?;
-            effective_mounts.push(BoundSpaceMount {
-                backend: space_backend,
-                mount_point: "/space-root".to_owned(),
-                space_subpath: "/".to_owned(),
-                writable: eff_w,
-            });
-        }
-
-        // Current-space `/etc/members` mount:
-        if let Some(cur_members_mode) = vfs_mount_mode_in(
-            &granted_caps,
-            SpaceScope::Current,
-            SpaceTreeNodeKind::Members,
-        ) && self.space_is_ready(context_space).await
-        {
-            let eff_w = cur_members_mode.is_writable() && can_write_context;
-            if eff_w {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort layout initialization before mounting writable etc/members"
-                )]
-                let _ =
-                    ensure_etc_members_layout(&self.fabric, context_space.default_domain()).await;
-            }
-            let space_backend = Arc::new(SpaceVfsBackend::for_space(
-                Arc::clone(&self.fabric),
-                context_space,
-            ));
-            let sub = slice_backend_subtree(
-                Arc::clone(&space_backend) as Arc<dyn VfsBackend>,
-                Some(VfsPath::parse("/etc/members")?),
-                eff_w,
-            );
-            ns.bind(VfsPath::parse("/etc/members")?, sub, eff_w, "etc-members")?;
-            effective_mounts.push(BoundSpaceMount {
-                backend: space_backend,
-                mount_point: "/etc/members".to_owned(),
-                space_subpath: "/etc/members".to_owned(),
-                writable: eff_w,
-            });
-        }
-
-        // Home-space `/home/etc/members` (for `scope: "home"` packages, `Current` IS Home Space,
-        // and `All` covers `Current`). Private member aliases live in userland `/data` and are
-        // queried read-only over `/srv`, never via a kernel mount.
-        let home_etc_members_mode = if domain_kind == DomainKind::Home {
-            match (
-                vfs_mount_mode_in(
-                    &granted_caps,
-                    SpaceScope::Current,
-                    SpaceTreeNodeKind::Members,
-                ),
-                vfs_mount_mode_in(&granted_caps, SpaceScope::All, SpaceTreeNodeKind::Members),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            }
-        } else {
-            None
-        };
-        if let Some(members_mode) = home_etc_members_mode
-            && self.space_is_ready(home_space).await
-        {
-            let home_writable = self.space_is_writable(home_space).await.unwrap_or(false);
-            let home_backend = Arc::new(SpaceVfsBackend::for_space(
-                Arc::clone(&self.fabric),
-                home_space,
-            ));
-            let eff_w = members_mode.is_writable() && home_writable;
-            if eff_w {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort layout initialization before mounting writable home etc/members"
-                )]
-                let _ = ensure_etc_members_layout(&self.fabric, home_space.default_domain()).await;
-            }
-            let sub = slice_backend_subtree(
-                Arc::clone(&home_backend) as Arc<dyn VfsBackend>,
-                Some(VfsPath::parse("/etc/members")?),
-                eff_w,
-            );
-            ns.bind(
-                VfsPath::parse("/home/etc/members")?,
-                sub,
-                eff_w,
-                "home-etc-members",
-            )?;
-            effective_mounts.push(BoundSpaceMount {
-                backend: home_backend,
-                mount_point: "/home/etc/members".to_owned(),
-                space_subpath: "/etc/members".to_owned(),
-                writable: eff_w,
-            });
-        }
-
         // Device-local read-only `/local` mount (`VfsGrant::LocalRead`):
-        if domain_kind == DomainKind::Home
-            && granted_caps.contains(&GrantedCapability::Vfs(VfsGrant::LocalRead))
-        {
+        if granted_caps.contains(&GrantedCapability::Vfs(VfsGrant::LocalRead)) {
             let local_ro = slice_backend_subtree(
                 Arc::clone(&self.local_fs) as Arc<dyn VfsBackend>,
                 None,
@@ -426,31 +169,15 @@ impl ProcessManager {
             ns.bind(VfsPath::parse("/local")?, local_ro, false, "local-root")?;
         }
 
-        // All-spaces parameterized partition mounts (`/spaces/<hex>[/{files,data,apps,etc/members}]`):
-        let all_space_grants = all_spaces_mount_grants_in(&granted_caps);
-        if !all_space_grants.is_empty() {
-            let data_key = package_ref.domain_local_key();
+        // Uniform Space volume mounts (`/spaces/<spaceHex>[<path>]`) governed by per-mount `SpaceBinding`:
+        let mut effective_mounts: Vec<BoundSpaceMount> = Vec::new();
+        let space_grants = space_mount_grants_in(&granted_caps, &grant_snap.space_bindings);
+        if !space_grants.is_empty() {
             let ready_spaces = self.list_ready_root_spaces_with_access().await?;
-            for (node, grant_mode) in all_space_grants {
-                for &(sp, files_w, apps_w) in &ready_spaces {
-                    let space_writable = match node {
-                        SpaceTreeNodeKind::Root
-                        | SpaceTreeNodeKind::Files
-                        | SpaceTreeNodeKind::OwnData
-                        | SpaceTreeNodeKind::Members => files_w,
-                        SpaceTreeNodeKind::Apps => apps_w,
-                    };
-                    let writable = grant_mode.is_writable() && space_writable;
-                    self.bind_all_spaces_partition_mount(
-                        &ns,
-                        &mut effective_mounts,
-                        sp,
-                        node,
-                        writable,
-                        &data_key,
-                    )
+            let desired = compute_desired_space_mounts(&space_grants, &ready_spaces);
+            for (_, (sp, subpath, writable)) in desired {
+                self.bind_space_path_mount(&ns, &mut effective_mounts, sp, &subpath, writable)
                     .await?;
-                }
             }
         }
 
@@ -488,22 +215,20 @@ impl ProcessManager {
             ppid,
             kind,
             actor,
-            context_domain,
-            domain_kind,
-            manifest_scope: pkg.manifest.scope,
+            personal_space,
             package_ref,
             package_revision_hex: pkg.tree_hash_hex.clone(),
             unit_id,
             unit_kind: unit.kind,
             unit_exported: unit.exported,
             unit_provides: unit.provides.clone(),
-            space: Some(context_space),
             source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
             name: pkg.manifest.name.clone(),
             safe_mode,
             namespace: ns,
             space_mounts: RwLock::new(effective_mounts),
+            space_bindings: RwLock::new(grant_snap.space_bindings),
             open_handles: RwLock::new(initial_open_handles),
             durable_handles: RwLock::new(initial_durable_handles),
             declared_capabilities: declared_caps,
@@ -525,9 +250,9 @@ impl ProcessManager {
             kind,
             app_id: pkg.app_id,
             source_space_hex: pkg.source_space_hex,
+            personal_space_hex,
             name: pkg.manifest.name,
             icon_data_url,
-            scope: domain_kind,
             ui_kit: pkg.manifest.ui_kit,
             launch_type: pkg.manifest.launch_type,
             tree_hash_hex: pkg.tree_hash_hex,
@@ -541,9 +266,7 @@ impl ProcessManager {
         Ok((proc_arc, launched))
     }
 
-    /// Spawns the global Session Workbench (`sys.surface.wm@1`) bound to the
-    /// account's default personal volume (or local-only `/var` cold-start if not yet synced,
-    /// NEVER creating a duplicate personal root domain).
+    /// Spawns the global Session Workbench (`sys.surface.wm@1`).
     ///
     /// Device-local contract bindings are honored in `SessionGraphical`; `SessionRescue`
     /// bypasses custom bindings and runs the read-only distribution fallback provider for
@@ -551,10 +274,6 @@ impl ProcessManager {
     pub async fn spawn_workbench(&self, target: TargetKind) -> Result<LaunchedProcess, VfsError> {
         let rescue_mode = target == TargetKind::SessionRescue;
         let ready_home = ready_personal_space(&self.fabric).await?;
-        let can_write_home = match ready_home {
-            Some(home) => self.space_is_writable(home).await.unwrap_or(false),
-            None => false,
-        };
 
         let _guard = self.registry_lock.lock().await;
         let (mut resolved, target_unit_id) = if rescue_mode {
@@ -569,8 +288,6 @@ impl ProcessManager {
                     match resolve_runnable_package(
                         &self.sys,
                         &self.local_fs,
-                        home,
-                        home,
                         binding.target_source_space_hex.as_deref(),
                         &binding.target_package_id,
                         false,
@@ -613,13 +330,9 @@ impl ProcessManager {
 
             if let Some(found) = bound {
                 found
-            } else if let Some(installed_wm) = resolve_installed_contract_provider(
-                &self.sys,
-                &self.local_fs,
-                ready_home,
-                CONTRACT_SURFACE_WM,
-            )
-            .await?
+            } else if let Some(installed_wm) =
+                resolve_installed_contract_provider(&self.sys, &self.local_fs, CONTRACT_SURFACE_WM)
+                    .await?
             {
                 (installed_wm, None)
             } else {
@@ -634,13 +347,11 @@ impl ProcessManager {
         let unit = narrow_package_to_surface_unit(&mut resolved, target_unit_id.as_deref())?;
         let (_, launched) = self
             .build_and_register_process(
-                ready_home,
                 resolved,
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Gui,
                     unit,
-                    can_write_space: can_write_home,
                     safe_mode: rescue_mode,
                 },
             )
@@ -660,17 +371,16 @@ impl ProcessManager {
         Ok(guard.snapshot())
     }
 
-    /// Multi-domain privileged launch for the global Session Workbench (`CAP_WM`):
-    /// resolves `target_domain` (Space or Home), enforces `singleton`/`specified`/`multiton`
-    /// deduplication on stable `InstanceId`, and returns `(Option<LaunchedProcess>, WmEvent)`.
+    /// Privileged launch for the global Session Workbench (`kernel.wm@1`):
+    /// enforces `singleton`/`specified`/`multiton` deduplication on stable `InstanceId`,
+    /// and returns `(Option<LaunchedProcess>, WmEvent)`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "multi-domain instance spawn carries domain, package provenance, and focus metadata"
+        reason = "instance spawn carries package provenance and focus metadata"
     )]
-    pub async fn spawn_instance_in_domain(
+    pub async fn spawn_instance(
         &self,
         workbench_pid: u64,
-        target_space: Option<SpaceId>,
         source_space_hex: Option<&str>,
         app_id: &str,
         launch_origin: LaunchOrigin,
@@ -680,42 +390,16 @@ impl ProcessManager {
     ) -> Result<(Option<LaunchedProcess>, WmEvent), VfsError> {
         validate_package_id(app_id)?;
         let wb = self.ensure_wm(workbench_pid)?;
-        let resolved_space = match target_space {
-            Some(sp) => Some(sp),
-            None => ready_personal_space(&self.fabric).await?,
-        };
-        let can_write = match resolved_space {
-            Some(sp) => self.space_is_writable(sp).await.unwrap_or(false),
-            None => false,
-        };
 
-        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let personal_space = SpaceId::personal(actor);
         let _guard = self.registry_lock.lock().await;
-        let mut resolved = match resolved_space {
-            Some(sp) => {
-                resolve_runnable_package(
-                    &self.sys,
-                    &self.local_fs,
-                    sp,
-                    personal_space,
-                    source_space_hex,
-                    app_id,
-                    wb.safe_mode,
-                )
-                .await?
-            }
-            None => {
-                resolve_cold_boot_global_package(
-                    &self.sys,
-                    &self.local_fs,
-                    source_space_hex,
-                    app_id,
-                    wb.safe_mode,
-                )
-                .await?
-            }
-        };
+        let mut resolved = resolve_runnable_package(
+            &self.sys,
+            &self.local_fs,
+            source_space_hex,
+            app_id,
+            wb.safe_mode,
+        )
+        .await?;
         drop(_guard);
 
         if resolved.manifest.provides_contract(CONTRACT_SURFACE_WM) {
@@ -723,19 +407,7 @@ impl ProcessManager {
         }
 
         let unit = narrow_package_to_surface_unit(&mut resolved, None)?;
-        let domain_kind = resolved.manifest.scope;
-        let effective_space = match domain_kind {
-            DomainKind::Home => ready_personal_space(&self.fabric).await?,
-            DomainKind::Space => resolved_space,
-        };
-        let context_domain_hex = match effective_space {
-            Some(sp) => hex::encode(sp.default_domain().as_bytes()),
-            None => "home:cold".to_owned(),
-        };
-        let pkg_ref = match resolved.source_space {
-            Some(src) => PackageRef::domain(src.default_domain(), &resolved.app_id),
-            None => PackageRef::bundled(&resolved.app_id),
-        };
+        let pkg_ref = resolved.package_ref();
 
         // Check `singleton` deduplication before spawning a new process.
         let existing_id = {
@@ -743,13 +415,7 @@ impl ProcessManager {
                 .instances
                 .read()
                 .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
-            guard.find_dedup_instance(
-                &context_domain_hex,
-                &pkg_ref,
-                &unit.id,
-                unit.launch_type,
-                None,
-            )
+            guard.find_dedup_instance(&pkg_ref, &unit.id, unit.launch_type, None)
         };
 
         if let Some(inst_id) = existing_id {
@@ -774,13 +440,11 @@ impl ProcessManager {
                     MatchExistingOutcome::StartedPromotedResume { op_id, .. } => {
                         let (_, launched) = self
                             .build_and_register_process(
-                                effective_space,
                                 resolved,
                                 SpawnProcessOptions {
                                     ppid: Some(workbench_pid),
                                     kind: ProcessKind::Gui,
                                     unit,
-                                    can_write_space: can_write,
                                     safe_mode: wb.safe_mode,
                                 },
                             )
@@ -846,13 +510,11 @@ impl ProcessManager {
         let app_id_owned = resolved.app_id.clone();
         let (_, launched) = self
             .build_and_register_process(
-                effective_space,
                 resolved,
                 SpawnProcessOptions {
                     ppid: Some(workbench_pid),
                     kind: ProcessKind::Gui,
                     unit,
-                    can_write_space: can_write,
                     safe_mode: wb.safe_mode,
                 },
             )
@@ -865,8 +527,6 @@ impl ProcessManager {
                 .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
             guard.register_new_running(
                 launched.pid,
-                context_domain_hex,
-                domain_kind,
                 &pkg_ref,
                 app_id_owned,
                 unit_id,
@@ -1026,50 +686,18 @@ impl ProcessManager {
     }
 
     /// Spawns a headless `Service` or `Oneshot` unit process narrowed strictly to its declared
-    /// unit capabilities and mounts (refusing `Surface` units).
+    /// unit capabilities (refusing `Surface` units).
     pub async fn spawn_service_unit(
         &self,
-        target_space: Option<SpaceId>,
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id: &str,
     ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
         validate_package_id(app_id)?;
-        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let personal_space = SpaceId::personal(actor);
-        let resolved_space = match target_space {
-            Some(sp) => Some(sp),
-            None => ready_personal_space(&self.fabric).await?,
-        };
-        let can_write = match resolved_space {
-            Some(sp) => self.space_is_writable(sp).await.unwrap_or(false),
-            None => false,
-        };
         let _guard = self.registry_lock.lock().await;
-        let mut resolved = match resolved_space {
-            Some(sp) => {
-                resolve_runnable_package(
-                    &self.sys,
-                    &self.local_fs,
-                    sp,
-                    personal_space,
-                    source_space_hex,
-                    app_id,
-                    false,
-                )
-                .await?
-            }
-            None => {
-                resolve_cold_boot_global_package(
-                    &self.sys,
-                    &self.local_fs,
-                    source_space_hex,
-                    app_id,
-                    false,
-                )
-                .await?
-            }
-        };
+        let mut resolved =
+            resolve_runnable_package(&self.sys, &self.local_fs, source_space_hex, app_id, false)
+                .await?;
         drop(_guard);
 
         let unit = resolved
@@ -1081,31 +709,22 @@ impl ProcessManager {
             return Err(VfsError::PermissionDenied);
         }
         let narrowed_unit = narrow_package_to_unit(&mut resolved, unit)?;
-        let effective_space = match resolved.manifest.scope {
-            DomainKind::Home => ready_personal_space(&self.fabric).await?,
-            DomainKind::Space => resolved_space,
-        };
         self.build_and_register_process(
-            effective_space,
             resolved,
             SpawnProcessOptions {
                 ppid: None,
                 kind: ProcessKind::Service,
                 unit: narrowed_unit,
-                can_write_space: can_write,
                 safe_mode: false,
             },
         )
         .await
     }
 
-    pub async fn list_space_unit_triggers(
-        &self,
-        space: SpaceId,
-    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+    pub async fn list_unit_triggers(&self) -> Result<Vec<UnitTriggerMatch>, VfsError> {
         let sources = {
             let _guard = self.registry_lock.lock().await;
-            list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
+            list_installed_unit_sources(&self.sys, &self.local_fs).await?
         };
         let mut out = Vec::new();
         for src in sources {
@@ -1127,11 +746,10 @@ impl ProcessManager {
 
     pub async fn resolve_matching_topic_triggers(
         &self,
-        space: SpaceId,
         topic: &str,
     ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
         validate_event_topic(topic, false)?;
-        let all = self.list_space_unit_triggers(space).await?;
+        let all = self.list_unit_triggers().await?;
         Ok(all
             .into_iter()
             .filter(|m| matches!(&m.trigger, UnitTrigger::Topic { topic: pat } if topic_pattern_matches(pat, topic)))
@@ -1143,22 +761,36 @@ impl ProcessManager {
         space: SpaceId,
         vfs_subpath: Option<&str>,
     ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
         let sub_path = match vfs_subpath {
             Some(raw) => Some(VfsPath::parse(raw)?),
             None => None,
         };
         let sources = {
             let _guard = self.registry_lock.lock().await;
-            list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
+            list_installed_unit_sources(&self.sys, &self.local_fs).await?
         };
         let mut out = Vec::new();
         for src in sources {
+            let pkg_ref = match src.source_space_hex.as_deref() {
+                Some(hex_str) => {
+                    let sp = SpaceId::from_hex(hex_str)
+                        .map_err(|_| VfsError::InvalidInput("invalid source_space_hex".into()))?;
+                    PackageRef::domain(sp.default_domain(), &src.app_id)
+                }
+                None => PackageRef::bundled(&src.app_id),
+            };
             for unit in &src.manifest.units {
                 if !matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot) {
                     continue;
                 }
-                let effective_mounts =
-                    narrow_unit_mounts(&src.approved_mounts, &unit.requested_mounts())?;
+                let subject = SubjectKey::from_unit_subject(&UnitSubject {
+                    actor,
+                    package_ref: pkg_ref.clone(),
+                    unit_id: unit.id.clone(),
+                });
+                let snap = self.grants.snapshot_for_subject(&subject, None).await?;
+                let grants = unit.granted_capabilities().unwrap_or_default();
                 for trig in &unit.triggers {
                     let UnitTrigger::VfsChange { mount } = trig else {
                         continue;
@@ -1166,23 +798,26 @@ impl ProcessManager {
                     let Ok(mount_norm) = VfsPath::parse(mount) else {
                         continue;
                     };
-                    let approved_match = effective_mounts.iter().any(|m| {
-                        let Ok(mp) = VfsPath::parse(&m.mount_point) else {
+                    let approved_match = grants.iter().any(|g| {
+                        let GrantedCapability::Vfs(VfsGrant::Space(sm)) = g else {
                             return false;
                         };
-                        if mp != mount_norm
-                            && mount_norm.as_str() != "/space"
-                            && !mount_norm.is_root()
-                        {
+                        if snap.capabilities.get(g).is_some_and(|st| !st.is_granted()) {
+                            return false;
+                        }
+                        let binding = snap
+                            .space_bindings
+                            .get(sm)
+                            .cloned()
+                            .unwrap_or(SpaceBinding::All);
+                        if !binding.allows(space) {
+                            return false;
+                        }
+                        if mount_norm.strip_prefix(&sm.path).is_none() && !mount_norm.is_root() {
                             return false;
                         }
                         match &sub_path {
-                            Some(sp) => {
-                                let Ok(grant_sub) = VfsPath::parse(&m.space_subpath) else {
-                                    return false;
-                                };
-                                sp.strip_prefix(&grant_sub).is_some()
-                            }
+                            Some(sp) => sp.strip_prefix(&sm.path).is_some(),
                             None => true,
                         }
                     });
@@ -1204,7 +839,6 @@ impl ProcessManager {
 
     fn find_running_service_unit(
         &self,
-        space: SpaceId,
         source_space: Option<SpaceId>,
         app_id: &str,
         unit_id: &str,
@@ -1215,7 +849,6 @@ impl ProcessManager {
             .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
         for p in map.values() {
             if p.kind == ProcessKind::Service
-                && p.space == Some(space)
                 && p.source_space == source_space
                 && p.app_id == app_id
                 && p.unit_id == unit_id
@@ -1229,24 +862,13 @@ impl ProcessManager {
 
     async fn prepare_service_unit_unlocked(
         &self,
-        space: SpaceId,
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id_trimmed: &str,
-    ) -> Result<(ResolvedRunnablePackage, UnitSpec, bool), VfsError> {
-        let can_write = self.space_is_writable(space).await?;
-        let actor = self.fabric.local_user().await.map_err(map_fabric_err)?;
-        let personal_space = SpaceId::personal(actor);
-        let mut resolved = resolve_runnable_package(
-            &self.sys,
-            &self.local_fs,
-            space,
-            personal_space,
-            source_space_hex,
-            app_id,
-            false,
-        )
-        .await?;
+    ) -> Result<(ResolvedRunnablePackage, UnitSpec), VfsError> {
+        let mut resolved =
+            resolve_runnable_package(&self.sys, &self.local_fs, source_space_hex, app_id, false)
+                .await?;
 
         let unit = resolved
             .manifest
@@ -1258,22 +880,12 @@ impl ProcessManager {
                 "unit '{unit_id_trimmed}' is not a Service or Oneshot unit"
             )));
         }
-        let unit_caps = unit.capability_keys();
-        let allowed_unit_caps: BTreeSet<&str> = unit_caps.iter().map(String::as_str).collect();
-        resolved
-            .approved_capabilities
-            .retain(|cap| allowed_unit_caps.contains(cap.as_str()));
-
-        resolved.approved_mounts =
-            narrow_unit_mounts(&resolved.approved_mounts, &unit.requested_mounts())?;
-        resolved.manifest.entry = unit.entry.clone();
-        resolved.manifest.launch_type = unit.launch_type;
-        Ok((resolved, unit, can_write))
+        let narrowed = narrow_package_to_unit(&mut resolved, unit)?;
+        Ok((resolved, narrowed))
     }
 
     pub async fn ensure_service_unit_running(
         &self,
-        space: SpaceId,
         source_space_hex: Option<&str>,
         app_id: &str,
         unit_id: &str,
@@ -1284,24 +896,22 @@ impl ProcessManager {
             return Err(VfsError::InvalidInput("unit_id must not be empty".into()));
         }
         let _guard = self.registry_lock.lock().await;
-        let (resolved, unit, can_write) = self
-            .prepare_service_unit_unlocked(space, source_space_hex, app_id, unit_id_trimmed)
+        let (resolved, unit) = self
+            .prepare_service_unit_unlocked(source_space_hex, app_id, unit_id_trimmed)
             .await?;
         if matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot)
             && let Some(pid) =
-                self.find_running_service_unit(space, resolved.source_space, app_id, &unit.id)?
+                self.find_running_service_unit(resolved.source_space, app_id, &unit.id)?
         {
             return Ok((pid, false));
         }
         let (_, launched) = self
             .build_and_register_process(
-                Some(space),
                 resolved,
                 SpawnProcessOptions {
                     ppid: None,
                     kind: ProcessKind::Service,
                     unit,
-                    can_write_space: can_write,
                     safe_mode: false,
                 },
             )
@@ -1311,12 +921,11 @@ impl ProcessManager {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "open-file deduplication matches domain, package provenance, target ref, path, and writability"
+        reason = "open-file deduplication matches package provenance, target ref, path, and writability"
     )]
     pub(super) fn find_existing_open_file(
         &self,
         desktop_pid: u64,
-        context_space: SpaceId,
         app_id: &str,
         unit_id: &str,
         source_space: Option<SpaceId>,
@@ -1331,7 +940,6 @@ impl ProcessManager {
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
                 && proc_ref.kind == ProcessKind::Gui
-                && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
                 && proc_ref.unit_id == unit_id
                 && proc_ref.source_space == source_space
@@ -1361,7 +969,6 @@ impl ProcessManager {
     pub(super) fn find_running_child(
         &self,
         desktop_pid: u64,
-        context_space: SpaceId,
         app_id: &str,
         unit_id: &str,
         source_space: Option<SpaceId>,
@@ -1373,7 +980,6 @@ impl ProcessManager {
         for proc_ref in map.values() {
             if (proc_ref.ppid == Some(desktop_pid) || proc_ref.ppid.is_some())
                 && proc_ref.kind == ProcessKind::Gui
-                && proc_ref.space == Some(context_space)
                 && proc_ref.app_id == app_id
                 && proc_ref.unit_id == unit_id
                 && proc_ref.source_space == source_space

@@ -797,6 +797,55 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capVfsMountMembersWrite => 'Edit your member profile and avatar';
 
   @override
+  String get capVfsMountSpaceRootRo => 'View all Space files and metadata';
+
+  @override
+  String get capVfsMountSpaceRootRw =>
+      'Access and modify all Space files and metadata';
+
+  @override
+  String get capVfsMountSpaceDataRo => 'View Space files and app data';
+
+  @override
+  String get capVfsMountSpaceDataRw =>
+      'Access and modify Space files and app data';
+
+  @override
+  String get capVfsMountSpaceMetaRo =>
+      'View Space settings and member profiles';
+
+  @override
+  String get capVfsMountSpaceMetaRw =>
+      'Edit Space settings and member profiles';
+
+  @override
+  String capVfsMountPathRo(String path) {
+    return 'View folder $path';
+  }
+
+  @override
+  String capVfsMountPathRw(String path) {
+    return 'Access and modify folder $path';
+  }
+
+  @override
+  String get spaceBindingLabel => 'Space access';
+
+  @override
+  String get spaceBindingAll => 'All Spaces';
+
+  @override
+  String get spaceBindingSelected => 'Selected Spaces';
+
+  @override
+  String get spaceBindingPersonalTag => 'Personal';
+
+  @override
+  String spaceBindingSummarySelected(int count) {
+    return '$count selected Spaces';
+  }
+
+  @override
   String get capVfsMountAliasesRead => 'View your private member aliases';
 
   @override

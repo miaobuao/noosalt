@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { personalConfigPath } from "../src/pathUtil.ts";
 import {
-  MEMBER_ALIASES_DATA_PATH,
   commitSelfProfileInMount,
+  memberAliasesPath,
   memberAvatarFileName,
   normalizeMemberName,
   readMemberAliasesFile,
@@ -11,6 +12,7 @@ import {
   resolveSpaceMembersFromVfs,
   setSelfProfileAndPropagateVfs,
   setSpaceMemberProfileVfs,
+  spaceMembersBasePath,
   writeMemberAliasFile,
 } from "../src/memberProfiles.ts";
 
@@ -34,7 +36,12 @@ function makeErr(code, message) {
 
 function createInMemoryVfs(selfHex = ALICE) {
   const files = new Map();
-  const dirs = new Set(["/", "/data", "/home/etc/members", "/home/etc/members/avatars"]);
+  const dirs = new Set([
+    "/",
+    `/spaces/${HOME_SPACE}/.meta/members`,
+    `/spaces/${HOME_SPACE}/.meta/members/avatars`,
+    `/spaces/${HOME_SPACE}/data/.config/members`,
+  ]);
   const logs = new Map();
   const ops = [];
   let seq = 1;
@@ -261,7 +268,7 @@ test("reduceProfileEvents enforces author-binding and arrival-order-independent 
 
 test("commitSelfProfileInMount writes author_only avatar before log, redacts redundant subkeys, and sweeps own orphans only when conflict-free", async () => {
   const vfs = createInMemoryVfs(ALICE);
-  const base = "/home/etc/members";
+  const base = spaceMembersBasePath(HOME_SPACE);
   const orphanOwn = memberAvatarFileName(ALICE, DIGEST_ORPHAN);
   const bobAvatar = memberAvatarFileName(BOB, DIGEST_1);
   vfs.files.set(`${base}/avatars/${orphanOwn}`, {
@@ -354,14 +361,15 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   const vfs = createInMemoryVfs(ALICE);
   const api = {
     vfs,
-    env: () => ({ userHex: ALICE, spaceHex: HOME_SPACE }),
+    env: () => ({ userHex: ALICE, personalSpaceHex: HOME_SPACE, spaceHex: HOME_SPACE }),
     info: () => ({
+      personalSpaceHex: HOME_SPACE,
       mounts: [
-        { mountPoint: "/home/etc/members", writable: true },
-        { mountPoint: `/spaces/${SPACE_A}/etc/members`, writable: true },
-        { mountPoint: `/spaces/${SPACE_B}/etc/members`, writable: true },
+        { mountPoint: `/spaces/${HOME_SPACE}/.meta/members`, writable: true },
+        { mountPoint: `/spaces/${SPACE_A}/.meta/members`, writable: true },
+        { mountPoint: `/spaces/${SPACE_B}/.meta/members`, writable: true },
       ],
-      capabilities: ["vfs:mount:all_spaces:members:rw"],
+      capabilities: ["vfs:mount:rw:/.meta/members"],
     }),
     spaces: {
       async list() {
@@ -439,19 +447,19 @@ test("setSelfProfileAndPropagateVfs preserves independent Space overrides and se
   assert.equal(resetA.hasSpaceNameOverride, false);
 });
 
-test("private member aliases persist in /data/member_aliases.json (v1), reject self-alias & v2, and override displayName in resolveSpaceMembersFromVfs", async () => {
+test("private member aliases persist in personal /data/.config/members/aliases.json (v1), reject self-alias & v2, and override displayName in resolveSpaceMembersFromVfs", async () => {
   const vfs = createInMemoryVfs(ALICE);
   await assert.rejects(
-    () => writeMemberAliasFile(vfs, ALICE, ALICE, "Me"),
+    () => writeMemberAliasFile(vfs, HOME_SPACE, ALICE, ALICE, "Me"),
     /cannot set a local alias on your own identity/,
   );
 
-  await writeMemberAliasFile(vfs, ALICE, BOB, "Bob Security", { nowMs: 1234 });
-  const aliases = await readMemberAliasesFile(vfs);
+  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Bob Security", { nowMs: 1234 });
+  const aliases = await readMemberAliasesFile(vfs, HOME_SPACE);
   assert.deepEqual(aliases, { [BOB]: "Bob Security" });
 
   // Resolve combined roster: alias > profileName > null
-  vfs.seedLogEvent(`/spaces/${SPACE_A}/etc/members/profiles`, BOB, "01".repeat(16), {
+  vfs.seedLogEvent(`/spaces/${SPACE_A}/.meta/members/profiles`, BOB, "01".repeat(16), {
     schema_version: 1,
     profile_rev: 1,
     display_name: "Robert",
@@ -463,9 +471,10 @@ test("private member aliases persist in /data/member_aliases.json (v1), reject s
   const members = await resolveSpaceMembersFromVfs(
     {
       vfs,
-      env: () => ({ userHex: ALICE, spaceHex: HOME_SPACE }),
+      env: () => ({ userHex: ALICE, personalSpaceHex: HOME_SPACE, spaceHex: HOME_SPACE }),
       info: () => ({
-        mounts: [{ mountPoint: `/spaces/${SPACE_A}/etc/members` }],
+        personalSpaceHex: HOME_SPACE,
+        mounts: [{ mountPoint: `/spaces/${SPACE_A}/.meta/members` }],
         capabilities: ["srv:connect:kernel.domains.all.read@1"],
       }),
       srv: {
@@ -499,10 +508,26 @@ test("private member aliases persist in /data/member_aliases.json (v1), reject s
   assert.equal(bob.displayName, "Bob Security");
 
   // Clear alias -> falls back to profileName
-  await writeMemberAliasFile(vfs, ALICE, BOB, null);
-  assert.deepEqual(await readMemberAliasesFile(vfs), {});
+  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, null);
+  assert.deepEqual(await readMemberAliasesFile(vfs, HOME_SPACE), {});
 
   // Fail closed on version > 1
-  await vfs.writeText(MEMBER_ALIASES_DATA_PATH, JSON.stringify({ version: 2, aliases: {} }));
-  await assert.rejects(() => readMemberAliasesFile(vfs), /newer than supported version 1/);
+  await vfs.writeText(memberAliasesPath(HOME_SPACE), JSON.stringify({ version: 2, aliases: {} }));
+  await assert.rejects(
+    () => readMemberAliasesFile(vfs, HOME_SPACE),
+    /newer than supported version 1/,
+  );
+
+  // personalConfigPath normalizes space hex and rejects malformed inputs
+  assert.equal(
+    personalConfigPath(HOME_SPACE.toUpperCase(), "workbench", "prefs.json"),
+    `/spaces/${HOME_SPACE}/data/.config/workbench/prefs.json`,
+  );
+  assert.equal(
+    personalConfigPath(HOME_SPACE, "app-store"),
+    `/spaces/${HOME_SPACE}/data/.config/app-store`,
+  );
+  assert.throws(() => personalConfigPath("not-hex", "workbench", "prefs.json"));
+  assert.throws(() => personalConfigPath(HOME_SPACE, "../escape", "prefs.json"));
+  assert.throws(() => personalConfigPath(HOME_SPACE, "workbench", "../escape.json"));
 });

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use peer_fabric::{AccessDomainId, ObjectId};
 use serde::{Deserialize, Serialize};
 
-use super::manifest::{DomainKind, LaunchType, PackageRef};
+use super::manifest::{LaunchType, PackageRef};
 use super::open::OpenAction;
 
 /// Stable logical instance identifier surviving suspension and resume until explicit close.
@@ -80,8 +80,6 @@ pub struct InstanceMeta {
     pub instance_id: InstanceId,
     pub surface_id: SurfaceId,
     pub state: InstanceState,
-    pub context_domain_hex: String,
-    pub domain_kind: DomainKind,
     pub package_ref: String,
     pub app_id: String,
     pub unit_id: String,
@@ -309,31 +307,25 @@ impl InstanceRegistry {
     /// Finds an existing logical instance matching `singleton` or `specified` deduplication rules.
     pub fn find_dedup_instance(
         &self,
-        context_domain_hex: &str,
         package_ref: &PackageRef,
         unit_id: &str,
         launch_type: LaunchType,
         specified_target_key: Option<&str>,
     ) -> Option<InstanceId> {
-        let pkg_key = package_ref.domain_local_key();
+        let pkg_key = package_ref.canonical_key();
         match launch_type {
             LaunchType::Multiton => None,
             LaunchType::Singleton => self
                 .instances
                 .values()
-                .find(|e| {
-                    e.meta.context_domain_hex == context_domain_hex
-                        && e.meta.package_ref == pkg_key
-                        && e.meta.unit_id == unit_id
-                })
+                .find(|e| e.meta.package_ref == pkg_key && e.meta.unit_id == unit_id)
                 .map(|e| e.meta.instance_id.clone()),
             LaunchType::Specified => {
                 let key = specified_target_key?;
                 self.instances
                     .values()
                     .find(|e| {
-                        e.meta.context_domain_hex == context_domain_hex
-                            && e.meta.package_ref == pkg_key
+                        e.meta.package_ref == pkg_key
                             && e.meta.unit_id == unit_id
                             && e.specified_target
                                 .as_ref()
@@ -347,13 +339,11 @@ impl InstanceRegistry {
     /// Registers a brand-new running logical instance and emits `WmEvent::InstanceReady`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "instance registration captures complete three-axis identity and launch metadata"
+        reason = "instance registration captures complete identity and launch metadata"
     )]
     pub fn register_new_running(
         &mut self,
         pid: u64,
-        context_domain_hex: String,
-        domain_kind: DomainKind,
         package_ref: &PackageRef,
         app_id: String,
         unit_id: String,
@@ -374,9 +364,7 @@ impl InstanceRegistry {
             state: InstanceState::Running {
                 pid: pid.to_string(),
             },
-            context_domain_hex,
-            domain_kind,
-            package_ref: package_ref.domain_local_key(),
+            package_ref: package_ref.canonical_key(),
             app_id,
             unit_id,
             title,
@@ -773,8 +761,6 @@ mod tests {
     fn spawn_one(reg: &mut InstanceRegistry, pid: u64, launch_type: LaunchType) -> InstanceMeta {
         let ev = reg.register_new_running(
             pid,
-            "aa".repeat(32),
-            DomainKind::Space,
             &pkg(),
             "sys.markdown".to_owned(),
             "main".to_owned(),

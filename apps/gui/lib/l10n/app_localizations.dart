@@ -1526,6 +1526,84 @@ abstract class AppLocalizations {
   /// **'Edit your member profile and avatar'**
   String get capVfsMountMembersWrite;
 
+  /// No description provided for @capVfsMountSpaceRootRo.
+  ///
+  /// In en, this message translates to:
+  /// **'View all Space files and metadata'**
+  String get capVfsMountSpaceRootRo;
+
+  /// No description provided for @capVfsMountSpaceRootRw.
+  ///
+  /// In en, this message translates to:
+  /// **'Access and modify all Space files and metadata'**
+  String get capVfsMountSpaceRootRw;
+
+  /// No description provided for @capVfsMountSpaceDataRo.
+  ///
+  /// In en, this message translates to:
+  /// **'View Space files and app data'**
+  String get capVfsMountSpaceDataRo;
+
+  /// No description provided for @capVfsMountSpaceDataRw.
+  ///
+  /// In en, this message translates to:
+  /// **'Access and modify Space files and app data'**
+  String get capVfsMountSpaceDataRw;
+
+  /// No description provided for @capVfsMountSpaceMetaRo.
+  ///
+  /// In en, this message translates to:
+  /// **'View Space settings and member profiles'**
+  String get capVfsMountSpaceMetaRo;
+
+  /// No description provided for @capVfsMountSpaceMetaRw.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit Space settings and member profiles'**
+  String get capVfsMountSpaceMetaRw;
+
+  /// No description provided for @capVfsMountPathRo.
+  ///
+  /// In en, this message translates to:
+  /// **'View folder {path}'**
+  String capVfsMountPathRo(String path);
+
+  /// No description provided for @capVfsMountPathRw.
+  ///
+  /// In en, this message translates to:
+  /// **'Access and modify folder {path}'**
+  String capVfsMountPathRw(String path);
+
+  /// No description provided for @spaceBindingLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space access'**
+  String get spaceBindingLabel;
+
+  /// No description provided for @spaceBindingAll.
+  ///
+  /// In en, this message translates to:
+  /// **'All Spaces'**
+  String get spaceBindingAll;
+
+  /// No description provided for @spaceBindingSelected.
+  ///
+  /// In en, this message translates to:
+  /// **'Selected Spaces'**
+  String get spaceBindingSelected;
+
+  /// No description provided for @spaceBindingPersonalTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Personal'**
+  String get spaceBindingPersonalTag;
+
+  /// No description provided for @spaceBindingSummarySelected.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} selected Spaces'**
+  String spaceBindingSummarySelected(int count);
+
   /// No description provided for @capVfsMountAliasesRead.
   ///
   /// In en, this message translates to:

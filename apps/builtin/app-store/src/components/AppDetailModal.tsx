@@ -8,7 +8,6 @@ import { useLocale } from "@spacekernel/sdk-solid";
 import {
   AppIcon,
   Dialog,
-  FolderIcon,
   GlobeIcon,
   NsButton,
   NsIconButton,
@@ -90,14 +89,13 @@ export function AppDetailModal(props: AppDetailModalProps) {
   const scopeLabel = createMemo(() => {
     const p = pkg();
     if (!p) return "";
-    if (p.availability === "Global") return props.dict.availabilityGlobal;
     if (p.sourceSpaceHex) {
       const name = props.spaceNames?.get(p.sourceSpaceHex.toLowerCase());
       return name
         ? props.dict.fromSpaceName(name)
         : props.dict.crossSpaceOrigin(p.sourceSpaceHex);
     }
-    return props.dict.availabilitySpaceScoped;
+    return props.dict.availabilityGlobal;
   });
 
   const hasPermissions = createMemo(() => {
@@ -105,7 +103,6 @@ export function AppDetailModal(props: AppDetailModalProps) {
     if (!p) return false;
     return (
       (p.requestedCapabilities?.length ?? 0) > 0 ||
-      (p.requestedMounts?.length ?? 0) > 0 ||
       (p.fileHandlers?.length ?? 0) > 0 ||
       (p.services?.length ?? 0) > 0
     );
@@ -291,44 +288,6 @@ export function AppDetailModal(props: AppDetailModalProps) {
                                       <span class="ns-mono inline-flex max-w-full items-center gap-1.5 text-[0.6875rem] font-medium text-ui-ink break-all">
                                         <ShieldIcon size={11} class="shrink-0 text-ui-primary" />
                                         {cap}
-                                      </span>
-                                      <Show when={reason()}>
-                                        {(text) => (
-                                          <span class="text-[0.7188rem] leading-snug text-ui-muted">
-                                            {text()}
-                                          </span>
-                                        )}
-                                      </Show>
-                                    </div>
-                                  );
-                                }}
-                              </For>
-                            </div>
-                          </div>
-                        </Show>
-
-                        <Show when={(item().requestedMounts?.length ?? 0) > 0}>
-                          <div class="flex flex-col gap-1.5">
-                            <div class="text-[0.6875rem] font-semibold tracking-[0.03em] text-ui-muted uppercase">
-                              {props.dict.detailMounts}
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                              <For each={item().requestedMounts}>
-                                {(mnt) => {
-                                  const reason = () =>
-                                    resolveLocalizedText(
-                                      item().mountReasons?.[mnt.mountPoint],
-                                      locale(),
-                                      "",
-                                    );
-                                  return (
-                                    <div class="flex flex-col gap-0.5 rounded-lg border border-ui-border bg-ui-surface px-2.5 py-1.5">
-                                      <span class="ns-mono inline-flex items-center gap-1.5 text-[0.7188rem] text-ui-ink">
-                                        <FolderIcon size={12} class="text-ui-muted" />
-                                        {mnt.mountPoint}
-                                        <span class="rounded bg-ui-primary-container px-1 py-px text-[0.625rem] font-bold text-ui-on-primary-container">
-                                          {mnt.writable ? "RW" : "RO"}
-                                        </span>
                                       </span>
                                       <Show when={reason()}>
                                         {(text) => (

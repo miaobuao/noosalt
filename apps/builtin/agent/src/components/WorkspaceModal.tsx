@@ -12,6 +12,7 @@ import {
   XIcon,
 } from "@spacekernel/ui";
 import { buildScratchDirPath } from "../config/workspaceStore";
+import { findAgentHomeMount } from "../config/homeRoot";
 import type {
   AgentWorkspace,
   RuntimeMode,
@@ -136,11 +137,8 @@ export function WorkspaceModal(props: {
 
   const handleAddScratchFolder = () => {
     const label = name().trim() || props.t().scratchWorkspaceName;
-    const scratchBase: "data" | "var" = props.liveMounts.some(
-      (m) => m.mountPoint === "/data" && m.writable,
-    )
-      ? "data"
-      : "var";
+    const homeMount = findAgentHomeMount(props.liveMounts);
+    const scratchBase: "data" | "var" = homeMount?.writable ? "data" : "var";
     const ref: WorkspaceFolderRef = {
       kind: "scratch",
       id: `fld_${generateUuid()}`,
@@ -149,6 +147,7 @@ export function WorkspaceModal(props: {
         `ws_${generateUuid().slice(0, 8)}`,
         Date.now(),
         scratchBase,
+        homeMount?.mountPoint ?? null,
       ),
     };
     setFolders((prev) => {

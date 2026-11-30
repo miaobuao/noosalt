@@ -239,12 +239,14 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required BigInt pid,
     required String approvalId,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
     BigInt? nodeId,
   }) => gateway.permissionsCommitApproval(
     nodeId: nodeId ?? _requireActiveNodeId(),
     pid: pid,
     approvalId: approvalId,
     decision: decision,
+    spaceBinding: spaceBinding,
   );
 
   Future<PermissionCommitDto> permissionsRevokeSelf({
@@ -264,29 +266,19 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   );
 
   Future<PermissionCommitDto> permissionsSetByHost({
-    required String contextDomainHex,
     required String packageRefKey,
     required String unitId,
     required PermissionTargetDto target,
     required PermissionDecisionDto decision,
+    SpaceBindingDto? spaceBinding,
     BigInt? nodeId,
   }) => gateway.permissionsSetByHost(
     nodeId: nodeId ?? _requireActiveNodeId(),
-    contextDomainHex: contextDomainHex,
     packageRefKey: packageRefKey,
     unitId: unitId,
     target: target,
     decision: decision,
-  );
-
-  Future<BigInt> mergeAppDataConflicts({
-    required String domainHex,
-    required String domainLocalKey,
-    BigInt? nodeId,
-  }) => gateway.mergeAppDataConflicts(
-    nodeId: nodeId ?? _requireActiveNodeId(),
-    domainHex: domainHex,
-    domainLocalKey: domainLocalKey,
+    spaceBinding: spaceBinding,
   );
 
   Future<OpenResolutionDto> sysResolveOpen({

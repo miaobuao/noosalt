@@ -3,6 +3,7 @@ import type { SpaceKernelApi } from "@spacekernel/sdk";
 import type { InteractionMode, UserInputQuestion } from "../../../domain/types.ts";
 import type { Plugin } from "../../../kernel/kernel.ts";
 import { TOKENS } from "../../../kernel/tokens.ts";
+import { resolveHomeBase } from "../../../config/homeRoot.ts";
 import { generateUuid } from "../../../utils/id.ts";
 
 export interface PlanService {
@@ -88,11 +89,16 @@ export function createPlanPlugin(
             }
 
             const planId = `plan_${generateUuid().slice(0, 8)}`;
-            const rootDir = config.hasHomeMount() ? "/data/plans" : "/var/plans";
+            const baseRoot = config.hasHomeMount()
+              ? resolveHomeBase(config.getHomeRoot())
+              : "/var";
+            const rootDir = `${baseRoot}/plans`;
             const threadDir = `${rootDir}/${sanitizeId(ctx.threadId)}`;
             const planPath = `${threadDir}/${planId}.md`;
 
-            await vfs.mkdir(config.hasHomeMount() ? "/data" : "/var").catch(() => {});
+            if (baseRoot === "/var") {
+              await vfs.mkdir("/var").catch(() => {});
+            }
             await vfs.mkdir(rootDir).catch(() => {});
             await vfs.mkdir(threadDir).catch(() => {});
             await vfs.writeText(planPath, markdown);

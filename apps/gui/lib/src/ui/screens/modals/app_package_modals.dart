@@ -22,24 +22,88 @@ sealed class PackageApprovalResult {
   const PackageApprovalResult();
 }
 
+final class SpaceMountBindingSelection {
+  final String capabilityKey;
+  final SpaceBindingDto binding;
+
+  const SpaceMountBindingSelection({
+    required this.capabilityKey,
+    required this.binding,
+  });
+}
+
 final class PackageApproved extends PackageApprovalResult {
-  final List<AppMountSpecDto> mounts;
   final List<String> capabilities;
-  final PackageAvailabilityDto availability;
+  final List<SpaceMountBindingSelection> spaceBindings;
 
   const PackageApproved({
-    this.mounts = const [],
     this.capabilities = const [],
-    this.availability = PackageAvailabilityDto.spaceScoped,
+    this.spaceBindings = const [],
   });
+}
+
+({String mode, String path})? parseVfsMountCapability(String capability) {
+  if (capability.startsWith('vfs:mount:ro:')) {
+    return (mode: 'ro', path: capability.substring('vfs:mount:ro:'.length));
+  }
+  if (capability.startsWith('vfs:mount:rw:')) {
+    return (mode: 'rw', path: capability.substring('vfs:mount:rw:'.length));
+  }
+  return null;
+}
+
+SpaceBindingDto defaultSpaceBindingForMount(
+  String capabilityKey, {
+  String? personalSpaceHex,
+}) {
+  final parsed = parseVfsMountCapability(capabilityKey);
+  if (parsed != null &&
+      parsed.path.startsWith('/data/.config/') &&
+      personalSpaceHex != null &&
+      personalSpaceHex.isNotEmpty) {
+    return SpaceBindingDto(
+      kind: SpaceBindingKindDto.selected,
+      spaceHexes: <String>[personalSpaceHex],
+    );
+  }
+  return const SpaceBindingDto(
+    kind: SpaceBindingKindDto.all,
+    spaceHexes: <String>[],
+  );
+}
+
+String localizeSpaceBindingSummary(
+  AppLocalizations l10n,
+  SpaceBindingDto binding,
+) {
+  return switch (binding.kind) {
+    SpaceBindingKindDto.all => l10n.spaceBindingAll,
+    SpaceBindingKindDto.selected =>
+      l10n.spaceBindingSummarySelected(binding.spaceHexes.length),
+  };
 }
 
 String localizeAppCapability(AppLocalizations l10n, String capability) {
   if (capability.startsWith('io:http:')) {
     return l10n.capNetHttp;
   }
-  if (capability.startsWith('vfs:mount:current_space:files:')) {
-    return l10n.capVfsMountFilesCurrent;
+  final vfsMount = parseVfsMountCapability(capability);
+  if (vfsMount != null) {
+    final isRw = vfsMount.mode == 'rw';
+    return switch (vfsMount.path) {
+      '/' => isRw ? l10n.capVfsMountSpaceRootRw : l10n.capVfsMountSpaceRootRo,
+      '/data' =>
+        isRw ? l10n.capVfsMountSpaceDataRw : l10n.capVfsMountSpaceDataRo,
+      '/.meta' =>
+        isRw ? l10n.capVfsMountSpaceMetaRw : l10n.capVfsMountSpaceMetaRo,
+      '/.meta/members' =>
+        isRw ? l10n.capVfsMountMembersWrite : l10n.capVfsMountMembersRead,
+      '/data/apps' => l10n.capVfsMountAppsAll,
+      _ =>
+        isRw
+            ? l10n.capVfsMountPathRw(vfsMount.path)
+            : l10n.capVfsMountPathRo(vfsMount.path),
+    };
   }
   return switch (capability) {
     'srv:connect:kernel.wm@1' => l10n.capProcManage,
@@ -70,22 +134,6 @@ String localizeAppCapability(AppLocalizations l10n, String capability) {
     'io:shell' => l10n.capShellExec,
     'io:media:microphone' => l10n.capMediaMicrophone,
     'vfs:local' => l10n.capVfsMountLocalRootRo,
-    'vfs:mount:current_space:own_data:ro' ||
-    'vfs:mount:current_space:own_data:rw' => l10n.capVfsMountOwnDataCurrent,
-    'vfs:mount:all_spaces:own_data:ro' || 'vfs:mount:all_spaces:own_data:rw' =>
-      l10n.capVfsMountOwnDataAll,
-    'vfs:mount:all_spaces:files:ro' || 'vfs:mount:all_spaces:files:rw' =>
-      l10n.capVfsMountFilesAll,
-    'vfs:mount:current_space:root:ro' || 'vfs:mount:current_space:root:rw' =>
-      l10n.capVfsMountDomainRootCurrent,
-    'vfs:mount:all_spaces:root:ro' || 'vfs:mount:all_spaces:root:rw' =>
-      l10n.capVfsMountDomainRootAll,
-    'vfs:mount:all_spaces:apps:ro' || 'vfs:mount:all_spaces:apps:rw' =>
-      l10n.capVfsMountAppsAll,
-    'vfs:mount:current_space:members:ro' ||
-    'vfs:mount:all_spaces:members:ro' => l10n.capVfsMountMembersRead,
-    'vfs:mount:current_space:members:rw' ||
-    'vfs:mount:all_spaces:members:rw' => l10n.capVfsMountMembersWrite,
     'srv:connect:*' => l10n.capSrvConnectAny,
     _ when capability.startsWith('srv:connect:') => l10n.capSrvConnectContract(
       capability.substring('srv:connect:'.length),
@@ -128,10 +176,12 @@ class CapabilityProviderCandidate {
 class CapabilityGrantResult {
   final PermissionDecisionDto decision;
   final String? selectedProviderId;
+  final SpaceBindingDto? spaceBinding;
 
   const CapabilityGrantResult({
     required this.decision,
     this.selectedProviderId,
+    this.spaceBinding,
   });
 }
 
@@ -142,6 +192,8 @@ Future<CapabilityGrantResult?> showCapabilityGrantSheet(
   PickedHandleDto? handle,
   String? reason,
   List<CapabilityProviderCandidate> providerCandidates = const [],
+  List<SpaceSummaryDto> availableSpaces = const [],
+  String? personalSpaceHex,
 }) {
   return showDialog<CapabilityGrantResult>(
     context: context,
@@ -152,6 +204,8 @@ Future<CapabilityGrantResult?> showCapabilityGrantSheet(
       handle: handle,
       reason: reason,
       providerCandidates: providerCandidates,
+      availableSpaces: availableSpaces,
+      personalSpaceHex: personalSpaceHex,
     ),
   );
 }
@@ -162,6 +216,8 @@ class _CapabilityGrantDialog extends StatefulWidget {
   final PickedHandleDto? handle;
   final String? reason;
   final List<CapabilityProviderCandidate> providerCandidates;
+  final List<SpaceSummaryDto> availableSpaces;
+  final String? personalSpaceHex;
 
   const _CapabilityGrantDialog({
     required this.appName,
@@ -169,6 +225,8 @@ class _CapabilityGrantDialog extends StatefulWidget {
     this.handle,
     this.reason,
     this.providerCandidates = const [],
+    this.availableSpaces = const [],
+    this.personalSpaceHex,
   });
 
   @override
@@ -177,12 +235,23 @@ class _CapabilityGrantDialog extends StatefulWidget {
 
 class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
   String? _selectedProviderId;
+  SpaceBindingDto? _spaceBinding;
+
+  bool get _isVfsMountTarget =>
+      widget.target.kind == PermissionTargetKindDto.capability &&
+      parseVfsMountCapability(widget.target.key ?? '') != null;
 
   @override
   void initState() {
     super.initState();
     if (widget.providerCandidates.isNotEmpty) {
       _selectedProviderId = widget.providerCandidates.first.id;
+    }
+    if (_isVfsMountTarget) {
+      _spaceBinding = defaultSpaceBindingForMount(
+        widget.target.key!,
+        personalSpaceHex: widget.personalSpaceHex,
+      );
     }
   }
 
@@ -329,6 +398,17 @@ class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
                     },
                   ),
                 ],
+                if (_isVfsMountTarget &&
+                    _spaceBinding != null &&
+                    widget.availableSpaces.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  _SpaceBindingSelector(
+                    value: _spaceBinding!,
+                    spaces: widget.availableSpaces,
+                    personalSpaceHex: widget.personalSpaceHex,
+                    onChanged: (next) => setState(() => _spaceBinding = next),
+                  ),
+                ],
                 const SizedBox(height: 22),
                 OverflowBar(
                   alignment: MainAxisAlignment.end,
@@ -352,6 +432,7 @@ class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
                         CapabilityGrantResult(
                           decision: PermissionDecisionDto.grantSession,
                           selectedProviderId: _selectedProviderId,
+                          spaceBinding: _spaceBinding,
                         ),
                       ),
                       child: Text(l10n.permissionSheetAllowSession),
@@ -362,6 +443,7 @@ class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
                         CapabilityGrantResult(
                           decision: PermissionDecisionDto.grantPersistent,
                           selectedProviderId: _selectedProviderId,
+                          spaceBinding: _spaceBinding,
                         ),
                       ),
                       child: Text(l10n.permissionSheetAllowAlways),
@@ -383,6 +465,7 @@ Future<bool> showHostPermissionChangeConfirmModal(
   required PermissionTargetDto target,
   PickedHandleDto? handle,
   required PermissionDecisionDto decision,
+  SpaceBindingDto? spaceBinding,
 }) async {
   final confirmed = await showDialog<bool>(
     context: context,
@@ -391,7 +474,7 @@ Future<bool> showHostPermissionChangeConfirmModal(
       final cs = Theme.of(ctx).colorScheme;
       final l10n = AppLocalizations.of(ctx)!;
       final permLabel = localizePermissionTarget(l10n, target, handle: handle);
-      final decisionLabel = switch (decision) {
+      final baseDecisionLabel = switch (decision) {
         PermissionDecisionDto.grantPersistent =>
           l10n.permissionDecisionAllowAlways,
         PermissionDecisionDto.grantSession =>
@@ -399,6 +482,9 @@ Future<bool> showHostPermissionChangeConfirmModal(
         PermissionDecisionDto.prompt => l10n.permissionDecisionAsk,
         PermissionDecisionDto.deny => l10n.permissionDecisionDeny,
       };
+      final decisionLabel = spaceBinding != null
+          ? '$baseDecisionLabel (${localizeSpaceBindingSummary(l10n, spaceBinding)})'
+          : baseDecisionLabel;
       return AlertDialog(
         key: const ValueKey('host_permission_confirm_dialog'),
         icon: Icon(Icons.admin_panel_settings_outlined, color: cs.primary),
@@ -430,6 +516,8 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
   bool isUpdate = false,
   String? currentSpaceHex,
   Map<String, String> spaceNames = const {},
+  List<SpaceSummaryDto> availableSpaces = const [],
+  String? personalSpaceHex,
 }) {
   return showDialog<PackageApprovalResult>(
     context: context,
@@ -440,6 +528,8 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
           summary.installStatus == PackageInstallStatusDto.updateAvailable,
       currentSpaceHex: currentSpaceHex,
       spaceNames: spaceNames,
+      availableSpaces: availableSpaces,
+      personalSpaceHex: personalSpaceHex,
     ),
   );
 }
@@ -449,12 +539,16 @@ class _PackageApprovalDialog extends StatefulWidget {
   final bool isUpdate;
   final String? currentSpaceHex;
   final Map<String, String> spaceNames;
+  final List<SpaceSummaryDto> availableSpaces;
+  final String? personalSpaceHex;
 
   const _PackageApprovalDialog({
     required this.summary,
     required this.isUpdate,
     this.currentSpaceHex,
     this.spaceNames = const {},
+    this.availableSpaces = const [],
+    this.personalSpaceHex,
   });
 
   @override
@@ -462,31 +556,25 @@ class _PackageApprovalDialog extends StatefulWidget {
 }
 
 class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
-  late final List<bool> _selectedMounts;
   late final List<bool> _selectedCapabilities;
-  late PackageAvailabilityDto _availability;
+  late final Map<String, SpaceBindingDto> _mountBindings;
   bool _showTechnicalDetails = false;
 
   @override
   void initState() {
     super.initState();
-    _selectedMounts = List<bool>.filled(
-      widget.summary.requestedMounts.length,
-      true,
-    );
     _selectedCapabilities = List<bool>.filled(
       widget.summary.requestedCapabilities.length,
       true,
     );
-    _availability = widget.summary.availability;
-  }
-
-  String _friendlyFolderLabel(AppLocalizations l10n, String spaceSubpath) {
-    final trimmed = spaceSubpath.trim();
-    if (trimmed.isEmpty || trimmed == '/') {
-      return l10n.allSpaceFiles;
-    }
-    return l10n.spaceFolderPath(trimmed);
+    _mountBindings = <String, SpaceBindingDto>{
+      for (final cap in widget.summary.requestedCapabilities)
+        if (parseVfsMountCapability(cap) != null)
+          cap: defaultSpaceBindingForMount(
+            cap,
+            personalSpaceHex: widget.personalSpaceHex,
+          ),
+    };
   }
 
   String _formatHandlerSummary(FileHandlerDto h) {
@@ -627,104 +715,6 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 16),
-                Text(
-                  l10n.packageAvailabilityLabel,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                SegmentedButton<PackageAvailabilityDto>(
-                  key: const ValueKey('pkg_availability_selector'),
-                  showSelectedIcon: false,
-                  segments: [
-                    ButtonSegment<PackageAvailabilityDto>(
-                      value: PackageAvailabilityDto.spaceScoped,
-                      label: Text(l10n.packageAvailabilitySpaceScoped),
-                    ),
-                    ButtonSegment<PackageAvailabilityDto>(
-                      value: PackageAvailabilityDto.global,
-                      label: Text(l10n.packageAvailabilityGlobal),
-                    ),
-                  ],
-                  selected: {_availability},
-                  onSelectionChanged: (s) =>
-                      setState(() => _availability = s.first),
-                ),
-                if (widget.summary.requestedMounts.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    l10n.requestedMountsLabel,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: cs.surfaceContainer,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (int i = 0;
-                            i < widget.summary.requestedMounts.length;
-                            i++)
-                          CheckboxListTile(
-                            dense: true,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 2,
-                            ),
-                            value: _selectedMounts[i],
-                            onChanged: (v) =>
-                                setState(() => _selectedMounts[i] = v ?? false),
-                            title: Text(
-                              _friendlyFolderLabel(
-                                l10n,
-                                widget.summary.requestedMounts[i].spaceSubpath,
-                              ),
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: cs.onSurface,
-                              ),
-                            ),
-                            subtitle: Builder(
-                              builder: (_) {
-                                final m = widget.summary.requestedMounts[i];
-                                final accessLabel = m.writable
-                                    ? l10n.writableMount
-                                    : l10n.readOnlyMount;
-                                final reasonText = resolveLocalizedText(
-                                  widget.summary.mountReasons[m.mountPoint],
-                                  locale,
-                                );
-                                return Text(
-                                  reasonText.isNotEmpty
-                                      ? '$accessLabel · $reasonText'
-                                      : accessLabel,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
                 if (widget.summary.requestedCapabilities.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Text(
@@ -746,7 +736,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                       children: [
                         for (int i = 0;
                             i < widget.summary.requestedCapabilities.length;
-                            i++)
+                            i++) ...[
                           CheckboxListTile(
                             dense: true,
                             shape: RoundedRectangleBorder(
@@ -788,6 +778,31 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                               );
                             }(),
                           ),
+                          if (_selectedCapabilities[i] &&
+                              _mountBindings.containsKey(
+                                widget.summary.requestedCapabilities[i],
+                              ) &&
+                              widget.availableSpaces.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(
+                                16,
+                                0,
+                                16,
+                                12,
+                              ),
+                              child: _SpaceBindingSelector(
+                                value: _mountBindings[
+                                    widget.summary.requestedCapabilities[i]]!,
+                                spaces: widget.availableSpaces,
+                                personalSpaceHex: widget.personalSpaceHex,
+                                onChanged: (next) => setState(
+                                  () => _mountBindings[
+                                      widget.summary.requestedCapabilities[i]] =
+                                      next,
+                                ),
+                              ),
+                            ),
+                        ],
                       ],
                     ),
                   ),
@@ -827,20 +842,6 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                 ),
                 if (_showTechnicalDetails) ...[
                   const SizedBox(height: 8),
-                  if (widget.summary.requestedMounts.isNotEmpty) ...[
-                    Text(
-                      widget.summary.requestedMounts
-                          .map((m) => '${m.mountPoint} ← ${m.spaceSubpath}')
-                          .join('\n'),
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: cs.onSurfaceVariant,
-                        fontFamily: kMonoFontFallback.first,
-                        fontFamilyFallback: kMonoFontFallback,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
                   if (widget.summary.requestedCapabilities.isNotEmpty) ...[
                     Text(
                       widget.summary.requestedCapabilities.join(', '),
@@ -942,30 +943,30 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                     FilledButton(
                       key: const ValueKey('pkg_approval_confirm'),
                       onPressed: () {
-                        final grantedMounts = <AppMountSpecDto>[];
-                        for (int i = 0;
-                            i < widget.summary.requestedMounts.length;
-                            i++) {
-                          if (_selectedMounts[i]) {
-                            grantedMounts
-                                .add(widget.summary.requestedMounts[i]);
-                          }
-                        }
                         final grantedCaps = <String>[];
+                        final grantedBindings = <SpaceMountBindingSelection>[];
                         for (int i = 0;
                             i < widget.summary.requestedCapabilities.length;
                             i++) {
                           if (_selectedCapabilities[i]) {
-                            grantedCaps.add(
-                              widget.summary.requestedCapabilities[i],
-                            );
+                            final cap =
+                                widget.summary.requestedCapabilities[i];
+                            grantedCaps.add(cap);
+                            final binding = _mountBindings[cap];
+                            if (binding != null) {
+                              grantedBindings.add(
+                                SpaceMountBindingSelection(
+                                  capabilityKey: cap,
+                                  binding: binding,
+                                ),
+                              );
+                            }
                           }
                         }
                         Navigator.of(context).pop(
                           PackageApproved(
-                            mounts: grantedMounts,
                             capabilities: grantedCaps,
-                            availability: _availability,
+                            spaceBindings: grantedBindings,
                           ),
                         );
                       },
@@ -982,6 +983,122 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _SpaceBindingSelector extends StatelessWidget {
+  final SpaceBindingDto value;
+  final List<SpaceSummaryDto> spaces;
+  final String? personalSpaceHex;
+  final ValueChanged<SpaceBindingDto> onChanged;
+
+  const _SpaceBindingSelector({
+    required this.value,
+    required this.spaces,
+    required this.personalSpaceHex,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final selectedSet = value.spaceHexes.map((s) => s.toLowerCase()).toSet();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          l10n.spaceBindingLabel,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 6),
+        SegmentedButton<SpaceBindingKindDto>(
+          showSelectedIcon: false,
+          style: const ButtonStyle(
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          segments: [
+            ButtonSegment<SpaceBindingKindDto>(
+              value: SpaceBindingKindDto.all,
+              label: Text(l10n.spaceBindingAll),
+            ),
+            ButtonSegment<SpaceBindingKindDto>(
+              value: SpaceBindingKindDto.selected,
+              label: Text(l10n.spaceBindingSelected),
+            ),
+          ],
+          selected: {value.kind},
+          onSelectionChanged: (sel) {
+            final nextKind = sel.first;
+            if (nextKind == SpaceBindingKindDto.all) {
+              onChanged(
+                const SpaceBindingDto(
+                  kind: SpaceBindingKindDto.all,
+                  spaceHexes: <String>[],
+                ),
+              );
+            } else {
+              final initial = value.spaceHexes.isNotEmpty
+                  ? value.spaceHexes
+                  : (personalSpaceHex != null && personalSpaceHex!.isNotEmpty
+                        ? <String>[personalSpaceHex!]
+                        : (spaces.isNotEmpty
+                              ? <String>[spaces.first.spaceHex]
+                              : const <String>[]));
+              onChanged(
+                SpaceBindingDto(
+                  kind: SpaceBindingKindDto.selected,
+                  spaceHexes: initial,
+                ),
+              );
+            }
+          },
+        ),
+        if (value.kind == SpaceBindingKindDto.selected) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final space in spaces)
+                FilterChip(
+                  visualDensity: VisualDensity.compact,
+                  selected: selectedSet.contains(space.spaceHex.toLowerCase()),
+                  label: Text(
+                    space.isPersonal
+                        ? '${space.name} (${l10n.spaceBindingPersonalTag})'
+                        : space.name,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onSelected: (checked) {
+                    final next = List<String>.of(value.spaceHexes);
+                    final lower = space.spaceHex.toLowerCase();
+                    if (checked) {
+                      if (!next.any((s) => s.toLowerCase() == lower)) {
+                        next.add(space.spaceHex);
+                      }
+                    } else {
+                      next.removeWhere((s) => s.toLowerCase() == lower);
+                    }
+                    onChanged(
+                      SpaceBindingDto(
+                        kind: SpaceBindingKindDto.selected,
+                        spaceHexes: next,
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        ],
+      ],
     );
   }
 }

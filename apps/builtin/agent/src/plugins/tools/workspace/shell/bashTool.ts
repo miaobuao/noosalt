@@ -7,6 +7,7 @@ import {
   formatSize,
   truncateTail,
 } from "../../../../utils/truncate.ts";
+import { isAnyScratchPath } from "../../../../config/homeRoot.ts";
 import { normalizeCtxPath } from "../pathPolicy.ts";
 
 export type BashToolShell = Pick<SpaceKernelApi["shell"], "exec">;
@@ -50,11 +51,7 @@ export function createBashTool(
         : options.defaultCwd
           ? normalizeCtxPath(options.defaultCwd)
           : null;
-      if (
-        cwd &&
-        (cwd.startsWith("/data/scratch/") || cwd.startsWith("/var/scratch/")) &&
-        options.ensureDir
-      ) {
+      if (cwd && isAnyScratchPath(cwd) && options.ensureDir) {
         await options.ensureDir(cwd);
       }
       const timeoutSec =

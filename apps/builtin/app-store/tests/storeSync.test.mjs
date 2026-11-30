@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   PRIVILEGED_SURFACE_FILES,
   PRIVILEGED_SURFACE_WM,
-  STORE_SYNC_PATH,
   computeCrossDeviceReconciliation,
   emptyStoreSyncDocument,
   isPrivilegedContractBinding,
@@ -17,10 +16,13 @@ import {
   recordDefaultClearedInDoc,
   recordInstalledInDoc,
   recordUninstalledInDoc,
+  storeSyncPath,
 } from "../src/storage/storeSync.ts";
 
+const PERSONAL = "0".repeat(64);
 const SPACE_A = "a".repeat(64);
 const SPACE_B = "b".repeat(64);
+const EXPECTED_SYNC_PATH = storeSyncPath(PERSONAL);
 
 function createMockSyncVfs(initialTips = []) {
   let tips = [...initialTips];
@@ -34,7 +36,7 @@ function createMockSyncVfs(initialTips = []) {
     writes,
     mergedWrites,
     async readTips(path) {
-      assert.equal(path, STORE_SYNC_PATH);
+      assert.equal(path, EXPECTED_SYNC_PATH);
       return tips.map(({ versionHex, authorHex, timestampMs }) => ({
         versionHex,
         authorHex: authorHex ?? "0".repeat(64),
@@ -43,12 +45,12 @@ function createMockSyncVfs(initialTips = []) {
       }));
     },
     async readVersionText(path, versionHex) {
-      assert.equal(path, STORE_SYNC_PATH);
+      assert.equal(path, EXPECTED_SYNC_PATH);
       if (!versions.has(versionHex)) throw new Error("missing version");
       return versions.get(versionHex);
     },
     async mergeWrite(path, parentVersionHexes, content) {
-      assert.equal(path, STORE_SYNC_PATH);
+      assert.equal(path, EXPECTED_SYNC_PATH);
       const text = typeof content === "string" ? content : new TextDecoder().decode(content);
       const nextHex = `v-${mergedWrites.length + 1}`.padEnd(64, "0");
       mergedWrites.push({ parentVersionHexes, text, nextHex });
@@ -57,7 +59,7 @@ function createMockSyncVfs(initialTips = []) {
       return nextHex;
     },
     async writeText(path, text) {
-      assert.equal(path, STORE_SYNC_PATH);
+      assert.equal(path, EXPECTED_SYNC_PATH);
       writes.push(text);
       const nextHex = `w-${writes.length}`.padEnd(64, "0");
       versions.set(nextHex, text);
@@ -143,7 +145,7 @@ test("storeSync merges concurrent multi-device tips deterministically and strips
     { versionHex: "1".repeat(64), text: JSON.stringify(deviceA) },
     { versionHex: "2".repeat(64), text: JSON.stringify(tamperedB) },
   ]);
-  const res = await loadAndReconcileStoreSync(vfs);
+  const res = await loadAndReconcileStoreSync(vfs, PERSONAL);
   assert.equal(res.reconciled, true);
   assert.equal(vfs.mergedWrites.length, 1);
   assert.deepEqual(vfs.mergedWrites[0].parentVersionHexes, ["1".repeat(64), "2".repeat(64)]);
@@ -239,14 +241,17 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
   const vfs = createMockSyncVfs();
   await mutateStoreSyncDocument(
     vfs,
+    PERSONAL,
     (d) => recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 5000),
   );
   await mutateStoreSyncDocument(
     vfs,
+    PERSONAL,
     (d) => recordUninstalledInDoc(d, "com.acme.tool", SPACE_A, 5000),
   );
   const afterReinstall = await mutateStoreSyncDocument(
     vfs,
+    PERSONAL,
     (d) => recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 4900),
   );
   const entry = afterReinstall.installed.find(
@@ -271,7 +276,7 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
       throw new Error("must not write on read failure");
     },
   };
-  await assert.rejects(() => loadAndReconcileStoreSync(failingVfs), /transient storage busy/);
+  await assert.rejects(() => loadAndReconcileStoreSync(failingVfs, PERSONAL), /transient storage busy/);
 
   // Transient readTips I/O error must ALSO propagate (only NotFound maps to empty doc!).
   const failingTipsVfs = {
@@ -292,7 +297,7 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
   };
   await assert.rejects(
     () =>
-      mutateStoreSyncDocument(failingTipsVfs, (d) =>
+      mutateStoreSyncDocument(failingTipsVfs, PERSONAL, (d) =>
         recordInstalledInDoc(d, { appId: "com.acme.tool", sourceSpaceHex: SPACE_A }, 6000),
       ),
     /storage busy/,
@@ -316,7 +321,7 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
       this.writes.push(text);
     },
   };
-  await mutateStoreSyncDocument(notFoundVfs, (d) =>
+  await mutateStoreSyncDocument(notFoundVfs, PERSONAL, (d) =>
     recordInstalledInDoc(d, { appId: "com.acme.fresh", sourceSpaceHex: SPACE_A }, 7000),
   );
   assert.equal(notFoundVfs.writes.length, 1);
@@ -336,7 +341,7 @@ test("re-installing after uninstall beats prior tombstone under same-ms clock sk
       ),
     },
   ]);
-  const mutated = await mutateStoreSyncDocument(multiTipVfs, (d) =>
+  const mutated = await mutateStoreSyncDocument(multiTipVfs, PERSONAL, (d) =>
     recordInstalledInDoc(d, { appId: "com.acme.c", sourceSpaceHex: SPACE_A }, 102),
   );
   assert.equal(multiTipVfs.mergedWrites.length, 1);
@@ -393,17 +398,17 @@ test("storeSync tie-breaking is strictly commutative across targetUnitId and cla
 
 test("publishPackageBetweenSpaces streams bundle tree across writable Space apps mounts and rejects traversal", async () => {
   const files = new Map([
-    [`/spaces/${SPACE_A}/apps/com.acme.app/package.json`, new TextEncoder().encode('{"name":"com.acme.app"}')],
-    [`/spaces/${SPACE_A}/apps/com.acme.app/assets/icon.svg`, new TextEncoder().encode("<svg/>")],
+    [`/spaces/${SPACE_A}/data/apps/com.acme.app/package.json`, new TextEncoder().encode('{"name":"com.acme.app"}')],
+    [`/spaces/${SPACE_A}/data/apps/com.acme.app/assets/icon.svg`, new TextEncoder().encode("<svg/>")],
   ]);
   const dirs = new Map([
-    [`/spaces/${SPACE_B}/apps`, []],
-    [`/spaces/${SPACE_A}/apps/com.acme.app`, [
+    [`/spaces/${SPACE_B}/data/apps`, []],
+    [`/spaces/${SPACE_A}/data/apps/com.acme.app`, [
       { name: "package.json", kind: "File", size: 23 },
       { name: "assets", kind: "Directory", size: 0 },
       { name: "events.log", kind: "AppendLog", size: 12 },
     ]],
-    [`/spaces/${SPACE_A}/apps/com.acme.app/assets`, [
+    [`/spaces/${SPACE_A}/data/apps/com.acme.app/assets`, [
       { name: "icon.svg", kind: "File", size: 6 },
     ]],
   ]);
@@ -466,12 +471,12 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
     sourceDirName: "com.acme.app",
     targetSpaceHex: SPACE_B,
   });
-  assert.equal(result.targetPath, `/spaces/${SPACE_B}/apps/com.acme.app`);
+  assert.equal(result.targetPath, `/spaces/${SPACE_B}/data/apps/com.acme.app`);
   assert.equal(result.filesCopied, 2);
-  assert.equal(written.get(`/spaces/${SPACE_B}/apps/com.acme.app/package.json`), '{"name":"com.acme.app"}');
-  assert.equal(written.get(`/spaces/${SPACE_B}/apps/com.acme.app/assets/icon.svg`), "<svg/>");
+  assert.equal(written.get(`/spaces/${SPACE_B}/data/apps/com.acme.app/package.json`), '{"name":"com.acme.app"}');
+  assert.equal(written.get(`/spaces/${SPACE_B}/data/apps/com.acme.app/assets/icon.svg`), "<svg/>");
   // Non-File entries (AppendLog) must be skipped.
-  assert.equal(written.has(`/spaces/${SPACE_B}/apps/com.acme.app/events.log`), false);
+  assert.equal(written.has(`/spaces/${SPACE_B}/data/apps/com.acme.app/events.log`), false);
 
   // Enforce maxTotalBytes cap.
   await assert.rejects(
@@ -487,7 +492,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   );
 
   // Rejects overwriting an existing package unless overwrite: true.
-  dirs.set(`/spaces/${SPACE_B}/apps`, [{ name: "com.acme.app", kind: "Directory", size: 0 }]);
+  dirs.set(`/spaces/${SPACE_B}/data/apps`, [{ name: "com.acme.app", kind: "Directory", size: 0 }]);
   await assert.rejects(
     () =>
       publishPackageBetweenSpaces(vfs, {
@@ -502,7 +507,7 @@ test("publishPackageBetweenSpaces streams bundle tree across writable Space apps
   const deniedMkdirVfs = {
     ...vfs,
     async readdir(path) {
-      if (path === `/spaces/${SPACE_B}/apps`) return [];
+      if (path === `/spaces/${SPACE_B}/data/apps`) return [];
       return dirs.get(path) ?? [];
     },
     async mkdir() {

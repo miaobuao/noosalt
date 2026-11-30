@@ -742,6 +742,51 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capVfsMountMembersWrite => '修改你的成员资料与头像';
 
   @override
+  String get capVfsMountSpaceRootRo => '只读访问空间全部文件与元信息';
+
+  @override
+  String get capVfsMountSpaceRootRw => '读写空间全部文件与元信息';
+
+  @override
+  String get capVfsMountSpaceDataRo => '只读访问空间文件与应用数据';
+
+  @override
+  String get capVfsMountSpaceDataRw => '读写空间文件与应用数据';
+
+  @override
+  String get capVfsMountSpaceMetaRo => '只读查看空间信息与成员资料';
+
+  @override
+  String get capVfsMountSpaceMetaRw => '编辑空间信息与成员资料';
+
+  @override
+  String capVfsMountPathRo(String path) {
+    return '只读访问目录 $path';
+  }
+
+  @override
+  String capVfsMountPathRw(String path) {
+    return '读写目录 $path';
+  }
+
+  @override
+  String get spaceBindingLabel => '授权空间范围';
+
+  @override
+  String get spaceBindingAll => '全部空间';
+
+  @override
+  String get spaceBindingSelected => '指定空间';
+
+  @override
+  String get spaceBindingPersonalTag => '个人';
+
+  @override
+  String spaceBindingSummarySelected(int count) {
+    return '已选 $count 个空间';
+  }
+
+  @override
   String get capVfsMountAliasesRead => '查看你的私密成员备注';
 
   @override

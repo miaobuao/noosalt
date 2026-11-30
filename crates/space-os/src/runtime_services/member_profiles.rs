@@ -18,12 +18,12 @@ use space_vfs::{VfsBackend, VfsError, VfsLogEvent, VfsLogReadDirection, VfsNodeK
 use super::error::{ClientError, ClientErrorCode};
 use super::media::{self, ContentDigest, SafeImageBounds, SafeRasterImage, SafeRasterMime};
 use crate::vfs::{
-    SpaceVfsBackend, VersionedJson, ensure_etc_members_layout, resolve_member_avatars_dir,
+    SpaceVfsBackend, VersionedJson, ensure_meta_members_layout, resolve_member_avatars_dir,
     resolve_member_profiles_log,
 };
 
-pub const SPACE_MEMBER_PROFILES_PATH: &str = "/etc/members/profiles";
-pub const SPACE_MEMBER_AVATARS_DIR: &str = "/etc/members/avatars";
+pub const SPACE_MEMBER_PROFILES_PATH: &str = "/.meta/members/profiles";
+pub const SPACE_MEMBER_AVATARS_DIR: &str = "/.meta/members/avatars";
 
 pub const MAX_MEMBER_NAME_BYTES: usize = 128;
 pub const MAX_MEMBER_NAME_CHARS: usize = 64;
@@ -472,9 +472,9 @@ pub async fn initialize_default_display_name(
             .map_err(|e| ClientError::from_vfs("resolve member avatars", &e))?
             .is_none()
     {
-        let _ = ensure_etc_members_layout(fabric, personal_domain)
+        let _ = ensure_meta_members_layout(fabric, personal_domain)
             .await
-            .map_err(|e| ClientError::from_vfs("ensure etc/members layout", &e))?;
+            .map_err(|e| ClientError::from_vfs("ensure .meta/members layout", &e))?;
     }
     let backend = domain_root_backend(fabric, personal_domain)
         .await?

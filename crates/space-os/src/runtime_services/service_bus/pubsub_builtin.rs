@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, EphemeralChannel, EphemeralClass, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricFacade, SpaceId, WritePolicy,
+    EphemeralPublishRequest, EphemeralTarget, FabricFacade, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -143,12 +143,12 @@ struct TopicEventWire<'a> {
 async fn validate_authorized_domain(
     fabric: &Arc<dyn FabricFacade>,
     proc_ref: &AppProcess,
-    own_space: SpaceId,
     target: Option<DomainHex>,
     require_writable: bool,
 ) -> Result<AccessDomainId, ClientError> {
-    let own_domain = own_space.default_domain();
-    let domain = target.map(DomainHex::into_inner).unwrap_or(own_domain);
+    let domain = target
+        .map(DomainHex::into_inner)
+        .unwrap_or_else(|| proc_ref.personal_space.default_domain());
     let info = fabric
         .domain_info(domain)
         .await
@@ -160,31 +160,10 @@ async fn validate_authorized_domain(
             "local user is not an active member of this domain",
         ));
     }
-    if domain != own_domain {
-        let mounted_root =
-            info.parent_domain.is_none() && proc_ref.has_domain_mount(domain, require_writable);
-        if !mounted_root {
-            let allowed_parent = info.parent_domain == Some(own_domain)
-                || info
-                    .parent_domain
-                    .is_some_and(|parent| proc_ref.has_domain_mount(parent, false));
-            if !allowed_parent {
-                return Err(ClientError::new(
-                    ClientErrorCode::PermissionDenied,
-                    "domain is outside process space scope",
-                ));
-            }
-            if !proc_ref.has_domain_mount(domain, require_writable) {
-                return Err(ClientError::new(
-                    ClientErrorCode::PermissionDenied,
-                    "child domain is not mounted with required access in this process",
-                ));
-            }
-        }
-    } else if require_writable && !proc_ref.has_domain_mount(own_domain, true) {
+    if !proc_ref.has_domain_mount(domain, require_writable) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
-            "process lacks a writable mount in this space for EditDelta publish",
+            "domain is not mounted with required access in this process",
         ));
     }
     if require_writable
@@ -213,28 +192,24 @@ pub(super) async fn handle_pubsub_call(
             let proc_ref = pm
                 .ensure_pubsub_watch(conn.pid)
                 .map_err(|e| ClientError::from_vfs("pubsub.watch", &e))?;
-            let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);
+            let has_any_mounted = proc_ref.has_any_mounted_domain();
             let include_parent = match p.include_parent {
-                Some(true) if !has_parent_mount => {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "parent space watch requires an active mount in the parent space",
-                    ));
+                Some(true) => {
+                    if !has_any_mounted {
+                        return Err(ClientError::new(
+                            ClientErrorCode::PermissionDenied,
+                            "process has no mounted space domains to watch",
+                        ));
+                    }
+                    true
                 }
-                Some(v) => v,
-                None => has_parent_mount,
+                Some(false) => false,
+                None => p.domains.is_empty() && has_any_mounted,
             };
             let mut domains = BTreeSet::new();
             for dh in p.domains {
                 let authorized =
-                    validate_authorized_domain(fabric, &proc_ref, conn.space, Some(dh), false)
-                        .await?;
-                if !proc_ref.has_domain_mount(authorized, false) {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "pubsub.watch requires an active VFS mount in the watched domain",
-                    ));
-                }
+                    validate_authorized_domain(fabric, &proc_ref, Some(dh), false).await?;
                 domains.insert(authorized);
             }
             let mut topics = BTreeSet::new();
@@ -316,14 +291,8 @@ pub(super) async fn handle_pubsub_call(
                     )
                 }
                 None => {
-                    let d = validate_authorized_domain(
-                        fabric,
-                        &proc_ref,
-                        conn.space,
-                        p.domain_hex,
-                        false,
-                    )
-                    .await?;
+                    let d =
+                        validate_authorized_domain(fabric, &proc_ref, p.domain_hex, false).await?;
                     (d, EphemeralSubScope::DomainWide, None)
                 }
             };
@@ -517,14 +486,8 @@ pub(super) async fn handle_pubsub_call(
                             "EditDelta publish requires an explicit mounted object path",
                         ));
                     }
-                    let d = validate_authorized_domain(
-                        fabric,
-                        &proc_ref,
-                        conn.space,
-                        p.domain_hex,
-                        false,
-                    )
-                    .await?;
+                    let d =
+                        validate_authorized_domain(fabric, &proc_ref, p.domain_hex, false).await?;
                     (d, EphemeralTarget::Presence { object: None })
                 }
             };

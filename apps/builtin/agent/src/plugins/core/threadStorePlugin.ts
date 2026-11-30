@@ -29,6 +29,7 @@ import {
   type UserInputResolution,
 } from "../../domain/types.ts";
 import { buildScratchDirPath } from "../../config/workspaceStore.ts";
+import { resolveHomeBase } from "../../config/homeRoot.ts";
 import type { Plugin } from "../../kernel/kernel.ts";
 import { TOKENS } from "../../kernel/tokens.ts";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../../storage/spaceSyncedFile.ts";
@@ -40,8 +41,8 @@ export type SessionVfs = Pick<
   "mkdir" | "readdir" | "readText" | "writeText" | "remove" | "readTips" | "readVersionText" | "mergeWrite"
 >;
 
-export function sessionDirForMode(mode: SessionStorageMode): string {
-  return mode === "local" ? "/var/sessions" : "/data/sessions";
+export function sessionDirForMode(mode: SessionStorageMode, homeRoot?: string | null): string {
+  return mode === "local" ? "/var/sessions" : `${resolveHomeBase(homeRoot)}/sessions`;
 }
 
 export function sessionPathForMode(mode: SessionStorageMode, threadId: string): string {

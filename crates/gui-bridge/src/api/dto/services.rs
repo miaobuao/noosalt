@@ -96,7 +96,6 @@ pub struct ServiceInstanceInfoDto {
     pub source_space_hex: Option<String>,
     pub unit_id: String,
     pub unit_kind: UnitKindDto,
-    pub context_domain_hex: String,
     pub contracts: Vec<String>,
 }
 
@@ -109,7 +108,6 @@ impl From<model::ServiceInstanceInfo> for ServiceInstanceInfoDto {
             source_space_hex: v.source_space_hex,
             unit_id: v.unit_id,
             unit_kind: v.unit_kind.into(),
-            context_domain_hex: v.context_domain_hex,
             contracts: v.contracts,
         }
     }
@@ -241,7 +239,6 @@ pub struct ServiceBusDirectiveDto {
     pub source_space_hex: Option<String>,
     pub unit_id: Option<String>,
     pub unit_kind: Option<UnitKindDto>,
-    pub target_space_hex: Option<String>,
     pub caller_pid: Option<u64>,
     pub caller_is_gui: Option<bool>,
     pub worker_pid: Option<u64>,
@@ -258,7 +255,6 @@ impl From<model::ServiceBusDirective> for ServiceBusDirectiveDto {
                 source_space_hex,
                 unit_id,
                 unit_kind,
-                target_space_hex,
                 caller_pid,
                 caller_is_gui,
             } => Self {
@@ -269,7 +265,6 @@ impl From<model::ServiceBusDirective> for ServiceBusDirectiveDto {
                 source_space_hex,
                 unit_id: Some(unit_id),
                 unit_kind: Some(unit_kind.into()),
-                target_space_hex,
                 caller_pid: Some(caller_pid),
                 caller_is_gui: Some(caller_is_gui),
                 worker_pid: None,
@@ -283,7 +278,6 @@ impl From<model::ServiceBusDirective> for ServiceBusDirectiveDto {
                 source_space_hex: None,
                 unit_id: None,
                 unit_kind: None,
-                target_space_hex: None,
                 caller_pid: None,
                 caller_is_gui: None,
                 worker_pid: Some(pid),

@@ -1080,7 +1080,7 @@ mod native {
         let vfs_a = SpaceVfsBackend::new(
             Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
             domain,
-            space.files_dir,
+            space.data_dir,
         );
         let log_path = VfsPath::parse("/bench.log").expect("p");
         vfs_a
@@ -1467,7 +1467,7 @@ mod native {
         let vfs = SpaceVfsBackend::new(
             Arc::clone(&fabric) as Arc<dyn FabricFacade>,
             domain,
-            space.files_dir,
+            space.data_dir,
         );
 
         // 1. AppendLog 200 messages + read_log page(50) x 20

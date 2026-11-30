@@ -526,7 +526,7 @@ test('checkGuiLayerDag enforces strict host <- compositor <- app_root DAG and We
   assert.ok(bad.some((e) => e.includes("child-src 'none'")));
 });
 
-test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline invariants, kernel namespace protection, deleted legacy symbols, and kernel-only personal invite guard', () => {
+test('checkCapabilityAndBoundaryInvariants enforces privilege isolation, two-field vfs:mount, kernel namespace protection, deleted legacy symbols, and kernel-only personal invite guard', () => {
   assert.deepEqual(
     checkCapabilityAndBoundaryInvariants({
       manifests: [
@@ -537,9 +537,8 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
               units: [
                 {
                   capabilities: [
-                    { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'root', mode: 'rw' } },
+                    { id: 'vfs:mount', arguments: { path: '/', mode: 'rw' } },
                     { id: 'vfs:local' },
-                    { id: 'vfs:mount', arguments: { scope: 'current_space', node: 'own_data', mode: 'rw' } },
                   ],
                 },
               ],
@@ -553,7 +552,7 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
               units: [
                 {
                   capabilities: [
-                    { id: 'vfs:mount', arguments: { scope: 'current_space', node: 'own_data', mode: 'rw' } },
+                    { id: 'vfs:mount', arguments: { path: '/data/.config/agent', mode: 'rw' } },
                     { id: 'srv:connect', arguments: { contracts: ['kernel.pkg.read@1', '*'] } },
                     { id: 'io:http', arguments: { hosts: ['*'] } },
                   ],
@@ -576,6 +575,7 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
         relPath: 'apps/com.evil.combo/package.json',
         text: JSON.stringify({
           spaceApp: {
+            scope: 'home',
             units: [
               {
                 id: 'main',
@@ -583,14 +583,6 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
                 actions: [],
                 capabilities: [
                   { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'files', mode: 'ro' } },
-                  { id: 'vfs:mount', arguments: { scope: 'all_spaces', node: 'etc', mode: 'ro' } },
-                  { id: 'srv:connect', arguments: { contracts: ['kernel.domains.all.read@1'] } },
-                ],
-              },
-              {
-                id: 'bg',
-                capabilities: [
-                  { id: 'io:http', arguments: { hosts: ['*'] } },
                 ],
               },
             ],
@@ -605,7 +597,7 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
               {
                 id: 'main',
                 capabilities: [
-                  { id: 'vfs:mount', scope: 'all_spaces', arguments: { scope: 'all_spaces', node: 'root', mode: 'rw' } },
+                  { id: 'vfs:mount', arguments: { path: '/data', mode: 'rw' } },
                   { id: 'srv:connect', arguments: { contracts: ['kernel.wm@1'] } },
                 ],
               },
@@ -640,8 +632,8 @@ test('checkCapabilityAndBoundaryInvariants enforces three-plane dual-redline inv
   assert.ok(errs.some((e) => e.includes('SelfProfileFile')));
   assert.ok(errs.some((e) => e.includes("reserved kernel contract 'kernel.wm@1'")));
   assert.ok(errs.some((e) => e.includes("legacy 'actions' block is forbidden")));
-  assert.ok(errs.some((e) => e.includes("invalid vfs:mount node 'etc'")));
-  assert.ok(errs.some((e) => e.includes('air-gap invariant violation')));
+  assert.ok(errs.some((e) => e.includes('legacy spaceApp.scope is forbidden')));
+  assert.ok(errs.some((e) => e.includes("legacy vfs:mount argument 'node' is forbidden")));
   assert.ok(errs.some((e) => e.includes('privilege isolation violation')));
   assert.ok(errs.some((e) => e.includes('personal-space invite/permission guards')));
   assert.ok(errs.some((e) => e.includes('syncPersonalState')));

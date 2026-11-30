@@ -15,7 +15,6 @@
       "zh": "空间频道、端到端加密私密会话与实时协作白板"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -39,8 +38,7 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "own_data",
+              "path": "/data/Chats",
               "mode": "rw"
             },
             "reason": {
@@ -51,8 +49,7 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "members",
+              "path": "/.meta/members",
               "mode": "ro"
             }
           },

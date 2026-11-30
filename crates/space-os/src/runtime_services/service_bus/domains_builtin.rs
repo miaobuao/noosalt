@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp,
-    DomainGenesisSpec, FabricFacade, GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS,
-    ObjectFlags, ObjectGenesisV1, RecordPayloadV1, TypeId, WireValue, WritePolicy,
+    DomainGenesisSpec, FabricFacade, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    ObjectGenesisV1, TypeId, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
 
 use super::ServiceBusState;
 use super::wire::{DomainMemberWire, DomainSnapshotWire, ServiceConnectionRecord, role_pascal};
-use crate::projectors::{DirOpV1, SpaceName, TYPE_CORE_DIR};
+use crate::projectors::TYPE_CORE_DIR;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::kernel_services::{
     DomainHex, Hex32, SpaceHex, SpaceOptParams, UserHex, WireGrantableRole, de_bool_default_true,
@@ -133,26 +133,26 @@ fn resolve_domains_parent(
     conn: &ServiceConnectionRecord,
     space_hex: Option<SpaceHex>,
 ) -> Result<AccessDomainId, ClientError> {
-    let own_domain = conn.space.default_domain();
-    let Some(target_space) = space_hex.map(SpaceHex::into_inner) else {
-        return Ok(own_domain);
-    };
-    let target_domain = target_space.default_domain();
-    if target_domain == own_domain {
-        return Ok(own_domain);
-    }
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("domains target space", &e))?;
-    if !proc_ref.has_capability(&GrantedCapability::kernel_srv(
-        KernelContract::DomainsAllRead,
-    )) {
-        return Err(ClientError::new(
-            ClientErrorCode::PermissionDenied,
-            "spaceHex is outside process domain scope",
-        ));
+    let personal_domain = proc_ref.personal_space.default_domain();
+    let Some(target_space) = space_hex.map(SpaceHex::into_inner) else {
+        return Ok(personal_domain);
+    };
+    let target_domain = target_space.default_domain();
+    if target_domain == personal_domain
+        || proc_ref.has_domain_mount(target_domain, false)
+        || proc_ref.has_capability(&GrantedCapability::kernel_srv(
+            KernelContract::DomainsAllRead,
+        ))
+    {
+        return Ok(target_domain);
     }
-    Ok(target_domain)
+    Err(ClientError::new(
+        ClientErrorCode::PermissionDenied,
+        "spaceHex is outside process authorized spaces",
+    ))
 }
 
 pub(super) async fn handle_domains_call(
@@ -207,7 +207,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.listChildren", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             let children = fabric
                 .list_children(parent_domain, Some(owner_tag))
                 .await
@@ -230,19 +230,12 @@ pub(super) async fn handle_domains_call(
                     .ensure_domains_read(conn.pid)
                     .map_err(|e| ClientError::from_vfs("domains.createChild mount precheck", &e))?;
             }
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
 
             let local_user = fabric
                 .local_user()
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild local_user", &e))?;
-            let parsed_space_name = match p.label.as_deref() {
-                Some(raw) if !raw.trim().is_empty() => Some(
-                    SpaceName::parse(raw)
-                        .map_err(|_| ClientError::invalid_input("invalid child domain label"))?,
-                ),
-                _ => None,
-            };
             let mut initial_members = BTreeMap::new();
             let mut invitees = Vec::new();
             let mut seen = BTreeSet::new();
@@ -270,13 +263,6 @@ pub(super) async fn handle_domains_call(
             fabric.fill_random(&mut nonce);
             let dir_type = TypeId::new(TYPE_CORE_DIR)
                 .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
-            let init_op = DirOpV1::InitializeSpace {
-                space_name: parsed_space_name,
-            };
-            let payload = RecordPayloadV1::Inline(
-                InlinePayload::new(init_op.to_canonical_bytes())
-                    .map_err(|e| ClientError::internal(format!("core.dir payload: {e:?}")))?,
-            );
             let spec = ObjectGenesisV1 {
                 type_id: dir_type,
                 write_policy: WritePolicy::SubkeyAuthorOnly {
@@ -287,15 +273,10 @@ pub(super) async fn handle_domains_call(
                 flags: ObjectFlags::NONE,
                 creator_user: local_user,
                 creation_nonce: nonce,
-                initial_content_root: Some(payload.content_root()),
+                initial_content_root: None,
             };
             let (root_dir, _) = fabric
-                .create_object(
-                    child_domain,
-                    spec,
-                    Some(payload),
-                    BoundedCanonicalSet::empty(),
-                )
+                .create_object(child_domain, spec, None, BoundedCanonicalSet::empty())
                 .await
                 .map_err(|e| ClientError::from_fabric("domains.createChild root_dir", &e))?;
             fabric
@@ -350,7 +331,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
@@ -411,7 +392,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
@@ -458,7 +439,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let user = p.user_hex.into_inner();
             let info = fabric
@@ -486,7 +467,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_manage_app_children(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             let child_domain = p.domain_hex.into_inner();
             let info = fabric
                 .domain_info(child_domain)
@@ -515,7 +496,7 @@ pub(super) async fn handle_domains_call(
             let proc_ref = pm
                 .ensure_domains_read(conn.pid)
                 .map_err(|e| ClientError::from_vfs("domains.syncDomains", &e))?;
-            let owner_tag = proc_ref.package_ref.domain_local_key();
+            let owner_tag = proc_ref.package_ref.canonical_key();
             fabric
                 .trigger_sync()
                 .await

@@ -21,7 +21,6 @@
       "zh": "系统偏好、外观主题、已配对设备、空间与存储概览"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",
@@ -63,13 +62,12 @@
           {
             "id": "vfs:mount",
             "arguments": {
-              "scope": "all_spaces",
-              "node": "members",
+              "path": "/.meta",
               "mode": "rw"
             },
             "reason": {
-              "en": "Read and update your default personal display name and avatar across Spaces",
-              "zh": "跨空间读取并同步你的默认个人显示名称与头像"
+              "en": "Read and update Space metadata, icons, and your default personal profile across Spaces",
+              "zh": "跨空间读取并更新空间元信息、图标以及你的默认个人资料与头像"
             }
           },
           {

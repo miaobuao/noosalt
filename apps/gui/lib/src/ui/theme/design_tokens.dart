@@ -235,6 +235,14 @@ Map<String, Object?> buildStandaloneAppEnv(
     'isPersonal': s.isPersonal,
   };
 
+  String? personalSpaceHex;
+  for (final s in availableSpaces) {
+    if (s.isPersonal) {
+      personalSpaceHex = s.spaceHex;
+      break;
+    }
+  }
+
   return <String, Object?>{
     'locale': locale,
     'isDark': isDark,
@@ -250,6 +258,7 @@ Map<String, Object?> buildStandaloneAppEnv(
     },
     'viewportWidth': viewportSize.width.round(),
     'viewportHeight': viewportSize.height.round(),
+    'personalSpaceHex': personalSpaceHex ?? '',
     'spaceHex': activeSpace?.spaceHex ?? '',
     'spaceName': activeSpace?.name ?? '',
     'spaceRole': activeSpace != null ? _roleWire(activeSpace.role) : 'Viewer',

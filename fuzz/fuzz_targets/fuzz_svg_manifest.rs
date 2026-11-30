@@ -3,7 +3,7 @@
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use space_os::runtime_services::manifest::{
-    AppManifest, http_host_matches_pattern, topic_pattern_matches, validate_app_mount_point,
+    AppManifest, GrantedCapability, http_host_matches_pattern, topic_pattern_matches,
     validate_event_topic, validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use space_os::runtime_services::process::is_loopback_or_private_literal;
@@ -67,15 +67,12 @@ fuzz_target!(|data: &[u8]| {
         let _ = topic_pattern_matches(text, text);
         let _ = validate_package_id(text);
         let _ = validate_semver(text);
-        if let Ok(mp) = validate_app_mount_point(text) {
-            assert!(!mp.is_root());
-        }
+        let _ = GrantedCapability::parse_key(text);
     }
 
     // 4. Structure-aware JSON manifest fuzzing to penetrate past serde_json into semantic validators.
     let mut u = Unstructured::new(data);
-    if let (Ok(pkg), Ok(ver), Ok(host), Ok(mount), Ok(topic), Ok(with_http), Ok(with_files)) = (
-        u.arbitrary::<String>(),
+    if let (Ok(pkg), Ok(ver), Ok(host), Ok(mount), Ok(with_wm), Ok(with_raw_root)) = (
         u.arbitrary::<String>(),
         u.arbitrary::<String>(),
         u.arbitrary::<String>(),
@@ -87,29 +84,34 @@ fuzz_target!(|data: &[u8]| {
         let ver_esc = escape_json_str(&ver);
         let host_esc = escape_json_str(&host);
         let mount_esc = escape_json_str(&mount);
-        let _topic_esc = escape_json_str(&topic);
 
         let mut caps = Vec::new();
-        if with_http {
+        if with_wm {
+            caps.push(
+                r#"{"id":"srv:connect","arguments":{"contracts":["kernel.wm@1"]},"reason":{"en":"WM"}}"#
+                    .to_owned(),
+            );
+        }
+        if with_raw_root {
+            caps.push(
+                r#"{"id":"vfs:mount","arguments":{"path":"/data","mode":"ro"},"reason":{"en":"Browse data"}}"#
+                    .to_owned(),
+            );
+        }
+        if !host_esc.is_empty() {
             caps.push(format!(
                 r#"{{"id":"io:http","arguments":{{"hosts":["{host_esc}"]}},"reason":{{"en":"Net"}}}}"#
             ));
         }
-        if with_files {
-            caps.push(
-                r#"{"id":"vfs:mount","arguments":{"scope":"all_spaces","node":"files","mode":"ro"},"reason":{"en":"Browse files"}}"#
-                    .to_owned(),
-            );
-        }
         let caps_json = caps.join(",");
         let app_json = format!(
-            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"scope":"home","displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}]}}}}"#
+            r#"{{"name":"{pkg_esc}","version":"{ver_esc}","spaceApp":{{"schemaVersion":1,"displayName":{{"en":"Fuzzed"}},"icon":"assets/icon.svg","entry":"index.html","capabilities":[{caps_json}]}}}}"#
         );
         let parsed = AppManifest::parse_validated(app_json.as_bytes(), &pkg);
-        if with_http && with_files {
+        if with_wm && with_raw_root {
             assert!(
                 parsed.is_err(),
-                "mutual exclusion violated: vfs:mount(all_spaces, files) combined with io:http"
+                "privilege isolation violated: vfs:mount(/data) combined with kernel.wm@1"
             );
         }
 

@@ -11,8 +11,8 @@ import {
   SLOT_WORKBENCH_BACKDROP,
   createAvatarLoader,
   getSpaceKernel,
-  homeAvatarPath,
   localizeError,
+  memberAvatarPath,
   resolveHostAssetMedia,
   type HostAssetInfo,
   type HostNodeStatus,
@@ -28,6 +28,7 @@ import {
   type PermissionTarget,
   type ResolvedHostAssetMedia,
   type SelfProfileInfo,
+  type SpaceBinding,
   type SpaceStatusSummary,
   type SubjectPermissions,
   isSpaceKernelError,
@@ -173,12 +174,16 @@ export function App() {
 
   async function syncSelfAvatar(profile: SelfProfileInfo | null): Promise<void> {
     const avatar = profile?.defaultAvatar;
-    if (!avatar) {
+    const pHex =
+      String(api.env().personalSpaceHex || "").trim().toLowerCase() ||
+      spaces().find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+      "";
+    if (!avatar || !pHex) {
       setSelfAvatarUrl(null);
       return;
     }
     const url = await avatarLoader.load({
-      path: homeAvatarPath(avatar.fileName),
+      path: memberAvatarPath(pHex, avatar.fileName),
       avatar,
       expectedUserHex: nodeStatus()?.userHex ?? api.env().userHex ?? null,
     });
@@ -573,6 +578,7 @@ export function App() {
     subject: SubjectPermissions,
     target: PermissionTarget,
     decision: HostPermissionDecision,
+    spaceBinding?: SpaceBinding,
   ): Promise<void> {
     const targetKey =
       target.kind === "capability"
@@ -580,16 +586,16 @@ export function App() {
         : target.kind === "httpEndpoint"
           ? `http:${target.scheme ?? "https"}://${target.host}:${target.port}`
           : `handle:${target.handleId}`;
-    const busyId = `${subject.contextDomainHex}|${subject.packageRefKey}|${subject.unitId}|${targetKey}`;
+    const busyId = `${subject.packageRefKey}|${subject.unitId}|${targetKey}`;
     setPermissionsBusyKey(busyId);
     setPermissionsError(null);
     try {
       await api.permissions.setByHost({
-        contextDomainHex: subject.contextDomainHex,
         packageRefKey: subject.packageRefKey,
         unitId: subject.unitId,
         target,
         decision,
+        ...(spaceBinding ? { spaceBinding } : {}),
       });
       await refreshPermissions();
     } catch (err) {
@@ -1803,12 +1809,13 @@ export function App() {
               dict={dict()}
               locale={locale()}
               subjects={permissionsList()}
+              spaces={spaces()}
               loading={permissionsLoading()}
               busyKey={permissionsBusyKey()}
               error={permissionsError()}
               onRefresh={() => void refreshPermissions()}
-              onUpdateDecision={(subject, target, decision) =>
-                void updateSubjectPermission(subject, target, decision)
+              onUpdateDecision={(subject, target, decision, spaceBinding) =>
+                void updateSubjectPermission(subject, target, decision, spaceBinding)
               }
             />
           </Show>

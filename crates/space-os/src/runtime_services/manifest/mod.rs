@@ -6,15 +6,14 @@ mod manifest_tests;
 mod parser;
 mod spec;
 
-pub use bundle::{build_app_sandboxed, compute_app_tree_hash, validate_app_mount_point};
+pub use bundle::{build_app_sandboxed, compute_app_tree_hash};
 pub(crate) use bundle::{
     collect_tree_entries, guess_bundle_mime, load_safe_icon_data_url, require_valid_package_icon,
 };
 pub use capability_lattice::{
-    Actor, CapabilitySecurityFlags, CapabilityTier, ContextDomain, ContractId, ContractPattern,
-    DomainKind, GrantedCapability, HttpHostPattern, IoGrant, KernelContract, MediaDeviceScope,
-    PackageRef, SpaceMountGrant, SpaceScope, SpaceTreeNode, SpaceTreeNodeKind, SrvGrant,
-    UnitSubject, VfsGrant, VfsMountMode, capability_tier, http_host_matches_pattern,
+    Actor, CapabilitySecurityFlags, CapabilityTier, ContractId, ContractPattern, GrantedCapability,
+    HttpHostPattern, IoGrant, KernelContract, MediaDeviceScope, PackageRef, SpaceMountGrant,
+    SrvGrant, UnitSubject, VfsGrant, VfsMountMode, capability_tier, http_host_matches_pattern,
     parse_capability_set, topic_pattern_matches, validate_capability_invariants,
     validate_event_topic, validate_http_host_pattern, validate_package_id, validate_semver,
 };
@@ -23,9 +22,9 @@ pub use i18n::{
     validate_and_normalize_localized_text, validate_host_asset_slot,
 };
 pub use spec::{
-    AppBuildSpec, AppManifest, ApprovedMount, CapabilityGrantSpec, CapabilityKind, FileHandlerSpec,
-    IntentTargetKind, IoHttpArgs, IoMediaArgs, LaunchType, RequestedMount, ServiceSpec,
-    SpaceMountArgs, SrvConnectArgs, SurfaceRole, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
+    AppBuildSpec, AppManifest, CapabilityGrantSpec, CapabilityKind, FileHandlerSpec,
+    IntentTargetKind, IoHttpArgs, IoMediaArgs, LaunchType, ServiceSpec, SpaceMountArgs,
+    SrvConnectArgs, SurfaceRole, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
 };
 
 pub const PACKAGE_MANIFEST_FILE: &str = "package.json";

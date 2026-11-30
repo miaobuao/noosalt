@@ -218,6 +218,9 @@ class CompositorController {
     final domainId = surfaceId != null ? _domainIdBySurfaceId[surfaceId] : null;
     final lowerDomain = domainId?.toLowerCase();
     final next = Map<String, Object?>.of(baseEnv);
+    if (proc != null && proc.personalSpaceHex.isNotEmpty) {
+      next['personalSpaceHex'] = proc.personalSpaceHex;
+    }
 
     if (!hasAssetRead) {
       next.remove('hostAssets');
@@ -535,7 +538,6 @@ class CompositorController {
         final res = await gateway.spawnInstanceInDomain(
           workbenchPid: wb.pid,
           appId: appId,
-          domainHex: dir.targetSpaceHex,
           sourceSpaceHex: dir.sourceSpaceHex,
         );
         final proc = res.process;
@@ -574,14 +576,11 @@ class CompositorController {
         appId: appId,
         sourceSpaceHex: dir.sourceSpaceHex,
         unitId: unitId,
-        targetSpaceHex: dir.targetSpaceHex,
       );
       _processesByPid[spawned.pid] = spawned;
       await workerPool.spawnWorker(
         process: spawned,
-        domainKey: (dir.targetSpaceHex != null && dir.targetSpaceHex!.isNotEmpty)
-            ? dir.targetSpaceHex!.toLowerCase()
-            : 'home',
+        domainKey: 'global',
         kind: unitKind == 'oneshot'
             ? HeadlessWorkerKind.oneshot
             : HeadlessWorkerKind.service,
@@ -667,7 +666,7 @@ class CompositorController {
           'instanceId': instanceId,
           'surfaceId': surfaceId,
           'domainId': domainId,
-          'domainKind': proc.scope == 'home' ? 'home' : 'space',
+          'domainKind': 'global',
           'appId': proc.appId,
           'sourceSpaceHex': proc.sourceSpaceHex,
           'unitId': 'main',
@@ -1532,7 +1531,7 @@ class CompositorController {
         'instanceId': instanceId,
         'surfaceId': surfaceId,
         'domainId': _domainIdBySurfaceId[surfaceId] ?? '',
-        'domainKind': proc.scope,
+        'domainKind': 'global',
         'appId': proc.appId,
         'unitId': 'main',
         'name': proc.name,

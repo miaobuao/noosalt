@@ -67,9 +67,6 @@ abstract class GuiBridgeLibApiImplPlatform
   AppBundleFileDto dco_decode_app_bundle_file_dto(dynamic raw);
 
   @protected
-  AppMountSpecDto dco_decode_app_mount_spec_dto(dynamic raw);
-
-  @protected
   ApproverPairingDto dco_decode_approver_pairing_dto(dynamic raw);
 
   @protected
@@ -165,6 +162,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SpaceBindingDto dco_decode_box_autoadd_space_binding_dto(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
@@ -216,9 +216,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   DeviceStatusDto dco_decode_device_status_dto(dynamic raw);
-
-  @protected
-  DomainKindDto dco_decode_domain_kind_dto(dynamic raw);
 
   @protected
   DomainSyncPhaseDto dco_decode_domain_sync_phase_dto(dynamic raw);
@@ -294,9 +291,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<AppBundleFileDto> dco_decode_list_app_bundle_file_dto(dynamic raw);
-
-  @protected
-  List<AppMountSpecDto> dco_decode_list_app_mount_spec_dto(dynamic raw);
 
   @protected
   List<ApproverPairingDto> dco_decode_list_approver_pairing_dto(dynamic raw);
@@ -530,6 +524,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SpaceBindingDto? dco_decode_opt_box_autoadd_space_binding_dto(dynamic raw);
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
@@ -552,9 +549,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   List<ServiceHandleAttachmentDto>?
   dco_decode_opt_list_service_handle_attachment_dto(dynamic raw);
-
-  @protected
-  PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw);
 
   @protected
   PackageInstallStatusDto dco_decode_package_install_status_dto(dynamic raw);
@@ -705,6 +699,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   ShellPtyStatusDto dco_decode_shell_pty_status_dto(dynamic raw);
+
+  @protected
+  SpaceBindingDto dco_decode_space_binding_dto(dynamic raw);
+
+  @protected
+  SpaceBindingKindDto dco_decode_space_binding_kind_dto(dynamic raw);
 
   @protected
   SpacePickerEntryDto dco_decode_space_picker_entry_dto(dynamic raw);
@@ -862,9 +862,6 @@ abstract class GuiBridgeLibApiImplPlatform
   AppBundleFileDto sse_decode_app_bundle_file_dto(SseDeserializer deserializer);
 
   @protected
-  AppMountSpecDto sse_decode_app_mount_spec_dto(SseDeserializer deserializer);
-
-  @protected
   ApproverPairingDto sse_decode_approver_pairing_dto(
     SseDeserializer deserializer,
   );
@@ -998,6 +995,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SpaceBindingDto sse_decode_box_autoadd_space_binding_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
@@ -1061,9 +1063,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   DeviceStatusDto sse_decode_device_status_dto(SseDeserializer deserializer);
-
-  @protected
-  DomainKindDto sse_decode_domain_kind_dto(SseDeserializer deserializer);
 
   @protected
   DomainSyncPhaseDto sse_decode_domain_sync_phase_dto(
@@ -1159,11 +1158,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<AppBundleFileDto> sse_decode_list_app_bundle_file_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<AppMountSpecDto> sse_decode_list_app_mount_spec_dto(
     SseDeserializer deserializer,
   );
 
@@ -1463,6 +1457,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SpaceBindingDto? sse_decode_opt_box_autoadd_space_binding_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
@@ -1487,11 +1486,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   List<ServiceHandleAttachmentDto>?
   sse_decode_opt_list_service_handle_attachment_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  PackageAvailabilityDto sse_decode_package_availability_dto(
     SseDeserializer deserializer,
   );
 
@@ -1702,6 +1696,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  SpaceBindingDto sse_decode_space_binding_dto(SseDeserializer deserializer);
+
+  @protected
+  SpaceBindingKindDto sse_decode_space_binding_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SpacePickerEntryDto sse_decode_space_picker_entry_dto(
     SseDeserializer deserializer,
   );
@@ -1902,12 +1904,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_app_mount_spec_dto(
-    AppMountSpecDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_approver_pairing_dto(
     ApproverPairingDto self,
     SseSerializer serializer,
@@ -2067,6 +2063,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_space_binding_dto(
+    SpaceBindingDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
@@ -2152,9 +2154,6 @@ abstract class GuiBridgeLibApiImplPlatform
     DeviceStatusDto self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_domain_kind_dto(DomainKindDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_domain_sync_phase_dto(
@@ -2276,12 +2275,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_app_bundle_file_dto(
     List<AppBundleFileDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_app_mount_spec_dto(
-    List<AppMountSpecDto> self,
     SseSerializer serializer,
   );
 
@@ -2643,6 +2636,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_space_binding_dto(
+    SpaceBindingDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
@@ -2672,12 +2671,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_list_service_handle_attachment_dto(
     List<ServiceHandleAttachmentDto>? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_package_availability_dto(
-    PackageAvailabilityDto self,
     SseSerializer serializer,
   );
 
@@ -2945,6 +2938,18 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_shell_pty_status_dto(
     ShellPtyStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_space_binding_dto(
+    SpaceBindingDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_space_binding_kind_dto(
+    SpaceBindingKindDto self,
     SseSerializer serializer,
   );
 

@@ -269,7 +269,7 @@ export function App() {
   });
   const activeChannelsRoot = createMemo(() => {
     const hex = activeSpaceHex().trim().toLowerCase();
-    return hex ? `/spaces/${hex}/data/channels` : "/data/channels";
+    return hex ? `/spaces/${hex}/data/Chats` : "/data/Chats";
   });
 
   const avatarLoader = createAvatarLoader(spacekernel);

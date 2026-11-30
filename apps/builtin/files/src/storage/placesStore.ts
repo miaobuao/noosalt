@@ -1,6 +1,9 @@
-import type { CallOptions, VfsFileTip } from "@spacekernel/sdk";
+import { personalConfigPath, type CallOptions, type VfsFileTip } from "@spacekernel/sdk";
 
-export const PLACES_STORE_PATH = "/data/places.json";
+export function placesStorePath(personalSpaceHex: string): string {
+  return personalConfigPath(personalSpaceHex, "files", "places.json");
+}
+
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 
 export interface PinnedPlaceEntry {
@@ -19,6 +22,7 @@ export interface PlacesDocument {
 }
 
 export interface PlacesVfsAdapter {
+  mkdir?(path: string, opts?: CallOptions): Promise<void>;
   readTips(path: string, opts?: CallOptions): Promise<VfsFileTip[]>;
   readVersionText(path: string, versionHex: string, opts?: CallOptions): Promise<string>;
   mergeWrite(
@@ -234,9 +238,33 @@ async function readAllTipsMerged(
   };
 }
 
+async function ensureParentDirs(
+  vfs: PlacesVfsAdapter,
+  filePath: string,
+  opts?: CallOptions,
+): Promise<void> {
+  if (!vfs.mkdir) return;
+  const m = /^(\/spaces\/[0-9a-f]{64}\/data)(\/.+)\/[^/]+$/.exec(filePath);
+  if (!m) return;
+  const base = m[1]!;
+  const relParts = m[2]!.split("/").filter(Boolean);
+  let cur = base;
+  for (const seg of relParts) {
+    cur = `${cur}/${seg}`;
+    try {
+      await vfs.mkdir(cur, opts);
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === "AlreadyExists") continue;
+      if (err instanceof Error && /already\s*exists/i.test(err.message)) continue;
+      throw err;
+    }
+  }
+}
+
 export async function loadAndReconcilePlaces(
   vfs: PlacesVfsAdapter,
-  path: string = PLACES_STORE_PATH,
+  path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
   const { doc, tipHexes, validTipCount } = await readAllTipsMerged(vfs, path, opts);
@@ -249,7 +277,7 @@ export async function loadAndReconcilePlaces(
 export async function mutatePlacesDocument(
   vfs: PlacesVfsAdapter,
   updater: (current: PlacesDocument) => PlacesDocument,
-  path: string = PLACES_STORE_PATH,
+  path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
   const { doc: current, tipHexes } = await readAllTipsMerged(vfs, path, opts);
@@ -258,6 +286,7 @@ export async function mutatePlacesDocument(
   if (tipHexes.length > 0) {
     await vfs.mergeWrite(path, tipHexes, serialized, opts);
   } else {
+    await ensureParentDirs(vfs, path, opts);
     await vfs.writeText(path, serialized, opts);
   }
   return next;

@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { bootstrapAgentKernel } from "../src/bootstrap.ts";
 import {
+  agentHomeRootForSpace,
+  setActiveAgentHomeRoot,
+} from "../src/config/homeRoot.ts";
+import {
   buildScratchDirPath,
   loadWorkspaces,
   normalizeOpenHandleMountPoint,
@@ -17,9 +21,22 @@ import { SCRATCH_WORKSPACE_ID } from "../src/domain/types.ts";
 import { TOKENS } from "../src/kernel/tokens.ts";
 import { normalizeReadablePath, normalizeWritablePath } from "../src/plugins/tools/workspace/pathPolicy.ts";
 
+const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
+setActiveAgentHomeRoot(TEST_HOME_ROOT);
+
 function createMemoryVfs(initialMounts = [], initialFiles = {}) {
   const files = new Map(Object.entries(initialFiles));
-  const dirs = new Set(["/", "/open", "/scratch", "/data", "/data/config", "/data/sessions", "/var", "/var/config", "/var/sessions"]);
+  const dirs = new Set([
+    "/",
+    "/open",
+    "/scratch",
+    TEST_HOME_ROOT,
+    `${TEST_HOME_ROOT}/config`,
+    `${TEST_HOME_ROOT}/sessions`,
+    "/var",
+    "/var/config",
+    "/var/sessions",
+  ]);
   for (const p of files.keys()) {
     const parts = p.split("/").filter(Boolean);
     let cur = "";
@@ -90,7 +107,7 @@ function createMemoryVfs(initialMounts = [], initialFiles = {}) {
 }
 
 test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug helpers", async () => {
-  const mem = createMemoryVfs([{ mountPoint: "/data", writable: true, source: "home" }]);
+  const mem = createMemoryVfs([{ mountPoint: TEST_HOME_ROOT, writable: true, source: "home" }]);
 
   assert.equal(
     normalizeOpenHandleMountPoint("/open/hs_frontend/"),
@@ -98,7 +115,7 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
   );
   assert.equal(normalizeOpenHandleMountPoint("/ctx/legacy"), null);
   const scratchPath = buildScratchDirPath("thr_abc12345", Date.UTC(2026, 10, 28));
-  assert.equal(scratchPath, "/data/scratch/2026-11-28-abc12345");
+  assert.equal(scratchPath, `${TEST_HOME_ROOT}/scratch/2026-11-28-abc12345`);
   assert.equal(
     buildScratchDirPath("thr_abc12345", Date.UTC(2026, 10, 28), "var"),
     "/var/scratch/2026-11-28-abc12345",
@@ -146,7 +163,7 @@ test("workspaceStore: v1 CRUD, tombstones, fail-closed version > 1, and slug hel
 
   // Version 2 fails closed rather than silently swallowing or overwriting
   mem.files.set(
-    "/data/config/workspaces.json",
+    `${TEST_HOME_ROOT}/config/workspaces.json`,
     JSON.stringify({ version: 2, items: [] }),
   );
   await assert.rejects(
@@ -209,7 +226,7 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
   const shellCalls = [];
   const mem = createMemoryVfs(
     [
-      { mountPoint: "/data", writable: true, source: "home" },
+      { mountPoint: TEST_HOME_ROOT, writable: true, source: "home" },
       { mountPoint: "/var", writable: true, source: "var:sys.agent:main" },
       { mountPoint: "/open/hs_frontend", writable: true, source: "handle:hs_frontend" },
       { mountPoint: "/open/hs_backend", writable: true, source: "handle:hs_backend" },
@@ -250,7 +267,7 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
       policy: { runtimeMode: "auto", interactionMode: "default", maxDelegationDepth: 2 },
     });
     assert.equal(scratchThread.workspaceId, SCRATCH_WORKSPACE_ID);
-    assert.ok(scratchThread.scratchDir?.startsWith("/data/scratch/"));
+    assert.ok(scratchThread.scratchDir?.startsWith(`${TEST_HOME_ROOT}/scratch/`));
 
     const scratchResolved = wsSvc.resolveThreadWorkspace(
       scratchThread.workspaceId,
@@ -375,8 +392,8 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
     assert.equal(mem.files.has("/open/hs_other/outside.txt"), false);
 
     // Path policy still rejects traversal and /data/config secrets
-    assert.throws(() => normalizeReadablePath("/data/config/providers.json"));
-    assert.throws(() => normalizeWritablePath("../etc/passwd", "/data/scratch/2026-11-28-abc"));
+    assert.throws(() => normalizeReadablePath(`${TEST_HOME_ROOT}/config/providers.json`));
+    assert.throws(() => normalizeWritablePath("../etc/passwd", `${TEST_HOME_ROOT}/scratch/2026-11-28-abc`));
   } finally {
     await kernel.dispose();
   }

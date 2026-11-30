@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-use peer_fabric::{AccessDomainId, FabricFacade, SpaceId};
+use peer_fabric::{FabricFacade, SpaceId};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::get_node_shell_state;
@@ -11,9 +11,7 @@ use super::mappers::{
     unmap_http_scheme, unmap_launch_origin, unmap_open_action,
 };
 use super::spaces::list_spaces;
-use super::{
-    get_node, get_node_service_bus, get_node_streaming, get_node_vfs, parse_id_hex, run_on_runtime,
-};
+use super::{get_node_service_bus, get_node_streaming, get_node_vfs, parse_id_hex, run_on_runtime};
 use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::bindings::BindingMatchKind;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
@@ -38,15 +36,11 @@ pub async fn srv_set_contract_binding_by_host(
     target_unit_id: Option<String>,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (fabric, pm) = get_node_vfs(node_id)?;
+        let (_, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("srv set binding process", &e))?;
-        let actor = fabric
-            .local_user()
-            .await
-            .map_err(|e| ClientError::from_fabric("srv set binding actor", &e))?;
-        let space = proc_ref.space.unwrap_or_else(|| SpaceId::personal(actor));
+        let space = proc_ref.personal_space;
         let binding_scope = match scope {
             BindingScopeKind::Global => crate::runtime_services::bindings::BindingScope::Global,
             BindingScopeKind::Space => crate::runtime_services::bindings::BindingScope::Space,
@@ -70,20 +64,11 @@ pub async fn proc_spawn_service_unit(
     app_id: String,
     source_space_hex: Option<String>,
     unit_id: String,
-    target_space_hex: Option<String>,
 ) -> Result<LaunchedProcessInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let target_space = match target_space_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
-            None => None,
-        };
         let (_, launched) = pm
-            .spawn_service_unit(target_space, source_space_hex.as_deref(), &app_id, &unit_id)
+            .spawn_service_unit(source_space_hex.as_deref(), &app_id, &unit_id)
             .await
             .map_err(|e| ClientError::from_vfs("spawn service unit", &e))?;
         Ok(map_launched_process(launched))
@@ -242,11 +227,12 @@ pub async fn permissions_commit_approval(
     pid: u64,
     approval_id: String,
     decision: PermissionDecisionKind,
+    space_binding: Option<SpaceBindingInfo>,
 ) -> Result<PermissionCommitInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let outcome = pm
-            .permissions_commit_approval(pid, &approval_id, decision)
+            .permissions_commit_approval(pid, &approval_id, decision, space_binding.as_ref())
             .await
             .map_err(|e| ClientError::from_vfs("permissions commit approval", &e))?;
         let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
@@ -288,21 +274,21 @@ pub async fn permissions_list_for_actor(
 
 pub async fn permissions_set_by_host(
     node_id: u64,
-    context_domain_hex: String,
     package_ref_key: String,
     unit_id: String,
     target: PermissionTargetInput,
     decision: PermissionDecisionKind,
+    space_binding: Option<SpaceBindingInfo>,
 ) -> Result<PermissionCommitInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let outcome = pm
             .permissions_set_by_host(
-                &context_domain_hex,
                 &package_ref_key,
                 &unit_id,
                 &target,
                 decision,
+                space_binding.as_ref(),
             )
             .await
             .map_err(|e| ClientError::from_vfs("permissions set by host", &e))?;
@@ -701,22 +687,6 @@ pub async fn proc_check_http_target(
     .await
 }
 
-pub async fn merge_app_data_conflicts(
-    node_id: u64,
-    domain_hex: String,
-    domain_local_key: String,
-) -> Result<u64, ClientError> {
-    run_on_runtime(async move {
-        let fabric = get_node(node_id)?;
-        let domain = parse_id_hex(&domain_hex, "domain", AccessDomainId::from_hex)?;
-        let merged = crate::vfs::merge_app_data_conflicts(&fabric, domain, &domain_local_key)
-            .await
-            .map_err(|e| ClientError::from_vfs("merge app data conflicts", &e))?;
-        Ok(merged.merged_entries as u64)
-    })
-    .await
-}
-
 pub async fn proc_spawn_workbench(
     node_id: u64,
     target: TargetKindInfo,
@@ -758,12 +728,11 @@ pub async fn proc_session_snapshot_json(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "host bridge entry maps directly to FRB multi-domain spawn parameters"
+    reason = "host bridge entry maps directly to FRB instance spawn parameters"
 )]
-pub async fn proc_spawn_instance_in_domain(
+pub async fn proc_spawn_instance(
     node_id: u64,
     workbench_pid: u64,
-    target_space_hex: Option<String>,
     source_space_hex: Option<String>,
     app_id: String,
     launch_origin: LaunchOriginKind,
@@ -773,19 +742,10 @@ pub async fn proc_spawn_instance_in_domain(
 ) -> Result<LaunchedInstanceResultInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let target_space = match target_space_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
-            None => None,
-        };
         let origin = unmap_launch_origin(launch_origin);
         let (launched, ev) = pm
-            .spawn_instance_in_domain(
+            .spawn_instance(
                 workbench_pid,
-                target_space,
                 source_space_hex.as_deref(),
                 &app_id,
                 origin,
@@ -864,25 +824,16 @@ pub async fn proc_list_spaces_for_pid(
     .await
 }
 
-pub async fn proc_list_installed_in_domain(
+pub async fn proc_list_installed(
     node_id: u64,
     pid: u64,
-    target_space_hex: Option<String>,
 ) -> Result<Vec<PackageSummaryInfo>, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let target_space = match target_space_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
-            None => None,
-        };
         let list = pm
-            .list_installed_packages_in_domain_for_pid(pid, target_space)
+            .list_installed_packages_for_pid(pid)
             .await
-            .map_err(|e| ClientError::from_vfs("list installed in domain", &e))?;
+            .map_err(|e| ClientError::from_vfs("list installed packages", &e))?;
         Ok(list.into_iter().map(map_package_summary).collect())
     })
     .await

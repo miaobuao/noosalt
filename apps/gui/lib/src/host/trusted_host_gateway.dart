@@ -67,7 +67,6 @@ class HostServiceDirectiveEvent {
   final String? sourceSpaceHex;
   final String? unitId;
   final String? unitKind; // 'surface' | 'service' | 'oneshot'
-  final String? targetSpaceHex;
   final int? callerPid;
   final bool callerIsGui;
   final int? workerPid;
@@ -81,7 +80,6 @@ class HostServiceDirectiveEvent {
     this.sourceSpaceHex,
     this.unitId,
     this.unitKind,
-    this.targetSpaceHex,
     this.callerPid,
     this.callerIsGui = false,
     this.workerPid,
@@ -147,7 +145,6 @@ abstract interface class TrustedHostGateway {
     required String appId,
     String? sourceSpaceHex,
     required String unitId,
-    String? targetSpaceHex,
   });
 
   Future<void> reportProviderLaunchError({

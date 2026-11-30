@@ -428,7 +428,6 @@ pub fn subscribe_events(
                                         )]
                                         let _ = pm
                                             .ensure_service_unit_running(
-                                                space,
                                                 m.source_space_hex.as_deref(),
                                                 &m.app_id,
                                                 &m.unit_id,

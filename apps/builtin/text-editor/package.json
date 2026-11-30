@@ -15,7 +15,6 @@
       "zh": "最小权限纯文本与代码编辑器，支持版本历史回溯"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",

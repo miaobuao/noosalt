@@ -38,16 +38,10 @@ export const filesEn = {
     `Showing first ${shownText} of ${totalText}.`,
   partitionHint: (name: string): string | null => {
     switch (name) {
-      case "files":
-        return "Workspace files";
       case "data":
-        return "App private data";
-      case "apps":
-        return "Installed apps";
-      case "etc":
-        return "Members & config";
-      case "share":
-        return "Shared grants";
+        return "Workspace files & folders";
+      case ".meta":
+        return "Space metadata & members";
       default:
         return null;
     }

@@ -2,14 +2,14 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_SRV_DOMAINS_GOVERNANCE,
-  CAP_VFS_MOUNT_ALL_MEMBERS_RW,
-  CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW,
+  CAP_VFS_MOUNT_MEMBERS_RW,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
   readMemberAliasesFile,
   resolveSpaceMembersFromVfs,
   spacekernel,
+  vfsMountCapKey,
   writeMemberAliasFile,
   type GrantAudienceInput,
   type GrantableRole,
@@ -194,11 +194,17 @@ export function App() {
   const canGovern = createMemo(() =>
     meta().capabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE),
   );
+  const personalSpaceHex = createMemo(
+    () =>
+      String(meta().env.personalSpaceHex || "").trim().toLowerCase() ||
+      spaces().find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+      "",
+  );
   const canEditSpaceProfile = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_ALL_MEMBERS_RW),
+    meta().capabilities.includes(CAP_VFS_MOUNT_MEMBERS_RW),
   );
   const canEditAliases = createMemo(() =>
-    meta().capabilities.includes(CAP_VFS_MOUNT_CURRENT_OWN_DATA_RW),
+    meta().capabilities.includes(vfsMountCapKey("rw", "/data/.config/members")),
   );
   const canInvite = createMemo(
     () => activeSpace() !== null && allowedRoles().length > 0 && canGovern(),
@@ -364,9 +370,12 @@ export function App() {
       return;
     }
     try {
-      const aliases = await readMemberAliasesFile(spacekernel.vfs).catch(
-        () => ({} as Record<string, string>),
-      );
+      const pHex = personalSpaceHex();
+      const aliases = pHex
+        ? await readMemberAliasesFile(spacekernel.vfs, pHex).catch(
+            () => ({} as Record<string, string>),
+          )
+        : ({} as Record<string, string>);
       const [list, profile] = await Promise.all([
         resolveSpaceMembersFromVfs(spacekernel, { spaceHex: spHex, aliases }),
         spacekernel.members
@@ -593,8 +602,18 @@ export function App() {
     setEditModal({ ...cur, saving: true });
     setErrorMsg(null);
     try {
+      const pHex = personalSpaceHex();
+      if (!pHex) {
+        throw new Error("personal space is unavailable");
+      }
       const trimmed = value === null ? null : value.trim() || null;
-      await writeMemberAliasFile(spacekernel.vfs, selfHex(), cur.targetUserHex, trimmed);
+      await writeMemberAliasFile(
+        spacekernel.vfs,
+        pHex,
+        selfHex(),
+        cur.targetUserHex,
+        trimmed,
+      );
       setEditModal({ kind: "none" });
       await refreshMembers(spHex);
     } catch (err) {

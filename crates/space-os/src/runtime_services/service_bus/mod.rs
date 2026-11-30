@@ -130,7 +130,6 @@ impl ServiceConnectionEntry {
 #[derive(Clone, Debug)]
 struct ReadyProviderRecord {
     pid: u64,
-    context_domain: AccessDomainId,
     package_ref_key: String,
     app_id: String,
     source_space_hex: Option<String>,
@@ -141,7 +140,6 @@ struct ReadyProviderRecord {
 
 struct PendingLaunchWaiter {
     caller_pid: u64,
-    context_domain: AccessDomainId,
     package_ref_key: String,
     unit_id: String,
     contract: String,

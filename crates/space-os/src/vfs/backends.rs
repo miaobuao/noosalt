@@ -509,15 +509,6 @@ impl SpaceVfsBackend {
         }
     }
 
-    pub async fn space_name(&self) -> Result<Option<String>, VfsError> {
-        let root_dir = self.resolve_root_dir().await?;
-        let (proj, _, _, _) = self.load_dir_cached(self.domain, root_dir).await?;
-        Ok(proj
-            .space_name
-            .as_ref()
-            .map(|name| name.as_str().to_owned()))
-    }
-
     async fn load_object_genesis_for_entry(
         &self,
         domain: AccessDomainId,
@@ -674,9 +665,9 @@ impl SpaceVfsBackend {
         let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
         visited.insert(cur_obj);
 
-        // Identify domain root & protected top-level partition roots so a Byzantine Editor
-        // cannot hard-link `DomainRoot`, sibling partitions (`/apps`, `/etc`, `/share`, `/data`),
-        // `/data/<other_pkg>`, or `ManagersOnly` objects inside a `DomainEditors` subtree.
+        // Identify domain root & protected top-level structural roots (`data/`, `.meta/`)
+        // so a Byzantine Editor cannot hard-link `DomainRoot`, `data/`, `.meta/`, or `.meta/*`
+        // inside a `DomainEditors` subtree.
         let domain_info = self
             .fabric
             .domain_info(self.domain)
@@ -689,37 +680,29 @@ impl SpaceVfsBackend {
         let primary_domain_root = domain_info
             .as_ref()
             .and_then(|i| i.domain_roots.first().copied());
-        let mut protected_partition_roots: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut data_partition_root: Option<ObjectId> = None;
-        let mut etc_partition_root: Option<ObjectId> = None;
+        let mut protected_top_level_roots: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut meta_dir_root: Option<ObjectId> = None;
         if let Some(root_id) = primary_domain_root
             && let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_id).await
         {
             for e in &root_proj.entries {
-                if matches!(e.name.as_str(), "files" | "data" | "apps" | "etc" | "share") {
-                    protected_partition_roots.insert(e.target_object);
-                    if e.name.as_str() == "data" {
-                        data_partition_root = Some(e.target_object);
-                    } else if e.name.as_str() == "etc" {
-                        etc_partition_root = Some(e.target_object);
+                if matches!(
+                    e.name.as_str(),
+                    crate::vfs::DATA_DIR_NAME | crate::vfs::META_DIR_NAME
+                ) {
+                    protected_top_level_roots.insert(e.target_object);
+                    if e.name.as_str() == crate::vfs::META_DIR_NAME {
+                        meta_dir_root = Some(e.target_object);
                     }
                 }
             }
         }
-        let mut protected_data_pkg_roots: BTreeSet<ObjectId> = BTreeSet::new();
-        if let Some(data_id) = data_partition_root
-            && let Ok((data_proj, _, _, _)) = self.load_dir_cached(self.domain, data_id).await
+        let mut protected_meta_entries: BTreeSet<ObjectId> = BTreeSet::new();
+        if let Some(meta_id) = meta_dir_root
+            && let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_id).await
         {
-            for e in &data_proj.entries {
-                protected_data_pkg_roots.insert(e.target_object);
-            }
-        }
-        let mut protected_etc_entries: BTreeSet<ObjectId> = BTreeSet::new();
-        if let Some(etc_id) = etc_partition_root
-            && let Ok((etc_proj, _, _, _)) = self.load_dir_cached(self.domain, etc_id).await
-        {
-            for e in &etc_proj.entries {
-                protected_etc_entries.insert(e.target_object);
+            for e in &meta_proj.entries {
+                protected_meta_entries.insert(e.target_object);
             }
         }
 
@@ -729,7 +712,7 @@ impl SpaceVfsBackend {
             }
             let (proj, cur_policy, _, _) = self.load_dir_cached(cur_domain, cur_obj).await?;
             let cur_base_policy = cur_policy.map(vfs_policy_to_base);
-            let mut matched: Option<&DirEntryView> = None;
+            let mut visible_matches: Vec<&DirEntryView> = Vec::new();
             for entry in &proj.entries {
                 if entry.name != seg {
                     continue;
@@ -744,30 +727,21 @@ impl SpaceVfsBackend {
                 {
                     return Err(VfsError::PermissionDenied);
                 }
-                // Top-level partition roots are reachable ONLY directly from DomainRoot.
-                if protected_partition_roots.contains(&entry.target_object)
+                // Top-level structural roots (`data/`, `.meta/`) are reachable ONLY directly from DomainRoot.
+                if protected_top_level_roots.contains(&entry.target_object)
                     && !domain_roots.contains(&cur_obj)
                 {
                     return Err(VfsError::PermissionDenied);
                 }
-                // App data partition roots (`data/<pkg>`) are reachable ONLY directly from `data/`.
-                if protected_data_pkg_roots.contains(&entry.target_object)
-                    && Some(cur_obj) != data_partition_root
-                {
-                    return Err(VfsError::PermissionDenied);
-                }
-                // System `/etc/*` entries are reachable ONLY directly from `etc/`.
-                if protected_etc_entries.contains(&entry.target_object)
-                    && Some(cur_obj) != etc_partition_root
+                // System `.meta/*` entries are reachable ONLY directly from `.meta/`.
+                if protected_meta_entries.contains(&entry.target_object)
+                    && Some(cur_obj) != meta_dir_root
                 {
                     return Err(VfsError::PermissionDenied);
                 }
                 match self.classify_dir_entry(cur_base_policy, entry).await? {
                     EntryVerdict::Visible => {
-                        if matched.is_some() {
-                            return Err(VfsError::Conflict);
-                        }
-                        matched = Some(entry);
+                        visible_matches.push(entry);
                     }
                     EntryVerdict::Quarantined(_) => {
                         // Deterministically ignore quarantined squatting/partial entries so they
@@ -779,7 +753,23 @@ impl SpaceVfsBackend {
                     }
                 }
             }
-            let entry = matched.ok_or(VfsError::NotFound)?.clone();
+            let entry = match visible_matches.len() {
+                0 => return Err(VfsError::NotFound),
+                1 => visible_matches[0].clone(),
+                _ => {
+                    if visible_matches.iter().all(|e| e.kind == NodeKind::Dir) {
+                        // Concurrent offline creation of identically named directories (e.g.
+                        // `/data/Chats` or `/data/.config`) elects an arrival-order-independent
+                        // primary directory instead of bricking traversal with `Conflict`.
+                        visible_matches.sort_by_key(|e| {
+                            (e.origin_causal_height, e.origin_record_id, e.subkey_id)
+                        });
+                        visible_matches[0].clone()
+                    } else {
+                        return Err(VfsError::Conflict);
+                    }
+                }
+            };
             if !visited.insert(entry.target_object) {
                 return Err(VfsError::PermissionDenied);
             }

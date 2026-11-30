@@ -15,7 +15,6 @@
       "zh": "最小权限图片与视频查看器，支持手势缩放、长图阅读、旋转翻转与多底色切换"
     },
     "icon": "assets/icon.svg",
-    "scope": "home",
     "units": [
       {
         "id": "main",

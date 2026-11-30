@@ -4,14 +4,13 @@ use serde::Deserialize;
 use space_vfs::{VfsError, VfsPath};
 
 use super::{
-    AppBuildSpec, AppManifest, ApprovedMount, CAP_IO_HTTP, CAP_SRV_CONNECT, CapabilityGrantSpec,
-    CapabilityKind, CapabilityTier, ContractId, DEFAULT_SERVICE_IDLE_TIMEOUT_SECS, DomainKind,
-    FileHandlerSpec, GrantedCapability, LaunchType, LocalizedText, MAX_ONESHOT_DURATION_SECS,
-    MAX_SERVICE_IDLE_TIMEOUT_SECS, MIN_TIMER_TRIGGER_INTERVAL_SECS, RequestedMount, ServiceSpec,
-    SpaceScope, SpaceTreeNodeKind, SrvGrant, SurfaceRole, UnitActivation, UnitKind, UnitSpec,
-    UnitTrigger, validate_and_normalize_localized_text, validate_app_mount_point,
-    validate_capability_invariants, validate_event_topic, validate_http_host_pattern,
-    validate_package_id, validate_semver,
+    AppBuildSpec, AppManifest, CAP_IO_HTTP, CAP_SRV_CONNECT, CapabilityGrantSpec, CapabilityKind,
+    CapabilityTier, ContractId, DEFAULT_SERVICE_IDLE_TIMEOUT_SECS, FileHandlerSpec,
+    GrantedCapability, LaunchType, LocalizedText, MAX_ONESHOT_DURATION_SECS,
+    MAX_SERVICE_IDLE_TIMEOUT_SECS, MIN_TIMER_TRIGGER_INTERVAL_SECS, ServiceSpec, SrvGrant,
+    SurfaceRole, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
+    validate_and_normalize_localized_text, validate_capability_invariants, validate_event_topic,
+    validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use crate::vfs::SchemaVersionV1;
 
@@ -64,8 +63,6 @@ struct RawSpaceAppBlock {
     #[serde(default)]
     description: Option<LocalizedText>,
     icon: String,
-    #[serde(default)]
-    scope: DomainKind,
     #[serde(default)]
     entry: Option<String>,
     #[serde(default)]
@@ -179,8 +176,6 @@ fn validate_and_normalize_capability(
     cap: &mut CapabilityGrantSpec,
     unit_kind: UnitKind,
     unit_id: &str,
-    manifest_scope: DomainKind,
-    seen_mount_subpaths: &mut BTreeMap<String, String>,
 ) -> Result<Vec<GrantedCapability>, VfsError> {
     let cap_id = cap.id();
     cap.reason = match cap.reason.take() {
@@ -193,46 +188,10 @@ fn validate_and_normalize_capability(
 
     match &mut cap.kind {
         CapabilityKind::VfsMount(args) => {
-            if args.scope == SpaceScope::All && manifest_scope != DomainKind::Home {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' vfs:mount(all_spaces, {}) is restricted to home-scoped packages",
-                    args.node.as_str()
-                )));
-            }
-            if args.scope == SpaceScope::Current && args.node == SpaceTreeNodeKind::Files {
-                let raw_mp = args.mount_point.as_deref().unwrap_or("/space");
-                let raw_sub = args.subpath.as_deref().unwrap_or("/");
-                let mp = validate_app_mount_point(raw_mp)?;
-                let sub = VfsPath::parse(raw_sub)?;
-                args.mount_point = Some(mp.as_str().to_owned());
-                args.subpath = Some(sub.as_str().to_owned());
-                if let Some(prev_sub) = seen_mount_subpaths.get(mp.as_str()) {
-                    if prev_sub != sub.as_str() {
-                        return Err(VfsError::InvalidInput(format!(
-                            "conflicting mountPoint '{}' maps to both '{}' and '{}'",
-                            mp.as_str(),
-                            prev_sub,
-                            sub.as_str()
-                        )));
-                    }
-                } else {
-                    seen_mount_subpaths.insert(mp.as_str().to_owned(), sub.as_str().to_owned());
-                }
-            } else if args.subpath.is_some() || args.mount_point.is_some() {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' vfs:mount({}, {}) does not accept custom subpath or mountPoint",
-                    args.scope.as_str(),
-                    args.node.as_str()
-                )));
-            }
+            let parsed = VfsPath::parse(&args.path)?;
+            args.path = parsed.as_str().to_owned();
         }
-        CapabilityKind::VfsLocal => {
-            if manifest_scope != DomainKind::Home {
-                return Err(VfsError::InvalidInput(format!(
-                    "unit '{unit_id}' vfs:local is restricted to home-scoped packages"
-                )));
-            }
-        }
+        CapabilityKind::VfsLocal => {}
         CapabilityKind::SrvConnect(args) => {
             if args.contracts.is_empty() {
                 return Err(VfsError::InvalidInput(format!(
@@ -374,7 +333,6 @@ impl AppManifest {
             name: block.display_name,
             version: raw.version,
             icon: block.icon,
-            scope: block.scope,
             description: block.description,
             entry: String::new(),
             ui_kit: false,
@@ -382,7 +340,6 @@ impl AppManifest {
             units,
             build: block.build,
             capabilities: Vec::new(),
-            requested_mounts: Vec::new(),
             file_handlers: Vec::new(),
             services: Vec::new(),
         };
@@ -452,9 +409,7 @@ impl AppManifest {
         }
 
         let mut seen_units = BTreeSet::new();
-        let mut seen_mount_subpaths: BTreeMap<String, String> = BTreeMap::new();
         let mut pkg_grants = BTreeSet::new();
-        let manifest_scope = self.scope;
 
         for unit in &mut self.units {
             unit.id = unit.id.trim().to_owned();
@@ -506,36 +461,19 @@ impl AppManifest {
             }
 
             let mut unit_grants = BTreeSet::new();
-            let mut unit_mount_points = BTreeSet::new();
             for cap in &mut unit.capabilities {
-                let grants = validate_and_normalize_capability(
-                    cap,
-                    unit.kind,
-                    &unit.id,
-                    manifest_scope,
-                    &mut seen_mount_subpaths,
-                )?;
-                let is_custom_files_mount = cap.current_space_files_mount().is_some();
-                if let Some(rm) = cap.current_space_files_mount()
-                    && !unit_mount_points.insert(rm.mount_point.clone())
-                {
-                    return Err(VfsError::InvalidInput(format!(
-                        "unit '{}' declares duplicate mountPoint '{}'",
-                        unit.id, rm.mount_point
-                    )));
-                }
+                let grants = validate_and_normalize_capability(cap, unit.kind, &unit.id)?;
                 for g in grants {
-                    if !is_custom_files_mount && !unit_grants.insert(g.clone()) {
+                    if !unit_grants.insert(g.clone()) {
                         return Err(VfsError::InvalidInput(format!(
                             "unit '{}' declares duplicate capability '{g}'",
                             unit.id
                         )));
                     }
-                    unit_grants.insert(g.clone());
                     pkg_grants.insert(g);
                 }
             }
-            validate_capability_invariants(&unit_grants, manifest_scope)?;
+            validate_capability_invariants(&unit_grants)?;
 
             // Strictly validate userland `provides`: reserved `kernel.*` contracts are forbidden.
             let mut normalized_provides = BTreeSet::new();
@@ -598,7 +536,7 @@ impl AppManifest {
         }
 
         detect_unit_cycles(&self.units)?;
-        validate_capability_invariants(&pkg_grants, manifest_scope)?;
+        validate_capability_invariants(&pkg_grants)?;
 
         if let Some(primary) = self.primary_surface_unit().cloned() {
             self.entry = primary.entry;
@@ -610,7 +548,6 @@ impl AppManifest {
             self.launch_type = self.units[0].launch_type;
         }
         self.capabilities = pkg_grants.into_iter().map(|g| g.to_key()).collect();
-        self.requested_mounts = self.all_requested_mounts();
         self.file_handlers = self.derived_file_handlers();
         self.services = self.derived_services();
 
@@ -666,19 +603,6 @@ impl AppManifest {
             }
         }
         out
-    }
-
-    pub fn all_requested_mounts(&self) -> Vec<RequestedMount> {
-        let mut by_mp: BTreeMap<String, RequestedMount> = BTreeMap::new();
-        for m in self.units.iter().flat_map(UnitSpec::requested_mounts) {
-            by_mp
-                .entry(m.mount_point.clone())
-                .and_modify(|prev| {
-                    prev.writable |= m.writable;
-                })
-                .or_insert(m);
-        }
-        by_mp.into_values().collect()
     }
 
     pub fn derived_file_handlers(&self) -> Vec<FileHandlerSpec> {
@@ -746,12 +670,11 @@ impl AppManifest {
 
     /// Computes a deterministic BLAKE3 digest binding a `PackageRevision` (`tree_hash_hex`)
     /// together with the complete structured permission surface (every unit's approved atomic
-    /// grants and approved `current_space/files` mounts).
+    /// grants).
     pub fn compute_permission_set_hash(
         &self,
         package_revision_hex: &str,
         approved_capabilities: &[String],
-        approved_mounts: &[ApprovedMount],
     ) -> String {
         let approved_cap_set: BTreeSet<&str> =
             approved_capabilities.iter().map(String::as_str).collect();
@@ -759,10 +682,6 @@ impl AppManifest {
         hasher.update(b"spacekernel/permission-set/v1\0");
         hasher.update(package_revision_hex.as_bytes());
         hasher.update(b"\0");
-        hasher.update(match self.scope {
-            DomainKind::Space => b"space\0",
-            DomainKind::Home => b"home\0",
-        });
 
         let mut sorted_units: Vec<&UnitSpec> = self.units.iter().collect();
         sorted_units.sort_by(|a, b| a.id.cmp(&b.id));
@@ -787,37 +706,20 @@ impl AppManifest {
             }
         }
 
-        let mut sorted_mounts: Vec<(&str, &str, bool)> = approved_mounts
-            .iter()
-            .map(|m| (m.mount_point.as_str(), m.space_subpath.as_str(), m.writable))
-            .collect();
-        sorted_mounts.sort();
-        for (mp, sub, w) in sorted_mounts {
-            hasher.update(b"M:");
-            hasher.update(mp.as_bytes());
-            hasher.update(b"=");
-            hasher.update(sub.as_bytes());
-            hasher.update(if w { b":rw\0" } else { b":ro\0" });
-        }
-
         hex::encode(hasher.finalize().as_bytes())
     }
 
     /// Returns `true` when `incoming` widens any unit's structured three-plane capabilities
     /// (checked by pure product-lattice [`GrantedCapability::is_covered_by`]), `exported`
-    /// exposure, `provides` contracts, non-intent triggers, or `current_space/files` mount points.
+    /// exposure, `provides` contracts, or non-intent triggers.
     pub fn has_expanded_permissions(&self, incoming: &Self) -> bool {
-        if self.scope != incoming.scope {
-            return true;
-        }
         let prev_units: BTreeMap<&str, &UnitSpec> =
             self.units.iter().map(|u| (u.id.as_str(), u)).collect();
         for inc_unit in &incoming.units {
             let Ok(inc_grants) = inc_unit.granted_capabilities() else {
                 return true;
             };
-            let inc_mounts = inc_unit.requested_mounts();
-            let inc_has_any_grant = !inc_grants.is_empty() || !inc_mounts.is_empty();
+            let inc_has_any_grant = !inc_grants.is_empty();
             let Some(old_unit) = prev_units.get(inc_unit.id.as_str()) else {
                 let inc_has_non_intent_trigger = inc_unit
                     .triggers
@@ -863,28 +765,6 @@ impl AppManifest {
             for inc_g in &inc_grants {
                 let covered = old_grants.iter().any(|old_g| inc_g.is_covered_by(old_g));
                 if !covered {
-                    return true;
-                }
-            }
-            let old_mounts: BTreeMap<String, (String, bool)> = old_unit
-                .requested_mounts()
-                .into_iter()
-                .map(|m| (m.mount_point, (m.space_subpath, m.writable)))
-                .collect();
-            for inc_m in inc_mounts {
-                let Some((old_sub, old_w)) = old_mounts.get(&inc_m.mount_point) else {
-                    return true;
-                };
-                if inc_m.writable && !*old_w {
-                    return true;
-                }
-                let Ok(old_p) = VfsPath::parse(old_sub) else {
-                    return true;
-                };
-                let Ok(inc_p) = VfsPath::parse(&inc_m.space_subpath) else {
-                    return true;
-                };
-                if inc_p.strip_prefix(&old_p).is_none() {
                     return true;
                 }
             }

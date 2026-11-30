@@ -19,7 +19,7 @@ use space_os::runtime_services::member_profiles::{
     initialize_default_display_name, member_avatar_vfs_path, read_default_display_name,
     read_space_member_profiles, read_verified_self_avatar,
 };
-use space_os::vfs::{SpaceVfsBackend, ensure_domain_five_partitions, ensure_etc_members_layout};
+use space_os::vfs::{SpaceVfsBackend, ensure_meta_members_layout, ensure_volume_layout};
 use space_os::{SpaceName, SpaceOs};
 use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
@@ -89,7 +89,7 @@ async fn boot_node(
         })
         .await
         .expect("create personal domain");
-    ensure_domain_five_partitions(
+    ensure_volume_layout(
         &fabric,
         personal.default_domain(),
         Some(SpaceName::parse("Personal").expect("name")),
@@ -97,7 +97,7 @@ async fn boot_node(
         None,
     )
     .await
-    .expect("init personal partitions");
+    .expect("init personal volume layout");
 
     NodeHarness {
         user,
@@ -266,9 +266,9 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
         .create_space(domain, "Design", "/design", members, [0x66; 32])
         .await
         .expect("create shared space");
-    let _ = ensure_etc_members_layout(&alice.fabric, domain)
+    let _ = ensure_meta_members_layout(&alice.fabric, domain)
         .await
-        .expect("ensure etc/members layout");
+        .expect("ensure .meta/members layout");
     share_domain_to_peers(&alice, &[&bob, &viewer], domain).await;
 
     let alice_shared = SpaceVfsBackend::for_space(Arc::clone(&alice.fabric), space);

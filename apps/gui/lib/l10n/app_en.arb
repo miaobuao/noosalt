@@ -287,6 +287,40 @@
   "capVfsMountAppsAll": "Access app packages across your Spaces",
   "capVfsMountMembersRead": "View member profiles and avatars",
   "capVfsMountMembersWrite": "Edit your member profile and avatar",
+  "capVfsMountSpaceRootRo": "View all Space files and metadata",
+  "capVfsMountSpaceRootRw": "Access and modify all Space files and metadata",
+  "capVfsMountSpaceDataRo": "View Space files and app data",
+  "capVfsMountSpaceDataRw": "Access and modify Space files and app data",
+  "capVfsMountSpaceMetaRo": "View Space settings and member profiles",
+  "capVfsMountSpaceMetaRw": "Edit Space settings and member profiles",
+  "capVfsMountPathRo": "View folder {path}",
+  "@capVfsMountPathRo": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "capVfsMountPathRw": "Access and modify folder {path}",
+  "@capVfsMountPathRw": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "spaceBindingLabel": "Space access",
+  "spaceBindingAll": "All Spaces",
+  "spaceBindingSelected": "Selected Spaces",
+  "spaceBindingPersonalTag": "Personal",
+  "spaceBindingSummarySelected": "{count} selected Spaces",
+  "@spaceBindingSummarySelected": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "capVfsMountAliasesRead": "View your private member aliases",
   "capVfsMountAliasesWrite": "Edit your private member aliases",
   "capMediaMicrophone": "Record audio using your microphone",

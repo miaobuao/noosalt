@@ -541,6 +541,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     locale: "en",
     isDark: false,
     pointer: "fine",
+    personalSpaceHex: "",
     spaceHex: "",
     spaceName: "",
     spaceRole: "Viewer",
@@ -629,8 +630,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         typeof m.sourceSpaceHex === "string" ? m.sourceSpaceHex : null,
       packageRefKey: typeof m.packageRefKey === "string" ? m.packageRefKey : "",
       unitId: typeof m.unitId === "string" ? m.unitId : "",
-      contextDomainHex:
-        typeof m.contextDomainHex === "string" ? m.contextDomainHex : "",
       instanceId: typeof m.instanceId === "string" ? m.instanceId : null,
     };
   }

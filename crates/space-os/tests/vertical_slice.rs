@@ -438,7 +438,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.files_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &alice2], domain, space.data_dir, "/space").await;
 
     // 1. User-space Chat Channel built 100% over uniform 9P VFS (File + Dir + AppendLog + TMP)
     let ns_a = alice.os.namespace();
@@ -466,7 +466,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // TMP flag propagation (9P QTTMP <-> L1 ObjectFlags::NO_ARCHIVE)
     let _ = create_file_in_dir(
         &alice,
-        (domain, space.files_dir),
+        (domain, space.data_dir),
         "scratch.tmp",
         b"ephemeral cache",
         BlobCompressionPolicy::default(),
@@ -477,7 +477,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     let alice_backend = SpaceVfsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
         domain,
-        space.files_dir,
+        space.data_dir,
     );
     assert!(
         alice_backend
@@ -520,7 +520,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     // Write identical plaintext with Policy::Off -> MUST NOT reuse compressed chunk via dedup!
     let (secret_obj, _) = create_file_in_dir(
         &alice,
-        (domain, space.files_dir),
+        (domain, space.data_dir),
         "secret.env",
         &big_payload,
         BlobCompressionPolicy::Off,
@@ -651,7 +651,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
             Arc::new(SpaceVfsBackend::new(
                 Arc::clone(&bob.fabric) as Arc<dyn FabricFacade>,
                 domain,
-                space.files_dir,
+                space.data_dir,
             )),
             false,
             "space-ro",
@@ -691,7 +691,7 @@ async fn offline_concurrent_writes_same_scope_supersession_and_conservative_gc_w
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.files_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
 
     let doc_path = VfsPath::parse("/space/doc.bin").expect("p");
     let shared_path = VfsPath::parse("/space/shared.txt").expect("p");
@@ -988,11 +988,11 @@ async fn managed_subdomain_interval_revocation_strict_hierarchy_and_scoped_isola
         &alice,
         &[&bob, &carol],
         domain_a,
-        space_a.files_dir,
+        space_a.data_dir,
         "/space_a",
     )
     .await;
-    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.files_dir, "/space_b").await;
+    share_domain_bootstrap(&alice, &[&bob], domain_b, space_b.data_dir, "/space_b").await;
     share_domain_bootstrap(&alice, &[&bob], child_dm, dm.root_dir, "/dm").await;
 
     // 1. P0(Bob in Space A) -> P1(Alice revokes Bob from Space A)
@@ -1222,7 +1222,7 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.files_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob, &viewer], domain, space.data_dir, "/space").await;
 
     // 1. Silent Gossip Drop (NO Lagged!) + Crash/Restart Recovery
     hub.set_silent_gossip_drop(alice.endpoint, bob.endpoint, true);
@@ -1293,14 +1293,14 @@ async fn silent_gossip_drop_crash_recovery_shared_aoi_cache_and_ephemeral_rbac()
         .fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.files_dir, note_obj, obj_a])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.data_dir, note_obj, obj_a])),
         })
         .await
         .expect("aoi alice");
     bob.fabric
         .set_area_of_interest(AreaOfInterest {
             domain,
-            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.files_dir, note_obj, obj_b])),
+            scope: ObjectScope::Subset(CanonicalSet::new(vec![space.data_dir, note_obj, obj_b])),
         })
         .await
         .expect("aoi bob");
@@ -1730,7 +1730,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     // 4. Immutable `NO_COMPRESS` (`ObjectFlags::NO_COMPRESSION`) enforces Off on VFS AND rejects compressed blobs in L1!
     let (vault_obj, vault_gen_rid) = create_file_in_dir(
         &alice,
-        (domain, space.files_dir),
+        (domain, space.data_dir),
         "vault.key",
         &compressible,
         BlobCompressionPolicy::Auto(BlobCompressionPreset::High), // Even if caller asks High!
@@ -1741,7 +1741,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     let alice_backend = SpaceVfsBackend::new(
         Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
         domain,
-        space.files_dir,
+        space.data_dir,
     );
     assert!(
         alice_backend
@@ -2135,7 +2135,7 @@ async fn retention_pin_validation_quota_and_wall_clock_jump_immunity() {
     let path = VfsPath::parse("/space/pinned.bin").expect("p");
     let (obj, _) = create_file_in_dir(
         &alice,
-        (domain, space.files_dir),
+        (domain, space.data_dir),
         "pinned.bin",
         &vec![b'P'; 80 * 1024],
         BlobCompressionPolicy::Off,
@@ -2248,7 +2248,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         )
         .await
         .expect("space");
-    share_domain_bootstrap(&alice, &[&bob], domain, space.files_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], domain, space.data_dir, "/space").await;
 
     let f = VfsPath::parse("/space/item.txt").expect("p");
     let log_path = VfsPath::parse("/space/chat.log").expect("p");
@@ -2300,7 +2300,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         LogMutationOp::Edit(b"late-edit-must-not-resurrect".to_vec()),
         vec![RetentionRef::Object {
             domain,
-            object: space.files_dir,
+            object: space.data_dir,
         }],
     )
     .await
@@ -2332,13 +2332,13 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
     // 1. Verify Dir OR-Set Rename-Wins + has_conflict + 100% arrival-order independence!
     let dir_recs = alice
         .fabric
-        .list_object_records(domain, space.files_dir)
+        .list_object_records(domain, space.data_dir)
         .await
         .expect("dir recs");
     let mut dir_recs_rev = dir_recs.clone();
     dir_recs_rev.reverse();
-    let proj_fwd = project_dir(domain, space.files_dir, &dir_recs);
-    let proj_rev = project_dir(domain, space.files_dir, &dir_recs_rev);
+    let proj_fwd = project_dir(domain, space.data_dir, &dir_recs);
+    let proj_rev = project_dir(domain, space.data_dir, &dir_recs_rev);
     assert_eq!(proj_fwd, proj_rev, "project_dir must be order-independent");
     let item_entry = proj_fwd
         .entries
@@ -2404,7 +2404,7 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
         &alice,
         &[&carol, &dave, &bob, &outsider],
         space_id,
-        space.files_dir,
+        space.data_dir,
         "/space",
     )
     .await;
@@ -2889,7 +2889,7 @@ async fn forget_domain_tree_removes_local_space_data_survives_cold_restart_and_d
         )
         .await
         .expect("create space");
-    share_domain_bootstrap(&alice, &[&bob], space_id, space.files_dir, "/space").await;
+    share_domain_bootstrap(&alice, &[&bob], space_id, space.data_dir, "/space").await;
 
     let ns_alice = alice.os.namespace();
     ns_alice

@@ -1,7 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
-  CAP_SRV_DOMAINS_GOVERNANCE,
-  CONTRACT_SURFACE_WM,
   allLocalizedTextValues,
   resolveLocalizedText,
   type HostSecurityAction,
@@ -72,20 +70,9 @@ function spaceMonogram(name: string): string {
   return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : "S";
 }
 
-function isLaunchableSpaceApp(pkg: PackageSummary, space: SpaceStatusSummary): boolean {
-  if (pkg.provides.includes(CONTRACT_SURFACE_WM)) return false;
-  if (pkg.scope === "home") return false;
-  if (Array.isArray(pkg.units) && pkg.units.length > 0) {
-    if (!pkg.units.some((u) => u.kind === "Surface")) return false;
-  }
-  if (
-    space.isPersonal &&
-    (pkg.requestedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE) ||
-      pkg.approvedCapabilities.includes(CAP_SRV_DOMAINS_GOVERNANCE))
-  ) {
-    return false;
-  }
-  return true;
+function isLaunchableSpaceApp(_pkg: PackageSummary, _space: SpaceStatusSummary): boolean {
+  // All apps are unified top-level apps without per-Space scope duplication.
+  return false;
 }
 
 /**

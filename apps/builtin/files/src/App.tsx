@@ -68,6 +68,7 @@ import {
   loadAndReconcilePlaces,
   makePlaceId,
   mutatePlacesDocument,
+  placesStorePath,
   removePinnedPlace,
   upsertPinnedPlace,
   type PinnedPlaceEntry,
@@ -210,7 +211,7 @@ export function App() {
       const summary = spaceByHex.get(spaceHex);
       list.push({
         spaceHex,
-        mountPoint: `/spaces/${spaceHex}/files`,
+        mountPoint: `/spaces/${spaceHex}/data`,
         name: summary?.name || spaceHex.slice(0, 8),
         writable: Boolean(m.writable) && (summary ? summary.canWrite : true),
         isPersonal: Boolean(summary?.isPersonal),
@@ -594,12 +595,27 @@ export function App() {
     }
   }
 
+  const personalSpaceHex = createMemo(
+    () =>
+      String(meta().env?.personalSpaceHex || "").trim().toLowerCase() ||
+      spaces().find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+      "",
+  );
+
   async function refreshVolumesAndPlaces() {
-    const [liveMounts, liveSpaces, reconciledPlaces] = await Promise.all([
+    const [liveMounts, liveSpaces] = await Promise.all([
       spacekernel.vfs.mounts().catch(() => (mounts().length > 0 ? mounts() : meta().mounts || [])),
       spacekernel.spaces.list().catch(() => spaces()),
-      loadAndReconcilePlaces(spacekernel.vfs).catch(() => placesDoc()),
     ]);
+    const pHex =
+      String(meta().env?.personalSpaceHex || "").trim().toLowerCase() ||
+      liveSpaces.find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+      "";
+    const reconciledPlaces = pHex
+      ? await loadAndReconcilePlaces(spacekernel.vfs, placesStorePath(pHex)).catch(() =>
+          placesDoc(),
+        )
+      : placesDoc();
     setMounts(liveMounts);
     setSpaces(liveSpaces);
     setPlacesDoc(reconciledPlaces);
@@ -628,7 +644,7 @@ export function App() {
           (envSpaceHex && mountedHexes.includes(envSpaceHex) ? envSpaceHex : undefined) ??
           (personalHex && mountedHexes.includes(personalHex) ? personalHex : undefined) ??
           mountedHexes[0]!;
-        setCwd(`/spaces/${preferredHex}/files`);
+        setCwd(`/spaces/${preferredHex}/data`);
       } else {
         const legacySpace = liveMounts.find((m) => m.mountPoint.startsWith("/space"));
         setCwd(legacySpace ? legacySpace.mountPoint : "/");
@@ -649,7 +665,7 @@ export function App() {
   }
 
   async function selectPinnedPlace(pin: PinnedPlaceEntry) {
-    const root = `/spaces/${pin.spaceHex}/files`;
+    const root = `/spaces/${pin.spaceHex}/data`;
     const full = pin.relativePath === "/" ? root : `${root}${pin.relativePath}`;
     await navigateToDir(full);
   }
@@ -662,17 +678,21 @@ export function App() {
 
   async function togglePinFolder(fullPath: string, name: string) {
     const parsed = parseVolumePath(fullPath);
-    if (!parsed) return;
+    const pHex = personalSpaceHex();
+    if (!parsed || !pHex) return;
     try {
       const pinned = isPinnedFolder(fullPath);
-      const updated = await mutatePlacesDocument(spacekernel.vfs, (cur) =>
-        pinned
-          ? removePinnedPlace(cur, parsed.spaceHex, parsed.relativePath)
-          : upsertPinnedPlace(cur, {
-              spaceHex: parsed.spaceHex,
-              relativePath: parsed.relativePath,
-              label: name,
-            }),
+      const updated = await mutatePlacesDocument(
+        spacekernel.vfs,
+        (cur) =>
+          pinned
+            ? removePinnedPlace(cur, parsed.spaceHex, parsed.relativePath)
+            : upsertPinnedPlace(cur, {
+                spaceHex: parsed.spaceHex,
+                relativePath: parsed.relativePath,
+                label: name,
+              }),
+        placesStorePath(pHex),
       );
       setPlacesDoc(updated);
     } catch (err) {
@@ -681,9 +701,13 @@ export function App() {
   }
 
   async function unpinPlace(pin: PinnedPlaceEntry) {
+    const pHex = personalSpaceHex();
+    if (!pHex) return;
     try {
-      const updated = await mutatePlacesDocument(spacekernel.vfs, (cur) =>
-        removePinnedPlace(cur, pin.spaceHex, pin.relativePath),
+      const updated = await mutatePlacesDocument(
+        spacekernel.vfs,
+        (cur) => removePinnedPlace(cur, pin.spaceHex, pin.relativePath),
+        placesStorePath(pHex),
       );
       setPlacesDoc(updated);
     } catch (err) {

@@ -4,6 +4,7 @@ import type { SpaceKernelApi } from "@spacekernel/sdk";
 import mime from "mime/lite";
 import type { SessionStorageMode } from "../domain/types.ts";
 import { formatSize } from "../utils/truncate.ts";
+import { extractAgentHomeSubpath, resolveHomeBase } from "../config/homeRoot.ts";
 
 export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 export const LARGE_TEXT_PASTE_BYTES = 24 * 1024;
@@ -56,7 +57,7 @@ export type UserBubbleSegment =
   | { type: "file"; label: string; path: string };
 
 const SAFE_VFS_LINK_RE =
-  /(!)?\[([^\]\n]{1,200})\]\((\/(?:data\/attachments|var\/attachments|ctx|data|var)\/[^\s)]+)\)/g;
+  /(!)?\[([^\]\n]{1,200})\]\((\/(?:spaces\/[0-9a-fA-F]{64}\/data\/\.config\/agent\/attachments|var\/attachments|open|ctx|var)\/[^\s)]+)\)/g;
 
 export function sanitizeSessionSegment(sessionId: string): string {
   const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -105,18 +106,21 @@ export function middleTruncateAttachmentName(
 export function attachmentsDirForSession(
   mode: SessionStorageMode,
   sessionId: string,
+  homeRoot?: string | null,
 ): string {
-  const root = mode === "home" ? "/data/attachments" : "/var/attachments";
+  const root =
+    mode === "home" ? `${resolveHomeBase(homeRoot)}/attachments` : "/var/attachments";
   return `${root}/${sanitizeSessionSegment(sessionId)}`;
 }
 
 export function isAttachmentVfsPath(rawPath: string): boolean {
   const clean = rawPath.trim();
-  return (
-    clean === "/data/attachments" ||
-    clean.startsWith("/data/attachments/") ||
-    clean === "/var/attachments" ||
-    clean.startsWith("/var/attachments/")
+  if (clean === "/var/attachments" || clean.startsWith("/var/attachments/")) {
+    return true;
+  }
+  const home = extractAgentHomeSubpath(clean);
+  return Boolean(
+    home && (home.subpath === "/attachments" || home.subpath.startsWith("/attachments/")),
   );
 }
 

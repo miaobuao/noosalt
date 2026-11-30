@@ -17,7 +17,7 @@ import {
   type SpaceStatusSummary,
   type VfsDirEntry,
 } from "@spacekernel/sdk";
-import { useLocale } from "@spacekernel/sdk-solid";
+import { useLocale, useSpaceKernelEnv } from "@spacekernel/sdk-solid";
 import {
   DownloadIcon,
   EmptyState,
@@ -97,6 +97,7 @@ function rankPackage(
 
 export function App() {
   const locale = useLocale();
+  const env = useSpaceKernelEnv();
   const dict = createMemo(() => getStoreDict(locale()));
 
   const [activeTab, setActiveTab] = createSignal<"packages" | "defaults">("packages");
@@ -115,6 +116,13 @@ export function App() {
   let searchInputEl: HTMLInputElement | undefined;
   let reconcilingBindings = false;
   let refreshGen = 0;
+
+  const personalSpaceHex = createMemo(
+    () =>
+      String(env().personalSpaceHex || "").trim().toLowerCase() ||
+      spaces().find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+      "",
+  );
 
   const spaceNames = createMemo(() => {
     const map = new Map<string, string>();
@@ -259,7 +267,7 @@ export function App() {
     writableHexes: string[];
   }> {
     const mounts = await spacekernel.vfs.mounts();
-    const APP_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/apps$/;
+    const APP_MOUNT_RE = /^\/spaces\/([0-9a-fA-F]{64})\/data\/apps$/;
     const discovered: PackageSummary[] = [];
     const writableHexes: string[] = [];
     for (const mount of mounts || []) {
@@ -283,7 +291,7 @@ export function App() {
           });
           discovered.push(summary);
         } catch {
-          // Ignore non-package or invalid directories under /spaces/<spaceHex>/apps.
+          // Ignore non-package or invalid directories under /spaces/<spaceHex>/data/apps.
         }
       }
     }
@@ -331,10 +339,14 @@ export function App() {
       setCatalog(combined);
       setBindings(bd || []);
 
-      // Reconcile self-hosted /data/store-sync.json across devices without silent auto-installs
-      // and strictly excluding privileged surface contracts.
-      try {
-        const syncRes = await loadAndReconcileStoreSync(spacekernel.vfs);
+      // Reconcile self-hosted /spaces/<personalHex>/data/.config/app-store/store-sync.json across devices
+      // without silent auto-installs and strictly excluding privileged surface contracts.
+      const pHex =
+        personalSpaceHex() ||
+        spaceList.find((s) => s.isPersonal)?.spaceHex.trim().toLowerCase() ||
+        "";
+      if (pHex) try {
+        const syncRes = await loadAndReconcileStoreSync(spacekernel.vfs, pHex);
         if (gen !== refreshGen) return;
         const recon = computeCrossDeviceReconciliation({
           localInstalled: installed || [],
@@ -343,7 +355,7 @@ export function App() {
         });
         setRemoteOnlyKeys(recon.remoteOnlyKeys);
         if (recon.localBindingsToExport.length > 0) {
-          await mutateStoreSyncDocument(spacekernel.vfs, (doc) => {
+          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) => {
             let next = doc;
             for (const b of recon.localBindingsToExport) {
               next = recordDefaultBindingInDoc(next, {
@@ -518,16 +530,19 @@ export function App() {
           packageSourceLocator(id, sourceSpaceHex),
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
-        await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
-          recordInstalledInDoc(doc, {
-            appId: id,
-            sourceSpaceHex,
-            sourcePath: pkg?.sourcePath,
-            displayName: pkg
-              ? resolveLocalizedText(pkg.name, locale(), pkg.appId)
-              : undefined,
-          }),
-        ).catch(() => {});
+        const pHex = personalSpaceHex();
+        if (pHex) {
+          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+            recordInstalledInDoc(doc, {
+              appId: id,
+              sourceSpaceHex,
+              sourcePath: pkg?.sourcePath,
+              displayName: pkg
+                ? resolveLocalizedText(pkg.name, locale(), pkg.appId)
+                : undefined,
+            }),
+          ).catch(() => {});
+        }
       });
     },
     onUpdate: (id: string, sourceSpaceHex: string | null) => {
@@ -544,9 +559,12 @@ export function App() {
           id,
           sourceSpaceHex ? { sourceSpaceHex } : undefined,
         );
-        await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
-          recordUninstalledInDoc(doc, id, sourceSpaceHex),
-        ).catch(() => {});
+        const pHex = personalSpaceHex();
+        if (pHex) {
+          await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
+            recordUninstalledInDoc(doc, id, sourceSpaceHex),
+          ).catch(() => {});
+        }
       });
     },
   });
@@ -838,7 +856,7 @@ export function App() {
                       <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[0.8125rem] font-medium text-ui-ink">
                         <span>{dict().emptySpaceCtaTitle}</span>
                         <code class="ns-mono rounded bg-ui-surface-container px-2 py-0.5 text-[0.75rem] text-ui-muted">
-                          /space/apps
+                          /data/apps
                         </code>
                       </div>
                     </div>
@@ -898,8 +916,9 @@ export function App() {
             if (isPrivilegedContractBinding(matchKind, key)) return;
             void runAction(async () => {
               await spacekernel.bindings.clear(scope, matchKind, key);
-              if (scope === "Global") {
-                await mutateStoreSyncDocument(spacekernel.vfs, (doc) =>
+              const pHex = personalSpaceHex();
+              if (scope === "Global" && pHex) {
+                await mutateStoreSyncDocument(spacekernel.vfs, pHex, (doc) =>
                   recordDefaultClearedInDoc(doc, matchKind, key),
                 ).catch(() => {});
               }

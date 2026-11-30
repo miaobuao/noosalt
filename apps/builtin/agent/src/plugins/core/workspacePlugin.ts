@@ -1,5 +1,10 @@
 import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
 import {
+  extractAgentHomeSubpath,
+  findAgentHomeMount,
+  setActiveAgentHomeRoot,
+} from "../../config/homeRoot.ts";
+import {
   isScratchDirPath,
   loadWorkspaces,
   removeWorkspaceRecord,
@@ -141,20 +146,32 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
         typeof api.vfs.readVersionText === "function" &&
         typeof api.vfs.mergeWrite === "function";
 
+      const homeMount = () => findAgentHomeMount(snapshot.mounts);
+
       const hasHomeMount = (): boolean => {
         if (config) return config.hasHomeMount();
-        return snapshot.mounts.some((m) => m.mountPoint === "/data");
+        const m = homeMount();
+        if (m) setActiveAgentHomeRoot(m.mountPoint);
+        return m !== null;
       };
 
       const hasWritableMount = (mp: string): boolean =>
         snapshot.mounts.some((m) => m.mountPoint === mp && m.writable);
 
+      const hasWritableHomeMount = (): boolean => {
+        const m = homeMount();
+        return Boolean(m && m.writable);
+      };
+
       const hasScratchMount = (): boolean =>
-        hasWritableMount("/data") || hasWritableMount("/var");
+        hasWritableHomeMount() || hasWritableMount("/var");
 
       const isScratchPathMounted = (scratchPath: string): boolean => {
-        if (scratchPath.startsWith("/data/scratch/")) return hasWritableMount("/data");
         if (scratchPath.startsWith("/var/scratch/")) return hasWritableMount("/var");
+        const parsed = extractAgentHomeSubpath(scratchPath);
+        if (parsed && parsed.subpath.startsWith("/scratch/")) {
+          return hasWritableMount(parsed.root);
+        }
         return false;
       };
 
@@ -582,7 +599,8 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
           }
           if (ensuredScratchDirs.has(clean)) return true;
           if (typeof api.vfs.mkdir !== "function") return false;
-          const parent = clean.startsWith("/data/scratch/") ? "/data/scratch" : "/var/scratch";
+          const parsedHome = extractAgentHomeSubpath(clean);
+          const parent = parsedHome ? `${parsedHome.root}/scratch` : "/var/scratch";
           try {
             await api.vfs.mkdir(parent);
           } catch {

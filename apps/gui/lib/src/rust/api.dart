@@ -305,11 +305,13 @@ Future<PermissionCommitDto> permissionsCommitApproval({
   required BigInt pid,
   required String approvalId,
   required PermissionDecisionDto decision,
+  SpaceBindingDto? spaceBinding,
 }) => GuiBridgeLib.instance.api.crateApiPermissionsCommitApproval(
   nodeId: nodeId,
   pid: pid,
   approvalId: approvalId,
   decision: decision,
+  spaceBinding: spaceBinding,
 );
 
 Future<PermissionCommitDto> permissionsRevokeSelf({
@@ -328,18 +330,18 @@ Future<List<SubjectPermissionsDto>> permissionsListForActor({
 
 Future<PermissionCommitDto> permissionsSetByHost({
   required BigInt nodeId,
-  required String contextDomainHex,
   required String packageRefKey,
   required String unitId,
   required PermissionTargetDto target,
   required PermissionDecisionDto decision,
+  SpaceBindingDto? spaceBinding,
 }) => GuiBridgeLib.instance.api.crateApiPermissionsSetByHost(
   nodeId: nodeId,
-  contextDomainHex: contextDomainHex,
   packageRefKey: packageRefKey,
   unitId: unitId,
   target: target,
   decision: decision,
+  spaceBinding: spaceBinding,
 );
 
 Future<OpenResolutionDto> sysResolveOpen({
@@ -1031,13 +1033,11 @@ Future<LaunchedProcessDto> procSpawnServiceUnit({
   required String appId,
   String? sourceSpaceHex,
   required String unitId,
-  String? targetSpaceHex,
 }) => GuiBridgeLib.instance.api.crateApiProcSpawnServiceUnit(
   nodeId: nodeId,
   appId: appId,
   sourceSpaceHex: sourceSpaceHex,
   unitId: unitId,
-  targetSpaceHex: targetSpaceHex,
 );
 
 Future<void> srvSendFrame({
@@ -1096,16 +1096,6 @@ Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
   port: port,
 );
 
-Future<BigInt> mergeAppDataConflicts({
-  required BigInt nodeId,
-  required String domainHex,
-  required String domainLocalKey,
-}) => GuiBridgeLib.instance.api.crateApiMergeAppDataConflicts(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  domainLocalKey: domainLocalKey,
-);
-
 Future<LaunchedProcessDto> procSpawnWorkbench({
   required BigInt nodeId,
   required TargetKindDto target,
@@ -1122,20 +1112,18 @@ Future<String> procSessionSnapshotJson({
   workbenchPid: workbenchPid,
 );
 
-Future<LaunchedInstanceResultDto> procSpawnInstanceInDomain({
+Future<LaunchedInstanceResultDto> procSpawnInstance({
   required BigInt nodeId,
   required BigInt workbenchPid,
-  String? targetSpaceHex,
   String? sourceSpaceHex,
   required String appId,
   required LaunchOriginDto launchOrigin,
   String? sourceSurface,
   String? focusGrant,
   BigInt? seatEpoch,
-}) => GuiBridgeLib.instance.api.crateApiProcSpawnInstanceInDomain(
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnInstance(
   nodeId: nodeId,
   workbenchPid: workbenchPid,
-  targetSpaceHex: targetSpaceHex,
   sourceSpaceHex: sourceSpaceHex,
   appId: appId,
   launchOrigin: launchOrigin,
@@ -1170,12 +1158,10 @@ Future<List<SpaceSummaryDto>> procListSpacesForPid({
   pid: pid,
 );
 
-Future<List<PackageSummaryDto>> procListInstalledInDomain({
+Future<List<PackageSummaryDto>> procListInstalled({
   required BigInt nodeId,
   required BigInt pid,
-  String? targetSpaceHex,
-}) => GuiBridgeLib.instance.api.crateApiProcListInstalledInDomain(
+}) => GuiBridgeLib.instance.api.crateApiProcListInstalled(
   nodeId: nodeId,
   pid: pid,
-  targetSpaceHex: targetSpaceHex,
 );

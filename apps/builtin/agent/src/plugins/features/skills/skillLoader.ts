@@ -11,6 +11,7 @@
  */
 import type { VfsMountInfo } from "@spacekernel/sdk";
 import { parse as parseYaml } from "yaml";
+import { resolveHomeBase } from "../../../config/homeRoot.ts";
 
 export interface SkillVfsReader {
   readdir(path: string): Promise<Array<{ name: string; kind: string }>>;
@@ -138,9 +139,9 @@ export async function discoverAllSkills(
   // Tier 1: App-bundled read-only skills (/app/.agents/skills/*)
   ingest(await scanSkillsDir(vfs, "/app/.agents/skills", "builtin"));
 
-  // Tier 2: User E2EE Personal Space global skills (/data/skills/*)
+  // Tier 2: User E2EE Personal Space global skills (<homeRoot>/skills/*)
   if (opts.hasHomeMount) {
-    ingest(await scanSkillsDir(vfs, "/data/skills", "home"));
+    ingest(await scanSkillsDir(vfs, `${resolveHomeBase()}/skills`, "home"));
   }
 
   // Tier 3: Active workspace skills (<root>/.agents/skills & <root>/.pi/skills)

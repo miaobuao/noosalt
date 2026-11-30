@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use peer_fabric::{AccessDomainId, FabricFacade, SpaceId};
+use peer_fabric::{FabricFacade, SpaceId};
 use tokio::sync::oneshot;
 
 use super::state::{collect_userland_teardown, stamp_caller_identity};
@@ -18,13 +18,12 @@ use super::{
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::kernel_services::Hex32;
 use crate::runtime_services::manifest::{
-    ContractId, ContractPattern, DomainKind, GrantedCapability, KernelContract, SrvGrant, UnitKind,
+    ContractId, ContractPattern, GrantedCapability, KernelContract, SrvGrant, UnitKind,
 };
 use crate::runtime_services::model::{
     PermissionStateKind, PermissionTargetInput, ServiceBusDirective, ServiceConnectionInfo,
     ServiceEndpointKind, ServiceEvent, ServiceInstanceInfo, ServiceTargetInput,
 };
-use crate::runtime_services::package::ready_personal_space;
 use crate::runtime_services::process::{AppProcess, ProcessKind, ProcessManager};
 
 impl ServiceBusState {
@@ -59,8 +58,7 @@ impl ServiceBusState {
             ));
         }
 
-        let pkg_ref_key = proc_ref.package_ref.domain_local_key();
-        let context_domain = proc_ref.context_domain;
+        let pkg_ref_key = proc_ref.package_ref.canonical_key();
         let unit_id = proc_ref.unit_id.clone();
         {
             let mut ready = self
@@ -69,7 +67,6 @@ impl ServiceBusState {
                 .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
             let entry = ready.entry(pid).or_insert_with(|| ReadyProviderRecord {
                 pid,
-                context_domain,
                 package_ref_key: pkg_ref_key.clone(),
                 app_id: proc_ref.app_id.clone(),
                 source_space_hex: proc_ref.source_space.map(|s| hex::encode(s.as_bytes())),
@@ -85,8 +82,7 @@ impl ServiceBusState {
         if let Ok(mut pending) = self.pending_launches.lock() {
             let mut matched_ids = Vec::new();
             for (req_id, waiter) in pending.iter() {
-                if waiter.context_domain == context_domain
-                    && waiter.package_ref_key == pkg_ref_key
+                if waiter.package_ref_key == pkg_ref_key
                     && waiter.unit_id == unit_id
                     && validated.contains(&waiter.contract)
                 {
@@ -188,7 +184,7 @@ impl ServiceBusState {
     ) -> Result<Vec<ServiceInstanceInfo>, ClientError> {
         let cid = ContractId::parse_userland(contract)
             .map_err(|e| ClientError::from_vfs("srv.listInstances contract", &e))?;
-        let caller_proc = pm
+        let _caller_proc = pm
             .process(pid)
             .map_err(|e| ClientError::from_vfs("srv.listInstances process", &e))?;
         let cap_key =
@@ -229,14 +225,6 @@ impl ServiceBusState {
             if !provider_proc.unit_exported {
                 continue;
             }
-            // Enforce Space isolation: a Space-scoped caller cannot see Space-scoped providers in
-            // other Spaces.
-            if caller_proc.manifest_scope == DomainKind::Space
-                && provider_proc.manifest_scope == DomainKind::Space
-                && caller_proc.context_domain != provider_proc.context_domain
-            {
-                continue;
-            }
             let instance_id = pm
                 .instance_id_for_pid(rec.pid)
                 .unwrap_or_else(|| format!("svc:{}", rec.pid));
@@ -247,7 +235,6 @@ impl ServiceBusState {
                 source_space_hex: rec.source_space_hex,
                 unit_id: rec.unit_id,
                 unit_kind: unit_kind_to_info(rec.unit_kind),
-                context_domain_hex: hex::encode(rec.context_domain.as_bytes()),
                 contracts: rec.contracts.into_iter().collect(),
             });
         }
@@ -258,15 +245,13 @@ impl ServiceBusState {
     fn find_ready_provider_pid(
         &self,
         pm: &ProcessManager,
-        context_domain: AccessDomainId,
         package_ref_key: &str,
         unit_id: &str,
         contract: &str,
     ) -> Option<u64> {
         let guard = self.ready_providers.lock().ok()?;
         guard.values().find_map(|rec| {
-            if rec.context_domain == context_domain
-                && rec.package_ref_key == package_ref_key
+            if rec.package_ref_key == package_ref_key
                 && rec.unit_id == unit_id
                 && rec.contracts.contains(contract)
                 && pm.process(rec.pid).is_ok()
@@ -302,13 +287,10 @@ impl ServiceBusState {
             contract: &contract,
             caller: &caller_identity,
         });
-        let space = caller_proc
-            .space
-            .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]));
         let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
             pid: caller_proc.pid,
-            space,
+            space: caller_proc.personal_space,
             app_id: caller_proc.app_id.clone(),
             state: ServiceConnectionState::Userland(Box::new(UserlandConnectionState {
                 contract: contract.clone(),
@@ -446,15 +428,6 @@ impl ServiceBusState {
                         format!("instance '{instance_id}' does not export contract '{contract}'"),
                     ));
                 }
-                if caller_proc.manifest_scope == DomainKind::Space
-                    && provider_proc.manifest_scope == DomainKind::Space
-                    && caller_proc.context_domain != provider_proc.context_domain
-                {
-                    return Err(ClientError::new(
-                        ClientErrorCode::PermissionDenied,
-                        "space-scoped process cannot connect across spaces",
-                    ));
-                }
                 if !self.is_pid_ready_for_contract(provider_proc.pid, &contract) {
                     return Err(ClientError::new(
                         ClientErrorCode::Conflict,
@@ -464,11 +437,6 @@ impl ServiceBusState {
                 self.insert_userland_connection(fabric, pm, &caller_proc, &provider_proc, contract)
             }
             ServiceTargetInput::Contract { space_hex, .. } => {
-                let actor = fabric
-                    .local_user()
-                    .await
-                    .map_err(|e| ClientError::from_fabric("srv.connect actor", &e))?;
-                let personal_space = SpaceId::personal(actor);
                 let target_space = match space_hex
                     .as_deref()
                     .map(str::trim)
@@ -476,14 +444,6 @@ impl ServiceBusState {
                 {
                     Some(raw) => {
                         let sp = SpaceId::from_bytes(Hex32::parse(raw, "spaceHex")?.0);
-                        if caller_proc.manifest_scope == DomainKind::Space
-                            && caller_proc.space != Some(sp)
-                        {
-                            return Err(ClientError::new(
-                                ClientErrorCode::PermissionDenied,
-                                "space-scoped process cannot connect across spaces",
-                            ));
-                        }
                         let info = fabric
                             .domain_info(sp.default_domain())
                             .await
@@ -500,13 +460,7 @@ impl ServiceBusState {
                         }
                         sp
                     }
-                    None => match caller_proc.space {
-                        Some(sp) => sp,
-                        None => ready_personal_space(fabric)
-                            .await
-                            .map_err(|e| ClientError::from_vfs("srv.connect home space", &e))?
-                            .unwrap_or(personal_space),
-                    },
+                    None => caller_proc.personal_space,
                 };
 
                 let provider = pm
@@ -524,16 +478,7 @@ impl ServiceBusState {
                     ));
                 }
 
-                // Four-quadrant Home/Space provider context domain resolution.
-                let provider_context_domain = match provider.manifest_scope {
-                    DomainKind::Home => personal_space.default_domain(),
-                    DomainKind::Space => target_space.default_domain(),
-                };
-                let provider_pkg_key = provider.package_ref.domain_local_key();
-                let provider_target_space_hex = match provider.manifest_scope {
-                    DomainKind::Home => None,
-                    DomainKind::Space => Some(hex::encode(target_space.as_bytes())),
-                };
+                let provider_pkg_key = provider.package_ref.canonical_key();
 
                 // Reuse an already-ready provider process unless the unit is `Oneshot`.
                 let existing_pid = if provider.unit.kind == UnitKind::Oneshot {
@@ -541,7 +486,6 @@ impl ServiceBusState {
                 } else {
                     self.find_ready_provider_pid(
                         pm,
-                        provider_context_domain,
                         &provider_pkg_key,
                         &provider.unit.id,
                         &contract,
@@ -571,7 +515,6 @@ impl ServiceBusState {
                             request_id.clone(),
                             PendingLaunchWaiter {
                                 caller_pid: pid,
-                                context_domain: provider_context_domain,
                                 package_ref_key: provider_pkg_key.clone(),
                                 unit_id: provider.unit.id.clone(),
                                 contract: contract.clone(),
@@ -586,7 +529,6 @@ impl ServiceBusState {
                         source_space_hex: provider.source_space_hex.clone(),
                         unit_id: provider.unit.id.clone(),
                         unit_kind: unit_kind_to_info(provider.unit.kind),
-                        target_space_hex: provider_target_space_hex,
                         caller_pid: pid,
                         caller_is_gui: caller_proc.kind == ProcessKind::Gui,
                     });
@@ -740,16 +682,13 @@ impl ServiceBusState {
                 .ensure_security_action(pid, KernelContract::PortalSecurityAccount)
                 .map_err(|e| ClientError::from_vfs("srv.connect portal.security.account", &e))?,
         };
-        let space = if kind.requires_process_space() {
-            proc_ref
-                .require_space()
-                .map_err(|e| ClientError::from_vfs("srv.connect space", &e))?
-        } else {
-            proc_ref
-                .space
-                .unwrap_or_else(|| SpaceId::from_bytes([0u8; 32]))
-        };
-        let rec = self.insert(fabric, pid, space, proc_ref.app_id.clone(), kind)?;
+        let rec = self.insert(
+            fabric,
+            pid,
+            proc_ref.personal_space,
+            proc_ref.app_id.clone(),
+            kind,
+        )?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
             service_id,

@@ -222,23 +222,23 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
   await launchApp(page, workbenchFrame, "sys.files");
   await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
 
-  // 4b. Verify unified physical-root exploration from `/` up/down, 5 partitions, `/local`, and in-app AppendLog inspection.
+  // 4b. Verify unified physical-root exploration from `/` up/down, two-root layout (`data`, `.meta`), `/local`, and in-app AppendLog inspection.
   if (screenshotsDir) {
     await sleep(150);
     await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-workspace.png") });
   }
   await filesFrame.locator("#breadcrumbs").getByRole("button", { name: "Desktop Space", exact: true }).click();
-  for (const partName of ["files", "data", "apps", "etc", "share"]) {
+  for (const partName of ["data", ".meta"]) {
     await filesFrame.locator("#entries").getByRole("button", { name: partName, exact: true }).first().waitFor({ timeout: 15000 });
   }
   const dirActionsHidden = await filesFrame.locator("#dirActions").evaluate((el) => getComputedStyle(el).display === "none");
-  assert(dirActionsHidden, "Space partition root must not show write toolbar buttons");
+  assert(dirActionsHidden, "Space volume root must not show write toolbar buttons");
   if (screenshotsDir) {
     await sleep(150);
     await page.screenshot({ path: path.join(screenshotsDir, "desktop-files-partitions.png") });
   }
 
-  await filesFrame.locator("#entries").getByRole("button", { name: "etc", exact: true }).first().click();
+  await filesFrame.locator("#entries").getByRole("button", { name: ".meta", exact: true }).first().click();
   await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().waitFor({ timeout: 15000 });
   await filesFrame.locator("#entries").getByRole("button", { name: "members", exact: true }).first().click();
   await filesFrame.locator("#entries").getByRole("button", { name: "profiles", exact: true }).first().waitFor({ timeout: 15000 });
