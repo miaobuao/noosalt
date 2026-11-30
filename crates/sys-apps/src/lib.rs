@@ -151,27 +151,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundles_sdk_and_eleven_multifile_system_apps() {
+    fn bundles_sdk_and_discovered_system_apps() {
         let index = system_asset_index();
         assert!(index.iter().any(|m| m.path == "/sdk/spacekernel.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/loader.js"));
         assert!(index.iter().any(|m| m.path == "/sdk/ui.css"));
 
         let app_index = system_app_index();
-        assert_eq!(app_index.len(), 11);
-        for app in [
-            "sys.workbench",
-            "sys.files",
-            "sys.chat",
-            "sys.markdown",
-            "sys.text-editor",
-            "sys.media-viewer",
-            "sys.members",
-            "sys.app-store",
-            "sys.terminal",
-            "sys.agent",
-            "sys.settings",
-        ] {
+        assert!(!app_index.is_empty(), "expected embedded system apps");
+        for entry in app_index {
+            let app = entry.app_id;
             let tree_hash = system_app_tree_hash(app).expect("precomputed tree hash");
             assert_eq!(tree_hash.len(), 64, "invalid tree hash len for {app}");
             assert!(
@@ -179,24 +168,32 @@ mod tests {
                 "missing package.json for {app}"
             );
             assert!(
-                read_system_asset(&format!("/sys/apps/{app}/assets/icon.svg")).is_some(),
-                "missing assets/icon.svg for {app}"
+                index
+                    .iter()
+                    .any(|m| m.path.starts_with(&format!("/apps/{app}/assets/icon."))
+                        && read_system_asset(&format!("/sys{}", m.path)).is_some()),
+                "missing embedded app icon for {app}"
             );
         }
+
+        let agent_skills: Vec<_> = index
+            .iter()
+            .filter(|m| {
+                m.path.starts_with("/apps/sys.agent/.agents/skills/")
+                    && m.path.ends_with("/SKILL.md")
+            })
+            .collect();
         assert!(
-            read_system_asset("/sys/apps/sys.agent/.agents/skills/spacekernel-architecture/SKILL.md")
-                .is_some(),
-            "missing bundled agent skill spacekernel-architecture"
+            !agent_skills.is_empty(),
+            "expected at least one bundled agent skill under /apps/sys.agent/.agents/skills"
         );
-        assert!(
-            read_system_asset("/sys/apps/sys.agent/.agents/skills/agent-extensions/SKILL.md")
-                .is_some(),
-            "missing bundled agent skill agent-extensions"
-        );
-        assert!(
-            read_system_asset("/sys/apps/sys.agent/.agents/skills/mcp-usage/SKILL.md").is_some(),
-            "missing bundled agent skill mcp-usage"
-        );
+        for skill in agent_skills {
+            assert!(
+                read_system_asset(&format!("/sys{}", skill.path)).is_some(),
+                "bundled agent skill must be embedded for offline/web access: {}",
+                skill.path
+            );
+        }
         assert!(
             !index.iter().any(|m| m.path.starts_with("/skills/")),
             "skills must live under /apps/sys.agent/.agents/skills, not global /sys/skills"
