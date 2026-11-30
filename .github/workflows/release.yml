@@ -427,9 +427,10 @@ jobs:
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
 
-      - name: Build gui-bridge Rust library (Windows)
-        shell: bash
-        run: cargo build -p gui-bridge --locked --release
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA\Pub", "C:\hostedtoolcache" -ErrorAction SilentlyContinue
 
       - name: Build Windows release bundle
         shell: bash
