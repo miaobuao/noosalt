@@ -70,6 +70,7 @@ pub(crate) async fn open_node_with_binding(
                 event_cursor: Arc::new(AtomicU64::new(0)),
                 pairing_poll_gen: Arc::new(AtomicU64::new(0)),
                 pairing_poll_cancel: Arc::new(tokio::sync::Notify::new()),
+                close_tx: tokio::sync::watch::channel(false).0,
                 fabric,
                 shutdown: Mutex::new(Some(opened.shutdown)),
             },
@@ -90,6 +91,11 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         let Some(entry) = entry else {
             return Ok(());
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "having zero active event subscribers on close is normal"
+        )]
+        let _ = entry.close_tx.send(true);
         entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel);
         entry.pairing_poll_cancel.notify_waiters();
         entry.vfs_apps.invalidate_all();
@@ -190,7 +196,7 @@ pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
 
 pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
     run_on_runtime(async move {
-        let (_, _, _, cursor) = get_node_event_parts(node_id)?;
+        let (_, _, _, cursor, _) = get_node_event_parts(node_id)?;
         Ok(cursor.load(Ordering::Relaxed))
     })
     .await
@@ -308,25 +314,32 @@ pub fn subscribe_events(
     _cursor: u64,
     mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
 ) -> Result<(), ClientError> {
-    let (fabric, pm, service_bus, cursor_counter) = get_node_event_parts(node_id)?;
+    let (fabric, pm, service_bus, cursor_counter, mut close_rx) = get_node_event_parts(node_id)?;
     let task_fut = async move {
+        if *close_rx.borrow() {
+            return;
+        }
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
         loop {
             enum NextPoll {
+                Closed,
                 Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
                 Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
                 Directive(Result<ServiceBusDirective, tokio::sync::broadcast::error::RecvError>),
             }
 
             let next = tokio::select! {
+                biased;
+                _ = close_rx.changed() => NextPoll::Closed,
                 res = fabric_rx.recv() => NextPoll::Fabric(res),
                 res = local_rx.recv() => NextPoll::Local(res),
                 res = directive_rx.recv() => NextPoll::Directive(res),
             };
 
             match next {
+                NextPoll::Closed => break,
                 NextPoll::Directive(Ok(first)) => {
                     let mut service_directives = vec![first];
                     while service_directives.len() < 64 {

@@ -92,6 +92,7 @@ struct NodeEntry {
     event_cursor: Arc<AtomicU64>,
     pairing_poll_gen: Arc<AtomicU64>,
     pairing_poll_cancel: Arc<tokio::sync::Notify>,
+    close_tx: tokio::sync::watch::Sender<bool>,
 }
 
 const ENROLLEE_PAIRING_FAST_POLL_MS: u64 = 1_000;
@@ -323,6 +324,7 @@ type NodeEventParts = (
     Arc<ProcessManager>,
     Arc<ServiceBusState>,
     Arc<AtomicU64>,
+    tokio::sync::watch::Receiver<bool>,
 );
 
 fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
@@ -337,6 +339,7 @@ fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
         Arc::clone(&entry.vfs_apps),
         Arc::clone(&entry.service_bus),
         Arc::clone(&entry.event_cursor),
+        entry.close_tx.subscribe(),
     ))
 }
 
