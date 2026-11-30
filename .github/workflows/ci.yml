@@ -30,6 +30,7 @@ jobs:
       cargo_deny_version: ${{ steps.tools.outputs.cargo_deny }}
       ast_grep_version: ${{ steps.tools.outputs.ast_grep }}
       wasm_bindgen_version: ${{ steps.tools.outputs.wasm_bindgen }}
+      binaryen_version: ${{ steps.tools.outputs.binaryen }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,6 +55,7 @@ jobs:
               "cargo_deny": tools["aqua:EmbarkStudios/cargo-deny"],
               "ast_grep": tools["aqua:ast-grep/ast-grep"],
               "wasm_bindgen": tools["cargo:wasm-bindgen-cli"],
+              "binaryen": tools["aqua:WebAssembly/binaryen"],
           }
           for key, value in mapping.items():
               print(f"{key}={value}")
@@ -202,12 +204,13 @@ jobs:
           node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
           node verification/static-lint/check.mjs
 
-      - name: Run Rust clippy & workspace tests
+      - name: Run Rust clippy, workspace tests, and fuzz target compile check
         shell: bash
         run: |
           set -euo pipefail
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo nextest run --workspace --locked
+          cargo check --manifest-path fuzz/Cargo.toml
 
       - name: Run frontend lint, typecheck, and tests
         shell: bash
@@ -279,6 +282,120 @@ jobs:
           cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings
           ! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq '\b(bashkit|space-shell|loro)\b'
           node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p gui-bridge -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked
+
+  check-web-browser:
+    name: Build Web & Run Playwright E2E Suite
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ needs.prepare.outputs.pnpm_version }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: pnpm
+
+      - name: Setup Rust (wasm32)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-web-browser-wasm32
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install wasm-bindgen-cli and binaryen (wasm-opt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm --locked "wasm-bindgen-cli@${{ needs.prepare.outputs.wasm_bindgen_version }}"
+          BIN_VER="${{ needs.prepare.outputs.binaryen_version }}"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BIN_VER}/binaryen-version_${BIN_VER}-x86_64-linux.tar.gz" \
+            | tar -xz -C /tmp
+          echo "/tmp/binaryen-version_${BIN_VER}/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Install workspace JS & Flutter dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          (cd apps/gui && flutter pub get)
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build WASM bridges and Flutter Web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --features web-lazy-sys-apps --locked
+          cargo build -p space-shell-wasm --target wasm32-unknown-unknown --profile wasm-release --locked
+          rm -rf apps/gui/web/sys-apps
+          cp -R crates/sys-apps/dist apps/gui/web/sys-apps
+
+          TARGET_DIR="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          mkdir -p apps/gui/web/pkg
+          wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \
+            "$TARGET_DIR/wasm32-unknown-unknown/wasm-release/gui_bridge.wasm"
+          wasm-bindgen --target web --no-typescript --out-dir apps/gui/web/pkg --out-name space_shell_wasm \
+            "$TARGET_DIR/wasm32-unknown-unknown/wasm-release/space_shell_wasm.wasm"
+
+          for wasm in apps/gui/web/pkg/gui_bridge_bg.wasm apps/gui/web/pkg/space_shell_wasm_bg.wasm; do
+            wasm-opt -Os \
+              --enable-bulk-memory \
+              --enable-sign-ext \
+              --enable-mutable-globals \
+              --enable-nontrapping-float-to-int \
+              --enable-reference-types \
+              -o "${wasm}.opt" "$wasm"
+            mv "${wasm}.opt" "$wasm"
+          done
+
+          (cd apps/gui && flutter build web --no-web-resources-cdn)
+
+      - name: Install Playwright Chromium browser
+        shell: bash
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Run Playwright browser E2E suite
+        shell: bash
+        run: pnpm exec playwright test -c verification/web-browser/playwright.config.mjs
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: .playwright-results
+          retention-days: 3
+          if-no-files-found: ignore
 
   build-linux:
     name: Compile Linux Desktop (x86_64)

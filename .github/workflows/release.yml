@@ -596,10 +596,16 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ needs.prepare.outputs.pnpm_version }}
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: pnpm
 
       - name: Setup Rust (wasm32)
         uses: dtolnay/rust-toolchain@master
@@ -679,6 +685,23 @@ jobs:
             --build-name="${{ needs.prepare.outputs.build_name }}" \
             --build-number="${{ needs.prepare.outputs.build_number }}")
 
+      - name: Verify release Web bundle with Playwright E2E suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          pnpm exec playwright install chromium --with-deps
+          pnpm exec playwright test -c verification/web-browser/playwright.config.mjs
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-playwright-failure-artifacts
+          path: .playwright-results
+          retention-days: 3
+          if-no-files-found: ignore
+
       - name: Package Web archive
         shell: bash
         run: |
@@ -693,10 +716,18 @@ jobs:
           path: dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz
           retention-days: 1
 
+  verify-deep:
+    name: Deep Verification Gate (Kani, Mutations, Chaos DST)
+    needs: prepare
+    uses: ./.github/workflows/verify-deep.yml
+    with:
+      ref: ${{ needs.prepare.outputs.tag }}
+
   release:
     name: Publish GitHub Release
     needs:
       - prepare
+      - verify-deep
       - build-linux
       - build-macos
       - build-windows
