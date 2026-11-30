@@ -10,15 +10,13 @@ use space_vfs::{
 
 use super::manifest::{
     AppManifest, ApprovedMount, CONTRACT_SURFACE_WM, DomainKind, FileHandlerSpec, LaunchType,
-    LocalizedText, MAX_PACKAGE_FILES, MAX_PACKAGE_TOTAL_BYTES, PACKAGE_MANIFEST_FILE, PackageRef,
+    LocalizedText, PACKAGE_MANIFEST_FILE, PackageRef,
     RequestedMount, ServiceSpec, UnitActivation, UnitKind, build_app_sandboxed,
     collect_tree_entries, load_safe_icon_data_url, require_valid_package_icon,
     validate_app_mount_point, validate_capability_invariants, validate_package_id,
 };
 use super::sys_tree::SysTree;
 use crate::vfs::{LocalFsBackend, SpaceVfsBackend, ensure_app_data_dir};
-
-const MAX_CACHED_ICON_DATA_URL_LEN: usize = 512 * 1024;
 
 /// Deterministic cold-boot anchor: locates the account's default personal volume if crypto-ready.
 pub(crate) async fn ready_personal_space(
@@ -688,11 +686,10 @@ fn summary_from_uninstalled_source(
 }
 
 fn is_safe_cached_icon_data_url(url: &str) -> bool {
-    url.len() <= MAX_CACHED_ICON_DATA_URL_LEN
-        && (url.starts_with("data:image/svg+xml;base64,")
-            || url.starts_with("data:image/png;base64,")
-            || url.starts_with("data:image/webp;base64,")
-            || url.starts_with("data:image/jpeg;base64,"))
+    url.starts_with("data:image/svg+xml;base64,")
+        || url.starts_with("data:image/png;base64,")
+        || url.starts_with("data:image/webp;base64,")
+        || url.starts_with("data:image/jpeg;base64,")
 }
 
 async fn load_installed_icon(
@@ -820,7 +817,6 @@ async fn snapshot_verified_source_tree(
 
     let mut records: Vec<(String, u8, String, String, u64)> = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut total_bytes: u64 = 0;
     let mut all_files_versioned = true;
     let mut saw_file = false;
     let mut queue = vec![(app_src.clone(), String::new())];
@@ -855,12 +851,6 @@ async fn snapshot_verified_source_tree(
                         Some(ver_hex) => source_backend.read_version(&child_path, ver_hex).await?,
                         None => source_backend.read(&child_path).await?,
                     };
-                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    if files.len() >= MAX_PACKAGE_FILES || total_bytes > MAX_PACKAGE_TOTAL_BYTES {
-                        return Err(VfsError::InvalidInput(
-                            "package exceeds file count or total size limit".into(),
-                        ));
-                    }
                     files.push((rel.clone(), bytes));
                 }
                 VfsNodeKind::AppendLog => {}

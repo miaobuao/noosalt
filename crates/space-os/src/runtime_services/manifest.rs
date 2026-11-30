@@ -34,8 +34,6 @@ pub const CAP_IO_SHELL: &str = "io:shell";
 pub const SRV_DOMAINS: &str = "sys.domains@1";
 pub const SRV_PUBSUB: &str = "sys.pubsub@1";
 
-pub const MAX_PACKAGE_FILES: usize = 512;
-pub const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_TIMER_TRIGGER_INTERVAL_SECS: u64 = 300;
 pub const MAX_SERVICE_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_SERVICE_IDLE_TIMEOUT_SECS: u64 = 60;
@@ -2856,15 +2854,8 @@ pub(crate) async fn collect_tree_entries(
     let prefix = rel.as_str().trim_start_matches('/').to_owned();
     let mut files = Vec::new();
     collect_tree_file_paths(backend, rel, prefix, &mut files).await?;
-    if files.len() > MAX_PACKAGE_FILES {
-        return Err(VfsError::InvalidInput(format!(
-            "package file count {} exceeds maximum {MAX_PACKAGE_FILES}",
-            files.len()
-        )));
-    }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut total_bytes: u64 = 0;
     out.reserve(files.len());
     for chunk in files.chunks(MAX_CONCURRENT_READS) {
         let mut futs: Vec<_> = chunk
@@ -2902,12 +2893,6 @@ pub(crate) async fn collect_tree_entries(
                 VfsError::Backend("concurrent VFS read completed without result".into())
             })?;
             let bytes = res?;
-            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-            if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
-                return Err(VfsError::InvalidInput(format!(
-                    "package total size exceeds maximum {MAX_PACKAGE_TOTAL_BYTES} bytes"
-                )));
-            }
             out.push((rel_path.clone(), bytes));
         }
     }
@@ -2934,11 +2919,6 @@ fn collect_tree_file_paths<'a>(
                 collect_tree_file_paths(backend, &child_full, child_rel, out).await?;
             } else {
                 out.push((child_rel, child_full));
-                if out.len() > MAX_PACKAGE_FILES {
-                    return Err(VfsError::InvalidInput(format!(
-                        "package file count exceeds maximum {MAX_PACKAGE_FILES}"
-                    )));
-                }
             }
         }
         Ok(())
@@ -2953,17 +2933,10 @@ pub async fn compute_app_tree_hash(
     let mut files = Vec::new();
     collect_tree_file_paths(backend, app_root, String::new(), &mut files).await?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut total_bytes: u64 = 0;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"spacekernel/app-tree/v1\0");
     for (rel, full_path) in files {
         let bytes = backend.read(&full_path).await?;
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        if total_bytes > MAX_PACKAGE_TOTAL_BYTES {
-            return Err(VfsError::InvalidInput(format!(
-                "package total size exceeds maximum {MAX_PACKAGE_TOTAL_BYTES} bytes"
-            )));
-        }
         hasher.update(b"F\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
@@ -2993,7 +2966,6 @@ pub async fn build_app_sandboxed(
     let src_root = VfsPath::parse("/src")?;
     let mut queue = vec![src_root];
     let mut dirs_to_create = BTreeSet::new();
-    let mut total_bytes: u64 = 0;
     while let Some(cur) = queue.pop() {
         let mut entries = build_ns.readdir(&cur).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -3012,13 +2984,6 @@ pub async fn build_app_sandboxed(
                 queue.push(src_child);
             } else {
                 let data = build_ns.read(&src_child).await?;
-                total_bytes = total_bytes.saturating_add(data.len() as u64);
-                if files.len() >= MAX_PACKAGE_FILES || total_bytes > MAX_PACKAGE_TOTAL_BYTES {
-                    build_ns.invalidate();
-                    return Err(VfsError::InvalidInput(
-                        "package exceeds file count or total size limit".into(),
-                    ));
-                }
                 files.push((out_child, data));
             }
         }
@@ -3046,16 +3011,14 @@ pub async fn build_app_sandboxed(
     let icon_out = VfsPath::parse("/out")?.join(&manifest.icon)?;
     let icon_bytes = build_ns.read(&icon_out).await?;
     let icon_name = icon_out.file_name().unwrap_or_default();
-    if icon_bytes.is_empty() || icon_bytes.len() > MAX_ICON_BYTES {
+    if icon_bytes.is_empty() {
         build_ns.invalidate();
-        return Err(VfsError::InvalidInput("package icon size invalid".into()));
+        return Err(VfsError::InvalidInput("package icon cannot be empty".into()));
     }
     super::space_meta::validate_and_encode_icon(icon_name, &icon_bytes)?;
     build_ns.invalidate();
     Ok((out_mem, hex::encode(hasher.finalize().as_bytes())))
 }
-
-const MAX_ICON_BYTES: usize = 256 * 1024;
 
 pub(crate) fn guess_bundle_mime(rel_path: &str, bytes: &[u8]) -> String {
     let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -3087,7 +3050,7 @@ pub(crate) async fn load_safe_icon_data_url(
     let icon_path = app_root.join(rel).ok()?;
     let file_name = icon_path.file_name().unwrap_or_default();
     let bytes = backend.read(&icon_path).await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+    if bytes.is_empty() {
         return None;
     }
     super::space_meta::validate_and_encode_icon(file_name, &bytes)
@@ -3109,8 +3072,8 @@ pub(crate) async fn require_valid_package_icon(
     let icon_path = app_root.join(rel)?;
     let file_name = icon_path.file_name().unwrap_or_default();
     let bytes = backend.read(&icon_path).await?;
-    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
-        return Err(VfsError::InvalidInput("package icon size invalid".into()));
+    if bytes.is_empty() {
+        return Err(VfsError::InvalidInput("package icon cannot be empty".into()));
     }
     super::space_meta::validate_and_encode_icon(file_name, &bytes).map(|(_, url)| url)
 }
