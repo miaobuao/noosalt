@@ -17,15 +17,92 @@ namespace {
 struct ICoreWebView2;
 struct ICoreWebView2Controller;
 struct ICoreWebView2Environment;
+struct ICoreWebView2EnvironmentOptions;
 struct ICoreWebView2NavigationStartingEventArgs;
 struct ICoreWebView2NavigationStartingEventHandler;
 struct ICoreWebView2NewWindowRequestedEventArgs;
 struct ICoreWebView2NewWindowRequestedEventHandler;
+struct ICoreWebView2PermissionRequestedEventArgs;
+struct ICoreWebView2PermissionRequestedEventHandler;
+struct ICoreWebView2WebResourceRequest;
+struct ICoreWebView2WebResourceRequestedEventArgs;
+struct ICoreWebView2WebResourceRequestedEventHandler;
 struct ICoreWebView2AcceleratorKeyPressedEventArgs;
 struct ICoreWebView2AcceleratorKeyPressedEventHandler;
 struct ICoreWebView2CallDevToolsProtocolMethodCompletedHandler;
 struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler;
 struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler;
+
+MIDL_INTERFACE("2fde08a8-1e9a-4766-8c05-95a9ceb9d1c5")
+ICoreWebView2EnvironmentOptions : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(
+      LPWSTR* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(
+      LPCWSTR value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(
+      LPWSTR* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(
+      LPCWSTR value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE
+  get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) = 0;
+  virtual HRESULT STDMETHODCALLTYPE
+  put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL allow) = 0;
+};
+
+MIDL_INTERFACE("973ae2ef-ff18-4894-8fb2-3c758f046810")
+ICoreWebView2PermissionRequestedEventArgs : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_Uri(LPWSTR* uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_PermissionKind(
+      int* permission_kind) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_IsUserInitiated(
+      BOOL* is_user_initiated) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_State(int* state) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_State(int state) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDeferral(IUnknown** deferral) = 0;
+};
+
+MIDL_INTERFACE("15e1c6a3-c72a-4df3-91d7-d097fbec6bfd")
+ICoreWebView2PermissionRequestedEventHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2* sender,
+      ICoreWebView2PermissionRequestedEventArgs* args) = 0;
+};
+
+MIDL_INTERFACE("97055cd4-512c-4264-8b5f-e3f446cea6a5")
+ICoreWebView2WebResourceRequest : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_Uri(LPWSTR* uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Uri(LPCWSTR uri) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Method(LPWSTR* method) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Method(LPCWSTR method) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Content(IUnknown** content) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Content(IUnknown* content) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Headers(IUnknown** headers) = 0;
+};
+
+MIDL_INTERFACE("453e667f-12c7-49d4-be6d-ddbe7956f57a")
+ICoreWebView2WebResourceRequestedEventArgs : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE get_Request(
+      ICoreWebView2WebResourceRequest** request) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_Response(IUnknown** response) = 0;
+  virtual HRESULT STDMETHODCALLTYPE put_Response(IUnknown* response) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDeferral(IUnknown** deferral) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_ResourceContext(int* context) = 0;
+};
+
+MIDL_INTERFACE("ab00b74c-15f1-4646-80e8-e76341d25d71")
+ICoreWebView2WebResourceRequestedEventHandler : public IUnknown {
+ public:
+  virtual HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2* sender,
+      ICoreWebView2WebResourceRequestedEventArgs* args) = 0;
+};
 
 struct CoreWebView2PhysicalKeyStatus {
   UINT32 repeat_count;
@@ -136,7 +213,8 @@ ICoreWebView2 : public IUnknown {
       IUnknown* event_handler, int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_ScriptDialogOpening(int64_t token) = 0;
   virtual HRESULT STDMETHODCALLTYPE add_PermissionRequested(
-      IUnknown* event_handler, int64_t* token) = 0;
+      ICoreWebView2PermissionRequestedEventHandler* event_handler,
+      int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_PermissionRequested(int64_t token) = 0;
   virtual HRESULT STDMETHODCALLTYPE add_ProcessFailed(
       IUnknown* event_handler, int64_t* token) = 0;
@@ -171,6 +249,30 @@ ICoreWebView2 : public IUnknown {
       ICoreWebView2NewWindowRequestedEventHandler* event_handler,
       int64_t* token) = 0;
   virtual HRESULT STDMETHODCALLTYPE remove_NewWindowRequested(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_DocumentTitleChanged(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_DocumentTitleChanged(int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_DocumentTitle(LPWSTR* title) = 0;
+  virtual HRESULT STDMETHODCALLTYPE AddHostObjectToScript(
+      LPCWSTR name, void* object) = 0;
+  virtual HRESULT STDMETHODCALLTYPE RemoveHostObjectFromScript(
+      LPCWSTR name) = 0;
+  virtual HRESULT STDMETHODCALLTYPE OpenDevToolsWindow() = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_ContainsFullScreenElementChanged(
+      IUnknown* event_handler, int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_ContainsFullScreenElementChanged(
+      int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_ContainsFullScreenElement(
+      BOOL* contains_full_screen_element) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_WebResourceRequested(
+      ICoreWebView2WebResourceRequestedEventHandler* event_handler,
+      int64_t* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_WebResourceRequested(
+      int64_t token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE AddWebResourceRequestedFilter(
+      LPCWSTR uri, int resource_context) = 0;
+  virtual HRESULT STDMETHODCALLTYPE RemoveWebResourceRequestedFilter(
+      LPCWSTR uri, int resource_context) = 0;
 };
 
 MIDL_INTERFACE("4d00c0d1-9434-4eb6-80cb-8df148016863")
@@ -217,6 +319,12 @@ ICoreWebView2Environment : public IUnknown {
   virtual HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
       HWND parent_window,
       ICoreWebView2CreateCoreWebView2ControllerCompletedHandler* handler) = 0;
+  virtual HRESULT STDMETHODCALLTYPE CreateWebResourceResponse(
+      IUnknown* content,
+      int status_code,
+      LPCWSTR reason_phrase,
+      LPCWSTR headers,
+      IUnknown** response) = 0;
 };
 
 MIDL_INTERFACE("6c4819f3-c9b7-4260-8127-c9f5bde7f68c")
@@ -351,6 +459,7 @@ struct SpaceWebViewPlugin::ViewEntry {
   std::string view_id;
   SpaceWebViewPlugin* plugin = nullptr;
   HWND host_hwnd = nullptr;
+  ICoreWebView2Environment* environment = nullptr;
   ICoreWebView2Controller* controller = nullptr;
   ICoreWebView2* webview = nullptr;
   RECT bounds = {0, 0, 1, 1};
@@ -362,6 +471,8 @@ struct SpaceWebViewPlugin::ViewEntry {
   int64_t nav_token = 0;
   int64_t frame_nav_token = 0;
   int64_t new_win_token = 0;
+  int64_t perm_token = 0;
+  int64_t web_res_token = 0;
   int64_t accel_key_token = 0;
   std::wstring pending_url;
 
@@ -371,6 +482,8 @@ struct SpaceWebViewPlugin::ViewEntry {
       if (nav_token != 0) webview->remove_NavigationStarting(nav_token);
       if (frame_nav_token != 0) webview->remove_FrameNavigationStarting(frame_nav_token);
       if (new_win_token != 0) webview->remove_NewWindowRequested(new_win_token);
+      if (perm_token != 0) webview->remove_PermissionRequested(perm_token);
+      if (web_res_token != 0) webview->remove_WebResourceRequested(web_res_token);
       webview->Release();
       webview = nullptr;
     }
@@ -382,6 +495,10 @@ struct SpaceWebViewPlugin::ViewEntry {
       controller->Release();
       controller = nullptr;
     }
+    if (environment != nullptr) {
+      environment->Release();
+      environment = nullptr;
+    }
     if (host_hwnd != nullptr && IsWindow(host_hwnd)) {
       DestroyWindow(host_hwnd);
       host_hwnd = nullptr;
@@ -391,10 +508,11 @@ struct SpaceWebViewPlugin::ViewEntry {
 
 namespace {
 
-bool ParseStrictLocalhostPortWide(const std::wstring& uri, int* out_port) {
-  static const wchar_t kPrefix[] = L"http://localhost:";
-  const size_t prefix_len = wcslen(kPrefix);
-  if (uri.size() <= prefix_len || uri.compare(0, prefix_len, kPrefix) != 0) {
+bool ParseStrictLocalhostPortWideWithScheme(const std::wstring& uri,
+                                            const wchar_t* prefix,
+                                            int* out_port) {
+  const size_t prefix_len = wcslen(prefix);
+  if (uri.size() <= prefix_len || uri.compare(0, prefix_len, prefix) != 0) {
     return false;
   }
   size_t i = prefix_len;
@@ -414,6 +532,11 @@ bool ParseStrictLocalhostPortWide(const std::wstring& uri, int* out_port) {
   return true;
 }
 
+bool ParseStrictLocalhostPortWide(const std::wstring& uri, int* out_port) {
+  return ParseStrictLocalhostPortWideWithScheme(uri, L"http://localhost:",
+                                                out_port);
+}
+
 bool IsAllowedNavigationForEntry(const SpaceWebViewPlugin::ViewEntry* entry,
                                  const std::wstring& uri,
                                  bool is_main_frame) {
@@ -429,6 +552,216 @@ bool IsAllowedNavigationForEntry(const SpaceWebViewPlugin::ViewEntry* entry,
   }
   return entry->child_ports.find(port) != entry->child_ports.end();
 }
+
+bool IsAllowedSubresourceForEntry(const SpaceWebViewPlugin::ViewEntry* entry,
+                                  const std::wstring& uri) {
+  if (entry == nullptr || entry->disposed) return false;
+  if (uri == L"about:blank") return true;
+  if (uri.rfind(L"data:", 0) == 0) return true;
+  int port = 0;
+  if (uri.rfind(L"blob:", 0) == 0) {
+    if (!ParseStrictLocalhostPortWide(uri.substr(5), &port)) return false;
+    return (entry->stage_port > 0 && port == entry->stage_port) ||
+           entry->child_ports.find(port) != entry->child_ports.end();
+  }
+  if (ParseStrictLocalhostPortWide(uri, &port) ||
+      ParseStrictLocalhostPortWideWithScheme(uri, L"ws://localhost:", &port)) {
+    return (entry->stage_port > 0 && port == entry->stage_port) ||
+           entry->child_ports.find(port) != entry->child_ports.end();
+  }
+  return false;
+}
+
+LPWSTR AllocCoTaskWideString(const wchar_t* src) {
+  if (src == nullptr) return nullptr;
+  const size_t len = wcslen(src);
+  auto* dst =
+      static_cast<LPWSTR>(CoTaskMemAlloc((len + 1) * sizeof(wchar_t)));
+  if (dst != nullptr) {
+    memcpy(dst, src, (len + 1) * sizeof(wchar_t));
+  }
+  return dst;
+}
+
+class SpaceWebView2EnvironmentOptions final
+    : public ICoreWebView2EnvironmentOptions {
+ public:
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2EnvironmentOptions)) {
+      *ppv = static_cast<ICoreWebView2EnvironmentOptions*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(
+      LPWSTR* value) override {
+    if (value == nullptr) return E_POINTER;
+    *value = AllocCoTaskWideString(
+        L"--force-webrtc-ip-handling-policy=disable_non_proxied_udp "
+        L"--disable-features=AsyncDns,DnsOverHttps,WebRtcHideLocalIpsWithMdns");
+    return *value != nullptr ? S_OK : E_OUTOFMEMORY;
+  }
+  HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override {
+    if (value == nullptr) return E_POINTER;
+    *value = nullptr;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(
+      LPWSTR* value) override {
+    if (value == nullptr) return E_POINTER;
+    *value = nullptr;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(
+      LPCWSTR) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
+    if (allow == nullptr) return E_POINTER;
+    *allow = FALSE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override {
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+};
+
+class PermissionGuardHandler final
+    : public ICoreWebView2PermissionRequestedEventHandler {
+ public:
+  explicit PermissionGuardHandler(SpaceWebViewPlugin::ViewEntry* entry)
+      : entry_(entry) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2PermissionRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2PermissionRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2*,
+      ICoreWebView2PermissionRequestedEventArgs* args) override {
+    if (args == nullptr) return S_OK;
+    constexpr int kPermissionKindMicrophone = 1;
+    constexpr int kPermissionStateAllow = 1;
+    constexpr int kPermissionStateDeny = 2;
+    int kind = 0;
+    LPWSTR raw_uri = nullptr;
+    bool allow = false;
+    if (SUCCEEDED(args->get_PermissionKind(&kind)) &&
+        kind == kPermissionKindMicrophone &&
+        SUCCEEDED(args->get_Uri(&raw_uri)) && raw_uri != nullptr) {
+      std::wstring uri(raw_uri);
+      CoTaskMemFree(raw_uri);
+      raw_uri = nullptr;
+      allow = IsAllowedNavigationForEntry(entry_, uri, true);
+    }
+    if (raw_uri != nullptr) {
+      CoTaskMemFree(raw_uri);
+    }
+    args->put_State(allow ? kPermissionStateAllow : kPermissionStateDeny);
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+  SpaceWebViewPlugin::ViewEntry* entry_;
+};
+
+class WebResourceGuardHandler final
+    : public ICoreWebView2WebResourceRequestedEventHandler {
+ public:
+  explicit WebResourceGuardHandler(SpaceWebViewPlugin::ViewEntry* entry)
+      : entry_(entry) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (ppv == nullptr) return E_POINTER;
+    if (riid == IID_IUnknown ||
+        riid == __uuidof(ICoreWebView2WebResourceRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2WebResourceRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2*,
+      ICoreWebView2WebResourceRequestedEventArgs* args) override {
+    if (args == nullptr || entry_ == nullptr || entry_->disposed) return S_OK;
+    ICoreWebView2WebResourceRequest* req = nullptr;
+    bool allowed = false;
+    if (SUCCEEDED(args->get_Request(&req)) && req != nullptr) {
+      LPWSTR raw_uri = nullptr;
+      if (SUCCEEDED(req->get_Uri(&raw_uri)) && raw_uri != nullptr) {
+        std::wstring uri(raw_uri);
+        CoTaskMemFree(raw_uri);
+        allowed = IsAllowedSubresourceForEntry(entry_, uri);
+      }
+      req->Release();
+    }
+    if (!allowed && entry_->environment != nullptr) {
+      IUnknown* blocked_resp = nullptr;
+      if (SUCCEEDED(entry_->environment->CreateWebResourceResponse(
+              nullptr, 403, L"Forbidden", L"Content-Type: text/plain",
+              &blocked_resp)) &&
+          blocked_resp != nullptr) {
+        args->put_Response(blocked_resp);
+        blocked_resp->Release();
+      }
+    }
+    return S_OK;
+  }
+
+ private:
+  volatile LONG ref_count_ = 1;
+  SpaceWebViewPlugin::ViewEntry* entry_;
+};
 
 class NavigationGuardHandler final
     : public ICoreWebView2NavigationStartingEventHandler {
@@ -685,6 +1018,13 @@ class ControllerCompletedHandler final
       auto* popup_guard = new BlockNewWindowHandler();
       webview->add_NewWindowRequested(popup_guard, &entry_->new_win_token);
       popup_guard->Release();
+      auto* perm_guard = new PermissionGuardHandler(entry_);
+      webview->add_PermissionRequested(perm_guard, &entry_->perm_token);
+      perm_guard->Release();
+      webview->AddWebResourceRequestedFilter(L"*", 0);
+      auto* web_res_guard = new WebResourceGuardHandler(entry_);
+      webview->add_WebResourceRequested(web_res_guard, &entry_->web_res_token);
+      web_res_guard->Release();
     }
     RECT client_rect = {0, 0, entry_->bounds.right - entry_->bounds.left,
                         entry_->bounds.bottom - entry_->bounds.top};
@@ -738,6 +1078,11 @@ class EnvironmentCompletedHandler final
         entry_ == nullptr || entry_->disposed || entry_->host_hwnd == nullptr) {
       return S_OK;
     }
+    if (entry_->environment != nullptr) {
+      entry_->environment->Release();
+    }
+    created_environment->AddRef();
+    entry_->environment = created_environment;
     auto* ctrl_handler = new ControllerCompletedHandler(entry_);
     created_environment->CreateCoreWebView2Controller(entry_->host_hwnd,
                                                       ctrl_handler);
@@ -958,9 +1303,11 @@ void SpaceWebViewPlugin::HandleMethodCall(
     views_[view_id] = std::move(entry);
 
     auto* env_handler = new EnvironmentCompletedHandler(raw_entry);
+    auto* env_opts = new SpaceWebView2EnvironmentOptions();
     PCWSTR udf =
         user_data_folder_.empty() ? nullptr : user_data_folder_.c_str();
-    create_env(nullptr, udf, nullptr, env_handler);
+    create_env(nullptr, udf, env_opts, env_handler);
+    env_opts->Release();
     env_handler->Release();
 
     result->Success(flutter::EncodableValue(true));

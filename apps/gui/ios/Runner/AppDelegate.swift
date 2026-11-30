@@ -15,11 +15,99 @@ private func parseStrictLocalhostPort(_ url: URL) -> Int? {
   return port
 }
 
-final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
+private let kLoopbackOnlyContentRulesJson = """
+[
+  {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^http://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^http://localhost:[0-9]+$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^ws://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^ws://localhost:[0-9]+$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:blank$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^data:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^blob:http://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}}
+]
+"""
+
+private struct InterceptedKeyRule {
+  let id: String
+  let keyLower: String
+  let meta: Bool
+  let ctrl: Bool
+  let alt: Bool
+  let shift: Bool
+
+  func uiKeyInput() -> String? {
+    switch keyLower {
+    case "escape": return UIKeyCommand.inputEscape
+    case "tab": return "\t"
+    case "enter": return "\r"
+    case "arrowup": return UIKeyCommand.inputUpArrow
+    case "arrowdown": return UIKeyCommand.inputDownArrow
+    case "arrowleft": return UIKeyCommand.inputLeftArrow
+    case "arrowright": return UIKeyCommand.inputRightArrow
+    default:
+      return keyLower.count == 1 ? keyLower : nil
+    }
+  }
+
+  func modifierFlags() -> UIKeyModifierFlags {
+    var flags: UIKeyModifierFlags = []
+    if meta { flags.insert(.command) }
+    if ctrl { flags.insert(.control) }
+    if alt { flags.insert(.alternate) }
+    if shift { flags.insert(.shift) }
+    return flags
+  }
+}
+
+private final class SpaceStageWebView: WKWebView {
+  var interceptedKeyRules: [InterceptedKeyRule] = []
+  var onKeyIntercepted: ((InterceptedKeyRule) -> Void)?
+
+  override var keyCommands: [UIKeyCommand]? {
+    var cmds = super.keyCommands ?? []
+    for (idx, rule) in interceptedKeyRules.enumerated() {
+      guard let input = rule.uiKeyInput() else { continue }
+      let cmd = UIKeyCommand(
+        input: input,
+        modifierFlags: rule.modifierFlags(),
+        action: #selector(handleInterceptedKeyCommand(_:))
+      )
+      cmd.accessibilityLabel = String(idx)
+      if #available(iOS 15.0, *) {
+        cmd.wantsPriorityOverSystemBehavior = true
+      }
+      cmds.append(cmd)
+    }
+    return cmds
+  }
+
+  @objc private func handleInterceptedKeyCommand(_ sender: UIKeyCommand) {
+    if let rawIdx = sender.accessibilityLabel,
+       let idx = Int(rawIdx),
+       idx >= 0 && idx < interceptedKeyRules.count {
+      onKeyIntercepted?(interceptedKeyRules[idx])
+      return
+    }
+    let flags = sender.modifierFlags
+    for rule in interceptedKeyRules {
+      if rule.uiKeyInput() == sender.input && rule.modifierFlags() == flags {
+        onKeyIntercepted?(rule)
+        return
+      }
+    }
+  }
+}
+
+final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate, WKUIDelegate {
   private let channel: FlutterMethodChannel
-  private var views: [String: WKWebView] = [:]
+  private var views: [String: SpaceStageWebView] = [:]
   private var stagePorts: [String: Int] = [:]
   private var childPorts: [String: Set<Int>] = [:]
+  private var interceptedKeys: [String: [InterceptedKeyRule]] = [:]
+  private var rulesReadyViews: Set<String> = []
+  private var pendingUrls: [String: URL] = [:]
+  private var cachedRuleList: WKContentRuleList?
 
   init(messenger: FlutterBinaryMessenger) {
     self.channel = FlutterMethodChannel(name: "spacekernel_webview", binaryMessenger: messenger)
@@ -79,24 +167,42 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         }
         if let existing = self.views.removeValue(forKey: viewId) {
           existing.navigationDelegate = nil
+          existing.uiDelegate = nil
           existing.removeFromSuperview()
         }
+        self.rulesReadyViews.remove(viewId)
+        self.pendingUrls.removeValue(forKey: viewId)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
-        let webView = WKWebView(frame: self.rectFromArgs(args), configuration: config)
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let webView = SpaceStageWebView(frame: self.rectFromArgs(args), configuration: config)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.isHidden = !((args["visible"] as? Bool) ?? true)
+        webView.interceptedKeyRules = self.interceptedKeys[viewId] ?? []
+        webView.onKeyIntercepted = { [weak self] rule in
+          self?.channel.invokeMethod("onNativeKeyIntercepted", arguments: [
+            "viewId": viewId,
+            "shortcutId": rule.id,
+            "key": rule.keyLower,
+            "meta": rule.meta,
+            "ctrl": rule.ctrl,
+            "alt": rule.alt,
+            "shift": rule.shift,
+          ])
+        }
         host.addSubview(webView)
         self.views[viewId] = webView
         if let rawUrl = args["initialUrl"] as? String,
            let url = URL(string: rawUrl),
            self.isAllowedUrl(url, for: viewId, isMainFrame: true) {
-          webView.load(URLRequest(url: url))
+          self.pendingUrls[viewId] = url
         }
+        self.installContentRulesAndLoad(viewId: viewId, webView: webView)
         result(true)
 
       case "setAllowedLoopbackPorts":
@@ -106,10 +212,28 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         result(nil)
 
       case "setInterceptedKeys":
+        let rawKeys = (args["keys"] as? [[String: Any]]) ?? []
+        let parsed: [InterceptedKeyRule] = rawKeys.compactMap { entry in
+          guard let key = entry["key"] as? String, !key.isEmpty else { return nil }
+          return InterceptedKeyRule(
+            id: (entry["id"] as? String) ?? "",
+            keyLower: key.lowercased(),
+            meta: (entry["meta"] as? Bool) ?? false,
+            ctrl: (entry["ctrl"] as? Bool) ?? false,
+            alt: (entry["alt"] as? Bool) ?? false,
+            shift: (entry["shift"] as? Bool) ?? false
+          )
+        }
+        self.interceptedKeys[viewId] = parsed
+        self.views[viewId]?.interceptedKeyRules = parsed
         result(nil)
 
       case "clearOriginData":
-        if let webView = self.views[viewId],
+        let allowHostWide = (args["allowHostWideWipe"] as? Bool) ?? false
+        // WKWebsiteDataRecord groups records by host without port granularity.
+        // Only perform a host-wide wipe when no sibling loopback apps remain live.
+        if allowHostWide,
+           let webView = self.views[viewId],
            let rawOrigin = args["origin"] as? String,
            let originHost = URL(string: rawOrigin)?.host?.lowercased() {
           let store = webView.configuration.websiteDataStore
@@ -149,7 +273,11 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
           result(FlutterError(code: "FORBIDDEN_URL", message: "only registered stage localhost http URLs are allowed", details: nil))
           return
         }
-        webView.load(URLRequest(url: url))
+        if self.rulesReadyViews.contains(viewId) {
+          webView.load(URLRequest(url: url))
+        } else {
+          self.pendingUrls[viewId] = url
+        }
         result(nil)
 
       case "snapshot":
@@ -169,9 +297,13 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
       case "dispose":
         self.stagePorts.removeValue(forKey: viewId)
         self.childPorts.removeValue(forKey: viewId)
+        self.interceptedKeys.removeValue(forKey: viewId)
+        self.rulesReadyViews.remove(viewId)
+        self.pendingUrls.removeValue(forKey: viewId)
         if let webView = self.views.removeValue(forKey: viewId) {
           webView.stopLoading()
           webView.navigationDelegate = nil
+          webView.uiDelegate = nil
           webView.removeFromSuperview()
         }
         result(nil)
@@ -180,6 +312,70 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func installContentRulesAndLoad(viewId: String, webView: SpaceStageWebView) {
+    let finish: (WKContentRuleList?) -> Void = { [weak self] ruleList in
+      guard let self = self, self.views[viewId] === webView else { return }
+      if let list = ruleList {
+        webView.configuration.userContentController.add(list)
+      }
+      self.rulesReadyViews.insert(viewId)
+      if let url = self.pendingUrls.removeValue(forKey: viewId),
+         self.isAllowedUrl(url, for: viewId, isMainFrame: true) {
+        webView.load(URLRequest(url: url))
+      }
+    }
+    if let cached = self.cachedRuleList {
+      finish(cached)
+      return
+    }
+    guard let store = WKContentRuleListStore.default() else {
+      finish(nil)
+      return
+    }
+    store.compileContentRuleList(
+      forIdentifier: "spacekernel_loopback_egress_v1",
+      encodedContentRuleList: kLoopbackOnlyContentRulesJson
+    ) { [weak self] ruleList, _ in
+      DispatchQueue.main.async {
+        if let list = ruleList {
+          self?.cachedRuleList = list
+        }
+        finish(ruleList)
+      }
+    }
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    createWebViewWith configuration: WKWebViewConfiguration,
+    for navigationAction: WKNavigationAction,
+    windowFeatures: WKWindowFeatures
+  ) -> WKWebView? {
+    return nil
+  }
+
+  @available(iOS 15.0, *)
+  func webView(
+    _ webView: WKWebView,
+    requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+    initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType,
+    decisionHandler: @escaping (WKPermissionDecision) -> Void
+  ) {
+    guard type == .microphone,
+          frame.isMainFrame,
+          let viewId = views.first(where: { $0.value === webView })?.key,
+          let stagePort = stagePorts[viewId],
+          stagePort > 0,
+          origin.`protocol`.lowercased() == "http",
+          origin.host.lowercased() == "localhost",
+          origin.port == stagePort else {
+      decisionHandler(.deny)
+      return
+    }
+    decisionHandler(.grant)
   }
 
   func webView(

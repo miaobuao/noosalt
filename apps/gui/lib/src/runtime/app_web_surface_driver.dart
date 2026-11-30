@@ -1,8 +1,8 @@
 import 'package:flutter/services.dart';
 
-/// Thin Option E zero-dependency native WebView platform-channel driver.
-/// Exposes exactly 6 methods on `spacekernel_webview`:
-/// `create`, `setBounds`, `setVisible`, `loadUrl`, `snapshot`, `dispose`.
+/// Thin zero-dependency native WebView platform-channel driver on `spacekernel_webview`:
+/// `create`, `setBounds`, `setVisible`, `loadUrl`, `snapshot`,
+/// `setAllowedLoopbackPorts`, `setInterceptedKeys`, `clearOriginData`, `dispose`.
 abstract interface class AppWebSurfaceDriver {
   static AppWebSurfaceDriver Function()? testFactoryOverride;
 
@@ -52,9 +52,17 @@ abstract interface class AppWebSurfaceDriver {
     required List<Map<String, Object?>> keys,
   });
 
+  /// Clears browser storage for [origin].
+  ///
+  /// Engines that support exact `scheme://host:port` origin scoping (WebView2,
+  /// Android WebStorage) always wipe [origin]. Host-scoped engines (WebKit) only
+  /// perform a host-wide wipe when [allowHostWideWipe] is `true` (for example
+  /// after all sibling loopback processes have exited or on stage teardown),
+  /// preventing live sibling surfaces on `localhost` from losing storage.
   Future<void> clearOriginData({
     required String viewId,
     required String origin,
+    bool allowHostWideWipe = false,
   });
 
   void setNativeKeyHandler(
@@ -229,11 +237,13 @@ class MethodChannelAppWebSurfaceDriver implements AppWebSurfaceDriver {
   Future<void> clearOriginData({
     required String viewId,
     required String origin,
+    bool allowHostWideWipe = false,
   }) async {
     try {
       await channel.invokeMethod<void>('clearOriginData', <String, Object?>{
         'viewId': viewId,
         'origin': origin,
+        'allowHostWideWipe': allowHostWideWipe,
       });
     } on MissingPluginException {
       // Headless environment.

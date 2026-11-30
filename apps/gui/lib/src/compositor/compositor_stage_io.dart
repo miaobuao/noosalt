@@ -125,6 +125,13 @@ class _CompositorStageIoState extends State<CompositorStage>
       if (stageServer != null) stageServer.close(),
     ]);
     if (_driverActive) {
+      if (stageServer != null) {
+        await _driver.clearOriginData(
+          viewId: _viewId,
+          origin: stageServer.origin,
+          allowHostWideWipe: true,
+        );
+      }
       await _driver.dispose(viewId: _viewId);
     }
   }
@@ -334,7 +341,11 @@ class _CompositorStageIoState extends State<CompositorStage>
     _processServers[process.pid] = server;
     await _syncAllowedPorts();
     if (_driverActive) {
-      await _driver.clearOriginData(viewId: _viewId, origin: server.origin);
+      await _driver.clearOriginData(
+        viewId: _viewId,
+        origin: server.origin,
+        allowHostWideWipe: false,
+      );
     }
 
     stage.sendControl(<String, Object?>{
@@ -365,7 +376,11 @@ class _CompositorStageIoState extends State<CompositorStage>
       final origin = server.origin;
       await server.close();
       if (_driverActive) {
-        await _driver.clearOriginData(viewId: _viewId, origin: origin);
+        await _driver.clearOriginData(
+          viewId: _viewId,
+          origin: origin,
+          allowHostWideWipe: _processServers.isEmpty,
+        );
       }
       await _syncAllowedPorts();
     }
@@ -406,7 +421,11 @@ class _CompositorStageIoState extends State<CompositorStage>
     _processServers[process.pid] = server;
     await _syncAllowedPorts();
     if (_driverActive) {
-      await _driver.clearOriginData(viewId: _viewId, origin: server.origin);
+      await _driver.clearOriginData(
+        viewId: _viewId,
+        origin: server.origin,
+        allowHostWideWipe: false,
+      );
     }
 
     stage.sendControl(<String, Object?>{
@@ -434,7 +453,11 @@ class _CompositorStageIoState extends State<CompositorStage>
       final origin = server.origin;
       await server.close();
       if (_driverActive) {
-        await _driver.clearOriginData(viewId: _viewId, origin: origin);
+        await _driver.clearOriginData(
+          viewId: _viewId,
+          origin: origin,
+          allowHostWideWipe: _processServers.isEmpty,
+        );
       }
       await _syncAllowedPorts();
     }

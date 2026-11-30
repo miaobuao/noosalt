@@ -48,6 +48,7 @@ class _NoopWebSurfaceDriver implements AppWebSurfaceDriver {
   Future<void> clearOriginData({
     required String viewId,
     required String origin,
+    bool allowHostWideWipe = false,
   }) async {}
 
   @override

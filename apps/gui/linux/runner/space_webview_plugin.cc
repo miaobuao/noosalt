@@ -210,6 +210,15 @@ gboolean OnKeyPressEvent(GtkWidget* /*widget*/,
   return FALSE;
 }
 
+gboolean OnPermissionRequest(WebKitWebView* /*web_view*/,
+                             WebKitPermissionRequest* request,
+                             gpointer /*user_data*/) {
+  if (request != nullptr) {
+    webkit_permission_request_deny(request);
+  }
+  return TRUE;
+}
+
 void DestroyPolicyContext(gpointer data, GClosure* /*closure*/) {
   delete static_cast<PolicyCallbackContext*>(data);
 }
@@ -335,13 +344,16 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
     GtkWidget* web_view = webkit_web_view_new_with_context(context);
     g_object_unref(context);
 
-    // Disable WebRTC, media streams, and DNS prefetching to prevent covert egress.
+    // Disable WebRTC, media streams, hyperlink auditing, auto-popups, and DNS prefetching.
     WebKitSettings* settings =
         webkit_web_view_get_settings(WEBKIT_WEB_VIEW(web_view));
     if (settings != nullptr) {
 #if !WEBKIT_CHECK_VERSION(2, 32, 0)
       webkit_settings_set_enable_dns_prefetching(settings, FALSE);
 #endif
+      webkit_settings_set_enable_hyperlink_auditing(settings, FALSE);
+      webkit_settings_set_javascript_can_open_windows_automatically(settings,
+                                                                  FALSE);
       webkit_settings_set_enable_media_stream(settings, FALSE);
 #if WEBKIT_CHECK_VERSION(2, 38, 0)
       webkit_settings_set_enable_webrtc(settings, FALSE);
@@ -355,6 +367,8 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
     g_signal_connect_data(web_view, "decide-policy", G_CALLBACK(OnDecidePolicy),
                           policy_ctx, DestroyPolicyContext,
                           static_cast<GConnectFlags>(0));
+    g_signal_connect(web_view, "permission-request",
+                     G_CALLBACK(OnPermissionRequest), nullptr);
     auto* key_ctx = new PolicyCallbackContext{state, view_id};
     g_signal_connect_data(web_view, "key-press-event",
                           G_CALLBACK(OnKeyPressEvent), key_ctx,
@@ -488,8 +502,13 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
   if (std::strcmp(method, "clearOriginData") == 0) {
     auto it = state->views.find(view_id);
     const gchar* raw_origin = GetStringArg(args, "origin");
-    if (it != state->views.end() && it->second.widget != nullptr &&
-        raw_origin != nullptr && *raw_origin != '\0') {
+    const bool allow_host_wide = GetBoolArg(args, "allowHostWideWipe", false);
+    // WebKitWebsiteData groups records by hostname without port granularity.
+    // Only perform a host-wide wipe when explicitly allowed (no sibling apps live),
+    // and defer method completion until WebKit finishes deleting matching records.
+    if (allow_host_wide && it != state->views.end() &&
+        it->second.widget != nullptr && raw_origin != nullptr &&
+        *raw_origin != '\0') {
       WebKitWebContext* ctx =
           webkit_web_view_get_context(WEBKIT_WEB_VIEW(it->second.widget));
       WebKitWebsiteDataManager* mgr =
@@ -498,6 +517,7 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
       if (mgr != nullptr) {
         struct ClearOriginCtx {
           WebKitWebsiteDataManager* mgr;
+          FlMethodCall* method_call;
           std::string target_domain;
         };
         std::string target_domain = raw_origin;
@@ -513,15 +533,16 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
         std::string target_host =
             colon_pos != std::string::npos ? target_domain.substr(0, colon_pos)
                                            : target_domain;
+        g_object_ref(method_call);
         auto* clear_ctx = new ClearOriginCtx{
             WEBKIT_WEBSITE_DATA_MANAGER(g_object_ref(mgr)),
+            method_call,
             std::move(target_host),
         };
         webkit_website_data_manager_fetch(
             mgr, WEBKIT_WEBSITE_DATA_ALL, nullptr,
             +[](GObject*, GAsyncResult* async_res, gpointer user_data) {
-              std::unique_ptr<ClearOriginCtx> c(
-                  static_cast<ClearOriginCtx*>(user_data));
+              auto* c = static_cast<ClearOriginCtx*>(user_data);
               GList* all_items = webkit_website_data_manager_fetch_finish(
                   c->mgr, async_res, nullptr);
               GList* matching = nullptr;
@@ -533,22 +554,42 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
                       matching, webkit_website_data_ref(item));
                 }
               }
-              if (matching != nullptr) {
-                webkit_website_data_manager_remove(
-                    c->mgr, WEBKIT_WEBSITE_DATA_ALL, matching, nullptr, nullptr,
-                    nullptr);
-                g_list_free_full(
-                    matching,
-                    reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
-              }
               if (all_items != nullptr) {
                 g_list_free_full(
                     all_items,
                     reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
               }
+              if (matching != nullptr) {
+                webkit_website_data_manager_remove(
+                    c->mgr, WEBKIT_WEBSITE_DATA_ALL, matching, nullptr,
+                    +[](GObject*, GAsyncResult* remove_res, gpointer done_data) {
+                      std::unique_ptr<ClearOriginCtx> done(
+                          static_cast<ClearOriginCtx*>(done_data));
+                      webkit_website_data_manager_remove_finish(
+                          done->mgr, remove_res, nullptr);
+                      g_autoptr(FlValue) res = fl_value_new_null();
+                      g_autoptr(FlMethodResponse) resp = FL_METHOD_RESPONSE(
+                          fl_method_success_response_new(res));
+                      fl_method_call_respond(done->method_call, resp, nullptr);
+                      g_object_unref(done->method_call);
+                      g_object_unref(done->mgr);
+                    },
+                    c);
+                g_list_free_full(
+                    matching,
+                    reinterpret_cast<GDestroyNotify>(webkit_website_data_unref));
+                return;
+              }
+              g_autoptr(FlValue) res = fl_value_new_null();
+              g_autoptr(FlMethodResponse) resp =
+                  FL_METHOD_RESPONSE(fl_method_success_response_new(res));
+              fl_method_call_respond(c->method_call, resp, nullptr);
+              g_object_unref(c->method_call);
               g_object_unref(c->mgr);
+              delete c;
             },
             clear_ctx);
+        return;
       }
     }
     g_autoptr(FlValue) res = fl_value_new_null();

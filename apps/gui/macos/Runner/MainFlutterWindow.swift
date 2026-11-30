@@ -24,13 +24,29 @@ private struct InterceptedKeyRule {
   let shift: Bool
 }
 
-final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
+private let kLoopbackOnlyContentRulesJson = """
+[
+  {"trigger": {"url-filter": ".*"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^http://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^http://localhost:[0-9]+$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^ws://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^ws://localhost:[0-9]+$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^about:blank$"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^data:"}, "action": {"type": "ignore-previous-rules"}},
+  {"trigger": {"url-filter": "^blob:http://localhost:[0-9]+/"}, "action": {"type": "ignore-previous-rules"}}
+]
+"""
+
+final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate, WKUIDelegate {
   private let channel: FlutterMethodChannel
   private weak var hostView: NSView?
   private var views: [String: WKWebView] = [:]
   private var stagePorts: [String: Int] = [:]
   private var childPorts: [String: Set<Int>] = [:]
   private var interceptedKeys: [String: [InterceptedKeyRule]] = [:]
+  private var rulesReadyViews: Set<String> = []
+  private var pendingUrls: [String: URL] = [:]
+  private var cachedRuleList: WKContentRuleList?
   private var keyMonitor: Any?
 
   init(messenger: FlutterBinaryMessenger, hostView: NSView) {
@@ -122,12 +138,17 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         }
         if let existing = self.views.removeValue(forKey: viewId) {
           existing.navigationDelegate = nil
+          existing.uiDelegate = nil
           existing.removeFromSuperview()
         }
+        self.rulesReadyViews.remove(viewId)
+        self.pendingUrls.removeValue(forKey: viewId)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let webView = WKWebView(frame: self.frameForHost(host, args: args), configuration: config)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
         webView.isHidden = !((args["visible"] as? Bool) ?? true)
         host.addSubview(webView)
@@ -135,8 +156,9 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         if let rawUrl = args["initialUrl"] as? String,
            let url = URL(string: rawUrl),
            self.isAllowedUrl(url, for: viewId, isMainFrame: true) {
-          webView.load(URLRequest(url: url))
+          self.pendingUrls[viewId] = url
         }
+        self.installContentRulesAndLoad(viewId: viewId, webView: webView)
         result(true)
 
       case "setAllowedLoopbackPorts":
@@ -161,7 +183,11 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         result(nil)
 
       case "clearOriginData":
-        if let webView = self.views[viewId],
+        let allowHostWide = (args["allowHostWideWipe"] as? Bool) ?? false
+        // WKWebsiteDataRecord groups records by host without port granularity.
+        // Only perform a host-wide wipe when no sibling loopback apps remain live.
+        if allowHostWide,
+           let webView = self.views[viewId],
            let rawOrigin = args["origin"] as? String,
            let originHost = URL(string: rawOrigin)?.host?.lowercased() {
           let store = webView.configuration.websiteDataStore
@@ -201,7 +227,11 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
           result(FlutterError(code: "FORBIDDEN_URL", message: "only registered stage localhost http URLs are allowed", details: nil))
           return
         }
-        webView.load(URLRequest(url: url))
+        if self.rulesReadyViews.contains(viewId) {
+          webView.load(URLRequest(url: url))
+        } else {
+          self.pendingUrls[viewId] = url
+        }
         result(nil)
 
       case "snapshot":
@@ -224,9 +254,12 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         self.stagePorts.removeValue(forKey: viewId)
         self.childPorts.removeValue(forKey: viewId)
         self.interceptedKeys.removeValue(forKey: viewId)
+        self.rulesReadyViews.remove(viewId)
+        self.pendingUrls.removeValue(forKey: viewId)
         if let webView = self.views.removeValue(forKey: viewId) {
           webView.stopLoading()
           webView.navigationDelegate = nil
+          webView.uiDelegate = nil
           webView.removeFromSuperview()
         }
         result(nil)
@@ -235,6 +268,70 @@ final class SpaceWebViewPlugin: NSObject, WKNavigationDelegate {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func installContentRulesAndLoad(viewId: String, webView: WKWebView) {
+    let finish: (WKContentRuleList?) -> Void = { [weak self] ruleList in
+      guard let self = self, self.views[viewId] === webView else { return }
+      if let list = ruleList {
+        webView.configuration.userContentController.add(list)
+      }
+      self.rulesReadyViews.insert(viewId)
+      if let url = self.pendingUrls.removeValue(forKey: viewId),
+         self.isAllowedUrl(url, for: viewId, isMainFrame: true) {
+        webView.load(URLRequest(url: url))
+      }
+    }
+    if let cached = self.cachedRuleList {
+      finish(cached)
+      return
+    }
+    guard let store = WKContentRuleListStore.default() else {
+      finish(nil)
+      return
+    }
+    store.compileContentRuleList(
+      forIdentifier: "spacekernel_loopback_egress_v1",
+      encodedContentRuleList: kLoopbackOnlyContentRulesJson
+    ) { [weak self] ruleList, _ in
+      DispatchQueue.main.async {
+        if let list = ruleList {
+          self?.cachedRuleList = list
+        }
+        finish(ruleList)
+      }
+    }
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    createWebViewWith configuration: WKWebViewConfiguration,
+    for navigationAction: WKNavigationAction,
+    windowFeatures: WKWindowFeatures
+  ) -> WKWebView? {
+    return nil
+  }
+
+  @available(macOS 12.0, *)
+  func webView(
+    _ webView: WKWebView,
+    requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+    initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType,
+    decisionHandler: @escaping (WKPermissionDecision) -> Void
+  ) {
+    guard type == .microphone,
+          frame.isMainFrame,
+          let viewId = views.first(where: { $0.value === webView })?.key,
+          let stagePort = stagePorts[viewId],
+          stagePort > 0,
+          origin.`protocol`.lowercased() == "http",
+          origin.host.lowercased() == "localhost",
+          origin.port == stagePort else {
+      decisionHandler(.deny)
+      return
+    }
+    decisionHandler(.grant)
   }
 
   func webView(
