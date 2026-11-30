@@ -1,0 +1,483 @@
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use peer_fabric::{DeviceRef, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId};
+
+use super::mappers::map_sync_phase;
+#[cfg(not(target_arch = "wasm32"))]
+use super::tokio_rt;
+use super::{
+    NEXT_NODE_ID, NodeEntry, get_node, get_node_event_parts, get_node_service_bus,
+    get_node_streaming, has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
+};
+use crate::runtime_services::accounts::{AccountBinding, record_bound_identity};
+use crate::runtime_services::driver::{OpenNodeRequest, platform_driver};
+use crate::runtime_services::error::ClientError;
+use crate::runtime_services::manifest::{UnitActivation, UnitKind};
+use crate::runtime_services::member_profiles;
+use crate::runtime_services::model::*;
+use crate::runtime_services::process::ProcessManager;
+use crate::runtime_services::service_bus::ServiceBusState;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime_services::shell::ShellRuntimeState;
+use crate::runtime_services::space_meta::SpaceIconCache;
+use crate::runtime_services::streaming::StreamingSessionRegistry;
+
+pub async fn open_node(
+    data_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+) -> Result<u64, ClientError> {
+    open_node_with_binding(data_dir, key_file, bind_addr, no_relay, None).await
+}
+
+pub(crate) async fn open_node_with_binding(
+    data_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+    account_binding: Option<AccountBinding>,
+) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let driver = platform_driver()?;
+        let opened = driver
+            .open_node(OpenNodeRequest {
+                data_dir,
+                key_file,
+                bind_addr,
+                no_relay,
+            })
+            .await?;
+        let sys = driver.shared_sys_tree()?;
+        let fabric = opened.fabric;
+        let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut guard = nodes_map()
+            .lock()
+            .map_err(|_| ClientError::internal("node registry poisoned"))?;
+        guard.insert(
+            id,
+            NodeEntry {
+                vfs_apps: Arc::new(ProcessManager::with_sys_tree(Arc::clone(&fabric), sys)),
+                service_bus: Arc::new(ServiceBusState::new()),
+                streaming: Arc::new(StreamingSessionRegistry::new()),
+                #[cfg(not(target_arch = "wasm32"))]
+                shell_state: Arc::new(ShellRuntimeState::new()),
+                space_icon_cache: Arc::new(SpaceIconCache::default()),
+                account_binding,
+                recorded_subject: Mutex::new(None),
+                event_cursor: Arc::new(AtomicU64::new(0)),
+                pairing_poll_gen: Arc::new(AtomicU64::new(0)),
+                pairing_poll_cancel: Arc::new(tokio::sync::Notify::new()),
+                fabric,
+                shutdown: Mutex::new(Some(opened.shutdown)),
+            },
+        );
+        Ok(id)
+    })
+    .await
+}
+
+pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let entry = {
+            let mut guard = nodes_map()
+                .lock()
+                .map_err(|_| ClientError::internal("node registry poisoned"))?;
+            guard.remove(&node_id)
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        entry.pairing_poll_gen.fetch_add(1, Ordering::AcqRel);
+        entry.pairing_poll_cancel.notify_waiters();
+        entry.vfs_apps.invalidate_all();
+        entry.service_bus.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        entry.shell_state.try_clear();
+        entry.streaming.abort_all(&entry.fabric).await;
+        let shutdown_fn = entry.shutdown.lock().ok().and_then(|mut s| s.take());
+        if let Some(f) = shutdown_fn {
+            f().await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("status", &e))?;
+        let identity = match status.identity {
+            NodeIdentityStatus::Uninitialized => NodeIdentityState::Uninitialized,
+            NodeIdentityStatus::Locked => NodeIdentityState::Locked,
+            NodeIdentityStatus::Unlocked { user, device } => {
+                let subj = DeviceRef { user, device };
+                if !has_recorded_subject(node_id, subj)? {
+                    record_bound_identity(node_id, subj).await?;
+                    mark_recorded_subject(node_id, subj)?;
+                }
+                NodeIdentityState::Unlocked {
+                    user_hex: hex::encode(user.as_bytes()),
+                    device_hex: hex::encode(device.as_bytes()),
+                }
+            }
+        };
+        let default_display_name = if matches!(identity, NodeIdentityState::Unlocked { .. }) {
+            member_profiles::read_default_display_name(&fabric)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        Ok(NodeStatus {
+            node_id,
+            store_hex: hex::encode(fabric.store_id()),
+            identity,
+            endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            addrs: status.addrs,
+            default_display_name,
+        })
+    })
+    .await
+}
+
+pub async fn list_domain_sync_progress(
+    node_id: u64,
+) -> Result<Vec<DomainSyncProgressInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let domains = fabric
+            .list_domains()
+            .await
+            .map_err(|e| ClientError::from_fabric("list domains for progress", &e))?;
+        let mut out = Vec::with_capacity(domains.len());
+        for domain in domains {
+            if let Ok(p) = fabric.sync_progress(domain).await {
+                out.push(DomainSyncProgressInfo {
+                    domain_hex: hex::encode(p.domain.as_bytes()),
+                    phase: map_sync_phase(p.phase),
+                    meta_done: p.meta.done(),
+                    meta_total: p.meta.total(),
+                    files_done: p.files.done(),
+                    files_total: p.files.total(),
+                    bytes_done: p.bytes.done(),
+                    bytes_total: p.bytes.total(),
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        fabric
+            .trigger_sync()
+            .await
+            .map_err(|e| ClientError::from_fabric("trigger sync", &e))
+    })
+    .await
+}
+
+pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, _, cursor) = get_node_event_parts(node_id)?;
+        Ok(cursor.load(Ordering::Relaxed))
+    })
+    .await
+}
+
+fn map_fabric_event_to_watch(cursor: u64, ev: &FabricEvent) -> Option<WatchEvent> {
+    let (kind, domain_hex, space_hex, resource_hex, detail) = match ev {
+        FabricEvent::HostChanged => (WatchEventKind::HostChanged, None, None, None, String::new()),
+        FabricEvent::LocalRetired => (
+            WatchEventKind::LocalRetired,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::PairingUpdated => (
+            WatchEventKind::PairingUpdated,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::InvitationUpdated => (
+            WatchEventKind::InvitationUpdated,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::DomainControlUpdated { domain, head } => {
+            let d_hex = hex::encode(domain.as_bytes());
+            (
+                WatchEventKind::SpaceChanged,
+                Some(d_hex.clone()),
+                Some(d_hex),
+                None,
+                hex::encode(head.as_bytes()),
+            )
+        }
+        FabricEvent::RecordAccepted {
+            domain,
+            object,
+            record_id,
+        } => (
+            WatchEventKind::ResourceUpdated,
+            Some(hex::encode(domain.as_bytes())),
+            None,
+            Some(hex::encode(object.as_bytes())),
+            hex::encode(record_id.as_bytes()),
+        ),
+        FabricEvent::OfflineDeliveryStateChanged {
+            obligation_id,
+            state,
+        } => (
+            WatchEventKind::OutboxUpdated,
+            None,
+            None,
+            None,
+            format!("{} {state:?}", hex::encode(obligation_id.as_bytes())),
+        ),
+        FabricEvent::DropUserPayloadReceived { parent_domain, .. } => {
+            let d_hex = hex::encode(parent_domain.as_bytes());
+            (
+                WatchEventKind::DomainConverged,
+                Some(d_hex.clone()),
+                Some(d_hex),
+                None,
+                "drop".to_owned(),
+            )
+        }
+        FabricEvent::EphemeralReceived(_) | FabricEvent::DropGapDetected { .. } => return None,
+    };
+    Some(WatchEvent {
+        cursor,
+        kind,
+        domain_hex,
+        space_hex,
+        resource_hex,
+        detail,
+    })
+}
+
+pub(super) async fn refresh_cross_space_mounts_and_prune(
+    node_id: u64,
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &Arc<ProcessManager>,
+) {
+    let Ok(updated_pids) = pm.refresh_cross_space_mounts().await else {
+        return;
+    };
+    if updated_pids.is_empty() {
+        return;
+    }
+    let service_bus = get_node_service_bus(node_id).ok();
+    let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
+    for pid in updated_pids {
+        if let Some(ref sb) = service_bus {
+            sb.prune_for_pid(pid, pm);
+        }
+        if let Some(ref st) = streaming
+            && let Ok(proc_ref) = pm.process(pid)
+        {
+            st.abort_stale_vfs_writes_for_pid(
+                fabric,
+                pid,
+                proc_ref.namespace.mount_revocation_epoch(),
+            )
+            .await;
+        }
+    }
+}
+
+pub fn subscribe_events(
+    node_id: u64,
+    _cursor: u64,
+    mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
+) -> Result<(), ClientError> {
+    let (fabric, pm, service_bus, cursor_counter) = get_node_event_parts(node_id)?;
+    let task_fut = async move {
+        let mut fabric_rx = fabric.watch();
+        let mut local_rx = service_bus.subscribe_local_events();
+        let mut directive_rx = service_bus.subscribe_directives();
+        loop {
+            enum NextPoll {
+                Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
+                Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
+                Directive(Result<ServiceBusDirective, tokio::sync::broadcast::error::RecvError>),
+            }
+
+            let next = tokio::select! {
+                res = fabric_rx.recv() => NextPoll::Fabric(res),
+                res = local_rx.recv() => NextPoll::Local(res),
+                res = directive_rx.recv() => NextPoll::Directive(res),
+            };
+
+            match next {
+                NextPoll::Directive(Ok(first)) => {
+                    let mut service_directives = vec![first];
+                    while service_directives.len() < 64 {
+                        match directive_rx.try_recv() {
+                            Ok(d) => service_directives.push(d),
+                            Err(_) => break,
+                        }
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break;
+                }
+                NextPoll::Local(Ok(first)) => {
+                    let mut service_events = vec![first];
+                    while service_events.len() < 128 {
+                        match local_rx.try_recv() {
+                            Ok(ev) => service_events.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events,
+                        service_directives: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                NextPoll::Fabric(Ok(first)) => {
+                    let mut raw_events = vec![first];
+                    while raw_events.len() < 128 {
+                        match fabric_rx.try_recv() {
+                            Ok(ev) => raw_events.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    let mut watch_events = Vec::new();
+                    let mut service_events = Vec::new();
+                    let mut vfs_trigger_domains = BTreeSet::new();
+                    let mut refresh_mounts = false;
+                    for fev in &raw_events {
+                        let cur = cursor_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(we) = map_fabric_event_to_watch(cur, fev) {
+                            watch_events.push(we);
+                        }
+                        if matches!(
+                            fev,
+                            FabricEvent::DomainControlUpdated { .. }
+                                | FabricEvent::InvitationUpdated
+                        ) {
+                            refresh_mounts = true;
+                        }
+                        if let FabricEvent::RecordAccepted { domain, .. }
+                        | FabricEvent::DomainControlUpdated { domain, .. } = fev
+                        {
+                            vfs_trigger_domains.insert(*domain);
+                        }
+                        service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
+                    }
+                    if refresh_mounts {
+                        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                    }
+                    for domain in vfs_trigger_domains {
+                        if let Ok(Some(info)) = fabric.domain_info(domain).await
+                            && info.parent_domain.is_none()
+                        {
+                            let space = SpaceId::from_domain(domain);
+                            if let Ok(matches) = pm.resolve_matching_vfs_triggers(space, None).await
+                            {
+                                for m in matches {
+                                    if matches!(m.unit_kind, UnitKind::Service | UnitKind::Oneshot)
+                                        && m.activation == UnitActivation::OnDemand
+                                    {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "background VFS trigger activation is best-effort"
+                                        )]
+                                        let _ = pm
+                                            .ensure_service_unit_running(
+                                                space,
+                                                m.source_space_hex.as_deref(),
+                                                &m.app_id,
+                                                &m.unit_id,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if watch_events.is_empty() && service_events.is_empty() {
+                        continue;
+                    }
+                    let batch = WatchBatch {
+                        events: watch_events,
+                        service_events,
+                        service_directives: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio_rt()?.spawn(task_fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(task_fut);
+    }
+    Ok(())
+}

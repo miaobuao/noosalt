@@ -114,6 +114,9 @@ export function stripRustTestsAndComments(source) {
   }
 
   const text = noComments.join('');
+  if (hasStrictTestOnlyInnerCfgAttr(text)) {
+    return text.replace(/[^\n]/g, ' ');
+  }
   // Scan for #[cfg(...)] attributes that gate on `test` and skip the attributed item.
   const out = [];
   let idx = 0;
@@ -140,6 +143,49 @@ export function stripRustTestsAndComments(source) {
 
 function isTestCfgAttr(attrText) {
   return /\btest\b/.test(attrText);
+}
+
+function splitTopLevelCommas(expr) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+function isStrictTestOnlyCfgExpr(expr) {
+  const trimmed = expr.trim();
+  if (trimmed === 'test') return true;
+  const allMatch = /^all\s*\(([\s\S]*)\)$/.exec(trimmed);
+  if (!allMatch) return false;
+  return splitTopLevelCommas(allMatch[1]).some((arg) => isStrictTestOnlyCfgExpr(arg));
+}
+
+function hasStrictTestOnlyInnerCfgAttr(text) {
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) i += 1;
+    if (text[i] !== '#' || text[i + 1] !== '!') break;
+    const end = findBalancedParen(text, i);
+    if (end === -1) break;
+    const attrBody = text.slice(i, end + 1);
+    const cfgMatch = /^#!\s*\[\s*cfg\s*\(([\s\S]*)\)\s*\]$/.exec(attrBody);
+    if (cfgMatch && isStrictTestOnlyCfgExpr(cfgMatch[1])) {
+      return true;
+    }
+    i = end + 1;
+  }
+  return false;
 }
 
 function findBalancedParen(text, startIdx) {

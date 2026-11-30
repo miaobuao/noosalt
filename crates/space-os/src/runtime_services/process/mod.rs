@@ -1,0 +1,707 @@
+mod app_process;
+mod lifecycle;
+mod mounts;
+mod network_guard;
+mod package_ops;
+mod permissions;
+mod portals;
+mod streaming_targets;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock};
+
+use peer_fabric::{AccessDomainId, FabricFacade, ObjectId, Role, SpaceId};
+use serde::{Deserialize, Serialize};
+use space_vfs::{
+    MountInfo, Namespace, ScopedFuture, StaticTreeBackend, VfsBackend, VfsError, VfsPath,
+    VfsSegment,
+};
+use tokio::sync::Mutex;
+
+use crate::runtime_services::grants::{
+    GrantPersistence, GrantState, GrantStore, HandleGrant, HandleResourceKind, HostGrantDecision,
+    HttpEndpointScheme, ResourceRef,
+};
+use crate::runtime_services::instances::{InstanceCloseReason, InstanceRegistry};
+use crate::runtime_services::manifest::{
+    DomainKind, GrantedCapability, KernelContract, LaunchType, PackageRef, UnitActivation,
+    UnitKind, UnitSpec, UnitTrigger,
+};
+use crate::runtime_services::model::{
+    HandleResourceKindInfo, HttpSchemeKind, PermissionCommitInfo, PermissionDecisionKind,
+    PermissionPersistenceKind, PermissionProcessUpdateInfo, PermissionQueryInfo,
+    PermissionStateKind, PermissionTargetInput, PickedHandleInfo, SubjectGrantItemInfo,
+    VfsMountInfo,
+};
+use crate::runtime_services::open::OpenAction;
+use crate::runtime_services::package::{PackageSummary, UpdateIfNotExpandedOutcome};
+use crate::runtime_services::sys_tree::SysTree;
+use crate::vfs::{LocalFsBackend, SpaceResourceBackend, SpaceVfsBackend, map_fabric_err};
+
+pub use app_process::AppProcess;
+pub use network_guard::is_loopback_or_private_literal;
+#[cfg(kani)]
+pub(crate) use network_guard::{
+    assemble_whatwg_ipv4_parts, is_non_public_ipv4, is_non_public_ipv6, parse_whatwg_ipv4_literal,
+};
+pub use streaming_targets::{
+    ProcessStreamingWriteTarget, SAVE_AS_HEADER_SNIFF_BYTES, SaveAsStreamTarget,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TargetKind {
+    SessionGraphical,
+    SessionRescue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProcessKind {
+    Gui,
+    Service,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenTargetInfo {
+    pub handle_id: String,
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub mime: String,
+    pub action: OpenAction,
+    pub writable: bool,
+}
+
+type ResolvedSpaceMountWithEpoch = (Arc<SpaceVfsBackend>, VfsPath, u64);
+
+enum BoundOpenSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        resource: Arc<SpaceResourceBackend>,
+    },
+    NonSpace,
+}
+
+struct BoundOpenFile {
+    file_vfs_path: VfsPath,
+    source: BoundOpenSource,
+    target_info: OpenTargetInfo,
+}
+
+#[derive(Clone)]
+struct BoundSpaceMount {
+    backend: Arc<SpaceVfsBackend>,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+}
+
+type ExistingOpenHandle = (Arc<AppProcess>, OpenTargetInfo);
+
+enum BindFileSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        resource: Arc<SpaceResourceBackend>,
+    },
+    NonSpace {
+        backend: Arc<dyn VfsBackend>,
+        backend_path: VfsPath,
+    },
+}
+
+struct BindSingleFileParams<'a> {
+    source: BindFileSource,
+    display_path: String,
+    file_name: &'a VfsSegment,
+    mime: String,
+    action: OpenAction,
+    writable: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSummary {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKind,
+    pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
+    pub name: crate::runtime_services::manifest::LocalizedText,
+    pub space_hex: String,
+    pub active_target: Option<OpenTargetInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppBundleFile {
+    pub path: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LaunchedProcess {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKind,
+    pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
+    pub name: crate::runtime_services::manifest::LocalizedText,
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub scope: DomainKind,
+    pub ui_kit: bool,
+    pub launch_type: LaunchType,
+    pub tree_hash_hex: String,
+    pub entry_path: String,
+    pub entry_html: String,
+    pub app_files: Vec<AppBundleFile>,
+    pub mounts: Vec<MountInfo>,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub http_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CommittedOpenOutcome {
+    ReusedExisting { pid: u64 },
+    SpawnedNew(Box<LaunchedProcess>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommittedOpen {
+    pub outcome: CommittedOpenOutcome,
+    pub target: OpenTargetInfo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstallOutcome {
+    pub summary: PackageSummary,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUpdateOutcome {
+    pub outcome: UpdateIfNotExpandedOutcome,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUninstallOutcome {
+    pub removed: bool,
+    pub killed_pids: Vec<u64>,
+}
+
+enum ResolvedCallerSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        source_resource: Option<Arc<SpaceResourceBackend>>,
+        display_path: String,
+        writable: bool,
+    },
+    NonSpace {
+        backend: Arc<dyn VfsBackend>,
+        backend_path: VfsPath,
+        display_path: String,
+        writable: bool,
+    },
+}
+
+enum ResolvedOpenHandle {
+    Space {
+        res: Arc<SpaceResourceBackend>,
+        space_backend: Arc<SpaceVfsBackend>,
+    },
+    NonSpace,
+    NotOpenHandle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EphemeralObjectBinding {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub expected_space_path: Option<VfsPath>,
+    pub mount_revocation_epoch: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitTriggerMatch {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub unit_id: String,
+    pub unit_kind: UnitKind,
+    pub activation: UnitActivation,
+    pub trigger: UnitTrigger,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedUserlandProvider {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub package_ref: PackageRef,
+    pub manifest_scope: DomainKind,
+    pub unit: UnitSpec,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferredHandleMount {
+    pub handle_id: String,
+    pub path: String,
+    pub display_name: String,
+    pub kind: HandleResourceKind,
+    pub writable: bool,
+    pub receiver_mounts: Vec<VfsMountInfo>,
+}
+
+enum ResolvedTransferTarget {
+    Space {
+        resource: ResourceRef,
+        display_name: String,
+        writable: bool,
+    },
+    SnapshotFile {
+        display_name: String,
+        bytes: Vec<u8>,
+    },
+}
+
+struct NamespaceReadBridge(Arc<Namespace>);
+
+impl VfsBackend for NamespaceReadBridge {
+    fn stat<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<space_vfs::VfsStat, VfsError>> {
+        Box::pin(async move { self.0.stat(path).await })
+    }
+    fn readdir<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<space_vfs::VfsDirEntry>, VfsError>> {
+        Box::pin(async move { self.0.readdir(path).await })
+    }
+    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move { self.0.read(path).await })
+    }
+    fn write<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn write_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn rename<'a>(
+        &'a self,
+        _from: &'a VfsPath,
+        _to: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+}
+
+pub struct ProcessManager {
+    fabric: Arc<dyn FabricFacade>,
+    sys: Arc<SysTree>,
+    local_fs: Arc<LocalFsBackend>,
+    grants: Arc<GrantStore>,
+    processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
+    next_pid: AtomicU64,
+    registry_lock: Mutex<()>,
+    instances: RwLock<InstanceRegistry>,
+}
+
+impl ProcessManager {
+    pub fn with_sys_tree(fabric: Arc<dyn FabricFacade>, sys: Arc<SysTree>) -> Self {
+        let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
+        let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
+        Self {
+            fabric,
+            sys,
+            local_fs,
+            grants,
+            processes: RwLock::new(BTreeMap::new()),
+            next_pid: AtomicU64::new(1),
+            registry_lock: Mutex::new(()),
+            instances: RwLock::new(InstanceRegistry::new()),
+        }
+    }
+
+    pub fn grant_store(&self) -> &Arc<GrantStore> {
+        &self.grants
+    }
+
+    pub fn new(fabric: Arc<dyn FabricFacade>, sys: Arc<StaticTreeBackend>) -> Self {
+        Self::with_sys_tree(fabric, Arc::new(SysTree::from_static(sys)))
+    }
+
+    pub fn sys_tree(&self) -> &Arc<SysTree> {
+        &self.sys
+    }
+
+    pub fn sys_backend(&self) -> &Arc<dyn VfsBackend> {
+        self.sys.backend()
+    }
+
+    async fn space_is_ready(&self, space: SpaceId) -> bool {
+        self.fabric
+            .domain_info(space.default_domain())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.crypto_ready && !info.domain_roots.is_empty())
+    }
+
+    async fn list_ready_root_spaces_with_access(
+        &self,
+    ) -> Result<Vec<(SpaceId, bool, bool)>, VfsError> {
+        let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
+        let mut ready = Vec::new();
+        for domain in domains {
+            if let Ok(Some(info)) = self.fabric.domain_info(domain).await
+                && info.parent_domain.is_none()
+                && info.crypto_ready
+                && !info.domain_roots.is_empty()
+                && info.local_role.is_some()
+                && !info.parent_access_blocked
+            {
+                let files_writable = matches!(info.local_role, Some(role) if role.can_edit());
+                let apps_writable = matches!(info.local_role, Some(Role::Owner | Role::Manager));
+                ready.push((SpaceId::from_domain(domain), files_writable, apps_writable));
+            }
+        }
+        ready.sort_by_key(|(sp, _, _)| *sp);
+        Ok(ready)
+    }
+
+    pub fn invalidate_all(&self) {
+        if let Ok(mut map) = self.processes.write() {
+            for proc_ref in map.values() {
+                proc_ref.namespace.invalidate();
+            }
+            map.clear();
+        }
+        self.grants.clear_all_sessions();
+    }
+
+    pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        let proc_ref = map.get(&pid).ok_or(VfsError::SessionInvalidated)?;
+        if proc_ref.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        Ok(Arc::clone(proc_ref))
+    }
+
+    pub fn kill_process(&self, pid: u64) -> Result<Vec<u64>, VfsError> {
+        let mut map = self
+            .processes
+            .write()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        if !map.contains_key(&pid) {
+            return Ok(Vec::new());
+        }
+        let mut to_kill = Vec::new();
+        let mut queue = vec![pid];
+        let mut seen = BTreeSet::new();
+        seen.insert(pid);
+        while let Some(cur) = queue.pop() {
+            to_kill.push(cur);
+            for (child_pid, child_proc) in map.iter() {
+                if child_proc.ppid == Some(cur) && seen.insert(*child_pid) {
+                    queue.push(*child_pid);
+                }
+            }
+        }
+        for target_pid in &to_kill {
+            if let Some(proc_ref) = map.remove(target_pid) {
+                proc_ref.namespace.invalidate();
+            }
+        }
+        drop(map);
+        for target_pid in &to_kill {
+            self.grants.clear_pid(*target_pid);
+        }
+        if let Ok(mut instances) = self.instances.write() {
+            for target_pid in &to_kill {
+                let _ = instances.close_by_pid(*target_pid, InstanceCloseReason::UserClosed);
+            }
+        }
+        Ok(to_kill)
+    }
+
+    pub fn kill_processes_for_space(&self, space: SpaceId) -> Result<Vec<u64>, VfsError> {
+        let domain = space.default_domain();
+        let pids: Vec<u64> = {
+            let map = self
+                .processes
+                .read()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.values()
+                .filter(|p| {
+                    !p.has_kernel_contract(KernelContract::Wm)
+                        && (p.space == Some(space) || p.context_domain == domain)
+                })
+                .map(|p| p.pid)
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for pid in pids {
+            killed.extend(self.kill_process(pid)?);
+        }
+        Ok(killed)
+    }
+
+    pub fn list_processes(&self, space: SpaceId) -> Result<Vec<ProcessSummary>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        let space_hex = hex::encode(space.as_bytes());
+        let mut out = Vec::new();
+        for p in map.values() {
+            if p.space == Some(space) && !p.namespace.is_invalidated() {
+                let active_target = p
+                    .open_handles
+                    .read()
+                    .ok()
+                    .and_then(|hs| hs.last().map(|h| h.target_info.clone()));
+                out.push(ProcessSummary {
+                    pid: p.pid,
+                    ppid: p.ppid,
+                    kind: p.kind,
+                    app_id: p.app_id.clone(),
+                    source_space_hex: p.source_space.map(|s| hex::encode(s.as_bytes())),
+                    name: p.name.clone(),
+                    space_hex: space_hex.clone(),
+                    active_target,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn space_is_writable(&self, space: SpaceId) -> Result<bool, VfsError> {
+        let info = self
+            .fabric
+            .domain_info(space.default_domain())
+            .await
+            .map_err(map_fabric_err)?
+            .ok_or(VfsError::NotFound)?;
+        Ok(!info.parent_access_blocked && matches!(info.local_role, Some(role) if role.can_edit()))
+    }
+}
+
+async fn bind_source_to_process(
+    target: &AppProcess,
+    source: ResolvedCallerSource,
+    file_name: &VfsSegment,
+    mime: String,
+    action: OpenAction,
+    writable: bool,
+) -> Result<OpenTargetInfo, VfsError> {
+    match source {
+        ResolvedCallerSource::Space {
+            space_path,
+            space_backend,
+            source_resource,
+            display_path,
+            ..
+        } => {
+            let res_backend = match source_resource {
+                Some(existing) => Arc::new(SpaceResourceBackend::new(
+                    Arc::clone(space_backend.fabric()),
+                    existing.domain(),
+                    existing.object(),
+                    file_name.clone(),
+                    writable,
+                )),
+                None => {
+                    let resolved = space_backend.resolve_object_ref(&space_path).await?;
+                    Arc::new(SpaceResourceBackend::new(
+                        Arc::clone(space_backend.fabric()),
+                        resolved.domain,
+                        resolved.object,
+                        file_name.clone(),
+                        writable,
+                    ))
+                }
+            };
+            target.bind_single_file_handle(BindSingleFileParams {
+                source: BindFileSource::Space {
+                    space_path,
+                    space_backend,
+                    resource: res_backend,
+                },
+                display_path,
+                file_name,
+                mime,
+                action,
+                writable,
+            })
+        }
+        ResolvedCallerSource::NonSpace {
+            backend,
+            backend_path,
+            display_path,
+            ..
+        } => target.bind_single_file_handle(BindSingleFileParams {
+            source: BindFileSource::NonSpace {
+                backend,
+                backend_path,
+            },
+            display_path,
+            file_name,
+            mime,
+            action,
+            writable: false,
+        }),
+    }
+}
+
+fn vfs_mount_info_from(m: MountInfo) -> VfsMountInfo {
+    VfsMountInfo {
+        mount_point: m.mount_point.as_str().to_owned(),
+        readonly: !m.writable,
+        source: m.label,
+    }
+}
+
+fn handle_resource_kind_info_from(kind: HandleResourceKind) -> HandleResourceKindInfo {
+    match kind {
+        HandleResourceKind::File => HandleResourceKindInfo::File,
+        HandleResourceKind::Directory => HandleResourceKindInfo::Directory,
+    }
+}
+
+fn http_scheme_kind_from(scheme: HttpEndpointScheme) -> HttpSchemeKind {
+    match scheme {
+        HttpEndpointScheme::Http => HttpSchemeKind::Http,
+        HttpEndpointScheme::Https => HttpSchemeKind::Https,
+    }
+}
+
+fn http_endpoint_scheme_from(scheme: HttpSchemeKind) -> HttpEndpointScheme {
+    match scheme {
+        HttpSchemeKind::Http => HttpEndpointScheme::Http,
+        HttpSchemeKind::Https => HttpEndpointScheme::Https,
+    }
+}
+
+fn picked_handle_info_from(
+    grant: &HandleGrant,
+    persistent: bool,
+    size: Option<u64>,
+) -> PickedHandleInfo {
+    PickedHandleInfo {
+        handle_id: grant.handle_id.clone(),
+        kind: handle_resource_kind_info_from(grant.resource.kind),
+        path: grant.accessible_path(),
+        display_name: grant.display_name.clone(),
+        writable: grant.mode.is_writable(),
+        persistent,
+        space_hex: Some(hex::encode(grant.resource.space.as_bytes())),
+        size,
+    }
+}
+
+fn grant_state_kind(state: GrantState) -> PermissionStateKind {
+    match state {
+        GrantState::Granted { .. } => PermissionStateKind::Granted,
+        GrantState::Prompt => PermissionStateKind::Prompt,
+        GrantState::Denied => PermissionStateKind::Denied,
+    }
+}
+
+fn grant_persistence_kind(state: GrantState) -> Option<PermissionPersistenceKind> {
+    match state {
+        GrantState::Granted {
+            persistence: GrantPersistence::Session { .. },
+        } => Some(PermissionPersistenceKind::Session),
+        GrantState::Granted {
+            persistence: GrantPersistence::Persistent,
+        } => Some(PermissionPersistenceKind::Persistent),
+        GrantState::Prompt | GrantState::Denied => None,
+    }
+}
+
+fn permission_query_info_from(
+    state: GrantState,
+    handle: Option<PickedHandleInfo>,
+) -> PermissionQueryInfo {
+    PermissionQueryInfo {
+        state: grant_state_kind(state),
+        persistence: grant_persistence_kind(state),
+        handle,
+    }
+}
+
+fn host_grant_decision_from(decision: PermissionDecisionKind) -> HostGrantDecision {
+    match decision {
+        PermissionDecisionKind::GrantSession => HostGrantDecision::GrantSession,
+        PermissionDecisionKind::GrantPersistent => HostGrantDecision::GrantPersistent,
+        PermissionDecisionKind::Prompt => HostGrantDecision::Prompt,
+        PermissionDecisionKind::Deny => HostGrantDecision::Deny,
+    }
+}
+
+fn permission_commit_info_from(
+    state: GrantState,
+    handle: Option<PickedHandleInfo>,
+    updates: Vec<PermissionProcessUpdateInfo>,
+) -> PermissionCommitInfo {
+    PermissionCommitInfo {
+        state: grant_state_kind(state),
+        persistence: grant_persistence_kind(state),
+        handle,
+        updates,
+    }
+}
+
+fn subject_grant_item_cap(cap: GrantedCapability, state: GrantState) -> SubjectGrantItemInfo {
+    SubjectGrantItemInfo {
+        target: PermissionTargetInput::Capability { key: cap.to_key() },
+        state: grant_state_kind(state),
+        persistence: grant_persistence_kind(state),
+        handle: None,
+    }
+}
+
+fn parse_package_ref_key_display(raw: &str) -> (String, Option<String>) {
+    if let Some(id) = raw.strip_prefix("bundled:") {
+        return (id.to_owned(), None);
+    }
+    if let Some(rest) = raw.strip_prefix("origin:")
+        && let Some((hex_part, id)) = rest.split_once(':')
+    {
+        return (id.to_owned(), Some(hex_part.to_owned()));
+    }
+    (raw.to_owned(), None)
+}

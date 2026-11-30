@@ -774,7 +774,10 @@ fn validate_builtin_source_parity(repo_root: &Path, dist_dir: &Path) {
     }
 
     if discovered_apps == 0 {
-        panic!("No built-in apps discovered under {}", builtin_root.display());
+        panic!(
+            "No built-in apps discovered under {}",
+            builtin_root.display()
+        );
     }
 }
 

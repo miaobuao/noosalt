@@ -117,6 +117,27 @@ mod tests {
     },
   ]);
   assert.equal(badProd.length, 2);
+
+  // Standalone test modules gated with inner `#![cfg(test)]` or `#![cfg(all(test, ...))]` are stripped;
+  // `not(test)` and `any(test, ...)` MUST NOT be stripped because they compile into production builds.
+  assert.equal(
+    stripRustTestsAndComments('#![cfg(test)]\nuse std::collections::HashMap;').includes('HashMap'),
+    false,
+  );
+  assert.equal(
+    stripRustTestsAndComments(
+      '#![cfg(all(test, not(target_arch = "wasm32")))]\nuse std::collections::HashMap;',
+    ).includes('HashMap'),
+    false,
+  );
+  assert.equal(
+    stripRustTestsAndComments('#![cfg(not(test))]\nuse std::collections::HashMap;').includes('HashMap'),
+    true,
+  );
+  assert.equal(
+    stripRustTestsAndComments('#![cfg(any(test, unix))]\nuse std::collections::HashMap;').includes('HashMap'),
+    true,
+  );
 });
 
 test('checkSchemaVersion enforces spaceApp.schemaVersion = 1, strict LocalizedText locale maps, and schema_version = 1 on production Rust', () => {

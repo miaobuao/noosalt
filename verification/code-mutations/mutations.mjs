@@ -1437,7 +1437,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'pubsub-watch-parent-mount-bypass',
     layer: 'space-os',
     invariant: 'pubsub.watch includeParent MUST require an active parent domain mount',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    file: 'crates/space-os/src/runtime_services/service_bus/pubsub_builtin.rs',
     before: 'let has_parent_mount = proc_ref.has_domain_mount(conn.space.default_domain(), false);',
     after: 'let has_parent_mount = true || proc_ref.has_domain_mount(conn.space.default_domain(), false);',
     cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
@@ -1514,7 +1514,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'domains-app-tag-isolation-bypass',
     layer: 'space-os',
     invariant: 'mount_child_domain MUST enforce matching PackageRef domain_local_key app_tag',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/mounts.rs',
     before: `        let expected_tag = proc_ref.package_ref.domain_local_key();
         if info.app_tag.as_deref() != Some(expected_tag.as_str()) {
             return Err(VfsError::PermissionDenied);
@@ -1657,7 +1657,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'cap-dual-redline-airgap-bypass',
     layer: 'space-os',
     invariant: 'validate_capability_invariants MUST enforce the air-gap redline (AMBIENT_BULK_DATA ⊥ NETWORK_EGRESS)',
-    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
     before: `    if flags.contains(CapabilitySecurityFlags::AMBIENT_BULK_DATA)
         && flags.contains(CapabilitySecurityFlags::NETWORK_EGRESS)
     {`,
@@ -1679,7 +1679,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'cap-dual-redline-root-control-plane-bypass',
     layer: 'space-os',
     invariant: 'validate_capability_invariants MUST enforce the privilege isolation redline (RAW_ROOT_STORAGE ⊥ HOST_CONTROL_PLANE)',
-    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
     before: `    if flags.contains(CapabilitySecurityFlags::RAW_ROOT_STORAGE)
         && flags.contains(CapabilitySecurityFlags::HOST_CONTROL_PLANE)
     {`,
@@ -1701,7 +1701,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'cap-srv-wildcard-kernel-isolation-bypass',
     layer: 'space-os',
     invariant: 'SrvGrant::is_covered_by MUST ensure userland wildcard "*" NEVER covers any KernelContract',
-    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
     before: `            (Self::Kernel(_), Self::Userland(_)) | (Self::Userland(_), Self::Kernel(_)) => false,`,
     after: `            (Self::Kernel(_), Self::Userland(_)) | (Self::Userland(_), Self::Kernel(_)) => true,`,
     cargoArgs: [
@@ -1717,7 +1717,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'cap-provides-kernel-namespace-bypass',
     layer: 'space-os',
     invariant: 'ContractId::parse_userland MUST reject reserved kernel.* contracts so userland packages cannot spoof kernel services',
-    file: 'crates/space-os/src/runtime_services/manifest.rs',
+    file: 'crates/space-os/src/runtime_services/manifest/capability_lattice.rs',
     before: `        if trimmed.starts_with("kernel.") || trimmed == "kernel" {
             return Err(VfsError::InvalidInput(format!(
                 "contract '{raw}' uses reserved 'kernel.' namespace"
@@ -1741,7 +1741,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'open-root-space-partition-guard-bypass',
     layer: 'space-os',
     invariant: 'resolve_open_inner MUST reject non-files root Space partitions from delegated intent:open handles',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/portals.rs',
     before: `                    if (in_spaces_tree || !is_own_data_mount)
                         && space_path.strip_prefix(&files_partition).is_none()
                     {
@@ -1767,7 +1767,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'domain-manage-space-governance-scope-bypass',
     layer: 'space-os',
     invariant: 'ensure_governable_space MUST reject processes lacking kernel.domains.governance@1',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/permissions.rs',
     before: `        if !proc_ref.has_kernel_contract(KernelContract::DomainsGovernance) {
             return Err(VfsError::PermissionDenied);
         }`,
@@ -1788,7 +1788,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'domain-manage-app-children-isolation-bypass',
     layer: 'space-os',
     invariant: 'ensure_domains_any MUST NOT accept kernel.domains.governance@1 for child-domain service access',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/permissions.rs',
     before: `        if !(proc_ref.has_any_domain_read()
             || proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage))
         {
@@ -1814,7 +1814,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'intent-security-action-subset-bypass',
     layer: 'space-os',
     invariant: 'ensure_security_action MUST enforce exact security portal contract without cross-group escalation',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/permissions.rs',
     before: `        if !proc_ref.has_security_action(contract) {
             return Err(VfsError::PermissionDenied);
         }`,
@@ -1860,7 +1860,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'srv-handle-write-escalation-bypass',
     layer: 'space-os',
     invariant: 'resolve_transfer_source MUST attenuate transferred /open/<handle> writability by sender_writable so read-only handles never escalate to writable',
-    file: 'crates/space-os/src/runtime_services/process.rs',
+    file: 'crates/space-os/src/runtime_services/process/portals.rs',
     before: `                let effective_writable = requested_writable && sender_writable;`,
     after: `                let effective_writable = requested_writable;`,
     cargoArgs: [
@@ -1877,7 +1877,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'srv-userland-permission-prompt-bypass',
     layer: 'space-os',
     invariant: 'userland srv.connect MUST reject Prompt permission state with PermissionPromptRequired instead of connecting silently',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    file: 'crates/space-os/src/runtime_services/service_bus/routing.rs',
     before: `            PermissionStateKind::Prompt => {
                 return Err(ClientError::new(
                     ClientErrorCode::PermissionPromptRequired,
@@ -1898,7 +1898,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'srv-caller-identity-stamp-bypass',
     layer: 'space-os',
     invariant: 'userland srv.call MUST always stamp kernel CallerIdentity and never trust caller fields from userland params',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    file: 'crates/space-os/src/runtime_services/service_bus/calls.rs',
     before: `        // Emit frame with strictly kernel-stamped \`caller\` identity (never from user params).
         let event_json = encode_event_wire(&ServiceBusEventWire::SrvCall {
             call_id: &call_id,
@@ -1938,7 +1938,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'srv-call-handle-auto-unmount-bypass',
     layer: 'space-os',
     invariant: 'revoke_call_scoped_handles MUST immediately unmount Call-scoped /open/<handle> mounts when a call completes or cancels',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    file: 'crates/space-os/src/runtime_services/service_bus/calls.rs',
     before: `fn revoke_call_scoped_handles(pm: &ProcessManager, provider_pid: u64, call_handles: &[String]) {
     if !call_handles.is_empty() {
         let _ = pm.unmount_transferred_handles(provider_pid, call_handles);
@@ -1960,7 +1960,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'srv-headless-surface-launch-bypass',
     layer: 'space-os',
     invariant: 'userland srv.connect MUST forbid headless service workers from activating foreground Surface providers',
-    file: 'crates/space-os/src/runtime_services/service_bus.rs',
+    file: 'crates/space-os/src/runtime_services/service_bus/routing.rs',
     before: `                if provider.unit.kind == UnitKind::Surface
                     && caller_proc.kind == ProcessKind::Service
                 {

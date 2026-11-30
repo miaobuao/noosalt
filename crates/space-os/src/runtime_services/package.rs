@@ -10,10 +10,10 @@ use space_vfs::{
 
 use super::manifest::{
     AppManifest, ApprovedMount, CONTRACT_SURFACE_WM, DomainKind, FileHandlerSpec, LaunchType,
-    LocalizedText, PACKAGE_MANIFEST_FILE, PackageRef,
-    RequestedMount, ServiceSpec, UnitActivation, UnitKind, build_app_sandboxed,
-    collect_tree_entries, load_safe_icon_data_url, require_valid_package_icon,
-    validate_app_mount_point, validate_capability_invariants, validate_package_id,
+    LocalizedText, PACKAGE_MANIFEST_FILE, PackageRef, RequestedMount, ServiceSpec, UnitActivation,
+    UnitKind, build_app_sandboxed, collect_tree_entries, load_safe_icon_data_url,
+    require_valid_package_icon, validate_app_mount_point, validate_capability_invariants,
+    validate_package_id,
 };
 use super::sys_tree::SysTree;
 use crate::vfs::{LocalFsBackend, SpaceVfsBackend, ensure_app_data_dir};
