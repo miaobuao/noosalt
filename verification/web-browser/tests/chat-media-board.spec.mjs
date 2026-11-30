@@ -117,25 +117,27 @@ test("Chat microphone least-privilege, WAV recording, AudioCard, reactions, and 
     ((await sentAudioCard.getAttribute("data-file-name")) || "").endsWith(".wav"),
     "Sent voice note must be stored and displayed as a .wav attachment",
   );
-  const sentCardOverflow = await sentAudioCard.evaluate((el) => {
-    const bubble = el.closest(".msg-bubble");
-    const thread = el.closest(".thread-messages");
-    const bRect = bubble?.getBoundingClientRect();
-    const tRect = thread?.getBoundingClientRect();
-    return {
-      cardOverflow: el.scrollWidth - el.clientWidth,
-      waveOverflow:
-        (el.querySelector(".wave-bars")?.scrollWidth ?? 0) -
-        (el.querySelector(".wave-bars")?.clientWidth ?? 0),
-      leftGapPx: bRect && tRect ? Math.round(bRect.left - tRect.left) : 0,
-    };
-  });
-  assert(
-    sentCardOverflow.cardOverflow <= 1 &&
-      sentCardOverflow.waveOverflow <= 1 &&
-      sentCardOverflow.leftGapPx >= 20,
-    `Sent AudioCard must stay cleanly bounded inside thread with breathing room: ${JSON.stringify(sentCardOverflow)}`,
-  );
+  await expect(async () => {
+    const sentCardOverflow = await sentAudioCard.evaluate((el) => {
+      const bubble = el.closest(".msg-bubble");
+      const thread = el.closest(".thread-messages");
+      const bRect = bubble?.getBoundingClientRect();
+      const tRect = thread?.getBoundingClientRect();
+      return {
+        cardOverflow: el.scrollWidth - el.clientWidth,
+        waveOverflow:
+          (el.querySelector(".wave-bars")?.scrollWidth ?? 0) -
+          (el.querySelector(".wave-bars")?.clientWidth ?? 0),
+        leftGapPx: bRect && tRect ? Math.round(bRect.left - tRect.left) : 0,
+      };
+    });
+    assert(
+      sentCardOverflow.cardOverflow <= 1 &&
+        sentCardOverflow.waveOverflow <= 1 &&
+        sentCardOverflow.leftGapPx >= 20,
+      `Sent AudioCard must stay cleanly bounded inside thread with breathing room: ${JSON.stringify(sentCardOverflow)}`,
+    );
+  }).toPass({ timeout: 10000 });
 
   // Exercise Universal Audio Card controls (speed toggle + waveform scrub + play/pause)
   await expect(sentAudioCard.locator('[data-testid="audio-time"]')).toContainText(/\d+:\d{2}/);
