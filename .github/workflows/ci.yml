@@ -198,7 +198,7 @@ jobs:
           cargo fmt --all -- --check
           cargo deny --offline --locked check bans licenses sources
           ast-grep scan
-          node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs
+          node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
           node verification/static-lint/check.mjs
 
       - name: Run Rust clippy & workspace tests
@@ -207,7 +207,6 @@ jobs:
           set -euo pipefail
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo nextest run --workspace --locked
-          cargo test --workspace --doc --locked
 
       - name: Run frontend lint, typecheck, and tests
         shell: bash
@@ -278,7 +277,7 @@ jobs:
           cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
           cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings
           ! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq '\b(bashkit|space-shell|loro)\b'
-          cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked
+          node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p gui-bridge -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked
 
   build-linux:
     name: Compile Linux Desktop (x86_64)

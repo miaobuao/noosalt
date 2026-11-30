@@ -928,13 +928,85 @@ export function checkKaniAuthenticityAndParity(rustFiles, miseTomlText) {
 
   const kaniSectionMatch = miseTomlText.match(/\[tasks\.check-kani\][\s\S]*?(?=\n\[|$)/);
   const kaniSection = kaniSectionMatch ? kaniSectionMatch[0] : '';
+  const usesKaniRunner = /verification\/kani\/run\.mjs/.test(kaniSection);
   for (const crateName of [...kaniCrates].sort()) {
-    const expectedFlag = new RegExp(`cargo\\s+kani\\s+-p\\s+${crateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-    if (!expectedFlag.test(kaniSection)) {
+    const escaped = crateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const directFlag = new RegExp(`cargo\\s+kani\\s+-p\\s+${escaped}\\b`);
+    const runnerArg = new RegExp(`(?:\\s|["'])${escaped}(?::[a-z0-9_-]+)*(?=[\\s"']|$)`);
+    if (!directFlag.test(kaniSection) && !(usesKaniRunner && runnerArg.test(kaniSection))) {
       errors.push(
-        `mise.toml [tasks.check-kani] is missing 'cargo kani -p ${crateName}' even though ${crateName} defines #[kani::proof] harnesses`,
+        `mise.toml [tasks.check-kani] is missing '${crateName}' even though ${crateName} defines #[kani::proof] harnesses`,
       );
     }
+  }
+  return errors;
+}
+
+export function checkWasmTestParity(rustFiles, integrationTestFiles, miseTomlText, ciYmlText = null) {
+  const errors = [];
+  const wasmLibCrates = new Set();
+  const wasmIntegrationCrates = new Set();
+  const attrRe = /#\[\s*(?:wasm_bindgen_test::)?wasm_bindgen_test(?:\s*\([^)]*\))?\s*\]/;
+
+  for (const file of rustFiles) {
+    if (file.crateName && attrRe.test(file.text)) {
+      wasmLibCrates.add(file.crateName);
+    }
+  }
+  for (const file of integrationTestFiles) {
+    if (file.crateName && attrRe.test(file.text)) {
+      wasmIntegrationCrates.add(file.crateName);
+    }
+  }
+
+  const checkTargetText = (label, sectionText) => {
+    const cargoTestLine = sectionText
+      .split('\n')
+      .find(
+        (line) =>
+          (/cargo\s+test\b/.test(line) || /verification\/wasm\/run-tests\.mjs\b/.test(line)) &&
+          /wasm32-unknown-unknown/.test(line),
+      );
+    if (!cargoTestLine) {
+      errors.push(`${label} is missing a wasm32-unknown-unknown test invocation`);
+      return;
+    }
+    const usesWorkspace = /--workspace\b/.test(cargoTestLine);
+    if (!usesWorkspace) {
+      for (const crateName of [...wasmLibCrates].sort()) {
+        const pkgRe = new RegExp(`(?:-p|--package)\\s+${crateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+        if (!pkgRe.test(cargoTestLine)) {
+          errors.push(
+            `${label} is missing '-p ${crateName}' even though ${crateName} defines #[wasm_bindgen_test] unit tests`,
+          );
+        }
+      }
+    }
+    if (wasmIntegrationCrates.size > 0 && !/--tests\b/.test(cargoTestLine)) {
+      errors.push(
+        `${label} must include '--tests' because integration tests define #[wasm_bindgen_test] in: ${[...wasmIntegrationCrates].sort().join(', ')}`,
+      );
+    }
+  };
+
+  const wasmSectionMatch = miseTomlText.match(/\[tasks\.check-wasm\][\s\S]*?(?=\n\[|$)/);
+  checkTargetText('mise.toml [tasks.check-wasm]', wasmSectionMatch ? wasmSectionMatch[0] : '');
+
+  if (ciYmlText !== null) {
+    const ciLines = ciYmlText.split('\n');
+    const startIdx = ciLines.findIndex((line) => /^  check-wasm:\s*$/.test(line));
+    let ciSection = '';
+    if (startIdx !== -1) {
+      let endIdx = ciLines.length;
+      for (let i = startIdx + 1; i < ciLines.length; i += 1) {
+        if (/^  [a-z0-9_-]+:\s*$/.test(ciLines[i])) {
+          endIdx = i;
+          break;
+        }
+      }
+      ciSection = ciLines.slice(startIdx, endIdx).join('\n');
+    }
+    checkTargetText('.github/workflows/ci.yml check-wasm', ciSection);
   }
   return errors;
 }
@@ -1525,9 +1597,12 @@ export function runAllStaticLintChecks(repoRoot = root) {
   }));
 
   const rustFiles = [];
+  const rustIntegrationTestFiles = [];
   const crateLibs = [];
   for (const pkg of wsPackages) {
-    const srcDir = join(pkg.manifest_path.replace(/\/Cargo\.toml$/, ''), 'src');
+    const crateDir = pkg.manifest_path.replace(/\/Cargo\.toml$/, '');
+    const srcDir = join(crateDir, 'src');
+    const testsDir = join(crateDir, 'tests');
     const libPath = join(srcDir, 'lib.rs');
     if (existsSync(libPath)) {
       crateLibs.push({
@@ -1538,6 +1613,13 @@ export function runAllStaticLintChecks(repoRoot = root) {
     }
     for (const file of walkFiles(srcDir, (f) => f.endsWith('.rs'))) {
       rustFiles.push({
+        crateName: pkg.name,
+        relPath: relative(repoRoot, file).replaceAll('\\', '/'),
+        text: readFileSync(file, 'utf8'),
+      });
+    }
+    for (const file of walkFiles(testsDir, (f) => f.endsWith('.rs'))) {
+      rustIntegrationTestFiles.push({
         crateName: pkg.name,
         relPath: relative(repoRoot, file).replaceAll('\\', '/'),
         text: readFileSync(file, 'utf8'),
@@ -1619,6 +1701,8 @@ export function runAllStaticLintChecks(repoRoot = root) {
     : [];
 
   const miseTomlText = readFileSync(join(repoRoot, 'mise.toml'), 'utf8');
+  const ciYmlPath = join(repoRoot, '.github/workflows/ci.yml');
+  const ciYmlText = existsSync(ciYmlPath) ? readFileSync(ciYmlPath, 'utf8') : null;
   const forbiddenLegacyFiles = [
     'crates/space-os/src/runtime_services/personal.rs',
     'crates/space-os/src/runtime_services/wallpaper.rs',
@@ -1652,6 +1736,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkNoEmptyErrDiscard(rustFiles),
     ...checkRustPurity(rustFiles),
     ...checkKaniAuthenticityAndParity(rustFiles, miseTomlText),
+    ...checkWasmTestParity(rustFiles, rustIntegrationTestFiles, miseTomlText, ciYmlText),
     ...checkAuthzNoWildcardAllow(rustFiles),
     ...checkConstantTimeSecretCompareInCeremonies(rustFiles),
     ...checkNodeBootstrapThinness(rustFiles),

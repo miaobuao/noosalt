@@ -19,6 +19,17 @@ use crate::crypto::{
 };
 use crate::ids::{BoundedCanonicalSet, CanonicalSet, ObjectId, ObjectNonce, StorageEpoch, TypeId};
 
+/// Mathematically equivalent universal slice equality without CBMC `memcmp` loop blowup.
+#[inline]
+fn assert_slice_eq_universal(lhs: &[u8], rhs: &[u8]) {
+    assert_eq!(lhs.len(), rhs.len());
+    if !lhs.is_empty() {
+        let k: usize = kani::any();
+        kani::assume(k < lhs.len());
+        assert_eq!(lhs[k], rhs[k]);
+    }
+}
+
 /// Proves canonical bijection (roundtrip + anti-malleability injectivity) for `u64` and `i64`:
 /// - Forward: every `u64` / `i64` encodes and decodes losslessly.
 /// - Reverse (Malleability Freedom): ANY symbolic byte slice that decodes cleanly with `finish()`
@@ -53,7 +64,7 @@ fn cbor_unsigned_and_integer_canonical_bijection() {
     {
         let mut re = Encoder::with_capacity(16);
         re.unsigned(val);
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 
     let mut d_i = Decoder::new(slice);
@@ -62,7 +73,7 @@ fn cbor_unsigned_and_integer_canonical_bijection() {
     {
         let mut re = Encoder::with_capacity(16);
         re.integer(val);
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 }
 
@@ -82,7 +93,7 @@ fn cbor_bytes_schema_and_codec_malleability_freedom() {
     {
         let mut re = Encoder::with_capacity(8);
         re.boolean(b);
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 
     let mut d_bytes = Decoder::new(slice);
@@ -91,14 +102,14 @@ fn cbor_bytes_schema_and_codec_malleability_freedom() {
     {
         let mut re = Encoder::with_capacity(8);
         re.bytes(&raw);
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 
     if let Ok(sv) = SchemaVersion::from_canonical_bytes(slice) {
-        assert_eq!(sv.to_canonical_bytes().as_slice(), slice);
+        assert_slice_eq_universal(sv.to_canonical_bytes().as_slice(), slice);
     }
     if let Ok(codec) = BlobCompressionV1::from_canonical_bytes(slice) {
-        assert_eq!(codec.to_canonical_bytes().as_slice(), slice);
+        assert_slice_eq_universal(codec.to_canonical_bytes().as_slice(), slice);
     }
 }
 
@@ -208,11 +219,11 @@ fn cbor_option_and_storage_epoch_malleability() {
     {
         let mut re = Encoder::with_capacity(8);
         re.option(opt.as_ref());
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 
     if let Ok(epoch) = StorageEpoch::from_canonical_bytes(slice) {
-        assert_eq!(epoch.to_canonical_bytes().as_slice(), slice);
+        assert_slice_eq_universal(epoch.to_canonical_bytes().as_slice(), slice);
     }
 }
 
@@ -235,7 +246,7 @@ fn cbor_text_and_optional_text_malleability() {
             Some(ref s) => re.text(s),
             None => re.null(),
         }
-        assert_eq!(re.into_bytes().as_slice(), slice);
+        assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
     }
 }
 
@@ -254,7 +265,7 @@ fn type_id_charset_and_malleability_freedom() {
         for &b in tid.as_str().as_bytes() {
             assert!(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'@' | b'-' | b'_'));
         }
-        assert_eq!(tid.to_canonical_bytes().as_slice(), slice);
+        assert_slice_eq_universal(tid.to_canonical_bytes().as_slice(), slice);
     }
 }
 
@@ -281,7 +292,7 @@ fn chunk_logical_len_and_storage_epoch_64bit_boundaries() {
     let slice = &buf[..len];
     if let Ok(clen) = ChunkLogicalLen::from_canonical_bytes(slice) {
         assert!(clen.as_u32() >= 1 && clen.as_u32() <= MAX_CHUNK_BYTES_U32);
-        assert_eq!(clen.to_canonical_bytes().as_slice(), slice);
+        assert_slice_eq_universal(clen.to_canonical_bytes().as_slice(), slice);
     }
 
     // Verify zero-panic saturation at extreme 64-bit timestamps.

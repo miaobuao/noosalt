@@ -5,6 +5,9 @@ import {
   applyUniqueMutation,
   classifyMutantResult,
   evaluateMutationOutcomes,
+  groupBaselineSuites,
+  parseCargoTestArgs,
+  partitionMutantsIntoBuckets,
   validateAllMutationAnchors,
 } from './check.mjs';
 import { CODE_SECURITY_MUTATIONS } from './mutations.mjs';
@@ -65,4 +68,68 @@ test('classifyMutantResult and evaluateMutationOutcomes distinguish KILLED, SURV
 test('all production CODE_SECURITY_MUTATIONS anchors match uniquely in current workspace', () => {
   assert.ok(CODE_SECURITY_MUTATIONS.length >= 8);
   validateAllMutationAnchors();
+});
+
+test('groupBaselineSuites coalesces filters targeting the same compiled test binary', () => {
+  const parsed = parseCargoTestArgs([
+    'test',
+    '-p',
+    'peer-fabric',
+    '--locked',
+    '--test',
+    'security_hardening',
+    'test_a',
+  ]);
+  assert.equal(parsed?.binaryKey, 'peer-fabric::test::security_hardening');
+
+  const suites = groupBaselineSuites([
+    {
+      cargoArgs: ['test', '-p', 'peer-fabric', '--locked', '--test', 'security_hardening', 'test_b'],
+    },
+    {
+      cargoArgs: ['test', '-p', 'peer-fabric', '--locked', '--test', 'security_hardening', 'test_a'],
+    },
+    {
+      cargoArgs: ['test', '-p', 'replica-kernel', '--locked', '--lib', 'unit_a'],
+    },
+  ]);
+  assert.equal(suites.length, 2);
+  assert.deepEqual(suites[0].cargoArgs, [
+    'test',
+    '-p',
+    'peer-fabric',
+    '--locked',
+    '--test',
+    'security_hardening',
+    '--',
+    'test_a',
+    'test_b',
+  ]);
+  assert.deepEqual(suites[1].cargoArgs, [
+    'test',
+    '-p',
+    'replica-kernel',
+    '--locked',
+    '--lib',
+    'unit_a',
+  ]);
+});
+
+test('partitionMutantsIntoBuckets keeps same-file mutants together while balancing worker loads', () => {
+  const sample = [
+    { id: 'a1', file: 'a.rs' },
+    { id: 'a2', file: 'a.rs' },
+    { id: 'a3', file: 'a.rs' },
+    { id: 'b1', file: 'b.rs' },
+    { id: 'b2', file: 'b.rs' },
+    { id: 'c1', file: 'c.rs' },
+  ];
+  const buckets = partitionMutantsIntoBuckets(sample, 2);
+  assert.equal(buckets.length, 2);
+  assert.equal(buckets[0].length, 3);
+  assert.equal(buckets[1].length, 3);
+  assert.deepEqual(
+    buckets.map((b) => new Set(b.map((m) => m.file)).size),
+    [1, 2],
+  );
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import {
   bootApp,
   createIdentity,
@@ -110,7 +110,8 @@ test("Chat microphone least-privilege, WAV recording, AudioCard, reactions, and 
 
   // Send the recorded WAV voice attachment
   await chatFrame.locator("#sendBtn").click();
-  const sentAudioCard = chatFrame.locator('[data-testid="audio-card"]').first();
+  await previewCard.waitFor({ state: "detached", timeout: 15000 });
+  const sentAudioCard = chatFrame.locator('.msg-row [data-testid="audio-card"]').first();
   await sentAudioCard.waitFor({ state: "visible", timeout: 15000 });
   assert(
     ((await sentAudioCard.getAttribute("data-file-name")) || "").endsWith(".wav"),
@@ -137,10 +138,16 @@ test("Chat microphone least-privilege, WAV recording, AudioCard, reactions, and 
   );
 
   // Exercise Universal Audio Card controls (speed toggle + waveform scrub + play/pause)
+  await expect(sentAudioCard.locator('[data-testid="audio-time"]')).toContainText(/\d+:\d{2}/);
   const speedBtn = sentAudioCard.locator('[data-testid="audio-speed-btn"]');
-  assert((await speedBtn.innerText()).trim() === "1×", "Initial audio speed should be 1×");
-  await speedBtn.click();
-  assert((await speedBtn.innerText()).trim() === "1.5×", "Audio speed should cycle to 1.5×");
+  await expect(speedBtn).toHaveText("1×");
+  await expect(async () => {
+    const label = (await speedBtn.innerText()).trim();
+    if (label === "1×") {
+      await speedBtn.click();
+    }
+    await expect(speedBtn).toHaveText("1.5×", { timeout: 2000 });
+  }).toPass({ timeout: 15000 });
   const waveStage = sentAudioCard.locator('[data-testid="audio-wave-stage"]');
   const waveBox = await waveStage.boundingBox();
   assert(waveBox && waveBox.width > 40, "Waveform stage must have measurable width");

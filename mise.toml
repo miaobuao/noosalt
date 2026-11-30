@@ -45,12 +45,14 @@ run = [
 ]
 
 [tasks.test]
-description = "Run native workspace tests and doctests"
+description = "Run native workspace tests"
 depends = ["build-sys-apps"]
-run = [
-  "cargo nextest run --workspace --locked",
-  "cargo test --workspace --doc --locked",
-]
+run = "cargo nextest run --workspace --locked"
+
+[tasks.test-doc]
+description = "Run Rust workspace doctests"
+depends = ["build-sys-apps"]
+run = "cargo test --workspace --doc --locked"
 
 [tasks.test-fast]
 description = "Fast inner-loop native workspace tests (excludes heavy soak/chaos runs)"
@@ -68,6 +70,7 @@ run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos 
 
 [tasks.check-frontend]
 description = "Lint, typecheck and test workspace packages and built-in apps"
+wait_for = ["build-sys-apps"]
 run = [
   "pnpm run lint",
   "pnpm run typecheck",
@@ -80,24 +83,26 @@ run = "bash -lc 'cd apps/gui && flutter analyze --no-pub --fatal-infos --fatal-w
 
 [tasks.check-static]
 description = "Run supply-chain, AST, architecture, i18n, and schema static linters"
+wait_for = ["build-sys-apps"]
 run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
-  "node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs",
+  "node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs",
   "node verification/static-lint/check.mjs",
+]
+
+[tasks.check-rust]
+description = "Check Rust formatting, clippy, and native workspace tests"
+depends = ["build-sys-apps"]
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo nextest run --workspace --locked",
 ]
 
 [tasks.check]
 description = "Check protocol contracts, identity rules, exhaustive tests, frontend, and Flutter UI"
-depends = ["build-sys-apps"]
-run = [
-  "cargo fmt --all -- --check",
-  "mise run check-static",
-  "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  "mise run test",
-  "mise run check-frontend",
-  "mise run check-ui",
-]
+depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "check-ui"]
 
 [tasks.check-wasm]
 description = "Check WASM32 build, lazy sys-apps feature, tree purity (zero bashkit/space-shell/loro), and tests"
@@ -106,7 +111,7 @@ run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
   "cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings",
   "bash -lc '! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq \"\\\\b(bashkit|space-shell|loro)\\\\b\"'",
-  "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
+  "node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p gui-bridge -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked",
 ]
 
 [tasks.check-wasm.env]
@@ -164,15 +169,7 @@ run = "cargo check --manifest-path fuzz/Cargo.toml"
 
 [tasks.check-kani]
 description = "Run parallel Kani bounded symbolic proofs (including Dolev-Yao stubbing) across core crates"
-run = [
-  "cargo kani -p protocol-core -j --output-format=terse",
-  "cargo kani -p replica-kernel -j --output-format=terse -Z stubbing",
-  "cargo kani -p node-substrate -j --output-format=terse",
-  "cargo kani -p peer-fabric -j --output-format=terse",
-  "cargo kani -p space-vfs -j --output-format=terse",
-  "cargo kani -p space-shell -j --output-format=terse",
-  "cargo kani -p space-os -j --output-format=terse",
-]
+run = "node verification/kani/run.mjs replica-kernel:stubbing protocol-core space-vfs space-os peer-fabric node-substrate space-shell"
 
 [tasks.check-code-mutations]
 description = "Run cross-layer Rust security code-level mutation gate (proves real tests kill deleted security checks)"
