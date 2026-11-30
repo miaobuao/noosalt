@@ -1,0 +1,245 @@
+name: Deep Verification (Kani, Security Mutations & Chaos DST)
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    types:
+      - labeled
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Optional git ref or tag to verify'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-deep-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Toolchain & Sys-Apps
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'deep-verify')
+    runs-on: ubuntu-24.04
+    outputs:
+      rust_version: ${{ steps.tools.outputs.rust }}
+      node_version: ${{ steps.tools.outputs.node }}
+      pnpm_version: ${{ steps.tools.outputs.pnpm }}
+      cargo_nextest_version: ${{ steps.tools.outputs.cargo_nextest }}
+      kani_verifier_version: ${{ steps.tools.outputs.kani_verifier }}
+      checkout_ref: ${{ inputs.ref || '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Parse pinned toolchain versions from mise.toml
+        id: tools
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+
+          with open("mise.toml", "rb") as f:
+              tools = tomllib.load(f)["tools"]
+
+          mapping = {
+              "rust": tools["rust"],
+              "node": tools["node"],
+              "pnpm": tools["pnpm"],
+              "cargo_nextest": tools["cargo:cargo-nextest"],
+              "kani_verifier": tools["cargo:kani-verifier"],
+          }
+          for key, value in mapping.items():
+              print(f"{key}={value}")
+          PY
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          cache: pnpm
+
+      - name: Build embedded system apps
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Archive sys-apps dist
+        shell: bash
+        run: tar -cf deep-sys-apps.tar crates/sys-apps/dist
+
+      - name: Upload sys-apps dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-sys-apps-${{ github.run_id }}-${{ github.run_attempt }}
+          path: deep-sys-apps.tar
+          retention-days: 1
+
+  check-kani:
+    name: Kani Bounded Symbolic Proofs
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust & Kani toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-${{ runner.os }}-${{ needs.prepare.outputs.kani_verifier_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: deep-kani-linux
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install and initialize kani-verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo binstall --no-confirm --locked "kani-verifier@${{ needs.prepare.outputs.kani_verifier_version }}"
+          fi
+          cargo kani setup
+
+      - name: Download and extract sys-apps dist
+        uses: actions/download-artifact@v4
+        with:
+          name: deep-sys-apps-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack sys-apps dist
+        shell: bash
+        run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
+
+      - name: Run parallel Kani symbolic proofs across core crates
+        shell: bash
+        run: node verification/kani/run.mjs replica-kernel:stubbing protocol-core space-vfs space-os peer-fabric node-substrate space-shell
+
+  check-code-mutations:
+    name: Security Code-Level Mutation Gate
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: deep-mutations-linux
+
+      - name: Download and extract sys-apps dist
+        uses: actions/download-artifact@v4
+        with:
+          name: deep-sys-apps-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack sys-apps dist
+        shell: bash
+        run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
+
+      - name: Run security code-level mutation gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test verification/code-mutations/check.test.mjs
+          node verification/code-mutations/check.mjs
+
+  test-adversarial-and-sim:
+    name: Adversarial Stress & Deterministic Chaos DST
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: deep-dst-linux
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: cargo binstall --no-confirm --locked "cargo-nextest@${{ needs.prepare.outputs.cargo_nextest_version }}"
+
+      - name: Download and extract sys-apps dist
+        uses: actions/download-artifact@v4
+        with:
+          name: deep-sys-apps-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack sys-apps dist
+        shell: bash
+        run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
+
+      - name: Run adversarial stress suite and deterministic multi-node DST soak
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --locked --profile adversarial
+          cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak
