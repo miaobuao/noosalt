@@ -18,8 +18,11 @@ run_with_env() {
 cd "$REPO_ROOT"
 run_with_env node "$GUI_DIR/tool/generate_icons.mjs"
 
-# Prevent Xcode's SDKROOT / PLATFORM_NAME from leaking into Cargo build scripts.
-unset SDKROOT
+# Ensure Cargo/cc resolves macOS SDK headers inside Xcode Run Script phases,
+# where XcodeDefault.xctoolchain/usr/bin/cc precedes /usr/bin/cc on PATH.
+unset IPHONEOS_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export SDKROOT
 
 CARGO_PROFILE="debug"
 CARGO_PROFILE_FLAG=""
