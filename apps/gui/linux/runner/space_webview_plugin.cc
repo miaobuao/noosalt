@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -120,10 +121,14 @@ gboolean OnDecidePolicy(WebKitWebView* web_view,
     }
 
     const gchar* main_uri = webkit_web_view_get_uri(web_view);
+#if WEBKIT_CHECK_VERSION(2, 40, 0)
+    const gchar* frame_name = webkit_navigation_action_get_frame_name(action);
+#else
+    const gchar* frame_name =
+        webkit_navigation_policy_decision_get_frame_name(nav_decision);
+#endif
     const bool is_main_frame =
-        (main_uri == nullptr || main_uri[0] == '\0' ||
-         webkit_navigation_policy_decision_get_frame_name(nav_decision) ==
-             nullptr);
+        (main_uri == nullptr || main_uri[0] == '\0' || frame_name == nullptr);
 
     const ViewRecord* record = nullptr;
     if (ctx != nullptr && ctx->state != nullptr) {
@@ -334,7 +339,9 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
     WebKitSettings* settings =
         webkit_web_view_get_settings(WEBKIT_WEB_VIEW(web_view));
     if (settings != nullptr) {
+#if !WEBKIT_CHECK_VERSION(2, 32, 0)
       webkit_settings_set_enable_dns_prefetching(settings, FALSE);
+#endif
       webkit_settings_set_enable_media_stream(settings, FALSE);
 #if WEBKIT_CHECK_VERSION(2, 38, 0)
       webkit_settings_set_enable_webrtc(settings, FALSE);
