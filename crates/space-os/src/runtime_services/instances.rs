@@ -8,6 +8,7 @@ use peer_fabric::{AccessDomainId, ObjectId};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::{DomainKind, LaunchType, PackageRef};
+use super::open::OpenAction;
 
 /// Stable logical instance identifier surviving suspension and resume until explicit close.
 pub type InstanceId = String;
@@ -59,7 +60,7 @@ pub struct SpecifiedTargetMeta {
     pub resource_domain_hex: String,
     pub resource_object_hex: String,
     pub handle_id: String,
-    pub requested_action: String,
+    pub requested_action: OpenAction,
     pub writable: bool,
 }
 

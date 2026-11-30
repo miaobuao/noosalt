@@ -118,6 +118,9 @@ abstract class GuiBridgeLibApiImplPlatform
   EnrolleePairingDto dco_decode_box_autoadd_enrollee_pairing_dto(dynamic raw);
 
   @protected
+  HttpSchemeDto dco_decode_box_autoadd_http_scheme_dto(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_i_32(dynamic raw);
 
   @protected
@@ -241,6 +244,9 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto dco_decode_grantable_role_dto(dynamic raw);
 
   @protected
+  HandleResourceKindDto dco_decode_handle_resource_kind_dto(dynamic raw);
+
+  @protected
   HttpHostPolicyDecisionDto dco_decode_http_host_policy_decision_dto(
     dynamic raw,
   );
@@ -249,6 +255,9 @@ abstract class GuiBridgeLibApiImplPlatform
   HttpHostPolicyDecisionKindDto dco_decode_http_host_policy_decision_kind_dto(
     dynamic raw,
   );
+
+  @protected
+  HttpSchemeDto dco_decode_http_scheme_dto(dynamic raw);
 
   @protected
   int dco_decode_i_32(dynamic raw);
@@ -264,6 +273,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LargeFileDto dco_decode_large_file_dto(dynamic raw);
+
+  @protected
+  LaunchOriginDto dco_decode_launch_origin_dto(dynamic raw);
 
   @protected
   LaunchTypeDto dco_decode_launch_type_dto(dynamic raw);
@@ -423,6 +435,9 @@ abstract class GuiBridgeLibApiImplPlatform
   NodeStatusDto dco_decode_node_status_dto(dynamic raw);
 
   @protected
+  OpenActionDto dco_decode_open_action_dto(dynamic raw);
+
+  @protected
   OpenDecisionDto dco_decode_open_decision_dto(dynamic raw);
 
   @protected
@@ -472,6 +487,9 @@ abstract class GuiBridgeLibApiImplPlatform
   EnrolleePairingDto? dco_decode_opt_box_autoadd_enrollee_pairing_dto(
     dynamic raw,
   );
+
+  @protected
+  HttpSchemeDto? dco_decode_opt_box_autoadd_http_scheme_dto(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
@@ -913,6 +931,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  HttpSchemeDto sse_decode_box_autoadd_http_scheme_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
@@ -1074,6 +1097,11 @@ abstract class GuiBridgeLibApiImplPlatform
   GrantableRoleDto sse_decode_grantable_role_dto(SseDeserializer deserializer);
 
   @protected
+  HandleResourceKindDto sse_decode_handle_resource_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   HttpHostPolicyDecisionDto sse_decode_http_host_policy_decision_dto(
     SseDeserializer deserializer,
   );
@@ -1082,6 +1110,9 @@ abstract class GuiBridgeLibApiImplPlatform
   HttpHostPolicyDecisionKindDto sse_decode_http_host_policy_decision_kind_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  HttpSchemeDto sse_decode_http_scheme_dto(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -1103,6 +1134,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LargeFileDto sse_decode_large_file_dto(SseDeserializer deserializer);
+
+  @protected
+  LaunchOriginDto sse_decode_launch_origin_dto(SseDeserializer deserializer);
 
   @protected
   LaunchTypeDto sse_decode_launch_type_dto(SseDeserializer deserializer);
@@ -1310,6 +1344,9 @@ abstract class GuiBridgeLibApiImplPlatform
   NodeStatusDto sse_decode_node_status_dto(SseDeserializer deserializer);
 
   @protected
+  OpenActionDto sse_decode_open_action_dto(SseDeserializer deserializer);
+
+  @protected
   OpenDecisionDto sse_decode_open_decision_dto(SseDeserializer deserializer);
 
   @protected
@@ -1369,6 +1406,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   EnrolleePairingDto? sse_decode_opt_box_autoadd_enrollee_pairing_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  HttpSchemeDto? sse_decode_opt_box_autoadd_http_scheme_dto(
     SseDeserializer deserializer,
   );
 
@@ -1946,6 +1988,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_http_scheme_dto(
+    HttpSchemeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -2153,6 +2201,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_handle_resource_kind_dto(
+    HandleResourceKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_http_host_policy_decision_dto(
     HttpHostPolicyDecisionDto self,
     SseSerializer serializer,
@@ -2163,6 +2217,9 @@ abstract class GuiBridgeLibApiImplPlatform
     HttpHostPolicyDecisionKindDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_http_scheme_dto(HttpSchemeDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
@@ -2187,6 +2244,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_large_file_dto(LargeFileDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_launch_origin_dto(
+    LaunchOriginDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_launch_type_dto(LaunchTypeDto self, SseSerializer serializer);
@@ -2441,6 +2504,9 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_node_status_dto(NodeStatusDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_open_action_dto(OpenActionDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_open_decision_dto(
     OpenDecisionDto self,
     SseSerializer serializer,
@@ -2512,6 +2578,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_opt_box_autoadd_enrollee_pairing_dto(
     EnrolleePairingDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_http_scheme_dto(
+    HttpSchemeDto? self,
     SseSerializer serializer,
   );
 

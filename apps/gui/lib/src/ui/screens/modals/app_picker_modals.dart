@@ -643,7 +643,7 @@ sealed class PortalPickResult {
 final class PortalPickedSpaceTarget extends PortalPickResult {
   final String spaceHex;
   final String subpath;
-  final String kind;
+  final HandleResourceKindDto kind;
   final bool writable;
   final bool persistent;
   final String displayName;
@@ -838,7 +838,7 @@ class _PortalPickerDialogState extends State<_PortalPickerDialog> {
         PortalPickedSpaceTarget(
           spaceHex: spaceHex,
           subpath: _currentPath,
-          kind: 'directory',
+          kind: HandleResourceKindDto.directory,
           writable: effectiveWritable,
           persistent: _persistent,
           displayName: folderName,
@@ -852,7 +852,7 @@ class _PortalPickerDialogState extends State<_PortalPickerDialog> {
       PortalPickedSpaceTarget(
         spaceHex: spaceHex,
         subpath: filePath,
-        kind: 'file',
+        kind: HandleResourceKindDto.file,
         writable: effectiveWritable,
         persistent: _persistent,
         displayName: _selectedFileName ?? filePath.split('/').last,

@@ -19,7 +19,7 @@ mod wasm {
     use std::sync::Arc;
 
     use send_wrapper::SendWrapper;
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use space_shell::{
         ShellFsPolicy, ShellSession, TerminalDimensions, TerminalSession, TerminalSessionStatus,
     };
@@ -39,24 +39,113 @@ mod wasm {
         exit_code: i32,
     }
 
-    fn js_nonnegative_u64(raw: f64) -> u64 {
-        if !raw.is_finite() || raw < 1.0 {
-            return 0;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct JsExecResult {
+        stdout: String,
+        stderr: String,
+        exit_code: i32,
+        cwd: String,
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    enum JsVfsErrorCode {
+        NotFound,
+        ReadOnly,
+        PermissionDenied,
+        AlreadyExists,
+        Conflict,
+        Cancelled,
+        Unsupported,
+        NotADirectory,
+        IsADirectory,
+        InvalidPath,
+        InvalidInput,
+        SessionInvalidated,
+        MissingObject,
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(Deserialize)]
+    struct JsVfsErrorWire {
+        #[serde(default)]
+        code: Option<JsVfsErrorCode>,
+        #[serde(default)]
+        message: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Deserialize)]
+    enum JsVfsNodeKind {
+        #[serde(alias = "directory", alias = "dir")]
+        Directory,
+        #[serde(alias = "append_log", alias = "appendLog")]
+        AppendLog,
+        #[serde(alias = "file")]
+        File,
+    }
+
+    impl From<JsVfsNodeKind> for VfsNodeKind {
+        fn from(kind: JsVfsNodeKind) -> Self {
+            match kind {
+                JsVfsNodeKind::Directory => Self::Directory,
+                JsVfsNodeKind::AppendLog => Self::AppendLog,
+                JsVfsNodeKind::File => Self::File,
+            }
         }
-        let bits = raw.to_bits();
-        let exp = u32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
-        let Some(shift) = exp.checked_sub(1023) else {
-            return 0;
-        };
-        if shift >= 64 {
-            return u64::MAX;
-        }
-        let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
-        if shift >= 52 {
-            mantissa << (shift - 52)
-        } else {
-            mantissa >> (52 - shift)
-        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct JsVfsStatWire {
+        kind: JsVfsNodeKind,
+        size: u64,
+        readonly: bool,
+        #[serde(default, alias = "version_hex")]
+        version_hex: Option<String>,
+        #[serde(default, alias = "resource_hex")]
+        resource_hex: Option<String>,
+        #[serde(default, alias = "entry_hex")]
+        entry_hex: Option<String>,
+        #[serde(default, alias = "write_policy")]
+        write_policy: Option<VfsWritePolicy>,
+        #[serde(default, alias = "creator_user_hex")]
+        creator_user_hex: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct JsVfsDirEntryWire {
+        name: VfsSegment,
+        kind: JsVfsNodeKind,
+        size: u64,
+        readonly: bool,
+        #[serde(default, alias = "version_hex")]
+        version_hex: Option<String>,
+        #[serde(default, alias = "resource_hex")]
+        resource_hex: Option<String>,
+        #[serde(default, alias = "entry_hex")]
+        entry_hex: Option<String>,
+        #[serde(default, alias = "write_policy")]
+        write_policy: Option<VfsWritePolicy>,
+        #[serde(default, alias = "creator_user_hex")]
+        creator_user_hex: Option<String>,
+    }
+
+    fn decode_js_json<T: serde::de::DeserializeOwned>(
+        val: &JsValue,
+        context: &str,
+    ) -> Result<T, VfsError> {
+        let json = js_sys::JSON::stringify(val)
+            .ok()
+            .and_then(|s| s.as_string())
+            .ok_or_else(|| VfsError::Backend(format!("{context}: non-serializable JS value")))?;
+        serde_json::from_str(&json).map_err(|e| VfsError::Backend(format!("{context}: {e}")))
+    }
+
+    fn encode_js_json<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
+        let json = serde_json::to_string(value).map_err(|e| JsError::new(&e.to_string()))?;
+        js_sys::JSON::parse(&json).map_err(|e| JsError::new(&format!("{e:?}")))
     }
 
     fn method(obj: &js_sys::Object, name: &str) -> Option<js_sys::Function> {
@@ -65,67 +154,41 @@ mod wasm {
     }
 
     fn map_js_vfs_error(err: &JsValue) -> VfsError {
-        let code = js_sys::Reflect::get(err, &JsValue::from_str("code"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_default();
-        let msg = js_sys::Reflect::get(err, &JsValue::from_str("message"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .or_else(|| err.as_string())
+        if let Some(msg) = err.as_string() {
+            return VfsError::Backend(msg);
+        }
+        let fallback_msg = err
+            .dyn_ref::<js_sys::Error>()
+            .and_then(|e| e.message().as_string())
             .unwrap_or_else(|| "vfs bridge error".to_owned());
-        match code.as_str() {
-            "NotFound" => VfsError::NotFound,
-            "ReadOnly" => VfsError::ReadOnly,
-            "PermissionDenied" => VfsError::PermissionDenied,
-            "AlreadyExists" => VfsError::AlreadyExists,
-            "Conflict" => VfsError::Conflict,
-            "Cancelled" => VfsError::Cancelled,
-            "Unsupported" => VfsError::Unsupported,
-            "NotADirectory" => VfsError::NotADirectory,
-            "IsADirectory" => VfsError::IsADirectory,
-            "InvalidPath" => VfsError::InvalidPath,
-            "InvalidInput" => VfsError::InvalidInput(msg),
-            "SessionInvalidated" => VfsError::SessionInvalidated,
-            "MissingObject" => VfsError::MissingObject,
-            _ => VfsError::Backend(msg),
-        }
-    }
-
-    fn parse_node_kind(raw: &str) -> Result<VfsNodeKind, VfsError> {
-        match raw {
-            "Directory" | "directory" | "dir" => Ok(VfsNodeKind::Directory),
-            "AppendLog" | "append_log" | "appendLog" => Ok(VfsNodeKind::AppendLog),
-            "File" | "file" => Ok(VfsNodeKind::File),
-            other => Err(VfsError::Backend(format!("unknown vfs kind '{other}'"))),
-        }
-    }
-
-    fn parse_write_policy(obj: &JsValue) -> Option<VfsWritePolicy> {
-        let raw = js_sys::Reflect::get(obj, &JsValue::from_str("write_policy"))
+        let Some(wire) = js_sys::JSON::stringify(err)
             .ok()
-            .and_then(|v| v.as_string())
-            .or_else(|| {
-                js_sys::Reflect::get(obj, &JsValue::from_str("writePolicy"))
-                    .ok()
-                    .and_then(|v| v.as_string())
-            })?;
-        VfsWritePolicy::from_wire(&raw)
+            .and_then(|s| s.as_string())
+            .and_then(|raw| serde_json::from_str::<JsVfsErrorWire>(&raw).ok())
+        else {
+            return VfsError::Backend(fallback_msg);
+        };
+        let msg = wire.message.unwrap_or(fallback_msg);
+        match wire.code {
+            Some(JsVfsErrorCode::NotFound) => VfsError::NotFound,
+            Some(JsVfsErrorCode::ReadOnly) => VfsError::ReadOnly,
+            Some(JsVfsErrorCode::PermissionDenied) => VfsError::PermissionDenied,
+            Some(JsVfsErrorCode::AlreadyExists) => VfsError::AlreadyExists,
+            Some(JsVfsErrorCode::Conflict) => VfsError::Conflict,
+            Some(JsVfsErrorCode::Cancelled) => VfsError::Cancelled,
+            Some(JsVfsErrorCode::Unsupported) => VfsError::Unsupported,
+            Some(JsVfsErrorCode::NotADirectory) => VfsError::NotADirectory,
+            Some(JsVfsErrorCode::IsADirectory) => VfsError::IsADirectory,
+            Some(JsVfsErrorCode::InvalidPath) => VfsError::InvalidPath,
+            Some(JsVfsErrorCode::InvalidInput) => VfsError::InvalidInput(msg),
+            Some(JsVfsErrorCode::SessionInvalidated) => VfsError::SessionInvalidated,
+            Some(JsVfsErrorCode::MissingObject) => VfsError::MissingObject,
+            Some(JsVfsErrorCode::Other) | None => VfsError::Backend(msg),
+        }
     }
 
     fn write_policy_wire(policy: VfsWritePolicy) -> std::borrow::Cow<'static, str> {
         policy.to_wire()
-    }
-
-    fn read_optional_string(obj: &JsValue, snake: &str, camel: &str) -> Option<String> {
-        js_sys::Reflect::get(obj, &JsValue::from_str(snake))
-            .ok()
-            .and_then(|v| v.as_string())
-            .or_else(|| {
-                js_sys::Reflect::get(obj, &JsValue::from_str(camel))
-                    .ok()
-                    .and_then(|v| v.as_string())
-            })
     }
 
     struct JsNamespaceMethods {
@@ -201,34 +264,17 @@ mod wasm {
                 let val = self
                     .apply_js(&self.methods.stat, &[JsValue::from_str(path.as_str())])
                     .await?;
-                let kind_raw = js_sys::Reflect::get(&val, &JsValue::from_str("kind"))
-                    .ok()
-                    .and_then(|v| v.as_string())
-                    .ok_or_else(|| VfsError::Backend("stat result missing kind".into()))?;
-                let size = js_nonnegative_u64(
-                    js_sys::Reflect::get(&val, &JsValue::from_str("size"))
-                        .ok()
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                );
-                let readonly = js_sys::Reflect::get(&val, &JsValue::from_str("readonly"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let wire: JsVfsStatWire = decode_js_json(&val, "invalid stat result")?;
                 Ok(VfsStat {
                     path: path.clone(),
-                    kind: parse_node_kind(&kind_raw)?,
-                    size,
-                    readonly,
-                    version_hex: read_optional_string(&val, "version_hex", "versionHex"),
-                    resource_hex: read_optional_string(&val, "resource_hex", "resourceHex"),
-                    entry_hex: read_optional_string(&val, "entry_hex", "entryHex"),
-                    write_policy: parse_write_policy(&val),
-                    creator_user_hex: read_optional_string(
-                        &val,
-                        "creator_user_hex",
-                        "creatorUserHex",
-                    ),
+                    kind: wire.kind.into(),
+                    size: wire.size,
+                    readonly: wire.readonly,
+                    version_hex: wire.version_hex,
+                    resource_hex: wire.resource_hex,
+                    entry_hex: wire.entry_hex,
+                    write_policy: wire.write_policy,
+                    creator_user_hex: wire.creator_user_hex,
                 })
             })
         }
@@ -241,47 +287,22 @@ mod wasm {
                 let val = self
                     .apply_js(&self.methods.readdir, &[JsValue::from_str(path.as_str())])
                     .await?;
-                let arr: js_sys::Array = val
-                    .dyn_into()
-                    .map_err(|_| VfsError::Backend("readdir did not return an array".into()))?;
-                let mut out = Vec::with_capacity(usize::try_from(arr.length()).unwrap_or(0));
-                for item in arr.iter() {
-                    let raw_name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
-                        .ok()
-                        .and_then(|v| v.as_string())
-                        .ok_or_else(|| VfsError::Backend("readdir entry missing name".into()))?;
-                    let name = VfsSegment::parse(&raw_name)?;
-                    let kind_raw = js_sys::Reflect::get(&item, &JsValue::from_str("kind"))
-                        .ok()
-                        .and_then(|v| v.as_string())
-                        .ok_or_else(|| VfsError::Backend("readdir entry missing kind".into()))?;
-                    let size = js_nonnegative_u64(
-                        js_sys::Reflect::get(&item, &JsValue::from_str("size"))
-                            .ok()
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                    );
-                    let readonly = js_sys::Reflect::get(&item, &JsValue::from_str("readonly"))
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    out.push(VfsDirEntry {
-                        name,
-                        kind: parse_node_kind(&kind_raw)?,
-                        size,
-                        readonly,
-                        version_hex: read_optional_string(&item, "version_hex", "versionHex"),
-                        resource_hex: read_optional_string(&item, "resource_hex", "resourceHex"),
-                        entry_hex: read_optional_string(&item, "entry_hex", "entryHex"),
-                        write_policy: parse_write_policy(&item),
-                        creator_user_hex: read_optional_string(
-                            &item,
-                            "creator_user_hex",
-                            "creatorUserHex",
-                        ),
-                    });
-                }
-                Ok(out)
+                let entries: Vec<JsVfsDirEntryWire> =
+                    decode_js_json(&val, "invalid readdir result")?;
+                Ok(entries
+                    .into_iter()
+                    .map(|e| VfsDirEntry {
+                        name: e.name,
+                        kind: e.kind.into(),
+                        size: e.size,
+                        readonly: e.readonly,
+                        version_hex: e.version_hex,
+                        resource_hex: e.resource_hex,
+                        entry_hex: e.entry_hex,
+                        write_policy: e.write_policy,
+                        creator_user_hex: e.creator_user_hex,
+                    })
+                    .collect())
             })
         }
 
@@ -480,12 +501,13 @@ mod wasm {
                     .execute_with_policy(parsed_cwd.as_ref(), &command, policy)
                     .await;
                 drop(guard);
-                let obj = js_sys::Object::new();
-                js_sys::Reflect::set(&obj, &"stdout".into(), &JsValue::from_str(&out.stdout))?;
-                js_sys::Reflect::set(&obj, &"stderr".into(), &JsValue::from_str(&out.stderr))?;
-                js_sys::Reflect::set(&obj, &"exitCode".into(), &JsValue::from(out.exit_code))?;
-                js_sys::Reflect::set(&obj, &"cwd".into(), &JsValue::from_str(out.cwd.as_str()))?;
-                Ok(obj.into())
+                encode_js_json(&JsExecResult {
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                    exit_code: out.exit_code,
+                    cwd: out.cwd.as_str().to_owned(),
+                })
+                .map_err(JsValue::from)
             })
         }
 
@@ -720,8 +742,7 @@ mod wasm {
                     exit_code: r.exit_code,
                 })
                 .collect();
-            let json = serde_json::to_string(&list).map_err(|e| JsError::new(&e.to_string()))?;
-            js_sys::JSON::parse(&json).map_err(|e| JsError::new(&format!("{e:?}")))
+            encode_js_json(&list)
         }
 
         pub fn invalidate(&self) {
@@ -878,6 +899,37 @@ mod wasm {
                     .as_string()
                     .unwrap()
                     .contains("queued-ok")
+            );
+        }
+
+        #[wasm_bindgen_test]
+        fn js_vfs_wire_rejects_missing_required_fields_and_maps_error_codes() {
+            let missing_readonly = js_sys::JSON::parse(r#"{"kind":"File","size":12}"#).unwrap();
+            assert!(decode_js_json::<JsVfsStatWire>(&missing_readonly, "stat").is_err());
+
+            let missing_size = js_sys::JSON::parse(r#"{"kind":"File","readonly":false}"#).unwrap();
+            assert!(decode_js_json::<JsVfsStatWire>(&missing_size, "stat").is_err());
+
+            let bad_kind =
+                js_sys::JSON::parse(r#"{"kind":"Symlink","size":0,"readonly":true}"#).unwrap();
+            assert!(decode_js_json::<JsVfsStatWire>(&bad_kind, "stat").is_err());
+
+            let not_found =
+                js_sys::JSON::parse(r#"{"code":"NotFound","message":"missing"}"#).unwrap();
+            assert_eq!(map_js_vfs_error(&not_found), VfsError::NotFound);
+
+            let invalid_input =
+                js_sys::JSON::parse(r#"{"code":"InvalidInput","message":"bad arg"}"#).unwrap();
+            assert_eq!(
+                map_js_vfs_error(&invalid_input),
+                VfsError::InvalidInput("bad arg".to_owned())
+            );
+
+            let unknown =
+                js_sys::JSON::parse(r#"{"code":"FutureError","message":"opaque"}"#).unwrap();
+            assert_eq!(
+                map_js_vfs_error(&unknown),
+                VfsError::Backend("opaque".to_owned())
             );
         }
     }

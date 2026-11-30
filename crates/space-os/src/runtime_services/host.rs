@@ -6,6 +6,7 @@ use std::fs::OpenOptions;
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
+use std::num::NonZeroU16;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,14 +33,14 @@ use super::accounts::{
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
 use super::error::{ClientError, ClientErrorCode};
-use super::grants::HandleResourceKind;
+use super::grants::{HandleResourceKind, HttpEndpointScheme};
 use super::manifest::{
     DomainKind, GrantedCapability, KernelContract, LaunchType, UnitActivation, UnitKind,
 };
 use super::media::SafeRasterImage;
 use super::member_profiles;
 use super::model::*;
-use super::open::{MatchTier, OpenDecision as CoreOpenDecision};
+use super::open::{MatchTier, OpenAction, OpenDecision as CoreOpenDecision};
 use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
 use super::process::{
     CommittedOpenOutcome as ProcCommittedOpenOutcome, LaunchedProcess,
@@ -355,11 +356,12 @@ fn rand_32() -> Result<[u8; 32], ClientError> {
     Ok(out)
 }
 
-fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
-    let bytes = hex::decode(raw.trim())
-        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
-    bytes
-        .try_into()
+fn parse_id_hex<T, E>(
+    raw: &str,
+    label: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, ClientError> {
+    parse(raw)
         .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
 }
 
@@ -667,6 +669,44 @@ fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
     }
 }
 
+fn map_open_action(action: OpenAction) -> OpenActionKind {
+    match action {
+        OpenAction::View => OpenActionKind::View,
+        OpenAction::Edit => OpenActionKind::Edit,
+    }
+}
+
+fn unmap_open_action(action: OpenActionKind) -> OpenAction {
+    match action {
+        OpenActionKind::View => OpenAction::View,
+        OpenActionKind::Edit => OpenAction::Edit,
+    }
+}
+
+fn unmap_handle_resource_kind(kind: HandleResourceKindInfo) -> HandleResourceKind {
+    match kind {
+        HandleResourceKindInfo::File => HandleResourceKind::File,
+        HandleResourceKindInfo::Directory => HandleResourceKind::Directory,
+    }
+}
+
+fn unmap_http_scheme(scheme: HttpSchemeKind) -> HttpEndpointScheme {
+    match scheme {
+        HttpSchemeKind::Http => HttpEndpointScheme::Http,
+        HttpSchemeKind::Https => HttpEndpointScheme::Https,
+    }
+}
+
+fn unmap_launch_origin(origin: LaunchOriginKind) -> super::instances::LaunchOrigin {
+    match origin {
+        LaunchOriginKind::Sidebar => super::instances::LaunchOrigin::Sidebar,
+        LaunchOriginKind::DerivedIntent => super::instances::LaunchOrigin::DerivedIntent,
+        LaunchOriginKind::Launcher => super::instances::LaunchOrigin::Launcher,
+        LaunchOriginKind::Companion => super::instances::LaunchOrigin::Companion,
+        LaunchOriginKind::SystemRestore => super::instances::LaunchOrigin::SystemRestore,
+    }
+}
+
 fn map_open_target(t: ProcOpenTargetInfo) -> OpenTargetInfo {
     OpenTargetInfo {
         handle_id: t.handle_id,
@@ -674,7 +714,7 @@ fn map_open_target(t: ProcOpenTargetInfo) -> OpenTargetInfo {
         display_path: t.display_path,
         name: t.name,
         mime: t.mime,
-        action: t.action,
+        action: map_open_action(t.action),
         writable: t.writable,
     }
 }
@@ -1690,7 +1730,7 @@ pub async fn retire_device(
 ) -> Result<ManagementActionResult, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let device = DeviceId::from_bytes(parse_hex_32(&device_hex, "device")?);
+        let device = parse_id_hex(&device_hex, "device", DeviceId::from_hex)?;
         let rec = fabric
             .retire_device(device)
             .await
@@ -1903,7 +1943,7 @@ pub async fn approve_pairing(
 ) -> Result<ApproverPairingInfo, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let ceremony = parse_id_hex(&ceremony_hex, "ceremony", PairingCeremonyId::from_hex)?;
         let p = fabric
             .approve_pairing(ceremony)
             .await
@@ -1919,7 +1959,7 @@ pub async fn reject_pairing(
 ) -> Result<ApproverPairingInfo, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let ceremony = parse_id_hex(&ceremony_hex, "ceremony", PairingCeremonyId::from_hex)?;
         let p = fabric
             .reject_pairing(ceremony)
             .await
@@ -1932,7 +1972,7 @@ pub async fn reject_pairing(
 pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let ceremony = parse_id_hex(&ceremony_hex, "ceremony", PairingCeremonyId::from_hex)?;
         fabric
             .dismiss_pairing(ceremony)
             .await
@@ -2044,7 +2084,7 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
 
 pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
         let (_, pm) = get_node_vfs(node_id)?;
         let owner = fabric
@@ -2076,7 +2116,7 @@ async fn require_space_icon_maintainer(
     fabric: &Arc<dyn FabricFacade>,
     space_hex: &str,
 ) -> Result<(SpaceId, peer_fabric::DomainInfoSnapshot), ClientError> {
-    let space = SpaceId::from_bytes(parse_hex_32(space_hex, "space")?);
+    let space = parse_id_hex(space_hex, "space", SpaceId::from_hex)?;
     let info = fabric
         .domain_info(space.default_domain())
         .await
@@ -2189,7 +2229,7 @@ pub async fn cancel_pending_invitation(
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let invitation = InvitationId::from_bytes(parse_hex_32(&invitation_hex, "invitation")?);
+        let invitation = parse_id_hex(&invitation_hex, "invitation", InvitationId::from_hex)?;
         fabric
             .cancel_pending_invitation(invitation)
             .await
@@ -2283,7 +2323,7 @@ pub async fn proc_spawn_service_unit(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
             None => None,
         };
         let (_, launched) = pm
@@ -2354,7 +2394,7 @@ pub async fn portal_list_space_picker_entries(
 ) -> Result<Vec<SpacePickerEntryInfo>, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let target_space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
         pm.list_space_picker_entries(target_space, &subpath)
             .await
             .map_err(|e| ClientError::from_vfs("list space picker entries", &e))
@@ -2371,16 +2411,15 @@ pub async fn portal_grant_picked_space_handle(
     pid: u64,
     space_hex: String,
     subpath: String,
-    kind: String,
+    kind: HandleResourceKindInfo,
     writable: bool,
     persistent: bool,
     display_name_override: Option<String>,
 ) -> Result<PickedHandleOutcomeInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
-        let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
-        let parsed_kind = HandleResourceKind::parse(&kind)
-            .map_err(|e| ClientError::from_vfs("picked handle kind", &e))?;
+        let target_space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
+        let parsed_kind = unmap_handle_resource_kind(kind);
         let outcome = pm
             .grant_picked_space_handle(
                 pid,
@@ -2522,13 +2561,13 @@ pub async fn sys_resolve_open(
     node_id: u64,
     caller_pid: u64,
     path: String,
-    action: String,
+    action: OpenActionKind,
     force_chooser: bool,
 ) -> Result<OpenResolutionInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
         let res = pm
-            .resolve_open(caller_pid, &path, &action, force_chooser)
+            .resolve_open(caller_pid, &path, unmap_open_action(action), force_chooser)
             .await
             .map_err(|e| ClientError::from_vfs("resolve open", &e))?;
         Ok(OpenResolutionInfo {
@@ -2536,7 +2575,7 @@ pub async fn sys_resolve_open(
             file_name: res.file_name,
             mime: res.mime,
             extension: res.extension,
-            action: res.action,
+            action: map_open_action(res.action),
             writable: res.writable,
             decision: match res.decision {
                 CoreOpenDecision::AutoLaunch(target) => {
@@ -2586,7 +2625,7 @@ pub async fn sys_commit_open(
     caller_pid: u64,
     desktop_pid: u64,
     path: String,
-    action: String,
+    action: OpenActionKind,
     target_app_id: String,
     target_source_space_hex: Option<String>,
     save_binding: Option<SaveBindingSpec>,
@@ -2604,7 +2643,7 @@ pub async fn sys_commit_open(
                 caller_pid,
                 desktop_pid,
                 &path,
-                &action,
+                unmap_open_action(action),
                 &target_app_id,
                 target_source_space_hex.as_deref(),
                 save_binding,
@@ -2846,7 +2885,7 @@ pub async fn bindings_set_privileged_contract(
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
         pm.set_privileged_contract_binding(
             space,
             unmap_binding_scope(scope),
@@ -2869,7 +2908,7 @@ pub async fn bindings_clear_privileged_contract(
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
         if !super::bindings::is_local_only_binding(BindingMatchKind::Contract, &contract) {
             return Err(ClientError::invalid_input(
                 "contract is not a privileged local-only surface contract",
@@ -2890,13 +2929,13 @@ pub async fn bindings_clear_privileged_contract(
 pub async fn proc_check_http_target(
     node_id: u64,
     pid: u64,
-    scheme: String,
+    scheme: HttpSchemeKind,
     host: String,
-    port: u16,
+    port: NonZeroU16,
 ) -> Result<HttpHostPolicyDecision, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
-        pm.check_process_http_target(pid, &scheme, &host, port)
+        pm.check_process_http_target(pid, unmap_http_scheme(scheme), &host, port)
             .await
             .map_err(|e| ClientError::from_vfs("check http target", &e))
     })
@@ -2910,7 +2949,7 @@ pub async fn merge_app_data_conflicts(
 ) -> Result<u64, ClientError> {
     run_on_runtime(async move {
         let fabric = get_node(node_id)?;
-        let domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domain")?);
+        let domain = parse_id_hex(&domain_hex, "domain", AccessDomainId::from_hex)?;
         let merged = crate::vfs::merge_app_data_conflicts(&fabric, domain, &domain_local_key)
             .await
             .map_err(|e| ClientError::from_vfs("merge app data conflicts", &e))?;
@@ -2968,7 +3007,7 @@ pub async fn proc_spawn_instance_in_domain(
     target_space_hex: Option<String>,
     source_space_hex: Option<String>,
     app_id: String,
-    launch_origin: String,
+    launch_origin: LaunchOriginKind,
     source_surface: Option<String>,
     focus_grant: Option<String>,
     seat_epoch: Option<u64>,
@@ -2980,16 +3019,10 @@ pub async fn proc_spawn_instance_in_domain(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
             None => None,
         };
-        let origin = match launch_origin.as_str() {
-            "sidebar" => super::instances::LaunchOrigin::Sidebar,
-            "derived_intent" => super::instances::LaunchOrigin::DerivedIntent,
-            "companion" => super::instances::LaunchOrigin::Companion,
-            "system_restore" => super::instances::LaunchOrigin::SystemRestore,
-            _ => super::instances::LaunchOrigin::Launcher,
-        };
+        let origin = unmap_launch_origin(launch_origin);
         let (launched, ev) = pm
             .spawn_instance_in_domain(
                 workbench_pid,
@@ -3084,7 +3117,7 @@ pub async fn proc_list_installed_in_domain(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(hex_str) => Some(SpaceId::from_bytes(parse_hex_32(hex_str, "target_space")?)),
+            Some(hex_str) => Some(parse_id_hex(hex_str, "target_space", SpaceId::from_hex)?),
             None => None,
         };
         let list = pm

@@ -105,7 +105,7 @@ String localizePermissionTarget(
       target.key ?? '',
     ),
     PermissionTargetKindDto.httpEndpoint => l10n.permissionTargetHttpEndpoint(
-      '${target.scheme ?? 'https'}://${target.host ?? ''}:${target.port ?? 443}',
+      '${target.scheme == HttpSchemeDto.http ? 'http' : 'https'}://${target.host ?? ''}:${target.port ?? 443}',
     ),
     PermissionTargetKindDto.handle => () {
       final name = (handle?.displayName.isNotEmpty == true)
@@ -190,7 +190,7 @@ class _CapabilityGrantDialogState extends State<_CapabilityGrantDialog> {
     PermissionTargetKindDto.capability => Icons.verified_user_outlined,
     PermissionTargetKindDto.httpEndpoint => Icons.public_rounded,
     PermissionTargetKindDto.handle =>
-      widget.handle?.kind == 'directory'
+      widget.handle?.kind == HandleResourceKindDto.directory
           ? Icons.folder_shared_outlined
           : Icons.insert_drive_file_outlined,
   };

@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
@@ -19,9 +19,7 @@ use space_os::runtime_services::member_profiles::{
     initialize_default_display_name, member_avatar_vfs_path, read_default_display_name,
     read_space_member_profiles, read_verified_self_avatar,
 };
-use space_os::vfs::{
-    SchemaVersionV1, SpaceVfsBackend, ensure_domain_five_partitions, ensure_etc_members_layout,
-};
+use space_os::vfs::{SpaceVfsBackend, ensure_domain_five_partitions, ensure_etc_members_layout};
 use space_os::{SpaceName, SpaceOs};
 use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
 
@@ -220,16 +218,15 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
         .await
         .expect("write personal avatar");
     let entry = SpaceMemberProfileEntry {
-        schema_version: SchemaVersionV1,
         profile_rev: 2,
         display_name: Some("Alice Updated".into()),
         avatar: Some(MemberAvatarMeta {
             digest: safe_img.digest,
-            mime: safe_img.mime.as_str().to_owned(),
-            width: safe_img.width,
-            height: safe_img.height,
-            size_bytes: safe_img.size_bytes,
-            frames: safe_img.frames,
+            mime: safe_img.mime,
+            width: NonZeroU32::new(safe_img.width).expect("nz width"),
+            height: NonZeroU32::new(safe_img.height).expect("nz height"),
+            size_bytes: NonZeroU64::new(safe_img.size_bytes).expect("nz size"),
+            frames: NonZeroU32::new(safe_img.frames).expect("nz frames"),
             animated: safe_img.animated,
         }),
         custom_name_for_space: false,
@@ -239,7 +236,7 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     personal_backend
         .append_log(
             &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("profiles path"),
-            &serde_json::to_vec(&entry).expect("json"),
+            &entry.encode_v1().expect("json"),
         )
         .await
         .expect("append personal profile");
@@ -286,7 +283,7 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     alice_shared
         .append_log(
             &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
-            &serde_json::to_vec(&entry).expect("json"),
+            &entry.encode_v1().expect("json"),
         )
         .await
         .expect("alice appends profile");
@@ -320,7 +317,6 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
 
     // Bob can append his own profile entry cleanly, and Alice sees both after sync.
     let bob_entry = SpaceMemberProfileEntry {
-        schema_version: SchemaVersionV1,
         profile_rev: 1,
         display_name: Some("Bob Editor".into()),
         avatar: None,
@@ -331,7 +327,7 @@ async fn etc_members_vfs_enforces_author_only_avatars_viewer_denial_and_host_sel
     bob_shared
         .append_log(
             &VfsPath::parse(SPACE_MEMBER_PROFILES_PATH).expect("p"),
-            &serde_json::to_vec(&bob_entry).expect("json"),
+            &bob_entry.encode_v1().expect("json"),
         )
         .await
         .expect("bob appends own profile");

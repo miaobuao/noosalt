@@ -8,6 +8,7 @@
 //! - Onboarding/recovery initial display-name write into Personal Space `/etc/members/profiles`
 
 use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
@@ -17,7 +18,7 @@ use space_vfs::{VfsBackend, VfsError, VfsLogEvent, VfsLogReadDirection, VfsNodeK
 use super::error::{ClientError, ClientErrorCode};
 use super::media::{self, ContentDigest, SafeImageBounds, SafeRasterImage, SafeRasterMime};
 use crate::vfs::{
-    SchemaVersionV1, SpaceVfsBackend, ensure_etc_members_layout, resolve_member_avatars_dir,
+    SpaceVfsBackend, VersionedJson, ensure_etc_members_layout, resolve_member_avatars_dir,
     resolve_member_profiles_log,
 };
 
@@ -31,43 +32,126 @@ const MAX_PROFILE_LOG_PAGES: usize = 100;
 
 /// Lightweight avatar pointer embedded in `/etc/members/profiles`.
 /// The binary image itself lives in `/etc/members/avatars/<author_hex>-<alg>-<digest_hex>`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Deliberately omits `serde::Deserialize` on the public domain type; persisted records decode
+/// strictly through [`SpaceMemberProfileEntry::decode_v1`] and [`VersionedJson::decode_v1`].
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberAvatarMeta {
     pub digest: ContentDigest,
-    pub mime: String,
-    pub width: u32,
-    pub height: u32,
-    pub size_bytes: u64,
-    pub frames: u32,
+    pub mime: SafeRasterMime,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
+    pub size_bytes: NonZeroU64,
+    pub frames: NonZeroU32,
     pub animated: bool,
 }
 
 impl MemberAvatarMeta {
     pub fn validate(&self) -> bool {
-        SafeRasterMime::parse(&self.mime).is_some()
-            && SafeImageBounds::AVATAR_DEFAULT
-                .validate_dimensions(self.size_bytes, self.width, self.height, self.frames)
-                .is_ok()
+        SafeImageBounds::AVATAR_DEFAULT
+            .validate_dimensions(
+                self.size_bytes.get(),
+                self.width.get(),
+                self.height.get(),
+                self.frames.get(),
+            )
+            .is_ok()
     }
 }
 
 /// Author-owned Space member profile record stored in `/etc/members/profiles` (`SubkeyAuthorOnly`).
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Deliberately omits `serde::Deserialize` so callers cannot bypass [`VersionedJson::decode_v1`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SpaceMemberProfileEntry {
-    #[serde(default)]
-    pub schema_version: SchemaVersionV1,
-    #[serde(default)]
     pub profile_rev: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<MemberAvatarMeta>,
-    #[serde(default)]
     pub custom_name_for_space: bool,
-    #[serde(default)]
     pub custom_avatar_for_space: bool,
-    #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct MemberAvatarMetaWire {
+    digest: ContentDigest,
+    mime: SafeRasterMime,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    size_bytes: NonZeroU64,
+    frames: NonZeroU32,
+    animated: bool,
+}
+
+impl From<MemberAvatarMetaWire> for MemberAvatarMeta {
+    fn from(wire: MemberAvatarMetaWire) -> Self {
+        Self {
+            digest: wire.digest,
+            mime: wire.mime,
+            width: wire.width,
+            height: wire.height,
+            size_bytes: wire.size_bytes,
+            frames: wire.frames,
+            animated: wire.animated,
+        }
+    }
+}
+
+impl From<&MemberAvatarMeta> for MemberAvatarMetaWire {
+    fn from(meta: &MemberAvatarMeta) -> Self {
+        Self {
+            digest: meta.digest,
+            mime: meta.mime,
+            width: meta.width,
+            height: meta.height,
+            size_bytes: meta.size_bytes,
+            frames: meta.frames,
+            animated: meta.animated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct SpaceMemberProfileEntryWire {
+    #[serde(default)]
+    profile_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar: Option<MemberAvatarMetaWire>,
+    #[serde(default)]
+    custom_name_for_space: bool,
+    #[serde(default)]
+    custom_avatar_for_space: bool,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+impl SpaceMemberProfileEntry {
+    pub fn decode_v1(bytes: &[u8]) -> Result<Self, VfsError> {
+        let wire: SpaceMemberProfileEntryWire =
+            VersionedJson::decode_v1(bytes, "invalid member profile entry")?;
+        Ok(Self {
+            profile_rev: wire.profile_rev,
+            display_name: wire.display_name,
+            avatar: wire.avatar.map(Into::into),
+            custom_name_for_space: wire.custom_name_for_space,
+            custom_avatar_for_space: wire.custom_avatar_for_space,
+            updated_at_ms: wire.updated_at_ms,
+        })
+    }
+
+    pub fn encode_v1(&self) -> Result<Vec<u8>, VfsError> {
+        let wire = SpaceMemberProfileEntryWire {
+            profile_rev: self.profile_rev,
+            display_name: self.display_name.clone(),
+            avatar: self.avatar.as_ref().map(Into::into),
+            custom_name_for_space: self.custom_name_for_space,
+            custom_avatar_for_space: self.custom_avatar_for_space,
+            updated_at_ms: self.updated_at_ms,
+        };
+        VersionedJson::encode_v1(&wire)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,7 +282,7 @@ pub fn reduce_profile_events(
         let Some(body) = ev.body() else {
             continue;
         };
-        let Ok(mut parsed) = serde_json::from_slice::<SpaceMemberProfileEntry>(body) else {
+        let Ok(mut parsed) = SpaceMemberProfileEntry::decode_v1(body) else {
             continue;
         };
         parsed.display_name = match normalize_member_name(parsed.display_name.as_deref()) {
@@ -398,7 +482,6 @@ pub async fn initialize_default_display_name(
     let log_path = VfsPath::parse(SPACE_MEMBER_PROFILES_PATH)
         .map_err(|e| ClientError::from_vfs("parse member profiles path", &e))?;
     let entry = SpaceMemberProfileEntry {
-        schema_version: SchemaVersionV1,
         profile_rev: 1,
         display_name: normalized,
         avatar: None,
@@ -406,8 +489,9 @@ pub async fn initialize_default_display_name(
         custom_avatar_for_space: false,
         updated_at_ms: now_ms,
     };
-    let body = serde_json::to_vec(&entry)
-        .map_err(|e| ClientError::internal(format!("serialize member profile entry: {e}")))?;
+    let body = entry
+        .encode_v1()
+        .map_err(|e| ClientError::from_vfs("serialize member profile entry", &e))?;
     backend
         .append_log(&log_path, &body)
         .await
@@ -437,6 +521,68 @@ mod tests {
     }
 
     #[test]
+    fn member_profile_entry_version_gate_and_avatar_type_narrowing() {
+        let valid = SpaceMemberProfileEntry {
+            profile_rev: 3,
+            display_name: Some("Alice".into()),
+            avatar: Some(MemberAvatarMeta {
+                digest: ContentDigest::blake3_hash(b"avatar"),
+                mime: SafeRasterMime::Png,
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(64).unwrap(),
+                size_bytes: NonZeroU64::new(1024).unwrap(),
+                frames: NonZeroU32::new(1).unwrap(),
+                animated: false,
+            }),
+            custom_name_for_space: false,
+            custom_avatar_for_space: false,
+            updated_at_ms: 42,
+        };
+        let encoded = valid.encode_v1().expect("encode v1");
+        assert_eq!(
+            SpaceMemberProfileEntry::decode_v1(&encoded).expect("decode v1"),
+            valid
+        );
+
+        // Version 2 fails closed with VersionTooNew.
+        assert!(matches!(
+            SpaceMemberProfileEntry::decode_v1(br#"{"schema_version":2,"profile_rev":1}"#),
+            Err(VfsError::VersionTooNew {
+                found: Some(f),
+                supported: s,
+            }) if f.get() == 2 && s.get() == 1
+        ));
+
+        // Version 0 and missing schema_version fail closed with Backend (corrupt), never VersionTooNew.
+        assert!(matches!(
+            SpaceMemberProfileEntry::decode_v1(br#"{"schema_version":0,"profile_rev":1}"#),
+            Err(VfsError::Backend(_))
+        ));
+        assert!(matches!(
+            SpaceMemberProfileEntry::decode_v1(br#"{"profile_rev":1,"display_name":"NoVer"}"#),
+            Err(VfsError::Backend(_))
+        ));
+
+        // Non-raster MIME and zero dimensions are rejected at deserialization.
+        let svg_avatar = format!(
+            r#"{{"schema_version":1,"profile_rev":1,"avatar":{{"digest":"{}","mime":"image/svg+xml","width":64,"height":64,"size_bytes":100,"frames":1,"animated":false}}}}"#,
+            ContentDigest::blake3_hash(b"svg")
+        );
+        assert!(matches!(
+            SpaceMemberProfileEntry::decode_v1(svg_avatar.as_bytes()),
+            Err(VfsError::Backend(_))
+        ));
+        let zero_dim = format!(
+            r#"{{"schema_version":1,"profile_rev":1,"avatar":{{"digest":"{}","mime":"image/png","width":0,"height":64,"size_bytes":100,"frames":1,"animated":false}}}}"#,
+            ContentDigest::blake3_hash(b"zero")
+        );
+        assert!(matches!(
+            SpaceMemberProfileEntry::decode_v1(zero_dim.as_bytes()),
+            Err(VfsError::Backend(_))
+        ));
+    }
+
+    #[test]
     fn reduce_profile_events_enforces_author_binding_and_ignores_wall_clock_for_convergence() {
         let alice = "aa".repeat(32);
         let bob = "bb".repeat(32);
@@ -452,15 +598,15 @@ mod tests {
                 latest_record_hex: "ff".repeat(32),
                 active_record_hexes: vec!["ff".repeat(32)],
                 content: VfsLogEventContent::Active(
-                    serde_json::to_vec(&SpaceMemberProfileEntry {
-                        schema_version: SchemaVersionV1,
+                    SpaceMemberProfileEntry {
                         profile_rev: 99,
                         display_name: Some("Spoofed Bob".into()),
                         avatar: None,
                         custom_name_for_space: true,
                         custom_avatar_for_space: false,
                         updated_at_ms: u64::MAX,
-                    })
+                    }
+                    .encode_v1()
                     .unwrap(),
                 ),
             },
@@ -475,15 +621,15 @@ mod tests {
                 latest_record_hex: "ee".repeat(32),
                 active_record_hexes: vec!["ee".repeat(32)],
                 content: VfsLogEventContent::Active(
-                    serde_json::to_vec(&SpaceMemberProfileEntry {
-                        schema_version: SchemaVersionV1,
+                    SpaceMemberProfileEntry {
                         profile_rev: 1,
                         display_name: Some("Fast Clock Old".into()),
                         avatar: None,
                         custom_name_for_space: false,
                         custom_avatar_for_space: false,
                         updated_at_ms: 9_999_999_999_999,
-                    })
+                    }
+                    .encode_v1()
                     .unwrap(),
                 ),
             },
@@ -498,15 +644,15 @@ mod tests {
                 latest_record_hex: "10".repeat(32),
                 active_record_hexes: vec!["10".repeat(32)],
                 content: VfsLogEventContent::Active(
-                    serde_json::to_vec(&SpaceMemberProfileEntry {
-                        schema_version: SchemaVersionV1,
+                    SpaceMemberProfileEntry {
                         profile_rev: 2,
                         display_name: Some("Alice Latest".into()),
                         avatar: None,
                         custom_name_for_space: false,
                         custom_avatar_for_space: false,
                         updated_at_ms: 100,
-                    })
+                    }
+                    .encode_v1()
                     .unwrap(),
                 ),
             },

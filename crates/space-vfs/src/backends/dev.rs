@@ -1,8 +1,17 @@
-use serde_json::json;
+use serde::Serialize;
 
 use crate::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsSegment, VfsStat,
 };
+
+#[derive(Serialize)]
+struct DevSessionInfo<'a> {
+    schema_version: u64,
+    pid: u64,
+    session_id: u64,
+    space_hex: &'a str,
+    app_id: &'a str,
+}
 
 /// Virtual device backend exposing `/dev/null`, `/dev/random`, and `/dev/session`.
 pub struct DevBackend {
@@ -11,15 +20,15 @@ pub struct DevBackend {
 
 impl DevBackend {
     pub fn new(pid: u64, space_hex: &str, app_id: &str) -> Self {
-        let info = json!({
-            "schema_version": 1,
-            "pid": pid,
-            "session_id": pid,
-            "space_hex": space_hex,
-            "app_id": app_id,
-        });
+        let info = DevSessionInfo {
+            schema_version: 1,
+            pid,
+            session_id: pid,
+            space_hex,
+            app_id,
+        };
         Self {
-            session_info_json: info.to_string().into_bytes(),
+            session_info_json: serde_json::to_vec(&info).unwrap_or_default(),
         }
     }
 }

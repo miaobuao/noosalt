@@ -160,7 +160,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
 
   Future<HttpHostPolicyDecisionDto> procCheckHttpTarget({
     required BigInt pid,
-    required String scheme,
+    required HttpSchemeDto scheme,
     required String host,
     required int port,
     BigInt? nodeId,
@@ -187,7 +187,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required BigInt pid,
     required String spaceHex,
     required String subpath,
-    required String kind,
+    required HandleResourceKindDto kind,
     required bool writable,
     required bool persistent,
     String? displayNameOverride,
@@ -292,7 +292,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<OpenResolutionDto> sysResolveOpen({
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     bool forceChooser = false,
     BigInt? nodeId,
   }) =>
@@ -308,7 +308,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,

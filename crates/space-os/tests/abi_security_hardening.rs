@@ -2505,7 +2505,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
             files_pid,
             workbench.pid,
             &format!("/spaces/{team_hex}/files/notes.md"),
-            "edit",
+            space_os::runtime_services::open::OpenAction::Edit,
             editor_app_id,
             Some(&team_hex),
             None,
@@ -5337,7 +5337,7 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
         .resolve_open(
             pid,
             &format!("/spaces/{team_hex}/files/readme.txt"),
-            "view",
+            space_os::runtime_services::open::OpenAction::View,
             false,
         )
         .await
@@ -5365,7 +5365,12 @@ async fn domain_root_and_local_root_mounts_enforce_readonly_local_and_open_files
     ] {
         let err = alice
             .pm
-            .resolve_open(pid, &blocked_path, "view", false)
+            .resolve_open(
+                pid,
+                &blocked_path,
+                space_os::runtime_services::open::OpenAction::View,
+                false,
+            )
             .await
             .expect_err(&format!("expected PermissionDenied on {blocked_path}"));
         assert_eq!(err, VfsError::PermissionDenied, "path: {blocked_path}");
@@ -5586,7 +5591,10 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
         )
         .await
         .expect("grant durable dir handle");
-    assert_eq!(picked.handle.kind, "directory");
+    assert_eq!(
+        picked.handle.kind,
+        space_os::runtime_services::model::HandleResourceKindInfo::Directory
+    );
     assert!(picked.handle.path.starts_with("/open/h_"));
     assert!(picked.handle.writable);
     assert!(picked.handle.persistent);

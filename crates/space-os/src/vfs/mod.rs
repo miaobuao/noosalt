@@ -72,7 +72,7 @@ struct VersionedJsonEncodeEnvelope<'a, T: Serialize> {
 
 #[derive(Deserialize)]
 struct VersionedJsonDecodeEnvelope<T> {
-    #[serde(default, alias = "schemaVersion")]
+    #[serde(alias = "schemaVersion")]
     #[expect(
         dead_code,
         reason = "consumes schema_version/schemaVersion so flattened payload structs stay version-agnostic"
@@ -116,14 +116,19 @@ impl<T> VersionedJson<T> {
     where
         T: DeserializeOwned,
     {
-        if let Ok(probe) = serde_json::from_slice::<JsonSchemaVersionProbe>(bytes)
-            && let Some(raw_ver) = probe.schema_version
-        {
-            match evaluate_numeric_storage_gate(Some(raw_ver), false, STORAGE_VERSION_V1) {
+        if let Ok(probe) = serde_json::from_slice::<JsonSchemaVersionProbe>(bytes) {
+            match evaluate_numeric_storage_gate(probe.schema_version, false, STORAGE_VERSION_V1) {
                 Ok(StorageGateAction::Ready) => {}
-                Ok(StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. }) => {
+                Ok(StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. })
+                | Err(StorageGateError::CorruptVersionHeader) => {
                     return Err(VfsError::Backend(format!(
-                        "{context}: unsupported schema_version {raw_ver} (expected {STORAGE_VERSION_V1})"
+                        "{context}: unsupported schema_version {:?} (expected {STORAGE_VERSION_V1})",
+                        probe.schema_version
+                    )));
+                }
+                Err(StorageGateError::MissingVersionOnNonEmptyStore) => {
+                    return Err(VfsError::Backend(format!(
+                        "{context}: missing schema_version (expected {STORAGE_VERSION_V1})"
                     )));
                 }
                 Err(StorageGateError::TooNew { found, supported }) => {
@@ -131,14 +136,6 @@ impl<T> VersionedJson<T> {
                         found: Some(found),
                         supported,
                     });
-                }
-                Err(
-                    StorageGateError::MissingVersionOnNonEmptyStore
-                    | StorageGateError::CorruptVersionHeader,
-                ) => {
-                    return Err(VfsError::Backend(format!(
-                        "{context}: unsupported schema_version {raw_ver} (expected {STORAGE_VERSION_V1})"
-                    )));
                 }
             }
         }

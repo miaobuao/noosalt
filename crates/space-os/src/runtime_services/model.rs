@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 
 use serde::Serialize;
 
@@ -330,7 +330,8 @@ pub struct ServiceHandleAttachmentInput {
     pub scope: InboundHandleScopeKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceCallerIdentity {
     pub pid: u64,
     pub app_id: String,
@@ -705,6 +706,33 @@ pub struct PackageSummaryInfo {
     pub units: Vec<UnitSummaryInfo>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchOriginKind {
+    Sidebar,
+    DerivedIntent,
+    Launcher,
+    Companion,
+    SystemRestore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenActionKind {
+    View,
+    Edit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandleResourceKindInfo {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpSchemeKind {
+    Http,
+    Https,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenTargetInfo {
     pub handle_id: String,
@@ -712,7 +740,7 @@ pub struct OpenTargetInfo {
     pub display_path: String,
     pub name: String,
     pub mime: String,
-    pub action: String,
+    pub action: OpenActionKind,
     pub writable: bool,
 }
 
@@ -789,8 +817,8 @@ pub enum HttpHostPolicyDecision {
     },
     RequiresApproval {
         host: String,
-        port: u16,
-        scheme: String,
+        port: NonZeroU16,
+        scheme: HttpSchemeKind,
     },
     Denied {
         reason: String,
@@ -822,7 +850,7 @@ pub struct OpenResolutionInfo {
     pub file_name: String,
     pub mime: String,
     pub extension: String,
-    pub action: String,
+    pub action: OpenActionKind,
     pub writable: bool,
     pub decision: OpenDecisionInfo,
     pub active_pref: Option<ActiveOpenPreferenceInfo>,
@@ -1099,7 +1127,7 @@ pub struct SafeRasterImageInfo {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PickedHandleInfo {
     pub handle_id: String,
-    pub kind: String,
+    pub kind: HandleResourceKindInfo,
     pub path: String,
     pub display_name: String,
     pub writable: bool,
@@ -1120,9 +1148,9 @@ pub enum PermissionTargetInput {
         key: String,
     },
     HttpEndpoint {
-        scheme: String,
+        scheme: HttpSchemeKind,
         host: String,
-        port: u16,
+        port: NonZeroU16,
     },
     Handle {
         handle_id: String,

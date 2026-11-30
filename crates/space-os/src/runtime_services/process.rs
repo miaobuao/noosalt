@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -41,14 +42,16 @@ use super::manifest::{
     validate_capability_invariants, validate_event_topic, validate_package_id,
 };
 use super::model::{
-    DomainKindInfo, HttpHostPolicyDecision, PermissionCommitInfo, PermissionDecisionKind,
-    PermissionPersistenceKind, PermissionProcessUpdateInfo, PermissionQueryInfo,
-    PermissionRequestOutcomeInfo, PermissionStateKind, PermissionTargetInput, PickedHandleInfo,
-    PickedHandleOutcomeInfo, ServiceProviderCandidateInfo, SpacePickerEntryInfo,
-    SubjectGrantItemInfo, SubjectPermissionsInfo, UnitKindInfo, VfsMountInfo,
+    DomainKindInfo, HandleResourceKindInfo, HttpHostPolicyDecision, HttpSchemeKind,
+    PermissionCommitInfo, PermissionDecisionKind, PermissionPersistenceKind,
+    PermissionProcessUpdateInfo, PermissionQueryInfo, PermissionRequestOutcomeInfo,
+    PermissionStateKind, PermissionTargetInput, PickedHandleInfo, PickedHandleOutcomeInfo,
+    ServiceProviderCandidateInfo, SpacePickerEntryInfo, SubjectGrantItemInfo,
+    SubjectPermissionsInfo, UnitKindInfo, VfsMountInfo,
 };
 use super::open::{
-    OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest, resolve_open_candidates,
+    OpenAction, OpenDecision, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
+    resolve_open_candidates,
 };
 use super::package::{
     PackageAvailabilityScope, PackageSourceLocator, PackageSummary, ResolvedRunnablePackage,
@@ -86,7 +89,7 @@ pub struct OpenTargetInfo {
     pub display_path: String,
     pub name: String,
     pub mime: String,
-    pub action: String,
+    pub action: OpenAction,
     pub writable: bool,
 }
 
@@ -270,7 +273,7 @@ struct BindSingleFileParams<'a> {
     display_path: String,
     file_name: &'a VfsSegment,
     mime: String,
-    action: &'a str,
+    action: OpenAction,
     writable: bool,
 }
 
@@ -1168,7 +1171,7 @@ impl AppProcess {
             display_path: params.display_path,
             name: params.file_name.as_str().to_owned(),
             mime: params.mime,
-            action: params.action.to_owned(),
+            action: params.action,
             writable: params.writable,
         };
         let mut handles = self
@@ -3537,9 +3540,9 @@ impl ProcessManager {
                         name: grant.display_name.clone(),
                         mime: "application/octet-stream".to_owned(),
                         action: if effective_writable {
-                            "edit".to_owned()
+                            OpenAction::Edit
                         } else {
-                            "view".to_owned()
+                            OpenAction::View
                         },
                         writable: effective_writable,
                     },
@@ -4002,7 +4005,7 @@ impl ProcessManager {
                         display_path: display_name.clone(),
                         name: display_name.clone(),
                         mime: "application/octet-stream".to_owned(),
-                        action: "view".to_owned(),
+                        action: OpenAction::View,
                         writable: false,
                     },
                 };
@@ -4285,7 +4288,7 @@ impl ProcessManager {
                     display_path: display_name.clone(),
                     name: display_name.clone(),
                     mime: "application/octet-stream".to_owned(),
-                    action: "view".to_owned(),
+                    action: OpenAction::View,
                     writable: false,
                 },
             });
@@ -4299,7 +4302,7 @@ impl ProcessManager {
         Ok(PickedHandleOutcomeInfo {
             handle: PickedHandleInfo {
                 handle_id,
-                kind: HandleResourceKind::File.as_str().to_owned(),
+                kind: HandleResourceKindInfo::File,
                 path: full_path,
                 display_name,
                 writable: false,
@@ -4441,21 +4444,12 @@ impl ProcessManager {
         &self,
         caller: &AppProcess,
         raw_path: &str,
-        raw_action: &str,
+        action: OpenAction,
         force_chooser: bool,
     ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, SpaceId, bool), VfsError> {
         if !caller.has_kernel_contract(KernelContract::PortalOpen) {
             return Err(VfsError::PermissionDenied);
         }
-        let action = match raw_action.trim().to_ascii_lowercase().as_str() {
-            "view" => "view",
-            "edit" | "" => "edit",
-            other => {
-                return Err(VfsError::InvalidInput(format!(
-                    "unsupported sys.open action '{other}'"
-                )));
-            }
-        };
 
         let vfs_path = VfsPath::parse(raw_path)?;
         let st = caller.namespace.stat(&vfs_path).await?;
@@ -4513,7 +4507,7 @@ impl ProcessManager {
             ResolvedCallerSource::Space { writable, .. } => *writable && space_writable,
             ResolvedCallerSource::NonSpace { writable, .. } => *writable,
         };
-        let effective_writable = source_writable && action == "edit";
+        let effective_writable = source_writable && action == OpenAction::Edit;
 
         let content = if super::content_type::has_known_extension(file_name) {
             sniff_content_type(file_name, &[])
@@ -4547,13 +4541,13 @@ impl ProcessManager {
         &self,
         caller_pid: u64,
         raw_path: &str,
-        raw_action: &str,
+        action: OpenAction,
         force_chooser: bool,
     ) -> Result<OpenResolution, VfsError> {
         let caller = self.process(caller_pid)?;
         let _guard = self.registry_lock.lock().await;
         let (resolution, _, _, _, _) = self
-            .resolve_open_inner(&caller, raw_path, raw_action, force_chooser)
+            .resolve_open_inner(&caller, raw_path, action, force_chooser)
             .await?;
         Ok(resolution)
     }
@@ -4567,7 +4561,7 @@ impl ProcessManager {
         caller_pid: u64,
         desktop_pid: u64,
         raw_path: &str,
-        raw_action: &str,
+        action: OpenAction,
         target_app_id: &str,
         target_source_space_hex: Option<&str>,
         save_binding: Option<(BindingScope, BindingMatchKind)>,
@@ -4587,7 +4581,7 @@ impl ProcessManager {
 
         let _guard = self.registry_lock.lock().await;
         let (resolution, vfs_path, source, target_space, can_write) =
-            Box::pin(self.resolve_open_inner(&caller, raw_path, raw_action, true)).await?;
+            Box::pin(self.resolve_open_inner(&caller, raw_path, action, true)).await?;
         if !is_session_workbench {
             let desktop_space = desktop.require_space()?;
             if caller_space != desktop_space && target_space != desktop_space {
@@ -4747,7 +4741,7 @@ impl ProcessManager {
                 source,
                 &file_name,
                 resolution.mime,
-                &resolution.action,
+                resolution.action,
                 resolution.writable,
             )
             .await?;
@@ -4800,7 +4794,7 @@ impl ProcessManager {
             source,
             &file_name,
             resolution.mime,
-            &resolution.action,
+            resolution.action,
             resolution.writable,
         )
         .await?;
@@ -4812,7 +4806,7 @@ impl ProcessManager {
                 resource_domain_hex: hex::encode(res_domain.as_bytes()),
                 resource_object_hex: hex::encode(res_obj.as_bytes()),
                 handle_id: target.handle_id.clone(),
-                requested_action: target.action.clone(),
+                requested_action: target.action,
                 writable: target.writable,
             })
         } else {
@@ -4848,12 +4842,8 @@ impl ProcessManager {
         target_space_hex: Option<&str>,
     ) -> Result<SpaceId, VfsError> {
         if let Some(raw) = target_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
-            let bytes = hex::decode(raw)
-                .map_err(|_| VfsError::InvalidInput("invalid target_space_hex".into()))?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| VfsError::InvalidInput("target_space_hex must be 32 bytes".into()))?;
-            return Ok(SpaceId::from_bytes(arr));
+            return SpaceId::from_hex(raw)
+                .map_err(|_| VfsError::InvalidInput("invalid target_space_hex".into()));
         }
         caller.require_space()
     }
@@ -4916,7 +4906,7 @@ impl ProcessManager {
             display_path,
             file_name: &file_seg,
             mime: content.mime,
-            action: "edit",
+            action: OpenAction::Edit,
             writable: true,
         })
     }
@@ -5030,7 +5020,7 @@ impl ProcessManager {
             display_path,
             file_name: &file_name,
             mime: content.mime,
-            action: "edit",
+            action: OpenAction::Edit,
             writable: true,
         })
     }
@@ -5145,9 +5135,9 @@ impl ProcessManager {
     pub async fn check_process_http_target(
         &self,
         pid: u64,
-        scheme: &str,
+        scheme: HttpEndpointScheme,
         host: &str,
-        port: u16,
+        port: NonZeroU16,
     ) -> Result<HttpHostPolicyDecision, VfsError> {
         let proc_ref = self.process(pid)?;
         if !proc_ref.has_http_egress() {
@@ -5155,13 +5145,8 @@ impl ProcessManager {
                 reason: "process lacks io:http capability".into(),
             });
         }
-        let Ok(parsed_scheme) = HttpEndpointScheme::parse(scheme) else {
-            return Ok(HttpHostPolicyDecision::Denied {
-                reason: format!("unsupported scheme '{scheme}'"),
-            });
-        };
         let norm_host = normalize_endpoint_host(host)?;
-        let ep = HttpEndpointGrant::new(parsed_scheme, &norm_host, port)?;
+        let ep = HttpEndpointGrant::new(scheme, &norm_host, port)?;
         let is_local_or_private = is_loopback_or_private_literal(&ep.host);
         let subject = proc_ref.subject_key();
 
@@ -5182,7 +5167,7 @@ impl ProcessManager {
                 GrantState::Prompt => Ok(HttpHostPolicyDecision::RequiresApproval {
                     host: ep.host,
                     port,
-                    scheme: parsed_scheme.as_str().to_owned(),
+                    scheme: http_scheme_kind_from(scheme),
                 }),
             };
         }
@@ -5193,16 +5178,16 @@ impl ProcessManager {
             return Ok(HttpHostPolicyDecision::RequiresApproval {
                 host: ep.host,
                 port,
-                scheme: parsed_scheme.as_str().to_owned(),
+                scheme: http_scheme_kind_from(scheme),
             });
         }
 
         // 3. Non-loopback static targets require HTTPS by default.
-        if parsed_scheme != HttpEndpointScheme::Https {
+        if scheme != HttpEndpointScheme::Https {
             return Ok(HttpHostPolicyDecision::RequiresApproval {
                 host: ep.host,
                 port,
-                scheme: parsed_scheme.as_str().to_owned(),
+                scheme: http_scheme_kind_from(scheme),
             });
         }
 
@@ -5219,7 +5204,7 @@ impl ProcessManager {
         Ok(HttpHostPolicyDecision::RequiresApproval {
             host: ep.host,
             port,
-            scheme: parsed_scheme.as_str().to_owned(),
+            scheme: http_scheme_kind_from(scheme),
         })
     }
 
@@ -5232,7 +5217,7 @@ impl ProcessManager {
                 Ok(GrantTarget::Capability(cap))
             }
             PermissionTargetInput::HttpEndpoint { scheme, host, port } => {
-                let sch = HttpEndpointScheme::parse(scheme)?;
+                let sch = http_endpoint_scheme_from(*scheme);
                 let ep = HttpEndpointGrant::new(sch, host, *port)?;
                 Ok(GrantTarget::HttpEndpoint(ep))
             }
@@ -5339,7 +5324,7 @@ impl ProcessManager {
             }
             GrantTarget::HttpEndpoint(ep) => {
                 let decision = self
-                    .check_process_http_target(pid, ep.scheme.as_str(), &ep.host, ep.port)
+                    .check_process_http_target(pid, ep.scheme, &ep.host, ep.port)
                     .await?;
                 match decision {
                     HttpHostPolicyDecision::Allowed { .. } => {
@@ -5881,7 +5866,7 @@ impl ProcessManager {
                     for (ep, st) in &s.http_endpoints {
                         entries.push(SubjectGrantItemInfo {
                             target: PermissionTargetInput::HttpEndpoint {
-                                scheme: ep.scheme.as_str().to_owned(),
+                                scheme: http_scheme_kind_from(ep.scheme),
                                 host: ep.host.clone(),
                                 port: ep.port,
                             },
@@ -5967,7 +5952,7 @@ impl ProcessManager {
             for (ep, st) in snap.http_endpoints {
                 entries.push(SubjectGrantItemInfo {
                     target: PermissionTargetInput::HttpEndpoint {
-                        scheme: ep.scheme.as_str().to_owned(),
+                        scheme: http_scheme_kind_from(ep.scheme),
                         host: ep.host,
                         port: ep.port,
                     },
@@ -6444,7 +6429,7 @@ async fn bind_source_to_process(
     source: ResolvedCallerSource,
     file_name: &VfsSegment,
     mime: String,
-    action: &str,
+    action: OpenAction,
     writable: bool,
 ) -> Result<OpenTargetInfo, VfsError> {
     match source {
@@ -6514,6 +6499,27 @@ fn vfs_mount_info_from(m: MountInfo) -> VfsMountInfo {
     }
 }
 
+fn handle_resource_kind_info_from(kind: HandleResourceKind) -> HandleResourceKindInfo {
+    match kind {
+        HandleResourceKind::File => HandleResourceKindInfo::File,
+        HandleResourceKind::Directory => HandleResourceKindInfo::Directory,
+    }
+}
+
+fn http_scheme_kind_from(scheme: HttpEndpointScheme) -> HttpSchemeKind {
+    match scheme {
+        HttpEndpointScheme::Http => HttpSchemeKind::Http,
+        HttpEndpointScheme::Https => HttpSchemeKind::Https,
+    }
+}
+
+fn http_endpoint_scheme_from(scheme: HttpSchemeKind) -> HttpEndpointScheme {
+    match scheme {
+        HttpSchemeKind::Http => HttpEndpointScheme::Http,
+        HttpSchemeKind::Https => HttpEndpointScheme::Https,
+    }
+}
+
 fn picked_handle_info_from(
     grant: &HandleGrant,
     persistent: bool,
@@ -6521,7 +6527,7 @@ fn picked_handle_info_from(
 ) -> PickedHandleInfo {
     PickedHandleInfo {
         handle_id: grant.handle_id.clone(),
-        kind: grant.resource.kind.as_str().to_owned(),
+        kind: handle_resource_kind_info_from(grant.resource.kind),
         path: grant.accessible_path(),
         display_name: grant.display_name.clone(),
         writable: grant.mode.is_writable(),

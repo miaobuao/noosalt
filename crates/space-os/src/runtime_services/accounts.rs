@@ -443,18 +443,9 @@ impl WireValue for AccountRegistryRecord {
                 {
                     return Err(DecodeError::InvalidValue);
                 }
-                let u_bytes: [u8; 32] = hex::decode(&u)
-                    .map_err(|_| DecodeError::InvalidValue)?
-                    .try_into()
-                    .map_err(|_| DecodeError::InvalidValue)?;
-                let d_bytes: [u8; 32] = hex::decode(&d)
-                    .map_err(|_| DecodeError::InvalidValue)?
-                    .try_into()
-                    .map_err(|_| DecodeError::InvalidValue)?;
-                Some(DeviceRef {
-                    user: UserId::from_bytes(u_bytes),
-                    device: DeviceId::from_bytes(d_bytes),
-                })
+                let user = UserId::from_hex(&u).map_err(|_| DecodeError::InvalidValue)?;
+                let device = DeviceId::from_hex(&d).map_err(|_| DecodeError::InvalidValue)?;
+                Some(DeviceRef { user, device })
             }
             _ => return Err(DecodeError::InvalidValue),
         };

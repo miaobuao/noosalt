@@ -487,10 +487,17 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     let bob_a_ui = bob_a_ui.expect("bob A ui launched");
 
     // 1. Static "*" allows public HTTPS, but loopback ALWAYS requires explicit runtime approval.
+    let port_443 = std::num::NonZeroU16::new(443).expect("nz");
+    let port_11434 = std::num::NonZeroU16::new(11434).expect("nz");
     assert_eq!(
         alice
             .pm
-            .check_process_http_target(alice_a_ui.pid, "https", "api.openai.com", 443)
+            .check_process_http_target(
+                alice_a_ui.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Https,
+                "api.openai.com",
+                port_443,
+            )
             .await
             .expect("check public https"),
         HttpHostPolicyDecision::Allowed {
@@ -500,10 +507,15 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     assert!(matches!(
         alice
             .pm
-            .check_process_http_target(alice_a_ui.pid, "http", "127.0.0.1", 11434)
+            .check_process_http_target(
+                alice_a_ui.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Http,
+                "127.0.0.1",
+                port_11434,
+            )
             .await
             .expect("check loopback"),
-        HttpHostPolicyDecision::RequiresApproval { port: 11434, .. }
+        HttpHostPolicyDecision::RequiresApproval { port, .. } if port == port_11434
     ));
     // Non-canonical WHATWG IPv4 literals (octal, hex, shortened, decimal integer)
     // MUST also require runtime approval even when static hosts includes "*".
@@ -519,7 +531,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
             matches!(
                 alice
                     .pm
-                    .check_process_http_target(alice_a_ui.pid, "https", disguised, 443)
+                    .check_process_http_target(
+                        alice_a_ui.pid,
+                        space_os::runtime_services::grants::HttpEndpointScheme::Https,
+                        disguised,
+                        port_443,
+                    )
                     .await
                     .expect("check disguised ipv4"),
                 HttpHostPolicyDecision::RequiresApproval { .. }
@@ -530,9 +547,9 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
 
     // Approve http://127.0.0.1:11434 ONLY for (Alice, Space A, u.alice.tool, ui) via GrantStore.
     let loopback_target = space_os::runtime_services::model::PermissionTargetInput::HttpEndpoint {
-        scheme: "http".to_owned(),
+        scheme: space_os::runtime_services::model::HttpSchemeKind::Http,
         host: "127.0.0.1".to_owned(),
-        port: 11434,
+        port: port_11434,
     };
     let prepared = alice
         .pm
@@ -552,7 +569,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     assert_eq!(
         alice
             .pm
-            .check_process_http_target(alice_a_ui.pid, "http", "127.0.0.1", 11434)
+            .check_process_http_target(
+                alice_a_ui.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Http,
+                "127.0.0.1",
+                port_11434,
+            )
             .await
             .expect("alice A ui allowed"),
         HttpHostPolicyDecision::Allowed {
@@ -564,7 +586,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     assert!(matches!(
         alice
             .pm
-            .check_process_http_target(alice_b_ui.pid, "http", "127.0.0.1", 11434)
+            .check_process_http_target(
+                alice_b_ui.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Http,
+                "127.0.0.1",
+                port_11434,
+            )
             .await
             .expect("alice B ui check"),
         HttpHostPolicyDecision::RequiresApproval { .. }
@@ -573,7 +600,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     assert!(matches!(
         alice
             .pm
-            .check_process_http_target(alice_a_helper_pid, "http", "127.0.0.1", 11434)
+            .check_process_http_target(
+                alice_a_helper_pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Http,
+                "127.0.0.1",
+                port_11434,
+            )
             .await
             .expect("alice A helper check"),
         HttpHostPolicyDecision::RequiresApproval { .. }
@@ -581,7 +613,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     // Cross-Account isolation: Bob in Space A MUST NOT inherit Alice's approval!
     assert!(matches!(
         bob.pm
-            .check_process_http_target(bob_a_ui.pid, "http", "127.0.0.1", 11434)
+            .check_process_http_target(
+                bob_a_ui.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Http,
+                "127.0.0.1",
+                port_11434,
+            )
             .await
             .expect("bob A ui check"),
         HttpHostPolicyDecision::RequiresApproval { .. }
@@ -720,7 +757,12 @@ async fn three_axis_isolation_cross_space_cross_account_cross_unit_and_package_r
     assert!(
         alice
             .pm
-            .check_process_http_target(alice_a_v2.pid, "https", "api.openai.com", 443)
+            .check_process_http_target(
+                alice_a_v2.pid,
+                space_os::runtime_services::grants::HttpEndpointScheme::Https,
+                "api.openai.com",
+                port_443,
+            )
             .await
             .is_err()
     );

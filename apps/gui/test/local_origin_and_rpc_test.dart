@@ -501,7 +501,7 @@ class _RpcTestGateway implements ClientGateway {
     return PickedHandleOutcomeDto(
       handle: PickedHandleDto(
         handleId: handleId,
-        kind: 'file',
+        kind: HandleResourceKindDto.file,
         path: path,
         displayName: fileName,
         writable: false,
@@ -707,7 +707,7 @@ class _RpcTestGateway implements ClientGateway {
       displayPath: '/$fileName',
       name: fileName,
       mime: 'application/octet-stream',
-      action: 'edit',
+      action: OpenActionDto.edit,
       writable: true,
     );
   }
@@ -770,7 +770,7 @@ class _RpcTestGateway implements ClientGateway {
       displayPath: '/${sess.fileName}',
       name: sess.fileName,
       mime: 'application/octet-stream',
-      action: 'edit',
+      action: OpenActionDto.edit,
       writable: true,
     );
   }
@@ -789,7 +789,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt callerPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required bool forceChooser,
   }) async => OpenResolutionDto(
     decision: OpenDecisionDto.autoLaunch,
@@ -800,7 +800,7 @@ class _RpcTestGateway implements ClientGateway {
     extension_: '.txt',
     mime: 'text/plain',
     action: action,
-    writable: action == 'edit',
+    writable: action == OpenActionDto.edit,
   );
 
   @override
@@ -809,7 +809,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt callerPid,
     required BigInt desktopPid,
     required String path,
-    required String action,
+    required OpenActionDto action,
     required String targetAppId,
     String? targetSourceSpaceHex,
     SaveBindingSpecDto? saveBinding,

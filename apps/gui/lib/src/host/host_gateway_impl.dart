@@ -315,7 +315,7 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
       targetSpaceHex: domainHex,
       sourceSpaceHex: sourceSpaceHex,
       appId: appId,
-      launchOrigin: 'launcher',
+      launchOrigin: LaunchOriginDto.launcher,
     );
     final eventMap = jsonDecode(res.eventJson) as Map<String, dynamic>;
     final instMap = eventMap['instance'] is Map
