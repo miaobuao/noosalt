@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -49,10 +50,21 @@ export function parseCompiledWasmTestArtifacts(stdout) {
   return artifacts;
 }
 
+export function resolveWasmTestConcurrency(artifactCount, cpuCount, rawEnvConcurrency = null) {
+  const count = Math.max(1, artifactCount);
+  const parsed = rawEnvConcurrency ? Number.parseInt(String(rawEnvConcurrency), 10) : null;
+  const limit =
+    Number.isInteger(parsed) && parsed > 0
+      ? parsed
+      : Math.max(1, cpuCount);
+  return Math.min(count, limit);
+}
+
 export async function runParallelWasmTests({
   cargoArgs,
   repoRoot = REPO_ROOT,
   runner = process.env.CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER || 'wasm-bindgen-test-runner',
+  concurrency = null,
 } = {}) {
   const buildArgs = ['test', ...cargoArgs, '--no-run', '--message-format=json'];
   const buildStart = Date.now();
@@ -71,12 +83,23 @@ export async function runParallelWasmTests({
     throw new Error('No compiled .wasm test artifacts were produced.');
   }
 
+  const workerCount = resolveWasmTestConcurrency(
+    artifacts.length,
+    os.cpus().length,
+    concurrency ?? process.env.WASM_TEST_CONCURRENCY,
+  );
   console.log(
-    `[wasm-tests] Built ${artifacts.length} test binary(ies) in ${buildSec}s; running in parallel via ${runner}...`,
+    `[wasm-tests] Built ${artifacts.length} test binary(ies) in ${buildSec}s; running with concurrency ${workerCount} via ${runner}...`,
   );
   const runStart = Date.now();
-  const results = await Promise.all(
-    artifacts.map(async (art) => {
+  const results = new Array(artifacts.length);
+  let nextIdx = 0;
+  async function runWorker() {
+    while (true) {
+      const idx = nextIdx;
+      if (idx >= artifacts.length) return;
+      nextIdx += 1;
+      const art = artifacts[idx];
       const t0 = Date.now();
       const res = await spawnCaptured(runner, [art.executable], {
         cwd: repoRoot,
@@ -88,9 +111,10 @@ export async function runParallelWasmTests({
         .split('\n')
         .find((line) => line.includes('test result:'))
         ?.trim();
-      return { ...art, ...res, sec, summary };
-    }),
-  );
+      results[idx] = { ...art, ...res, sec, summary };
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   let failed = 0;
   for (const r of results) {

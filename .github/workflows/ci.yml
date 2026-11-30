@@ -130,7 +130,16 @@ jobs:
     name: Workspace Check (Rust, Static Lint, Frontend, Flutter)
     needs: prepare
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -235,7 +244,14 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+      WASM_TEST_CONCURRENCY: "2"
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -288,6 +304,12 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -402,6 +424,12 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
 

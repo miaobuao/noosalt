@@ -22,4 +22,6 @@ test('computeSlotJobBudgets distributes total CPU cores across concurrent slots 
   assert.deepEqual(computeSlotJobBudgets(14, 3), [5, 5, 4]);
   assert.deepEqual(computeSlotJobBudgets(8, 2), [4, 4]);
   assert.deepEqual(computeSlotJobBudgets(2, 1), [2]);
+  assert.deepEqual(computeSlotJobBudgets(2, 1, 1), [1]);
+  assert.deepEqual(computeSlotJobBudgets(8, 3, 2), [1, 1]);
 });

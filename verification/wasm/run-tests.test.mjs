@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseCompiledWasmTestArtifacts } from './run-tests.mjs';
+import { parseCompiledWasmTestArtifacts, resolveWasmTestConcurrency } from './run-tests.mjs';
 
 test('parseCompiledWasmTestArtifacts extracts .wasm test executables from cargo JSON output', () => {
   const sample = [
@@ -13,4 +13,7 @@ test('parseCompiledWasmTestArtifacts extracts .wasm test executables from cargo 
   assert.deepEqual(parseCompiledWasmTestArtifacts(sample), [
     { name: 'space_vfs', executable: '/tmp/a/space_vfs.wasm' },
   ]);
+  assert.equal(resolveWasmTestConcurrency(7, 2), 2);
+  assert.equal(resolveWasmTestConcurrency(7, 14), 7);
+  assert.equal(resolveWasmTestConcurrency(7, 14, '3'), 3);
 });

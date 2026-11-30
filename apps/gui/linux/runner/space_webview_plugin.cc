@@ -351,7 +351,9 @@ void HandleMethodCall(FlMethodChannel* /*channel*/,
 #if !WEBKIT_CHECK_VERSION(2, 32, 0)
       webkit_settings_set_enable_dns_prefetching(settings, FALSE);
 #endif
+#if !WEBKIT_CHECK_VERSION(2, 50, 0)
       webkit_settings_set_enable_hyperlink_auditing(settings, FALSE);
+#endif
       webkit_settings_set_javascript_can_open_windows_automatically(settings,
                                                                   FALSE);
       webkit_settings_set_enable_media_stream(settings, FALSE);

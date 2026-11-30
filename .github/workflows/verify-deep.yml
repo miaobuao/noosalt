@@ -101,7 +101,15 @@ jobs:
     name: Kani Bounded Symbolic Proofs
     needs: prepare
     runs-on: ubuntu-24.04
+    env:
+      KANI_MAX_JOBS: "1"
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -162,7 +170,16 @@ jobs:
     name: Security Code-Level Mutation Gate
     needs: prepare
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -203,7 +220,16 @@ jobs:
     name: Adversarial Stress & Deterministic Chaos DST
     needs: prepare
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
