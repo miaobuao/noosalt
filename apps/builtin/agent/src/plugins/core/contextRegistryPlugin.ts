@@ -42,6 +42,7 @@ export interface ContextRegistryService {
   buildBaselineSnapshot(
     input: ContextResolutionInput,
     initialTools: ReadonlyArray<Tool>,
+    systemPrompt: string,
   ): Promise<{
     baseline: ContextBaselineSnapshot;
     runtimeFacts: Record<string, string>;
@@ -194,10 +195,11 @@ export function createContextRegistryPlugin(): Plugin {
           return changed ? patches : null;
         },
 
-        async buildBaselineSnapshot(input, initialTools) {
+        async buildBaselineSnapshot(input, initialTools, systemPrompt) {
           const resolved = await this.resolveSections(input);
           return {
             baseline: {
+              systemPrompt,
               sections: resolved.instruction,
               tools: initialTools.map(toToolDeclaration),
             },

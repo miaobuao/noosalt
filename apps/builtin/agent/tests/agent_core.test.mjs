@@ -837,18 +837,20 @@ test("Suite 1: O(1) reduceThreadEvent === foldThreadEvents & strict Tier-2 timel
 
 /* ==================== Suite 2: Dual-Track WireCompiler KV Preservation ==================== */
 
-test("Suite 2: Dual-track WireCompiler KV preservation, mid-convo system vs inline update, runtime_fact & Anthropic placeholder", async () => {
+test("Suite 2: Pi-aligned WireCompiler — pinned baseline systemPrompt, append-only mid-convo deltas, on-demand collapse, runtime_fact & placeholder", async () => {
   const { vfs } = createMemoryEnv();
   const kernel = createKernel();
   await kernel.use(eventBusPlugin);
   await kernel.use(createThreadStorePlugin(vfs, "local"));
   const threads = kernel.require(TOKENS.threads);
 
+  const pinnedPrompt = "Pinned v1 system prompt persisted at session start.";
   const thr = await threads.create({ id: "thr_wire", title: "Wire KV", createdBy: "user" });
   await threads.append(thr.id, {
     type: "context.baseline",
     ts: 100,
     baseline: {
+      systemPrompt: pinnedPrompt,
       sections: { "workspace.instructions": "Always write strict TS." },
       tools: [],
     },
@@ -888,9 +890,10 @@ test("Suite 2: Dual-track WireCompiler KV preservation, mid-convo system vs inli
     })
   ).state;
 
-  // Track A: Provider supports mid-convo system messages (e.g. OpenAI)
+  // Track A: Provider supports mid-convo system messages (e.g. OpenAI / Anthropic)
+  // Pass a different options.systemPrompt to verify software upgrades never mutate historical messages[0].content.
   const compiledOpenAi = compileWireTranscript(state, {
-    systemPrompt: STATIC_SYSTEM_PROMPT,
+    systemPrompt: `${STATIC_SYSTEM_PROMPT}\n(upgraded prompt must not rewrite pinned baseline)`,
     modelCompat: {
       supportsMidConvoSystemMessages: true,
       requiresNonEmptyTools: false,
@@ -899,7 +902,7 @@ test("Suite 2: Dual-track WireCompiler KV preservation, mid-convo system vs inli
     },
   });
   assert.equal(compiledOpenAi.messages[0].role, "system");
-  assert.equal(compiledOpenAi.messages[0].content, STATIC_SYSTEM_PROMPT);
+  assert.equal(compiledOpenAi.messages[0].content, pinnedPrompt);
   assert.deepEqual(compiledOpenAi.messages[0].sections, {
     "workspace.instructions": "Always write strict TS.",
   });
@@ -910,9 +913,9 @@ test("Suite 2: Dual-track WireCompiler KV preservation, mid-convo system vs inli
   assert.ok(trailingTextOai.includes("<runtime_context"));
   assert.ok(trailingTextOai.includes("interactionMode=plan"));
 
-  // Track B: Provider forbids mid-convo system messages & requires non-empty tools (e.g. Anthropic)
-  const compiledAnth = compileWireTranscript(state, {
-    systemPrompt: STATIC_SYSTEM_PROMPT,
+  // Track B: Provider forbids mid-convo system messages — collapses all system deltas into messages[0] via pi-ai
+  const compiledCollapsed = compileWireTranscript(state, {
+    systemPrompt: `${STATIC_SYSTEM_PROMPT}\n(upgraded prompt must not rewrite pinned baseline)`,
     modelCompat: {
       supportsMidConvoSystemMessages: false,
       requiresNonEmptyTools: true,
@@ -920,26 +923,36 @@ test("Suite 2: Dual-track WireCompiler KV preservation, mid-convo system vs inli
       supportsStrictJsonSchema: false,
     },
   });
-  assert.equal(compiledAnth.messages[0].role, "system");
+  assert.equal(compiledCollapsed.messages[0].role, "system");
+  assert.equal(compiledCollapsed.messages[0].content, pinnedPrompt);
   assert.equal(
-    compiledAnth.messages.slice(1).some((m) => m.role === "system"),
+    compiledCollapsed.messages.slice(1).some((m) => m.role === "system"),
     false,
-    "Anthropic compat must never emit mid-conversation role=system",
+    "Non-mid-convo-system compat must collapse all later system messages into messages[0]",
   );
-  const combinedUserText = compiledAnth.messages
+  assert.deepEqual(compiledCollapsed.messages[0].sections, {
+    "workspace.instructions": "Always write strict TS.",
+    "skills.catalog": "<available_skills><skill name=\"demo\"/></available_skills>",
+  });
+  const combinedUserText = compiledCollapsed.messages
     .filter((m) => m.role === "user")
     .flatMap((m) => m.content)
     .map((p) => p.text ?? "")
     .join("\n");
-  assert.ok(combinedUserText.includes("<context_update"));
+  assert.equal(
+    combinedUserText.includes("<context_update"),
+    false,
+    "Instruction deltas should collapse into system head rather than spoofing user <context_update>",
+  );
   assert.ok(combinedUserText.includes("<runtime_context"));
   assert.deepEqual(
-    compiledAnth.tools.map((t) => t.name),
+    compiledCollapsed.tools.map((t) => t.name),
     [ANTHROPIC_TOOL_UPDATE_PLACEHOLDER.name],
   );
-
-  // Runtime_fact alone never mutates baseline system message
-  assert.equal(compiledAnth.messages[0].content, STATIC_SYSTEM_PROMPT);
+  assert.deepEqual(
+    compiledCollapsed.messages[0].toolsAdded?.map((t) => t.name),
+    [ANTHROPIC_TOOL_UPDATE_PLACEHOLDER.name],
+  );
 
   await kernel.dispose();
 });

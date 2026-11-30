@@ -379,6 +379,7 @@ export function prepareCompaction(
   state: ThreadState,
   settings: CompactionSettings,
   currentTokensBefore?: number,
+  fallbackSystemPrompt = "",
 ): CompactionPreparation | null {
   const wireEvents = state.wireEvents;
   const startOffset = wireEvents[0]?.type === "context.compacted" ? 1 : 0;
@@ -432,6 +433,7 @@ export function prepareCompaction(
 
   const fileDetails = extractFileOpsFromEvents(eventsToSummarize, state);
   const baselineSnapshot: ContextBaselineSnapshot = {
+    systemPrompt: state.baseline?.systemPrompt ?? fallbackSystemPrompt,
     sections: { ...state.instructionSections },
     tools: state.activeTools.map(toToolDeclaration),
   };
