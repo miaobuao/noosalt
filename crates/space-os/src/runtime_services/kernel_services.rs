@@ -1,18 +1,25 @@
 //! Closed `kernel.*` service endpoints hosted on the unified `/srv` bus.
 //!
-//! All high-risk kernel write operations require a kernel-issued single-use
+//! All `kernel.*` parameters deserialize directly from JSON into narrowed,
+//! `#[serde(deny_unknown_fields)]` request types at the boundary (never through
+//! untyped `Map<String, Value>`), and responses serialize directly from domain
+//! and typed `#[derive(Serialize)]` structs.
+//!
+//! High-risk kernel writes require a kernel-issued single-use
 //! `PendingHostApproval` token bound to `(pid, subject, contract, operation, params_digest)`,
 //! supplied exclusively via the out-of-band `host_approval_id` parameter so untrusted
 //! JSON callers can never observe or forge native host confirmation.
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use peer_fabric::{
-    DomainControlOp, FabricFacade, GrantAudience, GrantableRole, InvitationId, JoinGrantLifecycle,
-    JoinGrantState, SpaceId, UserId,
+    AccessDomainId, DomainControlOp, FabricFacade, GrantAudience, GrantableRole, InvitationId,
+    JoinGrantLifecycle, JoinGrantState, SpaceId, UserId,
 };
-use serde_json::{Map, Value};
+use serde::de::{self, DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::accounts::now_epoch_ms;
 use super::bindings::{BindingMatchKind, BindingScope};
@@ -21,106 +28,296 @@ use super::host::get_node_service_bus;
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
 use super::host_assets;
-use super::manifest::{
-    ApprovedMount, DomainKind, KernelContract, LaunchType, UnitActivation, UnitKind,
-};
+use super::manifest::{ApprovedMount, KernelContract};
 use super::media::{self, SafeImageBounds};
 use super::model::{
-    BinaryAttachment, HostAssetInfo, HostAssetMediaKind, PendingHostApprovalPrompt,
-    ServiceCallResponse,
+    BinaryAttachment, HostAssetInfo, PendingHostApprovalPrompt, ServiceCallResponse,
 };
-use super::package::{
-    PackageAvailabilityScope, PackageInstallStatus, PackageSummary, UpdateIfNotExpandedOutcome,
-};
+use super::package::{PackageAvailabilityScope, PackageSummary, UpdateIfNotExpandedOutcome};
 use super::process::{AppProcess, ProcessManager};
 use super::service_bus::ServiceConnectionRecord;
 use super::streaming::StreamingSessionRegistry;
 use crate::vfs::SpaceVfsBackend;
 
-fn ok_json(value: Value) -> ServiceCallResponse {
-    ServiceCallResponse {
-        result_json: value.to_string(),
-        binary: None,
-        pending_approval: None,
-    }
+// =============================================================================
+// Shared Narrowed Wire Primitives (reused by `service_bus.rs` kernel handlers)
+// =============================================================================
+
+pub(crate) fn decode_params<T: DeserializeOwned>(params_json: &str) -> Result<T, ClientError> {
+    let trimmed = params_json.trim();
+    let src = if trimmed.is_empty() { "{}" } else { trimmed };
+    serde_json::from_str(src)
+        .map_err(|e| ClientError::invalid_input(format!("invalid service params: {e}")))
 }
 
-fn ok_json_with_binary(value: Value, key: &str, payload: Vec<u8>) -> ServiceCallResponse {
-    ServiceCallResponse {
-        result_json: value.to_string(),
+pub(crate) fn ok_typed<T: Serialize>(value: &T) -> Result<ServiceCallResponse, ClientError> {
+    let result_json = serde_json::to_string(value)
+        .map_err(|e| ClientError::internal(format!("encode service response: {e}")))?;
+    Ok(ServiceCallResponse {
+        result_json,
+        binary: None,
+        pending_approval: None,
+    })
+}
+
+pub(crate) fn ok_typed_with_binary<T: Serialize>(
+    value: &T,
+    key: &str,
+    payload: Vec<u8>,
+) -> Result<ServiceCallResponse, ClientError> {
+    let result_json = serde_json::to_string(value)
+        .map_err(|e| ClientError::internal(format!("encode service response: {e}")))?;
+    Ok(ServiceCallResponse {
+        result_json,
         binary: Some(BinaryAttachment {
             key: key.to_owned(),
             payload,
         }),
         pending_approval: None,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EmptyParams {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NonEmptyStr(String);
+
+impl NonEmptyStr {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn into_inner(self) -> String {
+        self.0
     }
 }
 
-fn ok_pending_approval(
-    approval_id: String,
-    contract: &str,
-    operation: &str,
-    details: Value,
-) -> ServiceCallResponse {
-    ServiceCallResponse {
-        result_json: "null".to_owned(),
-        binary: None,
-        pending_approval: Some(PendingHostApprovalPrompt {
-            approval_id,
-            contract: contract.to_owned(),
-            operation: operation.to_owned(),
-            details_json: details.to_string(),
-        }),
+impl Deref for NonEmptyStr {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-fn req_str(params: &Map<String, Value>, key: &str) -> Result<String, ClientError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ClientError::invalid_input(format!("{key} must be a non-empty string")))
-}
-
-fn opt_str(params: &Map<String, Value>, key: &str) -> Result<Option<String>, ClientError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+impl<'de> Deserialize<'de> for NonEmptyStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(de::Error::custom("must be a non-empty string"));
         }
-        Some(_) => Err(ClientError::invalid_input(format!(
-            "{key} must be a string"
-        ))),
+        Ok(Self(trimmed.to_owned()))
     }
 }
 
-fn opt_u64(params: &Map<String, Value>, key: &str) -> Result<Option<u64>, ClientError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            ClientError::invalid_input(format!("{key} must be an unsigned integer"))
-        }),
+pub(crate) fn de_opt_non_empty<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn de_null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn de_bool_default_true<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Hex32(pub [u8; 32]);
+
+impl Hex32 {
+    pub(crate) fn parse(raw: &str, label: &str) -> Result<Self, ClientError> {
+        let bytes = hex::decode(raw.trim())
+            .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)"))
+        })?;
+        Ok(Self(arr))
     }
 }
 
-fn opt_u32(params: &Map<String, Value>, key: &str) -> Result<Option<u32>, ClientError> {
-    match opt_u64(params, key)? {
+impl Serialize for Hex32 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Hex32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw, "hex identifier").map_err(|e| de::Error::custom(e.message))
+    }
+}
+
+macro_rules! hex_id_wire {
+    ($wire:ident, $inner:ty) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) struct $wire(pub $inner);
+
+        impl $wire {
+            pub(crate) fn into_inner(self) -> $inner {
+                self.0
+            }
+        }
+
+        impl From<Hex32> for $wire {
+            fn from(h: Hex32) -> Self {
+                Self(<$inner>::from_bytes(h.0))
+            }
+        }
+
+        impl std::fmt::Display for $wire {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&hex::encode(self.0.as_bytes()))
+            }
+        }
+
+        impl Serialize for $wire {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                Hex32(*self.0.as_bytes()).serialize(serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $wire {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Hex32::deserialize(deserializer).map(Self::from)
+            }
+        }
+    };
+}
+
+hex_id_wire!(SpaceHex, SpaceId);
+hex_id_wire!(DomainHex, AccessDomainId);
+hex_id_wire!(UserHex, UserId);
+hex_id_wire!(InvitationHex, InvitationId);
+
+pub(crate) fn de_opt_hex<'de, D: Deserializer<'de>, T: From<Hex32>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    match de_opt_non_empty(deserializer)? {
         None => Ok(None),
-        Some(n) => u32::try_from(n)
-            .map(Some)
-            .map_err(|_| ClientError::invalid_input(format!("{key} exceeds u32 range"))),
+        Some(raw) => Hex32::parse(&raw, "hex identifier")
+            .map(|h| Some(T::from(h)))
+            .map_err(|e| de::Error::custom(e.message)),
     }
 }
 
-fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
-    let bytes = hex::decode(raw.trim())
-        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
-    bytes
-        .try_into()
-        .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum WireGrantableRole {
+    #[serde(alias = "manager")]
+    Manager,
+    #[default]
+    #[serde(alias = "editor")]
+    Editor,
+    #[serde(alias = "viewer")]
+    Viewer,
 }
+
+impl From<WireGrantableRole> for GrantableRole {
+    fn from(v: WireGrantableRole) -> Self {
+        match v {
+            WireGrantableRole::Manager => Self::Manager,
+            WireGrantableRole::Editor => Self::Editor,
+            WireGrantableRole::Viewer => Self::Viewer,
+        }
+    }
+}
+
+impl From<GrantableRole> for WireGrantableRole {
+    fn from(v: GrantableRole) -> Self {
+        match v {
+            GrantableRole::Manager => Self::Manager,
+            GrantableRole::Editor => Self::Editor,
+            GrantableRole::Viewer => Self::Viewer,
+        }
+    }
+}
+
+impl WireGrantableRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "Manager",
+            Self::Editor => "Editor",
+            Self::Viewer => "Viewer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum WireGrantAudience {
+    Targeted {
+        #[serde(rename = "targetUserHex")]
+        target_user: UserHex,
+    },
+    Open {
+        #[serde(default, rename = "maxUses")]
+        max_uses: Option<NonZeroU32>,
+    },
+}
+
+impl From<WireGrantAudience> for GrantAudience {
+    fn from(v: WireGrantAudience) -> Self {
+        match v {
+            WireGrantAudience::Targeted { target_user } => Self::Targeted(target_user.into_inner()),
+            WireGrantAudience::Open { max_uses } => Self::Open { max_uses },
+        }
+    }
+}
+
+impl From<GrantAudience> for WireGrantAudience {
+    fn from(v: GrantAudience) -> Self {
+        match v {
+            GrantAudience::Targeted(u) => Self::Targeted {
+                target_user: UserHex(u),
+            },
+            GrantAudience::Open { max_uses } => Self::Open { max_uses },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum WireGrantLifecycle {
+    Active,
+    Expired,
+    Revoked,
+    Exhausted,
+}
+
+impl WireGrantLifecycle {
+    fn from_grant(g: &JoinGrantState, now_secs: u64) -> Self {
+        match g.lifecycle() {
+            JoinGrantLifecycle::Revoked => Self::Revoked,
+            JoinGrantLifecycle::Exhausted => Self::Exhausted,
+            JoinGrantLifecycle::Active => {
+                if g.spec()
+                    .expires_at_unix_secs
+                    .is_some_and(|exp| now_secs > exp)
+                {
+                    Self::Expired
+                } else {
+                    Self::Active
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Approval Gate & Shared Cleanup Helpers
+// =============================================================================
 
 fn compute_params_digest(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -132,244 +329,73 @@ fn compute_params_digest(parts: &[&[u8]]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn parse_grantable_role(raw: &str) -> Result<GrantableRole, ClientError> {
-    match raw.trim() {
-        "Manager" | "manager" => Ok(GrantableRole::Manager),
-        "Editor" | "editor" => Ok(GrantableRole::Editor),
-        "Viewer" | "viewer" => Ok(GrantableRole::Viewer),
-        other => Err(ClientError::invalid_input(format!(
-            "invalid grantable role '{other}'"
-        ))),
-    }
-}
-
-fn grantable_role_str(role: GrantableRole) -> &'static str {
-    match role {
-        GrantableRole::Manager => "Manager",
-        GrantableRole::Editor => "Editor",
-        GrantableRole::Viewer => "Viewer",
-    }
-}
-
-fn grant_lifecycle_str(g: &JoinGrantState, now_secs: u64) -> &'static str {
-    match g.lifecycle() {
-        JoinGrantLifecycle::Revoked => "revoked",
-        JoinGrantLifecycle::Exhausted => "exhausted",
-        JoinGrantLifecycle::Active => {
-            if g.spec()
-                .expires_at_unix_secs
-                .is_some_and(|exp| now_secs > exp)
-            {
-                "expired"
-            } else {
-                "active"
-            }
-        }
-    }
-}
-
-fn package_summary_to_json(pkg: &PackageSummary) -> Value {
-    let mount_reasons: Map<String, Value> = pkg
-        .requested_mounts
-        .iter()
-        .filter_map(|m| {
-            m.reason
-                .as_ref()
-                .map(|r| (m.mount_point.clone(), serde_json::json!(r)))
-        })
-        .collect();
-    let cap_reasons: Map<String, Value> = pkg
-        .capability_reasons
-        .iter()
-        .map(|(k, v)| (k.clone(), serde_json::json!(v)))
-        .collect();
-    serde_json::json!({
-        "appId": pkg.app_id,
-        "sourceSpaceHex": pkg.source_space_hex,
-        "name": pkg.name,
-        "version": pkg.version,
-        "entry": pkg.entry,
-        "description": pkg.description,
-        "iconDataUrl": pkg.icon_data_url,
-        "scope": match pkg.scope {
-            DomainKind::Space => "space",
-            DomainKind::Home => "home",
-        },
-        "uiKit": pkg.ui_kit,
-        "launchType": match pkg.launch_type {
-            LaunchType::Singleton => "singleton",
-            LaunchType::Specified => "specified",
-            LaunchType::Multiton => "multiton",
-        },
-        "availability": match pkg.availability {
-            PackageAvailabilityScope::Global => "Global",
-            PackageAvailabilityScope::SpaceScoped => "SpaceScoped",
-        },
-        "sourcePath": pkg.source_path,
-        "installStatus": match pkg.install_status {
-            PackageInstallStatus::NotInstalled => "NotInstalled",
-            PackageInstallStatus::Installed => "Installed",
-            PackageInstallStatus::UpdateAvailable => "UpdateAvailable",
-        },
-        "installedHashHex": pkg.installed_hash_hex,
-        "sourceHashHex": pkg.source_hash_hex,
-        "permissionSetHashHex": pkg.permission_set_hash_hex,
-        "httpHosts": pkg.http_hosts,
-        "requestedMounts": pkg.requested_mounts.iter().map(|m| serde_json::json!({
-            "mountPoint": m.mount_point,
-            "spaceSubpath": m.space_subpath,
-            "writable": m.writable,
-        })).collect::<Vec<_>>(),
-        "approvedMounts": pkg.approved_mounts.iter().map(|m| serde_json::json!({
-            "mountPoint": m.mount_point,
-            "spaceSubpath": m.space_subpath,
-            "writable": m.writable,
-        })).collect::<Vec<_>>(),
-        "mountReasons": mount_reasons,
-        "requestedCapabilities": pkg.requested_capabilities,
-        "approvedCapabilities": pkg.approved_capabilities,
-        "capabilityReasons": cap_reasons,
-        "fileHandlers": pkg.file_handlers.iter().map(|h| serde_json::json!({
-            "id": h.id,
-            "actions": h.actions,
-            "mimeTypes": h.mime_types,
-            "extensions": h.extensions,
-        })).collect::<Vec<_>>(),
-        "services": pkg.services.iter().map(|s| serde_json::json!({
-            "id": s.id,
-            "entry": s.entry,
-            "triggers": s.triggers,
-        })).collect::<Vec<_>>(),
-        "provides": pkg.provides,
-        "units": pkg.units.iter().map(|u| serde_json::json!({
-            "id": u.id,
-            "kind": match u.kind {
-                UnitKind::Surface => "Surface",
-                UnitKind::Service => "Service",
-                UnitKind::Oneshot => "Oneshot",
-            },
-            "activation": match u.activation {
-                UnitActivation::Manual => "Manual",
-                UnitActivation::OnDemand => "OnDemand",
-            },
-            "launchType": match u.launch_type {
-                LaunchType::Singleton => "singleton",
-                LaunchType::Specified => "specified",
-                LaunchType::Multiton => "multiton",
-            },
-            "exported": u.exported,
-            "provides": u.provides,
-        })).collect::<Vec<_>>(),
+fn issue_approval_prompt<D: Serialize>(
+    pm: &ProcessManager,
+    conn: &ServiceConnectionRecord,
+    proc_ref: &AppProcess,
+    contract: KernelContract,
+    operation: &str,
+    digest: [u8; 32],
+    details: &D,
+) -> Result<PendingHostApprovalPrompt, ClientError> {
+    let contract_str = contract.as_str();
+    let approval_id = pm
+        .grant_store()
+        .issue_kernel_write_approval(
+            conn.pid,
+            proc_ref.subject_key(),
+            contract_str,
+            operation,
+            digest,
+        )
+        .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
+    let details_json = serde_json::to_string(details)
+        .map_err(|e| ClientError::internal(format!("encode pending approval details: {e}")))?;
+    Ok(PendingHostApprovalPrompt {
+        approval_id,
+        contract: contract_str.to_owned(),
+        operation: operation.to_owned(),
+        details_json,
     })
 }
 
-fn host_asset_to_json(info: &HostAssetInfo) -> Value {
-    serde_json::json!({
-        "slot": info.slot,
-        "revision": info.revision,
-        "fileName": info.file_name,
-        "mime": info.mime,
-        "kind": match info.kind {
-            HostAssetMediaKind::Image => "image",
-            HostAssetMediaKind::Video => "video",
-        },
-        "sizeBytes": info.size_bytes,
-    })
-}
-
-fn parse_image_bounds(raw: Option<&Value>) -> Result<SafeImageBounds, ClientError> {
-    let Some(val) = raw else {
-        return Ok(SafeImageBounds::AVATAR_DEFAULT);
+/// Enforces single-use out-of-band host approval for high-risk kernel write operations.
+/// Returns `Ok(Some(pending_response))` when `host_approval_id` is absent (issuing a fresh
+/// token), or `Ok(None)` after verifying and consuming a valid token.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single approval gate binds pid, subject, contract, operation, digest, token, and prompt details together"
+)]
+fn gate_kernel_approval<D: Serialize>(
+    pm: &ProcessManager,
+    conn: &ServiceConnectionRecord,
+    proc_ref: &AppProcess,
+    contract: KernelContract,
+    operation: &str,
+    digest: [u8; 32],
+    host_approval_id: Option<&str>,
+    details: &D,
+) -> Result<Option<ServiceCallResponse>, ClientError> {
+    let Some(appr_id) = host_approval_id else {
+        let prompt =
+            issue_approval_prompt(pm, conn, proc_ref, contract, operation, digest, details)?;
+        return Ok(Some(ServiceCallResponse {
+            result_json: "null".to_owned(),
+            binary: None,
+            pending_approval: Some(prompt),
+        }));
     };
-    if val.is_null() {
-        return Ok(SafeImageBounds::AVATAR_DEFAULT);
-    }
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ClientError::invalid_input("bounds must be an object"))?;
-    let mut b = SafeImageBounds::AVATAR_DEFAULT;
-    if let Some(n) = opt_u64(obj, "maxBytes")? {
-        b.max_bytes = n;
-    }
-    if let Some(n) = opt_u32(obj, "maxWidth")? {
-        b.max_width = n;
-    }
-    if let Some(n) = opt_u32(obj, "maxHeight")? {
-        b.max_height = n;
-    }
-    if let Some(n) = opt_u64(obj, "maxTotalPixels")?.or(opt_u64(obj, "maxPixels")?) {
-        b.max_total_pixels = n;
-    }
-    if let Some(n) = opt_u32(obj, "maxFrames")? {
-        b.max_frames = n;
-    }
-    Ok(b.clamped())
-}
-
-fn parse_binding_scope(raw: &str) -> Result<BindingScope, ClientError> {
-    match raw.trim() {
-        "Global" | "global" => Ok(BindingScope::Global),
-        "Space" | "space" => Ok(BindingScope::Space),
-        other => Err(ClientError::invalid_input(format!(
-            "invalid binding scope '{other}'"
-        ))),
-    }
-}
-
-fn parse_binding_match_kind(raw: &str) -> Result<BindingMatchKind, ClientError> {
-    match raw.trim() {
-        "Contract" | "contract" => Ok(BindingMatchKind::Contract),
-        "Extension" | "extension" => Ok(BindingMatchKind::Extension),
-        "MimeExact" | "mimeExact" => Ok(BindingMatchKind::MimeExact),
-        "MimeFamily" | "mimeFamily" => Ok(BindingMatchKind::MimeFamily),
-        other => Err(ClientError::invalid_input(format!(
-            "invalid binding matchKind '{other}'"
-        ))),
-    }
-}
-
-fn parse_approved_mounts(raw: Option<&Value>) -> Result<Vec<ApprovedMount>, ClientError> {
-    let Some(val) = raw else {
-        return Ok(Vec::new());
-    };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| ClientError::invalid_input("approvedMounts must be an array"))?;
-    let mut out = Vec::new();
-    for item in arr {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| ClientError::invalid_input("approvedMounts item must be an object"))?;
-        let mount_point = req_str(obj, "mountPoint")?;
-        let space_subpath = opt_str(obj, "spaceSubpath")?.unwrap_or_else(|| "/".to_owned());
-        let writable = obj
-            .get("writable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        out.push(ApprovedMount {
-            mount_point,
-            space_subpath,
-            writable,
-        });
-    }
-    Ok(out)
-}
-
-fn parse_string_array(raw: Option<&Value>, label: &str) -> Result<Vec<String>, ClientError> {
-    let Some(val) = raw else {
-        return Ok(Vec::new());
-    };
-    let arr = val
-        .as_array()
-        .ok_or_else(|| ClientError::invalid_input(format!("{label} must be an array")))?;
-    let mut out = Vec::new();
-    for item in arr {
-        let s = item.as_str().ok_or_else(|| {
-            ClientError::invalid_input(format!("{label} entries must be strings"))
-        })?;
-        out.push(s.to_owned());
-    }
-    Ok(out)
+    pm.grant_store()
+        .consume_kernel_write_approval(
+            appr_id,
+            conn.pid,
+            &proc_ref.subject_key(),
+            contract.as_str(),
+            operation,
+            digest,
+        )
+        .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+    Ok(None)
 }
 
 async fn cleanup_killed_pids(
@@ -395,13 +421,114 @@ async fn cleanup_killed_pids(
     streaming.abort_for_pids(fabric, killed_pids).await;
 }
 
+// =============================================================================
+// `kernel.domains.governance@1`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SpaceOptParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    pub(crate) space_hex: Option<SpaceHex>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateInvitationParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    #[serde(default)]
+    role: Option<WireGrantableRole>,
+    #[serde(default)]
+    audience: Option<WireGrantAudience>,
+    #[serde(default)]
+    expires_at_unix_secs: Option<NonZeroU64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeGrantParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    grant_id_hex: InvitationHex,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetRoleParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    user_hex: UserHex,
+    role: WireGrantableRole,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveMemberParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    user_hex: UserHex,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransferOwnershipParams {
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    space_hex: Option<SpaceHex>,
+    new_owner_hex: UserHex,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainGrantWire {
+    grant_id_hex: InvitationHex,
+    domain_hex: DomainHex,
+    space_hex: SpaceHex,
+    issuer_hex: UserHex,
+    role: WireGrantableRole,
+    include_history: bool,
+    audience: WireGrantAudience,
+    expires_at_unix_secs: Option<u64>,
+    uses: u32,
+    lifecycle: WireGrantLifecycle,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GovernanceApprovalDetails {
+    space_hex: Option<SpaceHex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_id_hex: Option<InvitationHex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_hex: Option<UserHex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<WireGrantableRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_owner_hex: Option<UserHex>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedInvitationWire {
+    invitation_hex: InvitationHex,
+    domain_hex: DomainHex,
+    bundle_hex: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlStatusWire {
+    status: &'static str,
+    control_hex: Hex32,
+}
+
 /// Handles calls to `kernel.domains.governance@1` with kernel-enforced `PendingHostApproval`.
 pub(crate) async fn handle_domains_governance_call(
     fabric: &Arc<dyn FabricFacade>,
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
     host_approval_id: Option<&str>,
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref = pm
@@ -413,11 +540,11 @@ pub(crate) async fn handle_domains_governance_call(
             "process lacks kernel.domains.governance@1 capability",
         ));
     }
-    let contract = KernelContract::DomainsGovernance.as_str();
-    let space_hex = opt_str(params, "spaceHex")?;
 
     match method {
         "listGrants" => {
+            let p: SpaceOptParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (_, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), true)
                 .map_err(|e| ClientError::from_vfs("governance listGrants", &e))?;
@@ -427,113 +554,58 @@ pub(crate) async fn handle_domains_governance_call(
                 .await
                 .map_err(|e| ClientError::from_fabric("governance listGrants", &e))?;
             let now_secs = now_epoch_ms() / 1000;
-            let list: Vec<Value> = grants
+            let list: Vec<DomainGrantWire> = grants
                 .into_iter()
                 .map(|g| {
-                    let lifecycle = grant_lifecycle_str(&g, now_secs);
+                    let lifecycle = WireGrantLifecycle::from_grant(&g, now_secs);
                     let spec = g.spec();
-                    let audience = match spec.audience {
-                        GrantAudience::Targeted(u) => serde_json::json!({
-                            "kind": "targeted",
-                            "targetUserHex": hex::encode(u.as_bytes()),
-                        }),
-                        GrantAudience::Open { max_uses } => serde_json::json!({
-                            "kind": "open",
-                            "maxUses": max_uses.map(NonZeroU32::get),
-                        }),
-                    };
-                    serde_json::json!({
-                        "grantIdHex": hex::encode(spec.grant_id.as_bytes()),
-                        "domainHex": hex::encode(domain.as_bytes()),
-                        "spaceHex": hex::encode(space.as_bytes()),
-                        "issuerHex": hex::encode(spec.issuer.user.as_bytes()),
-                        "role": grantable_role_str(spec.role),
-                        "includeHistory": spec.include_history,
-                        "audience": audience,
-                        "expiresAtUnixSecs": spec.expires_at_unix_secs.and_then(NonZeroU64::new).map(NonZeroU64::get),
-                        "uses": g.uses(),
-                        "lifecycle": lifecycle,
-                    })
+                    DomainGrantWire {
+                        grant_id_hex: InvitationHex(spec.grant_id),
+                        domain_hex: DomainHex(domain),
+                        space_hex: SpaceHex(space),
+                        issuer_hex: UserHex(spec.issuer.user),
+                        role: spec.role.into(),
+                        include_history: spec.include_history,
+                        audience: spec.audience.into(),
+                        expires_at_unix_secs: spec
+                            .expires_at_unix_secs
+                            .and_then(NonZeroU64::new)
+                            .map(NonZeroU64::get),
+                        uses: g.uses(),
+                        lifecycle,
+                    }
                 })
                 .collect();
-            Ok(ok_json(Value::Array(list)))
+            ok_typed(&list)
         }
         "createInvitation" => {
+            let p: CreateInvitationParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_vfs("governance createInvitation", &e))?;
             let digest = compute_params_digest(&[b"createInvitation", space.as_bytes()]);
-            let Some(appr_id) = host_approval_id else {
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        contract,
-                        "createInvitation",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    contract,
-                    "createInvitation",
-                    serde_json::json!({
-                        "spaceHex": hex::encode(space.as_bytes()),
-                    }),
-                ));
-            };
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    contract,
-                    "createInvitation",
-                    digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
-            let role = parse_grantable_role(&req_str(params, "role")?)?;
-            let aud_obj = params
-                .get("audience")
-                .and_then(Value::as_object)
-                .ok_or_else(|| ClientError::invalid_input("audience object is required"))?;
-            let aud_kind = req_str(aud_obj, "kind")?;
-            let kernel_audience = match aud_kind.as_str() {
-                "targeted" => {
-                    let target_hex = req_str(aud_obj, "targetUserHex")?;
-                    GrantAudience::Targeted(UserId::from_bytes(parse_hex_32(
-                        &target_hex,
-                        "targetUserHex",
-                    )?))
-                }
-                "open" => {
-                    let max_uses = match opt_u32(aud_obj, "maxUses")? {
-                        None => None,
-                        Some(0) => {
-                            return Err(ClientError::invalid_input(
-                                "maxUses must be a positive integer",
-                            ));
-                        }
-                        Some(n) => NonZeroU32::new(n),
-                    };
-                    GrantAudience::Open { max_uses }
-                }
-                other => {
-                    return Err(ClientError::invalid_input(format!(
-                        "invalid audience kind '{other}'"
-                    )));
-                }
-            };
-            let expires_at_unix_secs = match opt_u64(params, "expiresAtUnixSecs")? {
-                None => None,
-                Some(0) => {
-                    return Err(ClientError::invalid_input(
-                        "expiresAtUnixSecs must be a positive integer",
-                    ));
-                }
-                Some(n) => NonZeroU64::new(n),
-            };
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "createInvitation",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
+            }
+            let role = p
+                .role
+                .ok_or_else(|| ClientError::invalid_input("role is required"))?;
+            let audience = p
+                .audience
+                .ok_or_else(|| ClientError::invalid_input("audience is required"))?;
             let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
             let hint_space_name = backend.space_name().await.ok().flatten();
             let domain = space.default_domain();
@@ -541,240 +613,296 @@ pub(crate) async fn handle_domains_governance_call(
                 .create_invitation(
                     domain,
                     Some(space),
-                    role,
-                    kernel_audience,
-                    expires_at_unix_secs,
+                    role.into(),
+                    audience.into(),
+                    p.expires_at_unix_secs,
                     hint_space_name,
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("governance createInvitation", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "invitationHex": hex::encode(inv_id.as_bytes()),
-                "domainHex": hex::encode(domain.as_bytes()),
-                "bundleHex": bundle.to_hex(),
-            })))
+            ok_typed(&CreatedInvitationWire {
+                invitation_hex: InvitationHex(inv_id),
+                domain_hex: DomainHex(domain),
+                bundle_hex: bundle.to_hex(),
+            })
         }
         "revokeGrant" => {
+            let p: RevokeGrantParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_vfs("governance revokeGrant", &e))?;
-            let grant_id_hex = req_str(params, "grantIdHex")?;
-            let grant_id_bytes = parse_hex_32(&grant_id_hex, "grantIdHex")?;
+            let grant_id = p.grant_id_hex.into_inner();
             let digest =
-                compute_params_digest(&[b"revokeGrant", space.as_bytes(), &grant_id_bytes]);
-            let Some(appr_id) = host_approval_id else {
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        contract,
-                        "revokeGrant",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    contract,
-                    "revokeGrant",
-                    serde_json::json!({
-                        "spaceHex": hex::encode(space.as_bytes()),
-                        "grantIdHex": hex::encode(grant_id_bytes),
-                    }),
-                ));
-            };
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    contract,
-                    "revokeGrant",
-                    digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+                compute_params_digest(&[b"revokeGrant", space.as_bytes(), grant_id.as_bytes()]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "revokeGrant",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    grant_id_hex: Some(p.grant_id_hex),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
+            }
             let cid = fabric
-                .revoke_domain_grant(
-                    space.default_domain(),
-                    InvitationId::from_bytes(grant_id_bytes),
-                )
+                .revoke_domain_grant(space.default_domain(), grant_id)
                 .await
                 .map_err(|e| ClientError::from_fabric("governance revokeGrant", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "status": "revoked",
-                "controlHex": hex::encode(cid.as_bytes()),
-            })))
+            ok_typed(&ControlStatusWire {
+                status: "revoked",
+                control_hex: Hex32(*cid.as_bytes()),
+            })
         }
         "setRole" => {
+            let p: SetRoleParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_vfs("governance setRole", &e))?;
-            let user_hex = req_str(params, "userHex")?;
-            let user_bytes = parse_hex_32(&user_hex, "userHex")?;
-            let role = parse_grantable_role(&req_str(params, "role")?)?;
-            let role_label = grantable_role_str(role);
+            let user = p.user_hex.into_inner();
             let digest = compute_params_digest(&[
                 b"setRole",
                 space.as_bytes(),
-                &user_bytes,
-                role_label.as_bytes(),
+                user.as_bytes(),
+                p.role.as_str().as_bytes(),
             ]);
-            let Some(appr_id) = host_approval_id else {
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        contract,
-                        "setRole",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    contract,
-                    "setRole",
-                    serde_json::json!({
-                        "spaceHex": hex::encode(space.as_bytes()),
-                        "userHex": hex::encode(user_bytes),
-                        "role": role_label,
-                    }),
-                ));
-            };
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    contract,
-                    "setRole",
-                    digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "setRole",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    user_hex: Some(p.user_hex),
+                    role: Some(p.role),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
+            }
             let cid = fabric
                 .apply_domain_control(
                     space.default_domain(),
                     DomainControlOp::SetMemberRole {
-                        user: UserId::from_bytes(user_bytes),
-                        role,
+                        user,
+                        role: p.role.into(),
                     },
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("governance setRole", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "status": "updated",
-                "controlHex": hex::encode(cid.as_bytes()),
-            })))
+            ok_typed(&ControlStatusWire {
+                status: "updated",
+                control_hex: Hex32(*cid.as_bytes()),
+            })
         }
         "removeMember" => {
+            let p: RemoveMemberParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_vfs("governance removeMember", &e))?;
-            let user_hex = req_str(params, "userHex")?;
-            let user_bytes = parse_hex_32(&user_hex, "userHex")?;
-            let digest = compute_params_digest(&[b"removeMember", space.as_bytes(), &user_bytes]);
-            let Some(appr_id) = host_approval_id else {
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        contract,
-                        "removeMember",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    contract,
-                    "removeMember",
-                    serde_json::json!({
-                        "spaceHex": hex::encode(space.as_bytes()),
-                        "userHex": hex::encode(user_bytes),
-                    }),
-                ));
-            };
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    contract,
-                    "removeMember",
-                    digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+            let user = p.user_hex.into_inner();
+            let digest =
+                compute_params_digest(&[b"removeMember", space.as_bytes(), user.as_bytes()]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "removeMember",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    user_hex: Some(p.user_hex),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
+            }
             let cid = fabric
                 .apply_domain_control(
                     space.default_domain(),
-                    DomainControlOp::RemoveMember {
-                        user: UserId::from_bytes(user_bytes),
-                    },
+                    DomainControlOp::RemoveMember { user },
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("governance removeMember", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "status": "removed",
-                "controlHex": hex::encode(cid.as_bytes()),
-            })))
+            ok_typed(&ControlStatusWire {
+                status: "removed",
+                control_hex: Hex32(*cid.as_bytes()),
+            })
         }
         "transferOwnership" => {
+            let p: TransferOwnershipParams = decode_params(params_json)?;
+            let space_hex = p.space_hex.map(|s| s.to_string());
             let (proc_ref, space) = pm
                 .ensure_governable_space(conn.pid, space_hex.as_deref(), false)
                 .map_err(|e| ClientError::from_vfs("governance transferOwnership", &e))?;
-            let new_owner_hex = req_str(params, "newOwnerHex")?;
-            let new_owner_bytes = parse_hex_32(&new_owner_hex, "newOwnerHex")?;
-            let digest =
-                compute_params_digest(&[b"transferOwnership", space.as_bytes(), &new_owner_bytes]);
-            let Some(appr_id) = host_approval_id else {
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        contract,
-                        "transferOwnership",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    contract,
-                    "transferOwnership",
-                    serde_json::json!({
-                        "spaceHex": hex::encode(space.as_bytes()),
-                        "newOwnerHex": hex::encode(new_owner_bytes),
-                    }),
-                ));
-            };
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    contract,
-                    "transferOwnership",
-                    digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
+            let new_owner = p.new_owner_hex.into_inner();
+            let digest = compute_params_digest(&[
+                b"transferOwnership",
+                space.as_bytes(),
+                new_owner.as_bytes(),
+            ]);
+            if let Some(pending) = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::DomainsGovernance,
+                "transferOwnership",
+                digest,
+                host_approval_id,
+                &GovernanceApprovalDetails {
+                    space_hex: Some(SpaceHex(space)),
+                    new_owner_hex: Some(p.new_owner_hex),
+                    ..Default::default()
+                },
+            )? {
+                return Ok(pending);
+            }
             let cid = fabric
                 .apply_domain_control(
                     space.default_domain(),
-                    DomainControlOp::TransferOwnership {
-                        new_owner: UserId::from_bytes(new_owner_bytes),
-                    },
+                    DomainControlOp::TransferOwnership { new_owner },
                 )
                 .await
                 .map_err(|e| ClientError::from_fabric("governance transferOwnership", &e))?;
-            Ok(ok_json(serde_json::json!({
-                "status": "transferred",
-                "controlHex": hex::encode(cid.as_bytes()),
-            })))
+            ok_typed(&ControlStatusWire {
+                status: "transferred",
+                control_hex: Hex32(*cid.as_bytes()),
+            })
         }
         other => Err(ClientError::not_found(format!(
             "unknown kernel.domains.governance@1 method '{other}'"
         ))),
     }
+}
+
+// =============================================================================
+// `kernel.pkg.{read,manage}@1`
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WireApprovedMount {
+    mount_point: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    space_subpath: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    writable: bool,
+}
+
+impl From<WireApprovedMount> for ApprovedMount {
+    fn from(m: WireApprovedMount) -> Self {
+        Self {
+            mount_point: m.mount_point.into_inner(),
+            space_subpath: m.space_subpath.unwrap_or_else(|| "/".to_owned()),
+            writable: m.writable,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourcePackageParams {
+    source_path: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    source_space_hex: Option<SpaceHex>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InstallCommitParams {
+    source_path: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    source_space_hex: Option<SpaceHex>,
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    expected_source_hash_hex: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    approved_mounts: Vec<WireApprovedMount>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    approved_capabilities: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    availability: PackageAvailabilityScope,
+    #[serde(default)]
+    installed_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdatePackageParams {
+    source_path: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    source_space_hex: Option<SpaceHex>,
+    #[serde(default)]
+    installed_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UninstallParams {
+    app_id: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    source_space_hex: Option<SpaceHex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindingsSetParams {
+    scope: BindingScope,
+    match_kind: BindingMatchKind,
+    key: NonEmptyStr,
+    target_package_id: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_opt_hex")]
+    target_source_space_hex: Option<SpaceHex>,
+    #[serde(default, deserialize_with = "de_opt_non_empty")]
+    target_unit_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindingsClearParams {
+    scope: BindingScope,
+    match_kind: BindingMatchKind,
+    key: NonEmptyStr,
+}
+
+#[derive(Serialize)]
+struct SummaryEnvelope<'a> {
+    summary: &'a PackageSummary,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledOutcomeWire<'a> {
+    status: &'static str,
+    summary: &'a PackageSummary,
+    killed_pids: &'a [u64],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateOutcomeWire<'a> {
+    reapproval_required: bool,
+    summary: &'a PackageSummary,
+    killed_pids: &'a [u64],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UninstallOutcomeWire<'a> {
+    removed: bool,
+    killed_pids: &'a [u64],
 }
 
 /// Handles calls to `kernel.pkg.read@1` and `kernel.pkg.manage@1`.
@@ -789,32 +917,30 @@ pub(crate) async fn handle_pkg_call(
     streaming: &Arc<StreamingSessionRegistry>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
     host_approval_id: Option<&str>,
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref: Arc<AppProcess> = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("pkg process", &e))?;
-    let manage_contract = KernelContract::PkgManage.as_str();
 
     match method {
         "listInstalled" => {
+            let _: EmptyParams = decode_params(params_json)?;
             let list = pm
                 .list_installed_packages_for_pid(conn.pid)
                 .await
                 .map_err(|e| ClientError::from_vfs("pkg listInstalled", &e))?;
-            Ok(ok_json(Value::Array(
-                list.iter().map(package_summary_to_json).collect(),
-            )))
+            ok_typed(&list)
         }
         "inspectSource" => {
-            let source_path = req_str(params, "sourcePath")?;
-            let source_space_hex = opt_str(params, "sourceSpaceHex")?;
+            let p: SourcePackageParams = decode_params(params_json)?;
+            let src_space = p.source_space_hex.map(|s| s.to_string());
             let summary = pm
-                .inspect_source_package_for_pid(conn.pid, source_space_hex.as_deref(), &source_path)
+                .inspect_source_package_for_pid(conn.pid, src_space.as_deref(), &p.source_path)
                 .await
                 .map_err(|e| ClientError::from_vfs("pkg inspectSource", &e))?;
-            Ok(ok_json(package_summary_to_json(&summary)))
+            ok_typed(&summary)
         }
         "installFromSource" => {
             if !proc_ref.has_kernel_contract(KernelContract::PkgManage) {
@@ -823,87 +949,77 @@ pub(crate) async fn handle_pkg_call(
                     "process lacks kernel.pkg.manage@1 capability",
                 ));
             }
-            let source_path = req_str(params, "sourcePath")?;
-            let source_space_hex = opt_str(params, "sourceSpaceHex")?;
             let Some(appr_id) = host_approval_id else {
+                let p: SourcePackageParams = decode_params(params_json)?;
+                let src_space = p.source_space_hex.map(|s| s.to_string());
                 let summary = pm
-                    .inspect_source_package_for_pid(
-                        conn.pid,
-                        source_space_hex.as_deref(),
-                        &source_path,
-                    )
+                    .inspect_source_package_for_pid(conn.pid, src_space.as_deref(), &p.source_path)
                     .await
                     .map_err(|e| ClientError::from_vfs("pkg inspectSource", &e))?;
                 let hash_pin = summary.source_hash_hex.as_deref().unwrap_or("");
                 let digest = compute_params_digest(&[
                     b"installFromSource",
-                    source_space_hex.as_deref().unwrap_or("").as_bytes(),
-                    source_path.as_bytes(),
+                    src_space.as_deref().unwrap_or("").as_bytes(),
+                    p.source_path.as_bytes(),
                     hash_pin.as_bytes(),
                 ]);
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        manage_contract,
-                        "installFromSource",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                return Ok(ok_pending_approval(
-                    issued,
-                    manage_contract,
-                    "installFromSource",
-                    serde_json::json!({
-                        "summary": package_summary_to_json(&summary),
-                    }),
-                ));
-            };
-            let expected_hash = opt_str(params, "expectedSourceHashHex")?;
-            let digest = compute_params_digest(&[
-                b"installFromSource",
-                source_space_hex.as_deref().unwrap_or("").as_bytes(),
-                source_path.as_bytes(),
-                expected_hash.as_deref().unwrap_or("").as_bytes(),
-            ]);
-            pm.grant_store()
-                .consume_kernel_write_approval(
-                    appr_id,
-                    conn.pid,
-                    &proc_ref.subject_key(),
-                    manage_contract,
+                if let Some(pending) = gate_kernel_approval(
+                    pm,
+                    conn,
+                    &proc_ref,
+                    KernelContract::PkgManage,
                     "installFromSource",
                     digest,
-                )
-                .map_err(|e| ClientError::from_vfs("verify approval", &e))?;
-            let approved_mounts = parse_approved_mounts(params.get("approvedMounts"))?;
-            let approved_capabilities =
-                parse_string_array(params.get("approvedCapabilities"), "approvedCapabilities")?;
-            let availability = match opt_str(params, "availability")?.as_deref() {
-                Some("Global" | "global") => PackageAvailabilityScope::Global,
-                _ => PackageAvailabilityScope::SpaceScoped,
+                    None,
+                    &SummaryEnvelope { summary: &summary },
+                )? {
+                    return Ok(pending);
+                }
+                return Err(ClientError::internal("approval gate did not issue token"));
             };
-            let installed_at_ms = opt_u64(params, "installedAtMs")?.unwrap_or_else(now_epoch_ms);
+            let p: InstallCommitParams = decode_params(params_json)?;
+            let src_space = p.source_space_hex.map(|s| s.to_string());
+            let digest = compute_params_digest(&[
+                b"installFromSource",
+                src_space.as_deref().unwrap_or("").as_bytes(),
+                p.source_path.as_bytes(),
+                p.expected_source_hash_hex
+                    .as_deref()
+                    .unwrap_or("")
+                    .as_bytes(),
+            ]);
+            let _ = gate_kernel_approval(
+                pm,
+                conn,
+                &proc_ref,
+                KernelContract::PkgManage,
+                "installFromSource",
+                digest,
+                Some(appr_id),
+                &(),
+            )?;
+            let approved_mounts: Vec<ApprovedMount> =
+                p.approved_mounts.into_iter().map(Into::into).collect();
+            let installed_at_ms = p.installed_at_ms.unwrap_or_else(now_epoch_ms);
             let outcome = pm
                 .install_from_source_for_pid(
                     conn.pid,
-                    source_space_hex.as_deref(),
-                    &source_path,
+                    src_space.as_deref(),
+                    &p.source_path,
                     approved_mounts,
-                    approved_capabilities,
-                    availability,
+                    p.approved_capabilities,
+                    p.availability,
                     installed_at_ms,
-                    expected_hash.as_deref(),
+                    p.expected_source_hash_hex.as_deref(),
                 )
                 .await
                 .map_err(|e| ClientError::from_vfs("pkg installFromSource", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &outcome.killed_pids).await;
-            Ok(ok_json(serde_json::json!({
-                "status": "installed",
-                "summary": package_summary_to_json(&outcome.summary),
-                "killedPids": outcome.killed_pids,
-            })))
+            ok_typed(&InstalledOutcomeWire {
+                status: "installed",
+                summary: &outcome.summary,
+                killed_pids: &outcome.killed_pids,
+            })
         }
         "updateIfNotExpanded" => {
             if !proc_ref.has_kernel_contract(KernelContract::PkgManage) {
@@ -912,14 +1028,14 @@ pub(crate) async fn handle_pkg_call(
                     "process lacks kernel.pkg.manage@1 capability",
                 ));
             }
-            let source_path = req_str(params, "sourcePath")?;
-            let source_space_hex = opt_str(params, "sourceSpaceHex")?;
-            let installed_at_ms = opt_u64(params, "installedAtMs")?.unwrap_or_else(now_epoch_ms);
+            let p: UpdatePackageParams = decode_params(params_json)?;
+            let src_space = p.source_space_hex.map(|s| s.to_string());
+            let installed_at_ms = p.installed_at_ms.unwrap_or_else(now_epoch_ms);
             let outcome = pm
                 .update_if_not_expanded_for_pid(
                     conn.pid,
-                    source_space_hex.as_deref(),
-                    &source_path,
+                    src_space.as_deref(),
+                    &p.source_path,
                     installed_at_ms,
                 )
                 .await
@@ -930,41 +1046,34 @@ pub(crate) async fn handle_pkg_call(
                 | UpdateIfNotExpandedOutcome::Updated(s) => (false, s),
                 UpdateIfNotExpandedOutcome::ReapprovalRequired(s) => (true, s),
             };
-            let summary_json = package_summary_to_json(&summary);
             let pending_approval = if reapproval_required {
                 let hash_pin = summary.source_hash_hex.as_deref().unwrap_or("");
                 let digest = compute_params_digest(&[
                     b"installFromSource",
-                    source_space_hex.as_deref().unwrap_or("").as_bytes(),
-                    source_path.as_bytes(),
+                    src_space.as_deref().unwrap_or("").as_bytes(),
+                    p.source_path.as_bytes(),
                     hash_pin.as_bytes(),
                 ]);
-                let issued = pm
-                    .grant_store()
-                    .issue_kernel_write_approval(
-                        conn.pid,
-                        proc_ref.subject_key(),
-                        manage_contract,
-                        "installFromSource",
-                        digest,
-                    )
-                    .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
-                Some(PendingHostApprovalPrompt {
-                    approval_id: issued,
-                    contract: manage_contract.to_owned(),
-                    operation: "installFromSource".to_owned(),
-                    details_json: serde_json::json!({ "summary": summary_json }).to_string(),
-                })
+                Some(issue_approval_prompt(
+                    pm,
+                    conn,
+                    &proc_ref,
+                    KernelContract::PkgManage,
+                    "installFromSource",
+                    digest,
+                    &SummaryEnvelope { summary: &summary },
+                )?)
             } else {
                 None
             };
+            let result_json = serde_json::to_string(&UpdateOutcomeWire {
+                reapproval_required,
+                summary: &summary,
+                killed_pids: &outcome.killed_pids,
+            })
+            .map_err(|e| ClientError::internal(format!("encode update response: {e}")))?;
             Ok(ServiceCallResponse {
-                result_json: serde_json::json!({
-                    "reapprovalRequired": reapproval_required,
-                    "summary": summary_json,
-                    "killedPids": outcome.killed_pids,
-                })
-                .to_string(),
+                result_json,
                 binary: None,
                 pending_approval,
             })
@@ -976,74 +1085,47 @@ pub(crate) async fn handle_pkg_call(
                     "process lacks kernel.pkg.manage@1 capability",
                 ));
             }
-            let app_id = req_str(params, "appId")?;
-            let source_space_hex = opt_str(params, "sourceSpaceHex")?;
+            let p: UninstallParams = decode_params(params_json)?;
+            let src_space = p.source_space_hex.map(|s| s.to_string());
             let outcome = pm
-                .uninstall_package_for_pid(conn.pid, source_space_hex.as_deref(), &app_id)
+                .uninstall_package_for_pid(conn.pid, src_space.as_deref(), &p.app_id)
                 .await
                 .map_err(|e| ClientError::from_vfs("pkg uninstall", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &outcome.killed_pids).await;
-            Ok(ok_json(serde_json::json!({
-                "removed": outcome.removed,
-                "killedPids": outcome.killed_pids,
-            })))
+            ok_typed(&UninstallOutcomeWire {
+                removed: outcome.removed,
+                killed_pids: &outcome.killed_pids,
+            })
         }
         "bindingsList" => {
+            let _: EmptyParams = decode_params(params_json)?;
             let list = pm
                 .list_bindings_for_pid(conn.pid)
                 .await
                 .map_err(|e| ClientError::from_vfs("bindings list", &e))?;
-            let out: Vec<Value> = list
-                .into_iter()
-                .map(|b| {
-                    serde_json::json!({
-                        "scope": match b.scope {
-                            BindingScope::Global => "Global",
-                            BindingScope::Space => "Space",
-                        },
-                        "matchKind": match b.match_kind {
-                            BindingMatchKind::Contract => "Contract",
-                            BindingMatchKind::Extension => "Extension",
-                            BindingMatchKind::MimeExact => "MimeExact",
-                            BindingMatchKind::MimeFamily => "MimeFamily",
-                        },
-                        "key": b.key,
-                        "targetPackageId": b.target_package_id,
-                        "targetSourceSpaceHex": b.target_source_space_hex,
-                        "targetUnitId": b.target_unit_id,
-                    })
-                })
-                .collect();
-            Ok(ok_json(Value::Array(out)))
+            ok_typed(&list)
         }
         "bindingsSet" => {
-            let scope = parse_binding_scope(&req_str(params, "scope")?)?;
-            let match_kind = parse_binding_match_kind(&req_str(params, "matchKind")?)?;
-            let key = req_str(params, "key")?;
-            let target_package_id = req_str(params, "targetPackageId")?;
-            let target_source_space_hex = opt_str(params, "targetSourceSpaceHex")?;
-            let target_unit_id = opt_str(params, "targetUnitId")?;
+            let p: BindingsSetParams = decode_params(params_json)?;
             pm.set_binding_for_pid(
                 conn.pid,
-                scope,
-                match_kind,
-                &key,
-                &target_package_id,
-                target_source_space_hex,
-                target_unit_id,
+                p.scope,
+                p.match_kind,
+                &p.key,
+                &p.target_package_id,
+                p.target_source_space_hex.map(|s| s.to_string()),
+                p.target_unit_id,
             )
             .await
             .map_err(|e| ClientError::from_vfs("bindings set", &e))?;
-            Ok(ok_json(Value::Null))
+            ok_typed(&())
         }
         "bindingsClear" => {
-            let scope = parse_binding_scope(&req_str(params, "scope")?)?;
-            let match_kind = parse_binding_match_kind(&req_str(params, "matchKind")?)?;
-            let key = req_str(params, "key")?;
-            pm.clear_binding_for_pid(conn.pid, scope, match_kind, &key)
+            let p: BindingsClearParams = decode_params(params_json)?;
+            pm.clear_binding_for_pid(conn.pid, p.scope, p.match_kind, &p.key)
                 .await
                 .map_err(|e| ClientError::from_vfs("bindings clear", &e))?;
-            Ok(ok_json(Value::Null))
+            ok_typed(&())
         }
         other => Err(ClientError::not_found(format!(
             "unknown kernel.pkg@1 method '{other}'"
@@ -1051,51 +1133,109 @@ pub(crate) async fn handle_pkg_call(
     }
 }
 
+// =============================================================================
+// `kernel.media@1`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SanitizeRasterParams {
+    #[serde(default, deserialize_with = "de_null_default")]
+    bounds: SafeImageBounds,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadSafeImageParams {
+    path: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_null_default")]
+    bounds: SafeImageBounds,
+}
+
 /// Handles calls to `kernel.media@1` (stateless raster sanitizer & VFS safe image reader).
 pub(crate) async fn handle_media_call(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
     binary_payload: Option<Vec<u8>>,
 ) -> Result<ServiceCallResponse, ClientError> {
-    let bounds = parse_image_bounds(params.get("bounds"))?;
     match method {
         "sanitizeRaster" => {
+            let p: SanitizeRasterParams = decode_params(params_json)?;
             let raw = binary_payload
                 .ok_or_else(|| ClientError::invalid_input("binary bytes payload is required"))?;
-            let img = media::sanitize_raster(&raw, bounds)?;
-            let meta = serde_json::json!({
-                "mime": img.mime.as_str(),
-                "digest": img.digest.to_canonical_string(),
-                "width": img.width,
-                "height": img.height,
-                "sizeBytes": img.size_bytes,
-                "frames": img.frames,
-                "animated": img.animated,
-                "creatorUserHex": img.creator_user_hex,
-            });
-            Ok(ok_json_with_binary(meta, "bytes", img.bytes))
+            let mut img = media::sanitize_raster(&raw, p.bounds.clamped())?;
+            let bytes = std::mem::take(&mut img.bytes);
+            ok_typed_with_binary(&img, "bytes", bytes)
         }
         "readSafeImage" => {
-            let path = req_str(params, "path")?;
-            let img = media::read_safe_image(pm, conn.pid, &path, bounds).await?;
-            let meta = serde_json::json!({
-                "mime": img.mime.as_str(),
-                "digest": img.digest.to_canonical_string(),
-                "width": img.width,
-                "height": img.height,
-                "sizeBytes": img.size_bytes,
-                "frames": img.frames,
-                "animated": img.animated,
-                "creatorUserHex": img.creator_user_hex,
-            });
-            Ok(ok_json_with_binary(meta, "bytes", img.bytes))
+            let p: ReadSafeImageParams = decode_params(params_json)?;
+            let mut img = media::read_safe_image(pm, conn.pid, &p.path, p.bounds.clamped()).await?;
+            let bytes = std::mem::take(&mut img.bytes);
+            ok_typed_with_binary(&img, "bytes", bytes)
         }
         other => Err(ClientError::not_found(format!(
             "unknown kernel.media@1 method '{other}'"
         ))),
     }
+}
+
+// =============================================================================
+// `kernel.host.assets.{read,write}@1`
+// =============================================================================
+
+fn default_asset_read_len() -> u64 {
+    1024 * 1024
+}
+
+fn de_asset_read_len<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_else(default_asset_read_len))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssetSlotParams {
+    slot: NonEmptyStr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssetReadRangeParams {
+    slot: NonEmptyStr,
+    #[serde(default, deserialize_with = "de_null_default")]
+    offset: u64,
+    #[serde(
+        default = "default_asset_read_len",
+        deserialize_with = "de_asset_read_len"
+    )]
+    len: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssetSetBytesParams {
+    slot: NonEmptyStr,
+    file_name: NonEmptyStr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AssetCommitFromVfsParams {
+    slot: NonEmptyStr,
+    path: NonEmptyStr,
+}
+
+#[derive(Serialize)]
+struct AssetEnvelope<'a> {
+    asset: Option<&'a HostAssetInfo>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetRangeMetaWire {
+    total_size: u64,
+    eof: bool,
 }
 
 /// Handles calls to `kernel.host.assets.read@1` and `kernel.host.assets.write@1`.
@@ -1104,64 +1244,87 @@ pub(crate) async fn handle_host_assets_call(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
     binary_payload: Option<Vec<u8>>,
 ) -> Result<ServiceCallResponse, ClientError> {
     match method {
         "getMeta" => {
-            let slot = req_str(params, "slot")?;
-            let meta = host_assets::get_host_asset_meta(fabric, pm, conn.pid, &slot).await?;
-            Ok(ok_json(serde_json::json!({
-                "asset": meta.as_ref().map(host_asset_to_json),
-            })))
+            let p: AssetSlotParams = decode_params(params_json)?;
+            let meta = host_assets::get_host_asset_meta(fabric, pm, conn.pid, &p.slot).await?;
+            ok_typed(&AssetEnvelope {
+                asset: meta.as_ref(),
+            })
         }
         "readRange" => {
-            let slot = req_str(params, "slot")?;
-            let offset = opt_u64(params, "offset")?.unwrap_or(0);
-            let len = opt_u64(params, "len")?.unwrap_or(1024 * 1024);
+            let p: AssetReadRangeParams = decode_params(params_json)?;
             let chunk =
-                host_assets::read_host_asset_range(fabric, pm, conn.pid, &slot, offset, len)
+                host_assets::read_host_asset_range(fabric, pm, conn.pid, &p.slot, p.offset, p.len)
                     .await?;
-            Ok(ok_json_with_binary(
-                serde_json::json!({
-                    "totalSize": chunk.total_size,
-                    "eof": chunk.eof,
-                }),
+            ok_typed_with_binary(
+                &AssetRangeMetaWire {
+                    total_size: chunk.total_size,
+                    eof: chunk.eof,
+                },
                 "data",
                 chunk.data,
-            ))
+            )
         }
         "setBytes" => {
-            let slot = req_str(params, "slot")?;
-            let file_name = req_str(params, "fileName")?;
+            let p: AssetSetBytesParams = decode_params(params_json)?;
             let bytes = binary_payload
                 .ok_or_else(|| ClientError::invalid_input("binary bytes payload is required"))?;
-            let saved =
-                host_assets::set_host_asset_bytes(fabric, pm, conn.pid, &slot, &file_name, &bytes)
-                    .await?;
-            Ok(ok_json(serde_json::json!({
-                "asset": host_asset_to_json(&saved),
-            })))
+            let saved = host_assets::set_host_asset_bytes(
+                fabric,
+                pm,
+                conn.pid,
+                &p.slot,
+                &p.file_name,
+                &bytes,
+            )
+            .await?;
+            ok_typed(&AssetEnvelope {
+                asset: Some(&saved),
+            })
         }
         "commitFromVfs" => {
-            let slot = req_str(params, "slot")?;
-            let path = req_str(params, "path")?;
-            let saved =
-                host_assets::commit_host_asset_from_vfs_path(fabric, pm, conn.pid, &slot, &path)
-                    .await?;
-            Ok(ok_json(serde_json::json!({
-                "asset": host_asset_to_json(&saved),
-            })))
+            let p: AssetCommitFromVfsParams = decode_params(params_json)?;
+            let saved = host_assets::commit_host_asset_from_vfs_path(
+                fabric, pm, conn.pid, &p.slot, &p.path,
+            )
+            .await?;
+            ok_typed(&AssetEnvelope {
+                asset: Some(&saved),
+            })
         }
         "clear" => {
-            let slot = req_str(params, "slot")?;
-            host_assets::clear_host_asset(fabric, pm, conn.pid, &slot).await?;
-            Ok(ok_json(Value::Null))
+            let p: AssetSlotParams = decode_params(params_json)?;
+            host_assets::clear_host_asset(fabric, pm, conn.pid, &p.slot).await?;
+            ok_typed(&())
         }
         other => Err(ClientError::not_found(format!(
             "unknown kernel.host.assets@1 method '{other}'"
         ))),
     }
+}
+
+// =============================================================================
+// `kernel.portal.security.{space,account}@1`, `kernel.spaces.read@1`, `kernel.wm@1`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PortalSecurityCheckParams {
+    action: NonEmptyStr,
+}
+
+#[derive(Serialize)]
+struct AuthorizedWire {
+    authorized: bool,
+}
+
+#[derive(Serialize)]
+struct ActionDetailsWire<'a> {
+    action: &'a str,
 }
 
 /// Handles calls to `kernel.portal.security.{space,account}@1`.
@@ -1170,7 +1333,7 @@ pub(crate) async fn handle_portal_security_call(
     conn: &ServiceConnectionRecord,
     contract: KernelContract,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
 ) -> Result<ServiceCallResponse, ClientError> {
     if method != "check" {
         return Err(ClientError::not_found(format!(
@@ -1178,35 +1341,44 @@ pub(crate) async fn handle_portal_security_call(
             contract.as_str()
         )));
     }
-    let action = req_str(params, "action")?;
+    let p: PortalSecurityCheckParams = decode_params(params_json)?;
     let proc_ref = pm
         .ensure_security_action(conn.pid, contract)
         .map_err(|e| ClientError::from_vfs("security action", &e))?;
     let digest = compute_params_digest(&[
         b"securityAction",
         contract.as_str().as_bytes(),
-        action.as_bytes(),
+        p.action.as_bytes(),
     ]);
-    let approval_id = pm
-        .grant_store()
-        .issue_kernel_write_approval(
-            conn.pid,
-            proc_ref.subject_key(),
-            contract.as_str(),
-            "check",
-            digest,
-        )
-        .map_err(|e| ClientError::from_vfs("issue approval", &e))?;
+    let prompt = issue_approval_prompt(
+        pm,
+        conn,
+        &proc_ref,
+        contract,
+        "check",
+        digest,
+        &ActionDetailsWire {
+            action: p.action.as_str(),
+        },
+    )?;
+    let result_json = serde_json::to_string(&AuthorizedWire { authorized: true })
+        .map_err(|e| ClientError::internal(format!("encode security check: {e}")))?;
     Ok(ServiceCallResponse {
-        result_json: serde_json::json!({ "authorized": true }).to_string(),
+        result_json,
         binary: None,
-        pending_approval: Some(PendingHostApprovalPrompt {
-            approval_id,
-            contract: contract.as_str().to_owned(),
-            operation: "check".to_owned(),
-            details_json: serde_json::json!({ "action": action }).to_string(),
-        }),
+        pending_approval: Some(prompt),
     })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceSummaryWire {
+    space_hex: SpaceHex,
+    domain_hex: DomainHex,
+    name: String,
+    is_personal: bool,
+    crypto_ready: bool,
+    member_count: usize,
 }
 
 /// Handles calls to `kernel.spaces.read@1`.
@@ -1215,12 +1387,14 @@ pub(crate) async fn handle_spaces_read_call(
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
+    params_json: &str,
 ) -> Result<ServiceCallResponse, ClientError> {
     if method != "list" {
         return Err(ClientError::not_found(format!(
             "unknown kernel.spaces.read@1 method '{method}'"
         )));
     }
+    let _: EmptyParams = decode_params(params_json)?;
     let proc_ref = pm
         .process(conn.pid)
         .map_err(|e| ClientError::from_vfs("spaces.read process", &e))?;
@@ -1258,16 +1432,28 @@ pub(crate) async fn handle_spaces_read_call(
                 .flatten()
                 .unwrap_or_else(|| hex::encode(&space.as_bytes()[..4]))
         };
-        out.push(serde_json::json!({
-            "spaceHex": hex::encode(space.as_bytes()),
-            "domainHex": hex::encode(domain.as_bytes()),
-            "name": name,
-            "isPersonal": space == personal,
-            "cryptoReady": info.crypto_ready,
-            "memberCount": info.members.len(),
-        }));
+        out.push(SpaceSummaryWire {
+            space_hex: SpaceHex(space),
+            domain_hex: DomainHex(domain),
+            name,
+            is_personal: space == personal,
+            crypto_ready: info.crypto_ready,
+            member_count: info.members.len(),
+        });
     }
-    Ok(ok_json(Value::Array(out)))
+    ok_typed(&out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProcKillParams {
+    target_pid: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KilledPidsWire<'a> {
+    killed_pids: &'a [u64],
 }
 
 /// Handles calls to `kernel.wm@1`.
@@ -1278,7 +1464,7 @@ pub(crate) async fn handle_wm_call(
     streaming: &Arc<StreamingSessionRegistry>,
     conn: &ServiceConnectionRecord,
     method: &str,
-    params: &Map<String, Value>,
+    params_json: &str,
 ) -> Result<ServiceCallResponse, ClientError> {
     let proc_ref = pm
         .process(conn.pid)
@@ -1291,13 +1477,14 @@ pub(crate) async fn handle_wm_call(
     }
     match method {
         "procKill" => {
-            let target_pid = opt_u64(params, "targetPid")?
-                .ok_or_else(|| ClientError::invalid_input("targetPid is required"))?;
+            let p: ProcKillParams = decode_params(params_json)?;
             let killed = pm
-                .kill_process(target_pid)
+                .kill_process(p.target_pid)
                 .map_err(|e| ClientError::from_vfs("wm procKill", &e))?;
             cleanup_killed_pids(node_id, fabric, streaming, &killed).await;
-            Ok(ok_json(serde_json::json!({ "killedPids": killed })))
+            ok_typed(&KilledPidsWire {
+                killed_pids: &killed,
+            })
         }
         other => Err(ClientError::not_found(format!(
             "unknown kernel.wm@1 method '{other}'"
@@ -1318,6 +1505,7 @@ mod tests {
         DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
     };
     use peer_fabric::{FabricNode, PeerCaps, ProtocolFlags, StorageClass};
+    use serde_json::Value;
     use space_vfs::{MemoryBackend, VfsBackend, VfsPath};
 
     use super::*;
@@ -1533,11 +1721,56 @@ mod tests {
         )
     }
 
+    #[test]
+    fn typed_wire_codec_rejects_unknown_fields_bad_enums_and_zero_bounds() {
+        assert_eq!(
+            decode_params::<InstallCommitParams>(
+                r#"{"sourcePath":"org.a","availability":"Glboal"}"#
+            )
+            .expect_err("typo availability must fail closed instead of silently defaulting")
+            .code,
+            ClientErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_params::<CreateInvitationParams>(
+                r#"{"role":"Editor","audience":{"kind":"open","maxUses":0}}"#
+            )
+            .expect_err("maxUses: 0 must be rejected by NonZeroU32")
+            .code,
+            ClientErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_params::<CreateInvitationParams>(
+                r#"{"role":"Editor","audience":{"kind":"open"},"expiresAtUnixSecs":0}"#
+            )
+            .expect_err("expiresAtUnixSecs: 0 must be rejected by NonZeroU64")
+            .code,
+            ClientErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_params::<AssetSlotParams>(r#"{"slot":"   "}"#)
+                .expect_err("whitespace slot must be rejected by NonEmptyStr")
+                .code,
+            ClientErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_params::<RevokeGrantParams>(r#"{"grantIdHex":"not-a-hex-id"}"#)
+                .expect_err("invalid hex must be rejected by InvitationHex")
+                .code,
+            ClientErrorCode::InvalidInput
+        );
+        assert_eq!(
+            decode_params::<EmptyParams>(r#"{"unexpected":1}"#)
+                .expect_err("unknown field must be rejected by deny_unknown_fields")
+                .code,
+            ClientErrorCode::InvalidInput
+        );
+    }
+
     #[tokio::test]
     async fn kernel_governance_enforces_pending_host_approval_and_blocks_wildcard_or_replay() {
         let (_user, space, fabric, pm, gov_pid, wild_pid) = boot_kernel_services_harness().await;
 
-        // 1. Wildcard `srv:connect(["*"])` MUST NEVER satisfy any closed `kernel.*` contract!
         let wild_proc = pm.process(wild_pid).expect("wild");
         assert!(
             !wild_proc.has_kernel_contract(KernelContract::DomainsGovernance),
@@ -1559,16 +1792,13 @@ mod tests {
             &pm,
             &wild_conn,
             "createInvitation",
-            &Map::new(),
+            "{}",
             None,
         )
         .await
         .expect_err("wildcard caller must be rejected before issuing any approval");
         assert_eq!(denied.code, ClientErrorCode::PermissionDenied);
 
-        // 2. Authorized caller calling `createInvitation` WITHOUT out-of-band `host_approval_id`
-        //    gets an out-of-band `PendingHostApprovalPrompt` (never leaked in `result_json`) and
-        //    ZERO invitation is created yet.
         let gov_conn = ServiceConnectionRecord {
             connection_id: "srv-gov".to_owned(),
             pid: gov_pid,
@@ -1576,16 +1806,10 @@ mod tests {
             app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
-        let prep_resp = handle_domains_governance_call(
-            &fabric,
-            &pm,
-            &gov_conn,
-            "createInvitation",
-            &Map::new(),
-            None,
-        )
-        .await
-        .expect("prepare createInvitation");
+        let prep_resp =
+            handle_domains_governance_call(&fabric, &pm, &gov_conn, "createInvitation", "{}", None)
+                .await
+                .expect("prepare createInvitation");
         assert_eq!(
             prep_resp.result_json, "null",
             "approval token must never leak in result_json"
@@ -1594,35 +1818,32 @@ mod tests {
             .pending_approval
             .expect("pending_approval")
             .approval_id;
-        let grants_before = fabric
-            .list_domain_grants(space.default_domain())
-            .await
-            .expect("list grants");
         assert!(
-            grants_before.is_empty(),
+            fabric
+                .list_domain_grants(space.default_domain())
+                .await
+                .expect("list grants")
+                .is_empty(),
             "prepare must NOT create any grant"
         );
 
-        // 2b. Attempting to smuggle `approvalId` inside untrusted JSON `params` while
-        //     `host_approval_id` is `None` MUST NEVER commit!
-        let mut smuggled_params = Map::new();
-        smuggled_params.insert("approvalId".to_owned(), Value::String(appr_id.clone()));
-        smuggled_params.insert("role".to_owned(), Value::String("Editor".to_owned()));
-        smuggled_params.insert(
-            "audience".to_owned(),
-            serde_json::json!({ "kind": "open", "maxUses": 1 }),
-        );
-        let smuggled_resp = handle_domains_governance_call(
+        let smuggled_json = serde_json::json!({
+            "approvalId": appr_id,
+            "role": "Editor",
+            "audience": { "kind": "open", "maxUses": 1 },
+        })
+        .to_string();
+        let smuggled_err = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "createInvitation",
-            &smuggled_params,
+            &smuggled_json,
             None,
         )
         .await
-        .expect("smuggled json approvalId must stay in pending state");
-        assert!(smuggled_resp.pending_approval.is_some());
+        .expect_err("smuggled approvalId field must be rejected by deny_unknown_fields");
+        assert_eq!(smuggled_err.code, ClientErrorCode::InvalidInput);
         assert!(
             fabric
                 .list_domain_grants(space.default_domain())
@@ -1632,32 +1853,25 @@ mod tests {
             "smuggled json approvalId must never commit any grant"
         );
 
-        // 3. Forged out-of-band `host_approval_id` is rejected.
-        let mut commit_params = Map::new();
-        commit_params.insert("role".to_owned(), Value::String("Editor".to_owned()));
-        commit_params.insert(
-            "audience".to_owned(),
-            serde_json::json!({ "kind": "open", "maxUses": 1 }),
-        );
+        let commit_json = r#"{"role":"Editor","audience":{"kind":"open","maxUses":1}}"#;
         let forged_err = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "createInvitation",
-            &commit_params,
+            commit_json,
             Some("appr_forged"),
         )
         .await
         .expect_err("forged approvalId must fail closed");
         assert_eq!(forged_err.code, ClientErrorCode::PermissionDenied);
 
-        // 4. Valid out-of-band `host_approval_id` commits the invitation once and returns bundleHex.
         let created_resp = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "createInvitation",
-            &commit_params,
+            commit_json,
             Some(&appr_id),
         )
         .await
@@ -1675,46 +1889,47 @@ mod tests {
                 .is_empty()
         );
 
-        // 5. Replaying the same consumed `host_approval_id` MUST fail closed!
         let replay_err = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "createInvitation",
-            &commit_params,
+            commit_json,
             Some(&appr_id),
         )
         .await
         .expect_err("replayed approvalId must fail closed");
         assert_eq!(replay_err.code, ClientErrorCode::PermissionDenied);
 
-        // 6. Parameter tampering on `revokeGrant` (`params_digest` mismatch) MUST fail closed!
-        let mut rev_prep = Map::new();
-        rev_prep.insert("grantIdHex".to_owned(), Value::String(inv_hex.clone()));
-        let rev_prep_resp =
-            handle_domains_governance_call(&fabric, &pm, &gov_conn, "revokeGrant", &rev_prep, None)
-                .await
-                .expect("prepare revokeGrant");
+        let rev_prep_json = serde_json::json!({ "grantIdHex": inv_hex }).to_string();
+        let rev_prep_resp = handle_domains_governance_call(
+            &fabric,
+            &pm,
+            &gov_conn,
+            "revokeGrant",
+            &rev_prep_json,
+            None,
+        )
+        .await
+        .expect("prepare revokeGrant");
         let rev_appr = rev_prep_resp
             .pending_approval
             .expect("rev approval")
             .approval_id;
 
-        let mut tampered_rev = Map::new();
-        tampered_rev.insert("grantIdHex".to_owned(), Value::String("aa".repeat(32)));
+        let tampered_rev_json = serde_json::json!({ "grantIdHex": "aa".repeat(32) }).to_string();
         let tamper_err = handle_domains_governance_call(
             &fabric,
             &pm,
             &gov_conn,
             "revokeGrant",
-            &tampered_rev,
+            &tampered_rev_json,
             Some(&rev_appr),
         )
         .await
         .expect_err("tampered grantIdHex must fail closed");
         assert_eq!(tamper_err.code, ClientErrorCode::PermissionDenied);
 
-        // 7. `kernel.media@1` sanitizes valid raster and rejects SVG!
         let media_conn = ServiceConnectionRecord {
             connection_id: "srv-media".to_owned(),
             pid: wild_pid,
@@ -1726,7 +1941,7 @@ mod tests {
             &pm,
             &media_conn,
             "sanitizeRaster",
-            &Map::new(),
+            "{}",
             Some(TEST_ICON_WEBP.to_vec()),
         )
         .await
@@ -1736,14 +1951,13 @@ mod tests {
             &pm,
             &media_conn,
             "sanitizeRaster",
-            &Map::new(),
+            "{}",
             Some(b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec()),
         )
         .await
         .expect_err("media.sanitizeRaster must reject svg");
         assert_eq!(svg_err.code, ClientErrorCode::InvalidInput);
 
-        // 8. `kernel.host.assets.*@1` roundtrip (`setBytes` -> `getMeta` -> `readRange` -> `clear`).
         let asset_conn = ServiceConnectionRecord {
             connection_id: "srv-asset".to_owned(),
             pid: gov_pid,
@@ -1751,18 +1965,12 @@ mod tests {
             app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::HostAssets),
         };
-        let mut set_p = Map::new();
-        set_p.insert(
-            "slot".to_owned(),
-            Value::String("workbench.backdrop".to_owned()),
-        );
-        set_p.insert("fileName".to_owned(), Value::String("bg.webp".to_owned()));
         let set_resp = handle_host_assets_call(
             &fabric,
             &pm,
             &asset_conn,
             "setBytes",
-            &set_p,
+            r#"{"slot":"workbench.backdrop","fileName":"bg.webp"}"#,
             Some(TEST_ICON_WEBP.to_vec()),
         )
         .await
@@ -1770,26 +1978,27 @@ mod tests {
         let set_json: Value = serde_json::from_str(&set_resp.result_json).expect("json");
         assert_eq!(set_json["asset"]["slot"], "workbench.backdrop");
 
-        let mut range_p = Map::new();
-        range_p.insert(
-            "slot".to_owned(),
-            Value::String("workbench.backdrop".to_owned()),
-        );
-        range_p.insert("offset".to_owned(), serde_json::json!(0));
-        range_p.insert("len".to_owned(), serde_json::json!(1024));
-        let range_resp =
-            handle_host_assets_call(&fabric, &pm, &asset_conn, "readRange", &range_p, None)
-                .await
-                .expect("readRange");
+        let range_resp = handle_host_assets_call(
+            &fabric,
+            &pm,
+            &asset_conn,
+            "readRange",
+            r#"{"slot":"workbench.backdrop","offset":0,"len":1024}"#,
+            None,
+        )
+        .await
+        .expect("readRange");
         assert_eq!(range_resp.binary.expect("binary").payload, TEST_ICON_WEBP);
 
-        let mut clear_p = Map::new();
-        clear_p.insert(
-            "slot".to_owned(),
-            Value::String("workbench.backdrop".to_owned()),
-        );
-        let _ = handle_host_assets_call(&fabric, &pm, &asset_conn, "clear", &clear_p, None)
-            .await
-            .expect("clear");
+        let _ = handle_host_assets_call(
+            &fabric,
+            &pm,
+            &asset_conn,
+            "clear",
+            r#"{"slot":"workbench.backdrop"}"#,
+            None,
+        )
+        .await
+        .expect("clear");
     }
 }

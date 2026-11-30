@@ -723,8 +723,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
 
   const createChildP = c1.call("createChild", {
     label: "dm",
-    appTag: "sys.chat",
-    participantUserHexes: ["bb".repeat(32)],
+    memberUserHexes: ["bb".repeat(32)],
   });
   await Promise.resolve();
   assert.equal(port.sent[2].payload.method, "createChild");

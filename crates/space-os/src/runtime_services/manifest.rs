@@ -1770,15 +1770,17 @@ impl CapabilityGrantSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestedMount {
     pub mount_point: String,
     pub space_subpath: String,
     pub writable: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<LocalizedText>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApprovedMount {
     pub mount_point: String,
     pub space_subpath: String,
@@ -1786,6 +1788,7 @@ pub struct ApprovedMount {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileHandlerSpec {
     pub id: String,
     #[serde(default)]
@@ -1801,6 +1804,7 @@ pub struct FileHandlerSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceSpec {
     pub id: String,
     pub entry: String,

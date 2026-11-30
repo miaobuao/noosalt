@@ -44,7 +44,6 @@ import {
   type SpaceChannelSummary,
 } from "./chatModel.ts";
 
-export const CHAT_APP_TAG = "sys.chat";
 export const SPACE_CHANNELS_ROOT = "/data/channels";
 const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const textDecoder = new TextDecoder();
@@ -422,10 +421,10 @@ export async function listAllConversations(params: {
 
   // 2. Space private channels via sys.domains@1 (ManagedChild)
   const mountCache = getMountedChildCache(domainsConn);
-  const res = await domainsConn.call("listChildren", {
-    appTag: CHAT_APP_TAG,
-    ...(spaceHex ? { spaceHex } : {}),
-  });
+  const res = await domainsConn.call(
+    "listChildren",
+    spaceHex ? { spaceHex } : {},
+  );
   const children = Array.isArray(res?.domains) ? res.domains : [];
   for (const child of children) {
     const domainHex = String(child.domainHex || "").trim().toLowerCase();
@@ -590,7 +589,6 @@ export async function createPrivateConversation(params: {
     (kind === "Dm" ? "Direct Message" : "Private Group");
   const snap = await domainsConn.call("createChild", {
     label,
-    appTag: CHAT_APP_TAG,
     memberUserHexes: participantUserHexes,
     mount: true,
     ...(spaceHex ? { spaceHex } : {}),
