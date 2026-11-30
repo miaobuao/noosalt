@@ -3,7 +3,10 @@ import { TextSelection } from "@tiptap/pm/state";
 import { FileIcon } from "@spacekernel/ui";
 import { createEffect, onCleanup, onMount } from "solid-js";
 import { render } from "solid-js/web";
-import { LARGE_TEXT_PASTE_BYTES } from "../attachments/attachmentStore";
+import {
+  LARGE_TEXT_PASTE_BYTES,
+  type AttachmentOrigin,
+} from "../attachments/attachmentStore";
 import {
   COMPOSER_CLIPBOARD_FRAGMENT_MIME,
   buildProseMirrorDocFromPlainText,
@@ -41,6 +44,7 @@ export interface RichComposerProps {
   onFilesPastedOrDropped: (
     files: File[],
     insertion: ComposerAttachmentInsertion,
+    origin: AttachmentOrigin,
   ) => void;
   onRemoveAttachment?: (attachmentId: string) => void;
   onPreviewImage?: (image: { src: string; alt: string }) => void;
@@ -158,7 +162,7 @@ export function RichComposer(props: RichComposerProps) {
     if (files.length > 0) {
       event.preventDefault();
       const insertion = captureAttachmentInsertion(ed);
-      props.onFilesPastedOrDropped(files, insertion);
+      props.onFilesPastedOrDropped(files, insertion, "paste");
       return true;
     }
 
@@ -189,7 +193,7 @@ export function RichComposer(props: RichComposerProps) {
         const txtFile = new File([plainText], "pasted-text.txt", {
           type: "text/plain",
         });
-        props.onFilesPastedOrDropped([txtFile], insertion);
+        props.onFilesPastedOrDropped([txtFile], insertion, "paste");
         return true;
       }
       insertPlainTextCleanly(ed, plainText);
@@ -218,7 +222,7 @@ export function RichComposer(props: RichComposerProps) {
       ed.view.dispatch(tr);
     }
     const insertion = captureAttachmentInsertion(ed);
-    props.onFilesPastedOrDropped(files, insertion);
+    props.onFilesPastedOrDropped(files, insertion, "attachment");
     return true;
   }
 

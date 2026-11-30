@@ -6,12 +6,20 @@ import { EditorState } from "@tiptap/pm/state";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import {
   attachmentsDirForSession,
+  convertPastedImageToWebp,
+  detectImageMimeFromBytes,
   extractImageContentsFromAttachments,
   formatAttachmentMarkdown,
+  formatImageDimensionNote,
   inferMimeType,
+  isAnimatedImageBytes,
   isAttachmentVfsPath,
   middleTruncateAttachmentName,
+  MODEL_IMAGE_MAX_BYTES,
   parseUserMessageSegments,
+  prepareAttachmentsForLlm,
+  replaceImageExtensionForMime,
+  resizeImageForModel,
   sanitizeAttachmentFilename,
   serializeEditorToMarkdown,
   stageAttachmentToVfs,
@@ -3302,4 +3310,327 @@ test("parseThreadEventsJsonl strictly validates all ThreadEvent variants and rej
     parsed.map((ev) => ev.id),
     ["ev_1", "ev_2", "ev_3"],
   );
+});
+
+test("Image pipeline: paste auto-WebP + extension sync, untouched VFS attachments, and model-side autoResize", async () => {
+  const { vfs } = createMemoryEnv();
+  const makePngHeader = (size = 64) => {
+    const buf = new Uint8Array(size);
+    buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    return buf;
+  };
+  const makeJpegHeader = (size = 48) => {
+    const buf = new Uint8Array(size);
+    buf.set([0xff, 0xd8, 0xff, 0xe0], 0);
+    return buf;
+  };
+  const makeWebpHeader = (size = 24, animated = false) => {
+    const buf = new Uint8Array(Math.max(size, animated ? 30 : 16));
+    buf.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+    const riffSize = buf.byteLength - 8;
+    buf[4] = riffSize & 0xff;
+    buf[5] = (riffSize >> 8) & 0xff;
+    buf[6] = (riffSize >> 16) & 0xff;
+    buf[7] = (riffSize >> 24) & 0xff;
+    buf.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+    if (animated) {
+      buf.set([0x56, 0x50, 0x38, 0x58], 12); // VP8X
+      buf[16] = 10;
+      buf[20] = 0x02; // animation flag
+    }
+    return buf;
+  };
+  const makeApngHeader = () => {
+    const buf = makePngHeader(32);
+    // acTL chunk of length 8 at offset 8
+    buf[11] = 8;
+    buf.set([0x61, 0x63, 0x54, 0x4c], 12); // acTL
+    return buf;
+  };
+  const makeGifHeader = () => new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00]);
+
+  // 1. Magic-byte detection, animation checks, and extension replacement
+  assert.equal(detectImageMimeFromBytes(makePngHeader()), "image/png");
+  assert.equal(detectImageMimeFromBytes(makeJpegHeader()), "image/jpeg");
+  assert.equal(detectImageMimeFromBytes(makeWebpHeader()), "image/webp");
+  assert.equal(detectImageMimeFromBytes(makeGifHeader()), "image/gif");
+  assert.equal(detectImageMimeFromBytes(new Uint8Array([1, 2, 3, 4])), null);
+
+  assert.equal(isAnimatedImageBytes(makePngHeader()), false);
+  assert.equal(isAnimatedImageBytes(makeApngHeader()), true);
+  assert.equal(isAnimatedImageBytes(makeWebpHeader(24, false)), false);
+  assert.equal(isAnimatedImageBytes(makeWebpHeader(30, true)), true);
+  assert.equal(isAnimatedImageBytes(makeGifHeader()), true);
+
+  assert.equal(replaceImageExtensionForMime("pasted-image.png", "image/webp"), "pasted-image.webp");
+  assert.equal(replaceImageExtensionForMime("photo.JPEG", "image/webp"), "photo.webp");
+  assert.equal(replaceImageExtensionForMime("clipboard", "image/webp"), "clipboard.webp");
+  assert.equal(replaceImageExtensionForMime("already.webp", "image/webp"), "already.webp");
+
+  // 2. Clipboard paste converts static PNG -> smaller WebP and syncs .webp extension
+  const rawPng = makePngHeader(400);
+  const compactWebp = makeWebpHeader(120);
+  let decoderCalls = 0;
+  const pasteDecoder = async () => {
+    decoderCalls += 1;
+    return {
+      width: 1200,
+      height: 800,
+      encode: async (_w, _h, targetMime) =>
+        targetMime === "image/webp" ? { bytes: compactWebp, mimeType: "image/webp" } : null,
+      close: () => {},
+    };
+  };
+
+  const pasted = await stageAttachmentToVfs(vfs, {
+    storageMode: "home",
+    sessionId: "img-s1",
+    name: "pasted-image.png",
+    bytes: rawPng,
+    mimeType: "image/png",
+    id: "p1",
+    origin: "paste",
+    decoder: pasteDecoder,
+  });
+  assert.equal(decoderCalls, 1);
+  assert.equal(pasted.kind, "image");
+  assert.equal(pasted.mimeType, "image/webp");
+  assert.equal(pasted.name, "pasted-image.webp");
+  assert.equal(pasted.vfsPath, "/data/attachments/img-s1/p1-pasted-image.webp");
+  assert.deepEqual(await vfs.readBytes(pasted.vfsPath), compactWebp);
+
+  // 3. Paste fallback when WebP is larger OR browser falls back to PNG OR image is animated
+  const biggerWebpRes = await convertPastedImageToWebp(rawPng, "image/png", {
+    decoder: async () => ({
+      width: 20,
+      height: 20,
+      encode: async () => ({ bytes: makeWebpHeader(500), mimeType: "image/webp" }),
+      close: () => {},
+    }),
+  });
+  assert.equal(biggerWebpRes.converted, false);
+  assert.equal(biggerWebpRes.mimeType, "image/png");
+  assert.deepEqual(biggerWebpRes.bytes, rawPng);
+
+  const pngFallbackRes = await convertPastedImageToWebp(rawPng, "image/png", {
+    decoder: async () => ({
+      width: 200,
+      height: 200,
+      encode: async () => ({ bytes: makePngHeader(50), mimeType: "image/png" }),
+      close: () => {},
+    }),
+  });
+  assert.equal(pngFallbackRes.converted, false);
+  assert.equal(pngFallbackRes.mimeType, "image/png");
+
+  let animDecoderCalled = false;
+  const animPaste = await stageAttachmentToVfs(vfs, {
+    storageMode: "home",
+    sessionId: "img-s1",
+    name: "anim.webp",
+    bytes: makeWebpHeader(30, true),
+    id: "p2",
+    origin: "paste",
+    decoder: async () => {
+      animDecoderCalled = true;
+      return null;
+    },
+  });
+  assert.equal(animDecoderCalled, false);
+  assert.equal(animPaste.vfsPath, "/data/attachments/img-s1/p2-anim.webp");
+
+  // 4. File attachment (origin: "attachment") keeps original bytes & extension untouched in VFS
+  let attachmentDecoderCalled = false;
+  const largeOriginalPng = makePngHeader(1024);
+  const attached = await stageAttachmentToVfs(vfs, {
+    storageMode: "home",
+    sessionId: "img-s1",
+    name: "design-spec.png",
+    bytes: largeOriginalPng,
+    id: "a1",
+    origin: "attachment",
+    decoder: async () => {
+      attachmentDecoderCalled = true;
+      return null;
+    },
+  });
+  assert.equal(attachmentDecoderCalled, false);
+  assert.equal(attached.kind, "image");
+  assert.equal(attached.name, "design-spec.png");
+  assert.equal(attached.mimeType, "image/png");
+  assert.equal(attached.vfsPath, "/data/attachments/img-s1/a1-design-spec.png");
+  assert.deepEqual(await vfs.readBytes(attached.vfsPath), largeOriginalPng);
+
+  // 5. Model-side autoResize: downscales oversized 4K attachment in memory + dimensionNote, VFS untouched
+  const scaledWebp = makeWebpHeader(256);
+  const fourKDecoder = async () => ({
+    width: 3840,
+    height: 2160,
+    encode: async (w, h, targetMime) => {
+      assert.equal(w, 2000);
+      assert.equal(h, 1125);
+      return targetMime === "image/webp" ? { bytes: scaledWebp, mimeType: "image/webp" } : null;
+    },
+    close: () => {},
+  });
+
+  const resizedOn = await prepareAttachmentsForLlm([attached], {
+    decoder: fourKDecoder,
+  });
+  assert.equal(resizedOn.images.length, 1);
+  assert.equal(resizedOn.images[0].mimeType, "image/webp");
+  assert.equal(resizedOn.images[0].data, uint8ArrayToBase64(scaledWebp));
+  assert.equal(resizedOn.omitNotes.length, 0);
+  assert.equal(
+    resizedOn.dimensionNotes[0],
+    "[Image: original 3840x2160, displayed at 2000x1125. Multiply coordinates by 1.92 to map to original image.]",
+  );
+  // Persisted VFS file remains 100% untouched original PNG
+  assert.deepEqual(await vfs.readBytes(attached.vfsPath), largeOriginalPng);
+
+  // Within-bounds image (<= 2000x2000 & <= 4.5 MB) passes through verbatim with zero notes
+  const withinBounds = await prepareAttachmentsForLlm([attached], {
+    decoder: async () => ({
+      width: 1200,
+      height: 800,
+      encode: async () => {
+        throw new Error("should not re-encode within-bounds image");
+      },
+      close: () => {},
+    }),
+  });
+  assert.equal(withinBounds.images.length, 1);
+  assert.equal(withinBounds.images[0].mimeType, "image/png");
+  assert.equal(withinBounds.images[0].data, uint8ArrayToBase64(largeOriginalPng));
+  assert.equal(withinBounds.dimensionNotes.length, 0);
+  assert.equal(withinBounds.omitNotes.length, 0);
+
+  // Oversized image that still cannot fit under maxBytes is safely omitted with a text note
+  const unshrinkable = await prepareAttachmentsForLlm([attached], {
+    maxBytes: 100,
+    decoder: async () => ({
+      width: 2400,
+      height: 1600,
+      encode: async () => ({ bytes: makeWebpHeader(200), mimeType: "image/webp" }),
+      close: () => {},
+    }),
+  });
+  assert.equal(unshrinkable.images.length, 0);
+  assert.equal(unshrinkable.omitNotes.length, 1);
+  assert.ok(unshrinkable.omitNotes[0].includes("design-spec.png"));
+
+  // formatImageDimensionNote returns undefined when unscaled
+  assert.equal(
+    formatImageDimensionNote({ originalWidth: 1200, originalHeight: 800, width: 1200, height: 800 }),
+    undefined,
+  );
+
+  // 6. WireCompiler emits imageDimensionNotes ONLY while images are attached (not after reload strip)
+  const baseEvs = createThreadEvents({ id: "thr_img_wire" });
+  const liveUserEv = {
+    id: "ev_img_u1",
+    ts: Date.now() + 10,
+    type: "item.user",
+    text: "Check layout",
+    images: resizedOn.images,
+    meta: { imageDimensionNotes: resizedOn.dimensionNotes },
+    source: "human",
+  };
+  const liveState = projectThread("thr_img_wire", [...baseEvs, liveUserEv], { storage: "local" });
+  const liveCompiled = compileWireTranscript(liveState, {
+    systemPrompt: "sys",
+    modelCompat: {
+      supportsMidConvoSystemMessages: true,
+      requiresNonEmptyTools: false,
+      supportsThinkingSignature: false,
+      supportsStrictJsonSchema: false,
+    },
+  });
+  const liveUserMsg = liveCompiled.messages.find((m) => m.role === "user");
+  assert.ok(
+    liveUserMsg.content.some(
+      (p) => p.type === "text" && p.text.includes("Multiply coordinates by 1.92"),
+    ),
+  );
+
+  const reloadedUserEv = { ...liveUserEv, images: undefined };
+  const reloadedState = projectThread("thr_img_wire", [...baseEvs, reloadedUserEv], {
+    storage: "local",
+  });
+  const reloadedCompiled = compileWireTranscript(reloadedState, {
+    systemPrompt: "sys",
+    modelCompat: {
+      supportsMidConvoSystemMessages: true,
+      requiresNonEmptyTools: false,
+      supportsThinkingSignature: false,
+      supportsStrictJsonSchema: false,
+    },
+  });
+  const reloadedUserMsg = reloadedCompiled.messages.find((m) => m.role === "user");
+  assert.ok(
+    !reloadedUserMsg.content.some(
+      (p) => p.type === "text" && p.text.includes("Multiply coordinates by 1.92"),
+    ),
+  );
+
+  // 7. readTool sniffs real magic bytes, scales oversized images in memory, and passes through small ones untouched
+  const mismatchedJpeg = makeJpegHeader(200);
+  await vfs.writeBytes("/open/ws/actually-jpeg.png", mismatchedJpeg);
+  const readTool4k = createReadTool(vfs, { imageDecoder: fourKDecoder });
+
+  const readResized = await readTool4k.execute("tc1", { path: "/open/ws/actually-jpeg.png" });
+  assert.equal(readResized.content[1].type, "image");
+  assert.equal(readResized.content[1].mimeType, "image/webp");
+  assert.ok(readResized.content[0].text.includes("image/jpeg"));
+  assert.ok(readResized.content[0].text.includes("Multiply coordinates by 1.92"));
+  assert.equal(readResized.details.wasResized, true);
+  assert.equal(readResized.details.mimeType, "image/jpeg");
+
+  // Small image passes through untouched with real sniffed JPEG MIME
+  const readToolSmall = createReadTool(vfs, {
+    imageDecoder: async () => ({
+      width: 800,
+      height: 600,
+      encode: async () => {
+        throw new Error("should not re-encode within-bounds image");
+      },
+      close: () => {},
+    }),
+  });
+  const readRaw = await readToolSmall.execute("tc2", { path: "/open/ws/actually-jpeg.png" });
+  assert.equal(readRaw.content[1].type, "image");
+  assert.equal(readRaw.content[1].mimeType, "image/jpeg");
+  assert.equal(readRaw.content[1].data, uint8ArrayToBase64(mismatchedJpeg));
+  assert.equal(readRaw.details.wasResized, false);
+  assert.ok(!readRaw.content[0].text.includes("Multiply coordinates"));
+
+  // readTool omits oversized un-shrinkable image cleanly
+  const hugeGif = new Uint8Array(MODEL_IMAGE_MAX_BYTES + 16);
+  hugeGif.set(makeGifHeader(), 0);
+  await vfs.writeBytes("/open/ws/huge.gif", hugeGif);
+  const readHugeGif = await readTool4k.execute("tc3", { path: "/open/ws/huge.gif" });
+  assert.equal(readHugeGif.content.length, 1);
+  assert.equal(readHugeGif.content[0].type, "text");
+  assert.equal(readHugeGif.details.omittedOversizedImage, true);
+
+  // Direct resizeImageForModel check for progressive dimension shrink
+  let shrinkAttempts = 0;
+  const shrunk = await resizeImageForModel(rawPng, "image/png", {
+    maxBytes: 150,
+    decoder: async () => ({
+      width: 1600,
+      height: 1200,
+      encode: async (w, _h, targetMime) => {
+        shrinkAttempts += 1;
+        if (targetMime !== "image/webp") return null;
+        return { bytes: makeWebpHeader(w <= 1200 ? 100 : 300), mimeType: "image/webp" };
+      },
+      close: () => {},
+    }),
+  });
+  assert.ok(shrinkAttempts >= 2);
+  assert.equal(shrunk.wasResized, true);
+  assert.equal(shrunk.exceedsMaxBytes, false);
+  assert.equal(shrunk.width, 1200);
+  assert.equal(shrunk.height, 900);
 });

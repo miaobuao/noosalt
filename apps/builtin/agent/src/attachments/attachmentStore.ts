@@ -3,11 +3,16 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import type { SpaceKernelApi } from "@spacekernel/sdk";
 import mime from "mime/lite";
 import type { SessionStorageMode } from "../domain/types.ts";
+import { formatSize } from "../utils/truncate.ts";
 
 export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 export const LARGE_TEXT_PASTE_BYTES = 24 * 1024;
-const IMAGE_RESCALE_THRESHOLD_BYTES = 3 * 1024 * 1024;
-const IMAGE_MAX_DIM_PX = 2048;
+/** Safe 4.5 MB payload ceiling leaving headroom under strict 5 MB vision API limits. */
+export const MODEL_IMAGE_MAX_BYTES = Math.floor(4.5 * 1024 * 1024);
+export const MODEL_IMAGE_MAX_DIM_PX = 2000;
+export const PASTE_WEBP_QUALITY = 0.88;
+
+export type AttachmentOrigin = "paste" | "attachment";
 
 export const VISION_IMAGE_MIME_TYPES = new Set([
   "image/png",
@@ -37,6 +42,7 @@ interface StagedAttachmentBase {
 export type StagedAttachment =
   | (StagedAttachmentBase & {
       kind: "image";
+      bytes?: Uint8Array;
       base64Data: string;
       previewUrl: string;
     })
@@ -132,6 +138,136 @@ export function isSupportedVisionImageMime(mimeType: string): boolean {
   return VISION_IMAGE_MIME_TYPES.has(mimeType.toLowerCase());
 }
 
+function matchesAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (offset < 0 || offset + ascii.length > bytes.byteLength) return false;
+  for (let i = 0; i < ascii.length; i += 1) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function readU32Be(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset]! << 24) |
+      (bytes[offset + 1]! << 16) |
+      (bytes[offset + 2]! << 8) |
+      bytes[offset + 3]!) >>>
+    0
+  );
+}
+
+function readU32Le(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! |
+      (bytes[offset + 1]! << 8) |
+      (bytes[offset + 2]! << 16) |
+      (bytes[offset + 3]! << 24)) >>>
+    0
+  );
+}
+
+/**
+ * Sniffs canonical vision MIME type directly from magic bytes so providers never reject
+ * requests due to a mismatched filename extension.
+ */
+export function detectImageMimeFromBytes(bytes: Uint8Array): string | null {
+  if (!bytes || bytes.byteLength < 4) return null;
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (matchesAsciiAt(bytes, 0, "GIF87a") || matchesAsciiAt(bytes, 0, "GIF89a")) {
+    return "image/gif";
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    matchesAsciiAt(bytes, 0, "RIFF") &&
+    matchesAsciiAt(bytes, 8, "WEBP")
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function pngHasActlChunk(bytes: Uint8Array): boolean {
+  let pos = 8;
+  let chunks = 0;
+  while (pos + 12 <= bytes.byteLength && chunks < 2048) {
+    chunks += 1;
+    const len = readU32Be(bytes, pos);
+    if (matchesAsciiAt(bytes, pos + 4, "acTL")) return true;
+    if (matchesAsciiAt(bytes, pos + 4, "IDAT") || matchesAsciiAt(bytes, pos + 4, "IEND")) {
+      return false;
+    }
+    const next = pos + 12 + len;
+    if (next <= pos || next > bytes.byteLength) return false;
+    pos = next;
+  }
+  return false;
+}
+
+function webpIsAnimated(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16) return false;
+  const riffSize = readU32Le(bytes, 4);
+  const riffEnd = Math.min(bytes.byteLength, 8 + riffSize);
+  let pos = 12;
+  let chunks = 0;
+  while (pos + 8 <= riffEnd && chunks < 2048) {
+    chunks += 1;
+    const size = readU32Le(bytes, pos + 4);
+    const payloadStart = pos + 8;
+    const padded = size + (size & 1);
+    const next = payloadStart + padded;
+    if (next <= pos || next > riffEnd) return false;
+    if (matchesAsciiAt(bytes, pos, "ANIM")) return true;
+    if (matchesAsciiAt(bytes, pos, "VP8X") && size >= 10 && payloadStart < riffEnd) {
+      if ((bytes[payloadStart]! & 0x02) !== 0) return true;
+    }
+    pos = next;
+  }
+  return false;
+}
+
+export function isAnimatedImageBytes(bytes: Uint8Array, mimeType?: string): boolean {
+  const effective = (detectImageMimeFromBytes(bytes) ?? mimeType ?? "").toLowerCase();
+  if (effective === "image/gif") return true;
+  if (effective === "image/png") return pngHasActlChunk(bytes);
+  if (effective === "image/webp") return webpIsAnimated(bytes);
+  return false;
+}
+
+const MIME_TO_IMAGE_EXT: Record<string, string> = {
+  "image/webp": ".webp",
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+};
+
+const KNOWN_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif)$/i;
+
+export function replaceImageExtensionForMime(filename: string, mimeType: string): string {
+  const safe = sanitizeAttachmentFilename(filename);
+  const ext = MIME_TO_IMAGE_EXT[mimeType.toLowerCase()];
+  if (!ext) return safe;
+  if (safe.toLowerCase().endsWith(ext)) return safe;
+  const replaced = KNOWN_IMAGE_EXT_RE.test(safe)
+    ? safe.replace(KNOWN_IMAGE_EXT_RE, ext)
+    : `${safe}${ext}`;
+  return sanitizeAttachmentFilename(replaced);
+}
+
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (bytes.byteLength === 0) return "";
   if (typeof Buffer !== "undefined") {
@@ -144,6 +280,20 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...slice);
   }
   return btoa(binary);
+}
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  if (!base64) return new Uint8Array(0);
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(base64, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const binary = atob(base64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 function sanitizeMarkdownLabel(raw: string): string {
@@ -166,70 +316,320 @@ export function buildAttachmentId(): string {
   return Math.random().toString(36).slice(2, 10);
 }
 
-/**
- * Downscales large raster images on an offscreen canvas so LLM payloads stay compact
- * without touching image dimensions in non-DOM runtimes (Node tests).
- */
-export async function normalizeImageBytesIfNeeded(
+export interface DecodedRasterImage {
+  width: number;
+  height: number;
+  encode: (
+    targetWidth: number,
+    targetHeight: number,
+    mimeType: "image/webp" | "image/jpeg" | "image/png",
+    quality?: number,
+  ) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  close: () => void;
+}
+
+export type RasterImageDecoder = (
   bytes: Uint8Array,
   mimeType: string,
-): Promise<{ bytes: Uint8Array; mimeType: string }> {
-  const normMime = mimeType.toLowerCase();
-  if (
-    !isSupportedVisionImageMime(normMime) ||
-    normMime === "image/gif" ||
-    typeof document === "undefined" ||
-    typeof createImageBitmap !== "function"
-  ) {
-    return { bytes, mimeType: normMime };
-  }
+) => Promise<DecodedRasterImage | null>;
 
+const defaultBrowserRasterDecoder: RasterImageDecoder = async (bytes, mimeType) => {
+  if (typeof document === "undefined" || typeof createImageBitmap !== "function") {
+    return null;
+  }
   let bitmap: ImageBitmap | null = null;
   try {
-    const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
-      type: normMime,
-    });
+    const blob = new Blob(
+      [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+      { type: mimeType },
+    );
     bitmap = await createImageBitmap(blob);
     const { width, height } = bitmap;
-    const needsResize =
-      width > IMAGE_MAX_DIM_PX ||
-      height > IMAGE_MAX_DIM_PX ||
-      bytes.byteLength > IMAGE_RESCALE_THRESHOLD_BYTES;
-    if (!needsResize || width === 0 || height === 0) {
-      return { bytes, mimeType: normMime };
+    if (width <= 0 || height <= 0) {
+      bitmap.close();
+      return null;
     }
-
-    const scale = Math.min(1, IMAGE_MAX_DIM_PX / Math.max(width, height));
-    const targetW = Math.max(1, Math.round(width * scale));
-    const targetH = Math.max(1, Math.round(height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return { bytes, mimeType: normMime };
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-
-    const outMime =
-      normMime === "image/png" && bytes.byteLength <= IMAGE_RESCALE_THRESHOLD_BYTES
-        ? "image/png"
-        : normMime === "image/webp"
-          ? "image/webp"
-          : "image/jpeg";
-    const quality = outMime === "image/png" ? undefined : 0.88;
-
-    const encodedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, outMime, quality),
-    );
-    if (!encodedBlob) return { bytes, mimeType: normMime };
-    const outBytes = new Uint8Array(await encodedBlob.arrayBuffer());
-    if (outBytes.byteLength >= bytes.byteLength && width <= IMAGE_MAX_DIM_PX && height <= IMAGE_MAX_DIM_PX) {
-      return { bytes, mimeType: normMime };
-    }
-    return { bytes: outBytes, mimeType: outMime };
+    const liveBitmap = bitmap;
+    return {
+      width,
+      height,
+      encode: async (targetW, targetH, targetMime, quality) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(targetW));
+        canvas.height = Math.max(1, Math.round(targetH));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        if (targetMime === "image/jpeg") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(liveBitmap, 0, 0, canvas.width, canvas.height);
+        const encodedBlob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, targetMime, targetMime === "image/png" ? undefined : quality),
+        );
+        if (!encodedBlob || encodedBlob.size === 0) return null;
+        const outBytes = new Uint8Array(await encodedBlob.arrayBuffer());
+        return {
+          bytes: outBytes,
+          mimeType: (encodedBlob.type || targetMime).toLowerCase(),
+        };
+      },
+      close: () => liveBitmap.close(),
+    };
   } catch {
-    return { bytes, mimeType: normMime };
-  } finally {
     bitmap?.close();
+    return null;
+  }
+};
+
+/**
+ * Formats a coordinate-mapping note whenever a model-facing image copy is downscaled,
+ * allowing vision models to map spatial coordinates accurately back to the original image.
+ */
+export function formatImageDimensionNote(info: {
+  originalWidth: number;
+  originalHeight: number;
+  width: number;
+  height: number;
+}): string | undefined {
+  if (
+    info.originalWidth <= 0 ||
+    info.originalHeight <= 0 ||
+    info.width <= 0 ||
+    info.height <= 0
+  ) {
+    return undefined;
+  }
+  if (info.width >= info.originalWidth && info.height >= info.originalHeight) {
+    return undefined;
+  }
+  const scale = info.originalWidth / info.width;
+  return `[Image: original ${info.originalWidth}x${info.originalHeight}, displayed at ${info.width}x${info.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
+}
+
+/**
+ * Converts static clipboard-pasted raster images to compact WebP at original resolution
+ * before storing them in VFS. Skips animated images and falls back to the original bytes
+ * if WebP encoding is unavailable or larger than the input.
+ */
+export async function convertPastedImageToWebp(
+  bytes: Uint8Array,
+  mimeType: string,
+  opts?: { quality?: number; decoder?: RasterImageDecoder },
+): Promise<{ bytes: Uint8Array; mimeType: string; converted: boolean }> {
+  const effectiveMime = (detectImageMimeFromBytes(bytes) ?? mimeType).toLowerCase();
+  if (
+    !isSupportedVisionImageMime(effectiveMime) ||
+    isAnimatedImageBytes(bytes, effectiveMime)
+  ) {
+    return { bytes, mimeType: effectiveMime, converted: false };
+  }
+
+  const decoder = opts?.decoder ?? defaultBrowserRasterDecoder;
+  const decoded = await decoder(bytes, effectiveMime);
+  if (!decoded) {
+    return { bytes, mimeType: effectiveMime, converted: false };
+  }
+
+  try {
+    const encoded = await decoded.encode(
+      decoded.width,
+      decoded.height,
+      "image/webp",
+      opts?.quality ?? PASTE_WEBP_QUALITY,
+    );
+    if (
+      !encoded ||
+      encoded.mimeType !== "image/webp" ||
+      encoded.bytes.byteLength === 0 ||
+      encoded.bytes.byteLength >= bytes.byteLength
+    ) {
+      return { bytes, mimeType: effectiveMime, converted: false };
+    }
+    return {
+      bytes: encoded.bytes,
+      mimeType: "image/webp",
+      converted: true,
+    };
+  } catch {
+    return { bytes, mimeType: effectiveMime, converted: false };
+  } finally {
+    decoded.close();
+  }
+}
+
+export interface ResizedModelImage {
+  bytes: Uint8Array;
+  mimeType: string;
+  originalWidth?: number;
+  originalHeight?: number;
+  width?: number;
+  height?: number;
+  wasResized: boolean;
+  dimensionNote?: string;
+  exceedsMaxBytes: boolean;
+}
+
+/**
+ * Produces an in-memory model-facing image copy bounded to safe provider limits
+ * (2000×2000 and 4.5 MB by default) without ever mutating persisted VFS files.
+ * Images already within bounds are passed through untouched.
+ */
+export async function resizeImageForModel(
+  bytes: Uint8Array,
+  mimeType: string,
+  opts?: {
+    maxWidth?: number;
+    maxHeight?: number;
+    maxBytes?: number;
+    decoder?: RasterImageDecoder;
+  },
+): Promise<ResizedModelImage> {
+  const maxWidth = opts?.maxWidth ?? MODEL_IMAGE_MAX_DIM_PX;
+  const maxHeight = opts?.maxHeight ?? MODEL_IMAGE_MAX_DIM_PX;
+  const maxBytes = opts?.maxBytes ?? MODEL_IMAGE_MAX_BYTES;
+  const effectiveMime = (detectImageMimeFromBytes(bytes) ?? mimeType).toLowerCase();
+
+  if (
+    !isSupportedVisionImageMime(effectiveMime) ||
+    isAnimatedImageBytes(bytes, effectiveMime)
+  ) {
+    return {
+      bytes,
+      mimeType: effectiveMime,
+      wasResized: false,
+      exceedsMaxBytes: bytes.byteLength > maxBytes,
+    };
+  }
+
+  const decoder = opts?.decoder ?? defaultBrowserRasterDecoder;
+  const decoded = await decoder(bytes, effectiveMime);
+  if (!decoded) {
+    return {
+      bytes,
+      mimeType: effectiveMime,
+      wasResized: false,
+      exceedsMaxBytes: bytes.byteLength > maxBytes,
+    };
+  }
+
+  try {
+    const { width: origW, height: origH } = decoded;
+    if (origW <= maxWidth && origH <= maxHeight && bytes.byteLength <= maxBytes) {
+      return {
+        bytes,
+        mimeType: effectiveMime,
+        originalWidth: origW,
+        originalHeight: origH,
+        width: origW,
+        height: origH,
+        wasResized: false,
+        exceedsMaxBytes: false,
+      };
+    }
+
+    const fitScale = Math.min(1, maxWidth / origW, maxHeight / origH);
+    const baseW = Math.max(1, Math.round(origW * fitScale));
+    const baseH = Math.max(1, Math.round(origH * fitScale));
+
+    type EncodedCandidate = {
+      bytes: Uint8Array;
+      mimeType: string;
+      width: number;
+      height: number;
+    };
+    const state: { best: EncodedCandidate | null } = { best: null };
+    const consider = (
+      candidate: { bytes: Uint8Array; mimeType: string } | null,
+      w: number,
+      h: number,
+    ): boolean => {
+      if (!candidate || candidate.bytes.byteLength === 0) return false;
+      if (!isSupportedVisionImageMime(candidate.mimeType)) return false;
+      if (!state.best || candidate.bytes.byteLength < state.best.bytes.byteLength) {
+        state.best = {
+          bytes: candidate.bytes,
+          mimeType: candidate.mimeType,
+          width: w,
+          height: h,
+        };
+      }
+      return candidate.bytes.byteLength <= maxBytes;
+    };
+
+    const tryEncodeAt = async (w: number, h: number, quality: number): Promise<boolean> => {
+      const webp = await decoded.encode(w, h, "image/webp", quality);
+      if (webp && webp.mimeType === "image/webp" && consider(webp, w, h)) {
+        return true;
+      }
+      const jpeg = await decoded.encode(w, h, "image/jpeg", quality);
+      if (jpeg && jpeg.mimeType === "image/jpeg" && consider(jpeg, w, h)) {
+        return true;
+      }
+      return false;
+    };
+
+    // Pass 1: quality ladder at fitted dimensions
+    let fitFound = false;
+    for (const q of [0.85, 0.72, 0.58, 0.45]) {
+      if (await tryEncodeAt(baseW, baseH, q)) {
+        fitFound = true;
+        break;
+      }
+    }
+
+    // Pass 2: progressive dimension reduction if still over maxBytes
+    if (!fitFound) {
+      for (const dimScale of [0.75, 0.5, 0.35, 0.25]) {
+        const w = Math.max(1, Math.round(baseW * dimScale));
+        const h = Math.max(1, Math.round(baseH * dimScale));
+        for (const q of [0.8, 0.65, 0.5]) {
+          if (await tryEncodeAt(w, h, q)) {
+            fitFound = true;
+            break;
+          }
+        }
+        if (fitFound) break;
+      }
+    }
+
+    const chosen = state.best;
+
+    if (!chosen) {
+      return {
+        bytes,
+        mimeType: effectiveMime,
+        originalWidth: origW,
+        originalHeight: origH,
+        width: origW,
+        height: origH,
+        wasResized: false,
+        exceedsMaxBytes: bytes.byteLength > maxBytes,
+      };
+    }
+
+    const dimensionNote = formatImageDimensionNote({
+      originalWidth: origW,
+      originalHeight: origH,
+      width: chosen.width,
+      height: chosen.height,
+    });
+
+    return {
+      bytes: chosen.bytes,
+      mimeType: chosen.mimeType,
+      originalWidth: origW,
+      originalHeight: origH,
+      width: chosen.width,
+      height: chosen.height,
+      wasResized: true,
+      ...(dimensionNote ? { dimensionNote } : {}),
+      exceedsMaxBytes: chosen.bytes.byteLength > maxBytes,
+    };
+  } finally {
+    decoded.close();
   }
 }
 
@@ -242,11 +642,26 @@ export async function stageAttachmentToVfs(
     bytes: Uint8Array;
     mimeType?: string;
     id?: string;
+    origin?: AttachmentOrigin;
+    decoder?: RasterImageDecoder;
   },
 ): Promise<StagedAttachment> {
-  const initialMime = inferMimeType(opts.name, opts.mimeType);
-  const { bytes: finalBytes, mimeType: finalMime } =
-    await normalizeImageBytesIfNeeded(opts.bytes, initialMime);
+  const detectedMime = detectImageMimeFromBytes(opts.bytes);
+  const initialMime = detectedMime ?? inferMimeType(opts.name, opts.mimeType);
+  const origin: AttachmentOrigin = opts.origin ?? "attachment";
+
+  let finalBytes = opts.bytes;
+  let finalMime = initialMime;
+  let convertedToWebp = false;
+
+  if (origin === "paste" && isSupportedVisionImageMime(initialMime)) {
+    const res = await convertPastedImageToWebp(opts.bytes, initialMime, {
+      decoder: opts.decoder,
+    });
+    finalBytes = res.bytes;
+    finalMime = res.mimeType;
+    convertedToWebp = res.converted;
+  }
 
   if (finalBytes.byteLength > MAX_ATTACHMENT_BYTES) {
     throw new Error(
@@ -255,7 +670,9 @@ export async function stageAttachmentToVfs(
   }
 
   const id = opts.id ?? buildAttachmentId();
-  const safeName = sanitizeAttachmentFilename(opts.name);
+  const safeName = convertedToWebp
+    ? replaceImageExtensionForMime(opts.name, finalMime)
+    : sanitizeAttachmentFilename(opts.name);
   const rootDir = opts.storageMode === "home" ? "/data/attachments" : "/var/attachments";
   const dir = attachmentsDirForSession(opts.storageMode, opts.sessionId);
   for (const folder of [rootDir, dir]) {
@@ -282,6 +699,7 @@ export async function stageAttachmentToVfs(
       mimeType: finalMime,
       kind: "image",
       sizeBytes,
+      bytes: finalBytes,
       base64Data,
       previewUrl: `data:${finalMime};base64,${base64Data}`,
     };
@@ -372,6 +790,59 @@ export function extractImageContentsFromAttachments(
     }
   }
   return images;
+}
+
+/**
+ * Prepares staged image attachments for an LLM request right before submission,
+ * applying in-memory bounds scaling when oversized without mutating persisted VFS files.
+ */
+export async function prepareAttachmentsForLlm(
+  attachments: StagedAttachment[],
+  opts: {
+    maxWidth?: number;
+    maxHeight?: number;
+    maxBytes?: number;
+    decoder?: RasterImageDecoder;
+  } = {},
+): Promise<{ images: ImageContent[]; dimensionNotes: string[]; omitNotes: string[] }> {
+  const images: ImageContent[] = [];
+  const dimensionNotes: string[] = [];
+  const omitNotes: string[] = [];
+  const imageAttachments = attachments.filter(
+    (att): att is Extract<StagedAttachment, { kind: "image" }> =>
+      att.kind === "image" && isSupportedVisionImageMime(att.mimeType),
+  );
+  const maxBytes = opts.maxBytes ?? MODEL_IMAGE_MAX_BYTES;
+
+  for (const att of imageAttachments) {
+    const rawBytes = att.bytes ?? base64ToUint8Array(att.base64Data);
+    const resized = await resizeImageForModel(rawBytes, att.mimeType, {
+      maxWidth: opts.maxWidth,
+      maxHeight: opts.maxHeight,
+      maxBytes,
+      decoder: opts.decoder,
+    });
+    if (resized.exceedsMaxBytes) {
+      omitNotes.push(
+        `[Image "${att.name}" (${formatSize(resized.bytes.byteLength)}) exceeds the ${formatSize(maxBytes)} image payload limit and was omitted from the vision payload. Original file remains at ${att.vfsPath}.]`,
+      );
+      continue;
+    }
+    images.push({
+      type: "image",
+      data: uint8ArrayToBase64(resized.bytes),
+      mimeType: resized.mimeType,
+    });
+    if (resized.dimensionNote) {
+      dimensionNotes.push(
+        imageAttachments.length > 1
+          ? `${att.name}: ${resized.dimensionNote}`
+          : resized.dimensionNote,
+      );
+    }
+  }
+
+  return { images, dimensionNotes, omitNotes };
 }
 
 export interface SerializableNodeLike {
