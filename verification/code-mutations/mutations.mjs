@@ -1231,7 +1231,7 @@ export const CODE_SECURITY_MUTATIONS = [
     id: 'drop-watermark-cursor-range-bypass',
     layer: 'peer-fabric',
     invariant: 'Custodian Drop watermark MUST scan strictly above subscriber start_after cursor',
-    file: 'crates/peer-fabric/src/drop.rs',
+    file: 'crates/peer-fabric/src/drop/custodian.rs',
     before: `        let mut min_seq: Option<NonZeroU64> = None;
         let mut max_seq: Option<NonZeroU64> = None;
         if let Some(start_seq) = NonZeroU64::new(start_after.saturating_add(1)) {`,
