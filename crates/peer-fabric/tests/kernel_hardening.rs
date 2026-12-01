@@ -49,9 +49,8 @@ async fn boot_pair(
     )
     .await
     .expect("boot local");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -227,32 +226,31 @@ async fn retire_device_preserves_historical_domain_control_replay_and_rejects_un
     let dev2 = DeviceIdentity::from_seed(alice_u.user_id(), [0x23; 32]);
     let bogus_dev = DeviceIdentity::from_seed(alice_u.user_id(), [0x24; 32]);
 
-    let uc0 = UserControlRecordV1::sign(
+    let uc0 = UserControlRecordV1::sign_genesis(
         &alice_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev1.device_id(),
             hpke_pubkey: dev1.hpke_public_key(),
         },
     );
-    let uc1 = UserControlRecordV1::sign(
+    let uc1 = UserControlRecordV1::sign_next(
         &alice_u,
-        1,
+        &uc0,
         UserControlOp::AuthorizeDevice {
             device: dev2.device_id(),
             hpke_pubkey: dev2.hpke_public_key(),
         },
     );
-    let uc_bogus_retire = UserControlRecordV1::sign(
+    let uc_bogus_retire = UserControlRecordV1::sign_next(
         &alice_u,
-        2,
+        &uc1,
         UserControlOp::RetireDevice {
             device: bogus_dev.device_id(),
         },
     );
-    let uc2_retire_dev1 = UserControlRecordV1::sign(
+    let uc2_retire_dev1 = UserControlRecordV1::sign_next(
         &alice_u,
-        2,
+        &uc1,
         UserControlOp::RetireDevice {
             device: dev1.device_id(),
         },
@@ -351,33 +349,29 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
     let d_member = DeviceIdentity::from_seed(u_member.user_id(), [0x44; 32]);
 
     let ucs = vec![
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &u_parent,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_parent.device_id(),
                 hpke_pubkey: d_parent.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &u_mgr_a,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_mgr_a.device_id(),
                 hpke_pubkey: d_mgr_a.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &u_mgr_b,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_mgr_b.device_id(),
                 hpke_pubkey: d_mgr_b.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &u_member,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_member.device_id(),
                 hpke_pubkey: d_member.hpke_public_key(),
@@ -725,9 +719,8 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
         (&viewer_u, &viewer_d),
         (&outsider_u, &outsider_d),
     ] {
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),

@@ -972,25 +972,24 @@ impl LocalNode {
         let device = DeviceIdentity::from_seed(user.user_id(), device_seed);
         let endpoint = self.net.local_endpoint_id();
 
-        let r0 = UserControlRecordV1::sign(
+        let r0 = UserControlRecordV1::sign_genesis(
             user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
             },
         );
-        let r1 = UserControlRecordV1::sign(
+        let r1 = UserControlRecordV1::sign_next(
             user,
-            1,
+            &r0,
             UserControlOp::SetDeviceEndpoint {
                 device: device.device_id(),
                 endpoint,
             },
         );
-        let r2 = UserControlRecordV1::sign(
+        let r2 = UserControlRecordV1::sign_next(
             user,
-            2,
+            &r1,
             UserControlOp::SetManagementHost {
                 device: device.device_id(),
             },
@@ -1072,13 +1071,34 @@ impl LocalNode {
             value: Bytes::from(sealed),
         }];
 
+        let mut initial_user_lens: BTreeMap<UserId, usize> = BTreeMap::new();
+        let mut touched_users: BTreeSet<UserId> = BTreeSet::new();
         for uc in user_controls {
-            staged_users.entry(uc.user).or_default().apply(uc.clone())?;
-            ops.push(KvWriteOp::Put {
-                ns: NS_USERS,
-                key: user_control_key(uc.user, uc.seq),
-                value: Bytes::from(uc.to_canonical_bytes()),
-            });
+            let entry = staged_users.entry(uc.user).or_default();
+            initial_user_lens
+                .entry(uc.user)
+                .or_insert_with(|| entry.records().len());
+            entry.apply(uc.clone())?;
+            touched_users.insert(uc.user);
+        }
+        for u in touched_users {
+            if let Some(st) = staged_users.get(&u) {
+                let old_len = initial_user_lens.get(&u).copied().unwrap_or(0);
+                let new_len = st.records().len();
+                for rec in st.records() {
+                    ops.push(KvWriteOp::Put {
+                        ns: NS_USERS,
+                        key: user_control_key(rec.user, rec.seq),
+                        value: Bytes::from(rec.to_canonical_bytes()),
+                    });
+                }
+                for stale_seq in new_len..old_len {
+                    ops.push(KvWriteOp::Delete {
+                        ns: NS_USERS,
+                        key: user_control_key(u, stale_seq as u64),
+                    });
+                }
+            }
         }
         if !staged_users
             .get(&user_id)

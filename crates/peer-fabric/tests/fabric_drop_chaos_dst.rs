@@ -85,9 +85,8 @@ impl NodeRig {
         )
         .await
         .expect("boot local");
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: dev.device_id(),
                 hpke_pubkey: dev.hpke_public_key(),
@@ -1175,9 +1174,8 @@ async fn paginated_object_records_and_domain_members_exceeding_max_page_size() {
         dev_seed[1..3].copy_from_slice(&i.to_be_bytes());
         let u = UserIdentity::from_seed(user_seed);
         let d = DeviceIdentity::from_seed(u.user_id(), dev_seed);
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),

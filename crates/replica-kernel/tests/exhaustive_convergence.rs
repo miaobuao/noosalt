@@ -206,9 +206,8 @@ fn deliver_order_to_fixpoint(
 fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutations() {
     let owner = UserIdentity::from_seed([0x11; 32]);
     let dev = DeviceIdentity::from_seed(owner.user_id(), [0x12; 32]);
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &owner,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -755,9 +754,8 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
         (&bob, &b_dev),
         (&charlie, &c_dev),
     ] {
-        base.apply_user_control(UserControlRecordV1::sign(
+        base.apply_user_control(UserControlRecordV1::sign_genesis(
             u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
@@ -856,33 +854,29 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
     let b_dev = DeviceIdentity::from_seed(bob.user_id(), [0x84; 32]);
 
     let user_controls = vec![
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &owner1,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: o1_dev.device_id(),
                 hpke_pubkey: o1_dev.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &owner2,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: o2_dev.device_id(),
                 hpke_pubkey: o2_dev.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &mgr,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: m_dev.device_id(),
                 hpke_pubkey: m_dev.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &bob,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: b_dev.device_id(),
                 hpke_pubkey: b_dev.hpke_public_key(),

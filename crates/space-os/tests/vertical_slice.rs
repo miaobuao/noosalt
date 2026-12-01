@@ -65,9 +65,8 @@ async fn boot_test_node(
     .await
     .expect("boot local node");
 
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
@@ -382,9 +381,16 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
 
     // Authorize Alice's second device (Dev2) for cross-device SubkeyClaimV1 verification
     let alice_dev2 = DeviceIdentity::from_seed(alice.user.user_id(), [12; 32]);
-    let auth_dev2 = UserControlRecordV1::sign(
+    let alice_prev = alice
+        .local
+        .user_control_records(alice.user.user_id())
+        .expect("alice ucs")
+        .last()
+        .expect("alice genesis uc")
+        .clone();
+    let auth_dev2 = UserControlRecordV1::sign_next(
         &alice.user,
-        1,
+        &alice_prev,
         UserControlOp::AuthorizeDevice {
             device: alice_dev2.device_id(),
             hpke_pubkey: alice_dev2.hpke_public_key(),

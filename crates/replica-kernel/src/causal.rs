@@ -2173,9 +2173,8 @@ mod tests {
         let mut replica = MemoryReplica::default();
         for (u, d) in [(&owner, &o_dev), (&editor, &e_dev), (&viewer, &v_dev)] {
             replica
-                .apply_user_control(UserControlRecordV1::sign(
+                .apply_user_control(UserControlRecordV1::sign_genesis(
                     u,
-                    0,
                     UserControlOp::AuthorizeDevice {
                         device: d.device_id(),
                         hpke_pubkey: d.hpke_public_key(),

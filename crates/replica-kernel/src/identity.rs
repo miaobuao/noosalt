@@ -3,16 +3,20 @@
 use std::collections::BTreeMap;
 
 use protocol_core::{
-    DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder, EndpointId, HpkeKeyPair,
-    HpkePublicKey, SchemaVersion, SigningKeyPair, UserId, WireValue, domain_separated_hash,
-    verify_ed25519,
+    ContentHash, DecodeError, Decoder, DeviceId, DeviceRef, Ed25519Signature, Encoder, EndpointId,
+    HpkeKeyPair, HpkePublicKey, SchemaVersion, SigningKeyPair, UserId, WireValue,
+    domain_separated_hash, verify_ed25519,
 };
 use zeroize::Zeroizing;
 
 use crate::error::KernelError;
 
 const PURPOSE_USER_CONTROL: &[u8] = b"spacekernel/user-control/v1";
+const PURPOSE_USER_CONTROL_HASH: &[u8] = b"spacekernel/user-control-hash/v1";
 const PURPOSE_PEER_HANDSHAKE: &[u8] = b"spacekernel/peer-handshake/v1";
+
+/// Fixed previous-record anchor hash required for genesis (`seq == 0`) user control records.
+pub const USER_CONTROL_GENESIS_PREV_HASH: ContentHash = ContentHash::from_bytes([0_u8; 32]);
 
 #[derive(Clone, Debug)]
 pub struct UserIdentity {
@@ -200,6 +204,7 @@ impl WireValue for UserControlSigner {
 pub struct UserControlRecordV1 {
     pub user: UserId,
     pub seq: u64,
+    pub prev_hash: ContentHash,
     pub op: UserControlOp,
     pub signer: UserControlSigner,
     pub signature: Ed25519Signature,
@@ -209,39 +214,69 @@ impl UserControlRecordV1 {
     fn payload_bytes(
         user: UserId,
         seq: u64,
+        prev_hash: ContentHash,
         op: UserControlOp,
         signer: UserControlSigner,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(5);
+        enc.array(6);
         SchemaVersion.encode(&mut enc);
         user.encode(&mut enc);
         enc.unsigned(seq);
+        prev_hash.encode(&mut enc);
         op.encode(&mut enc);
         signer.encode(&mut enc);
         enc.into_bytes()
     }
 
-    pub fn sign(identity: &UserIdentity, seq: u64, op: UserControlOp) -> Self {
+    /// Canonical domain-separated digest of this signed user control record.
+    pub fn record_hash(&self) -> ContentHash {
+        ContentHash::from_bytes(domain_separated_hash(
+            PURPOSE_USER_CONTROL_HASH,
+            &[&self.to_canonical_bytes()],
+        ))
+    }
+
+    pub fn sign_genesis(identity: &UserIdentity, op: UserControlOp) -> Self {
+        Self::sign_with_prev(identity, 0, USER_CONTROL_GENESIS_PREV_HASH, op)
+    }
+
+    pub fn sign_next(identity: &UserIdentity, prev: &Self, op: UserControlOp) -> Self {
+        Self::sign_with_prev(identity, prev.seq.saturating_add(1), prev.record_hash(), op)
+    }
+
+    pub fn sign_with_prev(
+        identity: &UserIdentity,
+        seq: u64,
+        prev_hash: ContentHash,
+        op: UserControlOp,
+    ) -> Self {
         let signer = UserControlSigner::RootKey;
-        let payload = Self::payload_bytes(identity.user_id, seq, op, signer);
+        let payload = Self::payload_bytes(identity.user_id, seq, prev_hash, op, signer);
         let signature = identity.root_key.sign(PURPOSE_USER_CONTROL, &payload);
         Self {
             user: identity.user_id,
             seq,
+            prev_hash,
             op,
             signer,
             signature,
         }
     }
 
-    pub fn sign_by_device(device: &DeviceIdentity, seq: u64, op: UserControlOp) -> Self {
+    pub fn sign_by_device_with_prev(
+        device: &DeviceIdentity,
+        seq: u64,
+        prev_hash: ContentHash,
+        op: UserControlOp,
+    ) -> Self {
         let signer = UserControlSigner::ManagementDevice(device.device_id);
-        let payload = Self::payload_bytes(device.user_id, seq, op, signer);
+        let payload = Self::payload_bytes(device.user_id, seq, prev_hash, op, signer);
         let signature = device.signing_key.sign(PURPOSE_USER_CONTROL, &payload);
         Self {
             user: device.user_id,
             seq,
+            prev_hash,
             op,
             signer,
             signature,
@@ -249,7 +284,8 @@ impl UserControlRecordV1 {
     }
 
     pub fn verify(&self) -> Result<(), KernelError> {
-        let payload = Self::payload_bytes(self.user, self.seq, self.op, self.signer);
+        let payload =
+            Self::payload_bytes(self.user, self.seq, self.prev_hash, self.op, self.signer);
         match &self.signer {
             UserControlSigner::RootKey => {
                 verify_ed25519(&self.user, PURPOSE_USER_CONTROL, &payload, &self.signature)?;
@@ -264,21 +300,23 @@ impl UserControlRecordV1 {
 
 impl WireValue for UserControlRecordV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(7);
         SchemaVersion.encode(encoder);
         self.user.encode(encoder);
         encoder.unsigned(self.seq);
+        self.prev_hash.encode(encoder);
         self.op.encode(encoder);
         self.signer.encode(encoder);
         self.signature.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(7)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             user: UserId::decode(decoder)?,
             seq: decoder.unsigned()?,
+            prev_hash: ContentHash::decode(decoder)?,
             op: UserControlOp::decode(decoder)?,
             signer: UserControlSigner::decode(decoder)?,
             signature: Ed25519Signature::decode(decoder)?,
@@ -335,6 +373,17 @@ impl UserControlState {
         &self.records
     }
 
+    pub fn next_seq(&self) -> u64 {
+        self.records.len() as u64
+    }
+
+    pub fn head_hash(&self) -> ContentHash {
+        self.records.last().map_or(
+            USER_CONTROL_GENESIS_PREV_HASH,
+            UserControlRecordV1::record_hash,
+        )
+    }
+
     pub fn devices(&self) -> &BTreeMap<DeviceId, DeviceStatus> {
         &self.devices
     }
@@ -378,41 +427,57 @@ impl UserControlState {
             // Fast idempotent duplicate check before Ed25519 verification: exact equality
             // against an already-verified historical record needs no signature re-check.
             let idx = usize::try_from(record.seq).map_err(|_| KernelError::InvalidControlChain)?;
-            if self.records.get(idx) == Some(&record) {
+            let Some(existing_at_idx) = self.records.get(idx) else {
+                return Err(KernelError::InvalidControlChain);
+            };
+            if existing_at_idx == &record {
                 return Ok(());
             }
+            let expected_prev_hash = if idx == 0 {
+                USER_CONTROL_GENESIS_PREV_HASH
+            } else {
+                self.records[idx - 1].record_hash()
+            };
+            if record.prev_hash != expected_prev_hash {
+                return Err(KernelError::InvalidControlChain);
+            }
             record.verify()?;
-            // Deterministic authority preemption: higher-authority signers
-            // (`RootKey > management_host > non-management device`) preempt lower-authority
-            // conflicting tails at the same `seq` so a compromised device cannot fork-block
-            // its own retirement.
+            // Deterministic authority preemption and same-rank tie-break:
+            // 1. Higher-authority signers (`RootKey > management_host > non-management device`)
+            //    strictly preempt lower-authority conflicting tails at `seq`.
+            // 2. Concurrent same-rank records at the exact same `(seq, prev_hash)` resolve by
+            //    strictly smaller canonical `record_hash()` when no strictly higher-rank signer
+            //    ratified the existing tail, guaranteeing arrival-order-independent convergence.
             let mut prefix = Self::default();
             for prev_rec in &self.records[..idx] {
                 prefix.apply(prev_rec.clone())?;
             }
             let incoming_rank = Self::signer_authority_rank(record.signer, prefix.management_host);
+            let existing_rank =
+                Self::signer_authority_rank(existing_at_idx.signer, prefix.management_host);
             let mut probe = prefix.clone();
-            let mut all_tail_strictly_lower = true;
+            let mut max_tail_rank = 0_u8;
             for tail_rec in &self.records[idx..] {
                 let tail_rank = Self::signer_authority_rank(tail_rec.signer, probe.management_host);
-                if tail_rank >= incoming_rank {
-                    all_tail_strictly_lower = false;
-                    break;
-                }
+                max_tail_rank = max_tail_rank.max(tail_rank);
                 if probe.apply(tail_rec.clone()).is_err() {
-                    all_tail_strictly_lower = false;
-                    break;
+                    return Err(KernelError::InvalidControlChain);
                 }
             }
-            if all_tail_strictly_lower {
-                prefix.apply(record)?;
-                *self = prefix;
+            let strict_preempt = incoming_rank > max_tail_rank;
+            let same_rank_wins = incoming_rank == existing_rank
+                && max_tail_rank <= incoming_rank
+                && record.record_hash() < existing_at_idx.record_hash();
+            if strict_preempt || same_rank_wins {
+                let mut candidate = prefix;
+                candidate.apply(record)?;
+                *self = candidate;
                 return Ok(());
             }
             return Err(KernelError::InvalidControlChain);
         }
         record.verify()?;
-        if record.seq != expected_seq {
+        if record.seq != expected_seq || record.prev_hash != self.head_hash() {
             return Err(KernelError::InvalidControlChain);
         }
         if let UserControlSigner::ManagementDevice(dev) = record.signer {
@@ -925,20 +990,20 @@ mod tests {
         let ep = EndpointId::from_bytes([9; 32]);
 
         let mut st = UserControlState::default();
-        st.apply(UserControlRecordV1::sign(
+        let u1_uc0 = UserControlRecordV1::sign_genesis(
             &u1,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d1.device_id(),
                 hpke_pubkey: d1.hpke_public_key(),
             },
-        ))
-        .unwrap();
+        );
+        st.apply(u1_uc0.clone()).unwrap();
         // Cross-user record at seq 1 MUST be rejected!
         assert_eq!(
-            st.apply(UserControlRecordV1::sign(
+            st.apply(UserControlRecordV1::sign_with_prev(
                 &u2,
                 1,
+                u1_uc0.record_hash(),
                 UserControlOp::AuthorizeDevice {
                     device: d2.device_id(),
                     hpke_pubkey: d2.hpke_public_key(),
@@ -947,19 +1012,19 @@ mod tests {
             Err(KernelError::InvalidControlChain)
         );
         // Set endpoint, then retire device -> endpoint MUST be dropped automatically.
-        st.apply(UserControlRecordV1::sign(
+        let u1_uc1 = UserControlRecordV1::sign_next(
             &u1,
-            1,
+            &u1_uc0,
             UserControlOp::SetDeviceEndpoint {
                 device: d1.device_id(),
                 endpoint: ep,
             },
-        ))
-        .unwrap();
+        );
+        st.apply(u1_uc1.clone()).unwrap();
         assert_eq!(st.device_endpoint(d1.device_id()), Some(ep));
-        st.apply(UserControlRecordV1::sign(
+        st.apply(UserControlRecordV1::sign_next(
             &u1,
-            2,
+            &u1_uc1,
             UserControlOp::RetireDevice {
                 device: d1.device_id(),
             },
@@ -976,33 +1041,33 @@ mod tests {
         let d_mgmt = DeviceIdentity::from_seed(u1.user_id(), [0x22; 32]);
         let d_stolen = DeviceIdentity::from_seed(u1.user_id(), [0x23; 32]);
 
-        let uc0 = UserControlRecordV1::sign(
+        let uc0 = UserControlRecordV1::sign_genesis(
             &u1,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_mgmt.device_id(),
                 hpke_pubkey: d_mgmt.hpke_public_key(),
             },
         );
-        let uc1 = UserControlRecordV1::sign(
+        let uc1 = UserControlRecordV1::sign_next(
             &u1,
-            1,
+            &uc0,
             UserControlOp::AuthorizeDevice {
                 device: d_stolen.device_id(),
                 hpke_pubkey: d_stolen.hpke_public_key(),
             },
         );
-        let stolen_ep = UserControlRecordV1::sign_by_device(
+        let stolen_ep = UserControlRecordV1::sign_by_device_with_prev(
             &d_stolen,
             2,
+            uc1.record_hash(),
             UserControlOp::SetDeviceEndpoint {
                 device: d_stolen.device_id(),
                 endpoint: EndpointId::from_bytes([0xEE; 32]),
             },
         );
-        let root_retire = UserControlRecordV1::sign(
+        let root_retire = UserControlRecordV1::sign_next(
             &u1,
-            2,
+            &uc1,
             UserControlOp::RetireDevice {
                 device: d_stolen.device_id(),
             },
@@ -1017,13 +1082,128 @@ mod tests {
 
         // Order B: RootKey retires at seq=2 first, then stolen device arrives at seq=2.
         let mut st_b = UserControlState::default();
-        st_b.apply(uc0).unwrap();
-        st_b.apply(uc1).unwrap();
-        st_b.apply(root_retire).unwrap();
-        assert_eq!(st_b.apply(stolen_ep), Err(KernelError::InvalidControlChain));
+        st_b.apply(uc0.clone()).unwrap();
+        st_b.apply(uc1.clone()).unwrap();
+        st_b.apply(root_retire.clone()).unwrap();
+        assert_eq!(
+            st_b.apply(stolen_ep.clone()),
+            Err(KernelError::InvalidControlChain)
+        );
 
         assert_eq!(st_a, st_b);
         assert!(!st_a.is_device_active(d_stolen.device_id()));
+
+        // Splicing attack: attacker cannot graft a legitimate RootKey seq=3 record signed on top
+        // of `root_retire` onto `stolen_ep` to block RootKey preemption!
+        let root_seq3_on_retire = UserControlRecordV1::sign_next(
+            &u1,
+            &root_retire,
+            UserControlOp::SetManagementHost {
+                device: d_mgmt.device_id(),
+            },
+        );
+        let mut st_splice = UserControlState::default();
+        st_splice.apply(uc0).unwrap();
+        st_splice.apply(uc1).unwrap();
+        st_splice.apply(stolen_ep).unwrap();
+        assert_eq!(
+            st_splice.apply(root_seq3_on_retire),
+            Err(KernelError::InvalidControlChain)
+        );
+        // RootKey preemption at seq=2 still succeeds cleanly.
+        st_splice.apply(root_retire).unwrap();
+        assert!(!st_splice.is_device_active(d_stolen.device_id()));
+    }
+
+    #[test]
+    fn same_rank_concurrent_user_control_forks_converge_order_independently() {
+        let u1 = UserIdentity::from_seed([0x41; 32]);
+        let d_mgmt = DeviceIdentity::from_seed(u1.user_id(), [0x42; 32]);
+        let d_sub1 = DeviceIdentity::from_seed(u1.user_id(), [0x43; 32]);
+        let d_sub2 = DeviceIdentity::from_seed(u1.user_id(), [0x44; 32]);
+
+        let uc0 = UserControlRecordV1::sign_genesis(
+            &u1,
+            UserControlOp::AuthorizeDevice {
+                device: d_mgmt.device_id(),
+                hpke_pubkey: d_mgmt.hpke_public_key(),
+            },
+        );
+        let uc1 = UserControlRecordV1::sign_next(
+            &u1,
+            &uc0,
+            UserControlOp::AuthorizeDevice {
+                device: d_sub1.device_id(),
+                hpke_pubkey: d_sub1.hpke_public_key(),
+            },
+        );
+        let uc2 = UserControlRecordV1::sign_next(
+            &u1,
+            &uc1,
+            UserControlOp::AuthorizeDevice {
+                device: d_sub2.device_id(),
+                hpke_pubkey: d_sub2.hpke_public_key(),
+            },
+        );
+        // Two same-rank (non-management, rank=1) concurrent endpoint updates at seq=3 on uc2.
+        let fork_a = UserControlRecordV1::sign_by_device_with_prev(
+            &d_sub1,
+            3,
+            uc2.record_hash(),
+            UserControlOp::SetDeviceEndpoint {
+                device: d_sub1.device_id(),
+                endpoint: EndpointId::from_bytes([0xAA; 32]),
+            },
+        );
+        let fork_b = UserControlRecordV1::sign_by_device_with_prev(
+            &d_sub2,
+            3,
+            uc2.record_hash(),
+            UserControlOp::SetDeviceEndpoint {
+                device: d_sub2.device_id(),
+                endpoint: EndpointId::from_bytes([0xBB; 32]),
+            },
+        );
+        // Same-rank successor on top of whichever fork loses the tie-break.
+        let (winner, loser) = if fork_a.record_hash() < fork_b.record_hash() {
+            (fork_a, fork_b)
+        } else {
+            (fork_b, fork_a)
+        };
+        let loser_child = UserControlRecordV1::sign_by_device_with_prev(
+            &d_sub1,
+            4,
+            loser.record_hash(),
+            UserControlOp::SetDeviceEndpoint {
+                device: d_sub1.device_id(),
+                endpoint: EndpointId::from_bytes([0xCC; 32]),
+            },
+        );
+
+        // Order 1: loser + loser_child arrive first, then winner arrives and deterministically preempts.
+        let mut st1 = UserControlState::default();
+        st1.apply(uc0.clone()).unwrap();
+        st1.apply(uc1.clone()).unwrap();
+        st1.apply(uc2.clone()).unwrap();
+        st1.apply(loser.clone()).unwrap();
+        st1.apply(loser_child.clone()).unwrap();
+        st1.apply(winner.clone()).unwrap();
+
+        // Order 2: winner arrives first, then loser and loser_child are rejected.
+        let mut st2 = UserControlState::default();
+        st2.apply(uc0).unwrap();
+        st2.apply(uc1).unwrap();
+        st2.apply(uc2).unwrap();
+        st2.apply(winner.clone()).unwrap();
+        assert_eq!(st2.apply(loser), Err(KernelError::InvalidControlChain));
+        assert_eq!(
+            st2.apply(loser_child),
+            Err(KernelError::InvalidControlChain)
+        );
+
+        assert_eq!(st1, st2);
+        assert_eq!(st1.records().len(), 4);
+        assert_eq!(st1.records()[3], winner);
     }
 
     #[test]
@@ -1038,9 +1218,8 @@ mod tests {
 
         let mut users = BTreeMap::new();
         let mut st_c = UserControlState::default();
-        st_c.apply(UserControlRecordV1::sign(
+        st_c.apply(UserControlRecordV1::sign_genesis(
             &u_c,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_c.device_id(),
                 hpke_pubkey: d_c.hpke_public_key(),
@@ -1049,9 +1228,8 @@ mod tests {
         .unwrap();
         users.insert(u_c.user_id(), st_c);
         let mut st_s = UserControlState::default();
-        st_s.apply(UserControlRecordV1::sign(
+        st_s.apply(UserControlRecordV1::sign_genesis(
             &u_s,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_s.device_id(),
                 hpke_pubkey: d_s.hpke_public_key(),

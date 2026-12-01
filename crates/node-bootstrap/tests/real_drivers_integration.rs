@@ -154,9 +154,8 @@ async fn real_sqlite_and_file_keyhost_crash_recovery_and_gc() {
     .expect("boot node1");
     assert_eq!(node1.local.boot_epoch().expect("ep"), 1);
 
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &alice_user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: alice_dev.device_id(),
             hpke_pubkey: alice_dev.hpke_public_key(),
@@ -354,9 +353,8 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         (&bob, &bob_user, &bob_dev),
         (&custodian, &cust_user, &cust_dev),
     ] {
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: dev.device_id(),
                 hpke_pubkey: dev.hpke_public_key(),

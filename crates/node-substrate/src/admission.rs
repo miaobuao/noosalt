@@ -55,8 +55,10 @@ impl LocalNode {
             let guard = self.lock_inner()?;
             let dev = &guard.unlocked()?.local_device;
             let mut st = guard.users.get(&dev.user_id()).cloned().unwrap_or_default();
-            let next_u_seq = st.records().len() as u64;
-            let record = UserControlRecordV1::sign_by_device(dev, next_u_seq, op);
+            let next_u_seq = st.next_seq();
+            let prev_hash = st.head_hash();
+            let record =
+                UserControlRecordV1::sign_by_device_with_prev(dev, next_u_seq, prev_hash, op);
             st.apply(record.clone())?;
             (record, st)
         };
@@ -77,27 +79,36 @@ impl LocalNode {
     pub async fn apply_user_control(&self, record: UserControlRecordV1) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        let (already_present, staged_state) = {
+        let (already_present, old_len, staged_state) = {
             let guard = self.lock_inner()?;
             let existing = guard.users.get(&record.user).cloned().unwrap_or_default();
+            let old_len = existing.records().len();
             let already = existing
                 .records()
                 .get(usize::try_from(record.seq).unwrap_or(usize::MAX))
                 .is_some_and(|r| r == &record);
             let mut st = existing;
             st.apply(record.clone())?;
-            (already, st)
+            (already, old_len, st)
         };
         if already_present {
             return Ok(());
         }
 
-        self.persist_batch_durable(vec![KvWriteOp::Put {
+        let new_len = staged_state.records().len();
+        let mut ops = Vec::with_capacity(1 + old_len.saturating_sub(new_len));
+        ops.push(KvWriteOp::Put {
             ns: NS_USERS,
             key: user_control_key(record.user, record.seq),
             value: Bytes::from(record.to_canonical_bytes()),
-        }])
-        .await?;
+        });
+        for stale_seq in new_len..old_len {
+            ops.push(KvWriteOp::Delete {
+                ns: NS_USERS,
+                key: user_control_key(record.user, stale_seq as u64),
+            });
+        }
+        self.persist_batch_durable(ops).await?;
 
         let mut guard = self.lock_inner()?;
         guard.users.insert(record.user, staged_state);

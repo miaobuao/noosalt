@@ -52,17 +52,15 @@ async fn live_seq_gap_recovery_does_not_deadlock_on_drop_recv_gate() {
     .await
     .expect("bob local");
 
-    let alice_uc = UserControlRecordV1::sign(
+    let alice_uc = UserControlRecordV1::sign_genesis(
         &alice_user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: alice_dev.device_id(),
             hpke_pubkey: alice_dev.hpke_public_key(),
         },
     );
-    let bob_uc = UserControlRecordV1::sign(
+    let bob_uc = UserControlRecordV1::sign_genesis(
         &bob_user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: bob_dev.device_id(),
             hpke_pubkey: bob_dev.hpke_public_key(),

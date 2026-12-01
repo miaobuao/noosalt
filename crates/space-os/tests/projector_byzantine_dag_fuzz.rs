@@ -133,9 +133,8 @@ impl DomainHarness {
             (&manager, &manager_dev),
             (&editor, &editor_dev),
         ] {
-            node.apply_user_control(UserControlRecordV1::sign(
+            node.apply_user_control(UserControlRecordV1::sign_genesis(
                 u,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: d.device_id(),
                     hpke_pubkey: d.hpke_public_key(),

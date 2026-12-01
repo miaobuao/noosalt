@@ -339,9 +339,8 @@ mod native {
         let mut kernel = MemoryReplica::default();
         let owner = UserIdentity::from_seed([1; 32]);
         let owner_dev = DeviceIdentity::from_seed(owner.user_id(), [11; 32]);
-        let uc0 = UserControlRecordV1::sign(
+        let uc0 = UserControlRecordV1::sign_genesis(
             &owner,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: owner_dev.device_id(),
                 hpke_pubkey: owner_dev.hpke_public_key(),
@@ -610,9 +609,8 @@ mod native {
             )
             .await
             .expect("boot");
-            let uc = UserControlRecordV1::sign(
+            let uc = UserControlRecordV1::sign_genesis(
                 &owner,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: dev.device_id(),
                     hpke_pubkey: dev.hpke_public_key(),
@@ -839,9 +837,8 @@ mod native {
             )
             .await
             .expect("boot mem");
-            let uc = UserControlRecordV1::sign(
+            let uc = UserControlRecordV1::sign_genesis(
                 &owner,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: dev.device_id(),
                     hpke_pubkey: dev.hpke_public_key(),
@@ -1026,17 +1023,15 @@ mod native {
         .await
         .expect("boot bob");
 
-        let uc_a = UserControlRecordV1::sign(
+        let uc_a = UserControlRecordV1::sign_genesis(
             &alice_u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: alice_d.device_id(),
                 hpke_pubkey: alice_d.hpke_public_key(),
             },
         );
-        let uc_b = UserControlRecordV1::sign(
+        let uc_b = UserControlRecordV1::sign_genesis(
             &bob_u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: bob_d.device_id(),
                 hpke_pubkey: bob_d.hpke_public_key(),
@@ -1439,9 +1434,8 @@ mod native {
         )
         .await
         .expect("boot");
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &owner,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: dev.device_id(),
                 hpke_pubkey: dev.hpke_public_key(),
@@ -1629,9 +1623,8 @@ mod native {
             )
             .await
             .expect("boot sqlite");
-            let uc = UserControlRecordV1::sign(
+            let uc = UserControlRecordV1::sign_genesis(
                 &owner,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: dev.device_id(),
                     hpke_pubkey: dev.hpke_public_key(),
@@ -1967,17 +1960,15 @@ mod native {
             )
             .await
             .expect("boot bob");
-            let uc_a = UserControlRecordV1::sign(
+            let uc_a = UserControlRecordV1::sign_genesis(
                 &alice_u,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: alice_d.device_id(),
                     hpke_pubkey: alice_d.hpke_public_key(),
                 },
             );
-            let uc_b = UserControlRecordV1::sign(
+            let uc_b = UserControlRecordV1::sign_genesis(
                 &bob_u,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: bob_d.device_id(),
                     hpke_pubkey: bob_d.hpke_public_key(),

@@ -58,9 +58,8 @@ async fn boot_node(
     )
     .await
     .expect("boot local");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -772,9 +771,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     .await
     .expect("alice local");
     alice_local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &alice_u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: alice_d.device_id(),
                 hpke_pubkey: alice_d.hpke_public_key(),
@@ -789,9 +787,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     let (bob_u, bob_d, bob_ep, bob_local, bob_fab, t_bob) =
         boot_node(&hub, &env, [0x62; 32], [0x72; 32], [0x82; 32], [0xA6; 32]).await;
     alice_local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &bob_u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: bob_d.device_id(),
                 hpke_pubkey: bob_d.hpke_public_key(),
@@ -800,9 +797,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .await
         .expect("alice knows bob");
     bob_local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &alice_u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: alice_d.device_id(),
                 hpke_pubkey: alice_d.hpke_public_key(),

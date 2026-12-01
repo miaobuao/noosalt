@@ -184,25 +184,22 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
     let viewer_dev = DeviceIdentity::from_seed(viewer.user_id(), [0x13; 32]);
 
     let ucs = vec![
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &owner,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: owner_dev.device_id(),
                 hpke_pubkey: owner_dev.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &editor,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: editor_dev.device_id(),
                 hpke_pubkey: editor_dev.hpke_public_key(),
             },
         ),
-        UserControlRecordV1::sign(
+        UserControlRecordV1::sign_genesis(
             &viewer,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: viewer_dev.device_id(),
                 hpke_pubkey: viewer_dev.hpke_public_key(),

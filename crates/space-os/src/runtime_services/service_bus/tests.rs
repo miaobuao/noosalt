@@ -61,9 +61,8 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     .await
     .expect("boot local");
     local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
@@ -419,9 +418,8 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     .await
     .expect("boot local");
     local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
@@ -861,9 +859,8 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     )
     .await
     .expect("boot local");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
@@ -1416,9 +1413,8 @@ async fn setup_userland_bus_fixture() -> (
     .await
     .expect("boot local");
     local
-        .apply_user_control(UserControlRecordV1::sign(
+        .apply_user_control(UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
