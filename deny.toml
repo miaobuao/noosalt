@@ -37,6 +37,15 @@ exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "sys-apps" },
   { allow = ["AGPL-3.0-only"], crate = "node-bootstrap" },
   { allow = ["AGPL-3.0-only"], crate = "gui-bridge" },
+  { allow = ["AGPL-3.0-only"], crate = "host-wasm" },
+  { allow = ["AGPL-3.0-only"], crate = "space-host" },
+  # Unmodified weak file-level copyleft (MPL-2.0) crates required transitively by Tauri v2
+  # (`tauri-utils`/`dirs`); compatible with both AGPL-3.0-only and commercial dual-licensing.
+  { allow = ["MPL-2.0"], crate = "cssparser" },
+  { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+  { allow = ["MPL-2.0"], crate = "dtoa-short" },
+  { allow = ["MPL-2.0"], crate = "selectors" },
+  { allow = ["MPL-2.0"], crate = "option-ext" },
 ]
 confidence-threshold = 0.8
 

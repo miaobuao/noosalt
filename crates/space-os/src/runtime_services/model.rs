@@ -1,21 +1,23 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroU64};
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::error::ClientError;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum NodeIdentityState {
     Uninitialized,
     Locked,
+    #[serde(rename_all = "camelCase")]
     Unlocked {
         user_hex: String,
         device_hex: String,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MemberRole {
     Owner,
     Manager,
@@ -24,28 +26,31 @@ pub enum MemberRole {
 }
 
 /// Non-owner role that can be granted via invitations, grants, or role changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GrantableRoleKind {
     Manager,
     Editor,
     Viewer,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EnrolleePairingPhaseKind {
     ApproverVerified,
     Enrolled,
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum InvitationPhaseKind {
     Admitted,
     PendingHost,
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum WatchEventKind {
     HostChanged,
     DomainConverged,
@@ -57,7 +62,8 @@ pub enum WatchEventKind {
     LocalRetired,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DomainSyncPhaseKind {
     Idle,
     WaitingPeer,
@@ -67,14 +73,16 @@ pub enum DomainSyncPhaseKind {
     SyncingBodies,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BundleKind {
     Pairing,
     Invitation,
     RecoveryAssist,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedEncryptedRecoveryCard {
     pub preparation_id: String,
     pub user_hex: String,
@@ -85,21 +93,24 @@ pub struct PreparedEncryptedRecoveryCard {
     pub card_armor: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecoveryCardPreview {
     pub card_type: String,
     pub user_hex: String,
     pub hint: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DeviceStatusKind {
     ManagementHost,
     Active,
     Retired,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub device_hex: String,
     pub endpoint_hex: String,
@@ -107,12 +118,14 @@ pub struct DeviceInfo {
     pub status: DeviceStatusKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ManagementActionResult {
     pub control_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeInit {
     pub store_hex: String,
     pub user_hex: String,
@@ -121,7 +134,8 @@ pub struct NodeInit {
     pub display_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeStatus {
     pub node_id: u64,
     pub store_hex: String,
@@ -132,14 +146,16 @@ pub struct NodeStatus {
 }
 
 /// Category tag for an individual large file entry in the local storage overview.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum StorageItemCategory {
     File,
     AppData,
 }
 
 /// Metadata-only descriptor for one of the largest items stored locally.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LargeFileInfo {
     pub space_hex: String,
     pub space_name: String,
@@ -150,7 +166,8 @@ pub struct LargeFileInfo {
 }
 
 /// Per-Space local storage usage summary.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceStorageInfo {
     pub space_hex: String,
     pub name: String,
@@ -165,7 +182,8 @@ pub struct SpaceStorageInfo {
 }
 
 /// Complete local device storage overview aggregated across Spaces and substrate accounting.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageOverview {
     pub total_used_bytes: u64,
     pub physical_blob_bytes: u64,
@@ -185,7 +203,8 @@ pub struct StorageOverview {
 }
 
 /// Summary returned after an explicit local cache reclamation sweep.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageReclaimResult {
     pub freed_bytes: u64,
     pub freed_chunks: u64,
@@ -193,7 +212,8 @@ pub struct StorageReclaimResult {
     pub aborted_pending_deps: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceInfo {
     pub space_hex: String,
     pub domain_hex: String,
@@ -207,7 +227,8 @@ pub struct SpaceInfo {
     pub icon_data_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileVersionInfo {
     pub version_hex: String,
     pub author_user_hex: String,
@@ -216,13 +237,15 @@ pub struct FileVersionInfo {
     pub parent_count: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PairingOfferInfo {
     pub ceremony_hex: String,
     pub bundle_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnrolleePairingInfo {
     pub ceremony_hex: String,
     pub phase: EnrolleePairingPhaseKind,
@@ -230,13 +253,15 @@ pub struct EnrolleePairingInfo {
     pub device_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PairingCandidateInfo {
     pub user_hex: String,
     pub device_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ApproverPairingStateInfo {
     Offered,
     Verified {
@@ -250,13 +275,15 @@ pub enum ApproverPairingStateInfo {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApproverPairingInfo {
     pub ceremony_hex: String,
     pub state: ApproverPairingStateInfo,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InvitationClaimed {
     pub invitation_hex: String,
     pub domain_hex: String,
@@ -264,7 +291,8 @@ pub struct InvitationClaimed {
     pub hint_space_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingInvitationInfo {
     pub invitation_hex: String,
     pub domain_hex: String,
@@ -277,7 +305,8 @@ pub struct PendingInvitationInfo {
     pub inviter_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DomainSyncProgressInfo {
     pub domain_hex: String,
     pub phase: DomainSyncPhaseKind,
@@ -289,7 +318,8 @@ pub struct DomainSyncProgressInfo {
     pub bytes_total: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WatchEvent {
     pub cursor: u64,
     pub kind: WatchEventKind,
@@ -299,35 +329,48 @@ pub struct WatchEvent {
     pub detail: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ServiceEndpointKind {
     Kernel,
     Userland,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServiceTargetInput {
+    #[serde(rename_all = "camelCase")]
     Contract {
         contract: String,
+        #[serde(default)]
         space_hex: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
     Instance {
         instance_id: String,
         contract: String,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum InboundHandleScopeKind {
     Call,
     Connection,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceHandleAttachmentInput {
     pub path: String,
+    #[serde(default)]
     pub writable: bool,
+    #[serde(default = "default_inbound_handle_scope")]
     pub scope: InboundHandleScopeKind,
+}
+
+const fn default_inbound_handle_scope() -> InboundHandleScopeKind {
+    InboundHandleScopeKind::Call
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -341,7 +384,8 @@ pub struct ServiceCallerIdentity {
     pub instance_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceInstanceInfo {
     pub instance_id: String,
     pub pid: u64,
@@ -352,7 +396,8 @@ pub struct ServiceInstanceInfo {
     pub contracts: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceProviderCandidateInfo {
     pub app_id: String,
     pub source_space_hex: Option<String>,
@@ -364,40 +409,51 @@ pub struct ServiceProviderCandidateInfo {
     pub is_bound: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServiceFrameInput {
+    #[serde(rename_all = "camelCase")]
     CallChunk {
         call_id: String,
+        #[serde(default)]
         data_json: String,
+        #[serde(default)]
         binary_payload: Option<Vec<u8>>,
     },
+    #[serde(rename_all = "camelCase")]
     CallReply {
         call_id: String,
+        #[serde(default)]
         data_json: String,
+        #[serde(default)]
         binary_payload: Option<Vec<u8>>,
+        #[serde(default)]
         handles: Vec<ServiceHandleAttachmentInput>,
     },
+    #[serde(rename_all = "camelCase")]
     CallError {
         call_id: String,
         error_code: super::error::ClientErrorCode,
         message: String,
     },
-    CallCancel {
-        call_id: String,
-    },
+    #[serde(rename_all = "camelCase")]
+    CallCancel { call_id: String },
+    #[serde(rename_all = "camelCase")]
     Emit {
         event_name: String,
+        #[serde(default)]
         data_json: String,
+        #[serde(default)]
         binary_payload: Option<Vec<u8>>,
     },
-    Ack {
-        frame_count: u32,
-        byte_count: u32,
-    },
+    #[serde(rename_all = "camelCase")]
+    Ack { frame_count: u32, byte_count: u32 },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServiceBusDirective {
+    #[serde(rename_all = "camelCase")]
     EnsureProviderUnit {
         request_id: String,
         contract: String,
@@ -408,13 +464,12 @@ pub enum ServiceBusDirective {
         caller_pid: u64,
         caller_is_gui: bool,
     },
-    TerminateIdleWorker {
-        pid: u64,
-        reason: String,
-    },
+    #[serde(rename_all = "camelCase")]
+    TerminateIdleWorker { pid: u64, reason: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceConnectionInfo {
     pub connection_id: String,
     pub service_id: String,
@@ -423,13 +478,15 @@ pub struct ServiceConnectionInfo {
     pub provider_app_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BinaryAttachment {
     pub key: String,
     pub payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingHostApprovalPrompt {
     pub approval_id: String,
     pub contract: String,
@@ -437,14 +494,16 @@ pub struct PendingHostApprovalPrompt {
     pub details_json: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceCallResponse {
     pub result_json: String,
     pub binary: Option<BinaryAttachment>,
     pub pending_approval: Option<PendingHostApprovalPrompt>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceEvent {
     pub pid: u64,
     pub connection_id: String,
@@ -453,7 +512,8 @@ pub struct ServiceEvent {
     pub binary_payload: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WatchBatch {
     pub events: Vec<WatchEvent>,
     pub service_events: Vec<ServiceEvent>,
@@ -463,7 +523,8 @@ pub struct WatchBatch {
     pub fault: Option<ClientError>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BundlePreview {
     pub kind: BundleKind,
     pub id_hex: String,
@@ -471,32 +532,37 @@ pub struct BundlePreview {
     pub addrs: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum VfsNodeKind {
     File,
     Directory,
     AppendLog,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum VfsLogReadDirectionKind {
     Forward,
     Backward,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "body", rename_all = "camelCase")]
 pub enum VfsLogMutationOpInfo {
     Edit(Vec<u8>),
     Redact,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "body", rename_all = "camelCase")]
 pub enum VfsLogEventContentInfo {
     Active(Vec<u8>),
     Redacted,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsLogEventInfo {
     pub subkey_owner_hex: String,
     pub subkey_nonce_hex: String,
@@ -526,13 +592,15 @@ impl VfsLogEventInfo {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsLogReadPageInfo {
     pub events: Vec<VfsLogEventInfo>,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VfsWritePolicy {
     ManagersOnly,
     AuthorOnly,
@@ -550,7 +618,8 @@ impl VfsWritePolicy {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsStatInfo {
     pub path: String,
     pub kind: VfsNodeKind,
@@ -563,7 +632,8 @@ pub struct VfsStatInfo {
     pub creator_user_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsDirEntryInfo {
     pub name: String,
     pub kind: VfsNodeKind,
@@ -575,46 +645,53 @@ pub struct VfsDirEntryInfo {
     pub creator_user_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsMountInfo {
     pub mount_point: String,
     pub readonly: bool,
     pub source: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TargetKindInfo {
     SessionGraphical,
     SessionRescue,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LaunchedInstanceResultInfo {
     pub launched: Option<LaunchedProcessInfo>,
     pub event_json: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LaunchTypeKind {
     Singleton,
     Specified,
     Multiton,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ProcessKindInfo {
     Gui,
     Service,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum UnitKindInfo {
     Surface,
     Service,
     Oneshot,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LaunchOriginKind {
     Sidebar,
     DerivedIntent,
@@ -623,25 +700,29 @@ pub enum LaunchOriginKind {
     SystemRestore,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum OpenActionKind {
     View,
     Edit,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum HandleResourceKindInfo {
     File,
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HttpSchemeKind {
     Http,
     Https,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenTargetInfo {
     pub handle_id: String,
     pub path: String,
@@ -652,14 +733,16 @@ pub struct OpenTargetInfo {
     pub writable: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppBundleFileInfo {
     pub path: String,
     pub mime: String,
     pub bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LaunchedProcessInfo {
     pub pid: u64,
     pub ppid: Option<u64>,
@@ -680,13 +763,15 @@ pub struct LaunchedProcessInfo {
     pub http_hosts: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BindingScopeKind {
     Global,
     Space,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BindingMatchKindInfo {
     Contract,
     Extension,
@@ -694,20 +779,23 @@ pub enum BindingMatchKindInfo {
     MimeFamily,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveBindingSpec {
     pub scope: BindingScopeKind,
     pub match_kind: BindingMatchKindInfo,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum OpenHandlerMatchTierKind {
     Exact,
     Family,
     Fallback,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenHandlerCandidateInfo {
     pub app_id: String,
     pub source_space_hex: Option<String>,
@@ -718,41 +806,45 @@ pub struct OpenHandlerCandidateInfo {
     pub match_reason: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum HttpHostPolicyDecision {
-    Allowed {
-        is_explicit_loopback: bool,
-    },
+    #[serde(rename_all = "camelCase")]
+    Allowed { is_explicit_loopback: bool },
+    #[serde(rename_all = "camelCase")]
     RequiresApproval {
         host: String,
         port: NonZeroU16,
         scheme: HttpSchemeKind,
     },
-    Denied {
-        reason: String,
-    },
+    #[serde(rename_all = "camelCase")]
+    Denied { reason: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PackageTargetInfo {
     pub app_id: String,
     pub source_space_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum OpenDecisionInfo {
     AutoLaunch(PackageTargetInfo),
     Choose,
     NoHandler,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActiveOpenPreferenceInfo {
     pub scope: BindingScopeKind,
     pub target: PackageTargetInfo,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenResolutionInfo {
     pub path: String,
     pub file_name: String,
@@ -765,7 +857,8 @@ pub struct OpenResolutionInfo {
     pub candidates: Vec<OpenHandlerCandidateInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CommittedOpenOutcome {
     ReusedExisting { pid: u64 },
     SpawnedNew(Box<LaunchedProcessInfo>),
@@ -780,46 +873,53 @@ impl CommittedOpenOutcome {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommittedOpenInfo {
     pub outcome: CommittedOpenOutcome,
     pub target: OpenTargetInfo,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsReadChunkInfo {
     pub data: Vec<u8>,
     pub total_size: u64,
     pub eof: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsFileTipInfo {
     pub version_hex: String,
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsWriteSessionInfo {
     pub session_id: String,
     pub max_chunk_bytes: u64,
     pub chunk_bytes_hint: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VfsWriteChunkAckInfo {
     pub session_id: String,
     pub received_bytes: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveAsStreamSessionInfo {
     pub session_id: String,
     pub max_chunk_bytes: u64,
     pub chunk_bytes_hint: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShellExecInfo {
     pub stdout: String,
     pub stderr: String,
@@ -827,26 +927,33 @@ pub struct ShellExecInfo {
     pub cwd: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ShellPtyStatusInfo {
     Idle,
-    Exited { exit_code: i32 },
+    #[serde(rename_all = "camelCase")]
+    Exited {
+        exit_code: i32,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShellPtyOpenInfo {
     pub pty_id: u64,
     pub status: ShellPtyStatusInfo,
     pub output: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShellPtyPollInfo {
     pub status: ShellPtyStatusInfo,
     pub output: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShellCommandRecordInfo {
     pub command: String,
     pub output: String,
@@ -854,7 +961,8 @@ pub struct ShellCommandRecordInfo {
     pub exit_code: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ClientThemeMode {
     #[default]
     System,
@@ -862,7 +970,8 @@ pub enum ClientThemeMode {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ClientLocale {
     #[default]
     System,
@@ -941,9 +1050,23 @@ impl<const MIN: u16, const MAX: u16> BoundedU16<MIN, MAX> {
     }
 }
 
+impl<const MIN: u16, const MAX: u16> Serialize for BoundedU16<MIN, MAX> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u16(self.0)
+    }
+}
+
+impl<'de, const MIN: u16, const MAX: u16> Deserialize<'de> for BoundedU16<MIN, MAX> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u16::deserialize(deserializer)?;
+        Self::try_new(raw, "bounded_u16").map_err(serde::de::Error::custom)
+    }
+}
+
 pub type UiScalePct = BoundedU16<MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT>;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ClientUiScaleMode {
     #[default]
     Auto,
@@ -968,7 +1091,8 @@ pub struct HostAssetInfo {
     pub size_bytes: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientPreferences {
     pub theme_mode: ClientThemeMode,
     pub locale: ClientLocale,
@@ -989,20 +1113,28 @@ impl Default for ClientPreferences {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountIdentityInfo {
     pub user_hex: String,
     pub device_hex: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AccountNodeState {
     Closed,
-    Open { node_id: u64 },
-    Failed { error: ClientError },
+    #[serde(rename_all = "camelCase")]
+    Open {
+        node_id: u64,
+    },
+    Failed {
+        error: ClientError,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountSessionInfo {
     pub account_id: String,
     pub label: Option<String>,
@@ -1011,7 +1143,8 @@ pub struct AccountSessionInfo {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountsWorkspace {
     pub root_dir: String,
     pub active_account_id: String,
@@ -1019,7 +1152,8 @@ pub struct AccountsWorkspace {
     pub preferences: ClientPreferences,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SafeRasterImageInfo {
     pub bytes: Vec<u8>,
     pub mime: String,
@@ -1032,7 +1166,8 @@ pub struct SafeRasterImageInfo {
     pub creator_user_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PickedHandleInfo {
     pub handle_id: String,
     pub kind: HandleResourceKindInfo,
@@ -1044,13 +1179,15 @@ pub struct PickedHandleInfo {
     pub size: Option<u64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PickedHandleOutcomeInfo {
     pub handle: PickedHandleInfo,
     pub mounts: Vec<VfsMountInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PermissionTargetInput {
     Capability {
         key: String,
@@ -1060,25 +1197,29 @@ pub enum PermissionTargetInput {
         host: String,
         port: NonZeroU16,
     },
+    #[serde(rename_all = "camelCase")]
     Handle {
         handle_id: String,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PermissionStateKind {
     Granted,
     Prompt,
     Denied,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PermissionPersistenceKind {
     Session,
     Persistent,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PermissionDecisionKind {
     GrantSession,
     GrantPersistent,
@@ -1086,14 +1227,16 @@ pub enum PermissionDecisionKind {
     Deny,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionQueryInfo {
     pub state: PermissionStateKind,
     pub persistence: Option<PermissionPersistenceKind>,
     pub handle: Option<PickedHandleInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionRequestOutcomeInfo {
     pub state: PermissionStateKind,
     pub persistence: Option<PermissionPersistenceKind>,
@@ -1102,14 +1245,16 @@ pub struct PermissionRequestOutcomeInfo {
     pub handle: Option<PickedHandleInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionProcessUpdateInfo {
     pub pid: u64,
     pub mounts: Vec<VfsMountInfo>,
     pub capabilities: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionCommitInfo {
     pub state: PermissionStateKind,
     pub persistence: Option<PermissionPersistenceKind>,
@@ -1118,19 +1263,25 @@ pub struct PermissionCommitInfo {
 }
 
 /// User-controlled Space binding attached to a `vfs:mount` capability grant.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SpaceBindingInfo {
     All,
-    Selected { space_hexes: Vec<String> },
+    #[serde(rename_all = "camelCase")]
+    Selected {
+        space_hexes: Vec<String>,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceMountBindingInput {
     pub capability_key: String,
     pub binding: SpaceBindingInfo,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubjectGrantItemInfo {
     pub target: PermissionTargetInput,
     pub state: PermissionStateKind,
@@ -1139,7 +1290,8 @@ pub struct SubjectGrantItemInfo {
     pub space_binding: Option<SpaceBindingInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubjectPermissionsInfo {
     pub actor_hex: String,
     pub package_ref_key: String,
@@ -1151,7 +1303,8 @@ pub struct SubjectPermissionsInfo {
     pub entries: Vec<SubjectGrantItemInfo>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpacePickerEntryInfo {
     pub name: String,
     pub path: String,

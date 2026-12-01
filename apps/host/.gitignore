@@ -1,0 +1,4 @@
+/dist/
+/.vite/
+/src-tauri/gen/
+/src-tauri/target/
