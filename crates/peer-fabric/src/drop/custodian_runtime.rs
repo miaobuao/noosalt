@@ -12,10 +12,10 @@ use super::bucket::derive_drop_pin_id;
 use super::custodian::SubscriberGuard;
 use super::{
     DropBucketId, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropQuotaPolicy,
-    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, OfflineDeliveryObligation,
-    OfflineDeliveryState, SCAN_PAGE_LIMIT, SUBSCRIBER_CHANNEL_CAPACITY, decode_seq_u64,
-    derive_user_drop_bucket, drop_item_kv_key, drop_seq_kv_key, encode_seq_u64,
-    expired_item_delete_ops,
+    DropStoredMeta, DropStreamFrame, DropSubscribeCursor, MAX_DROP_ITEMS_PER_BUCKET,
+    MAX_DROP_ITEMS_TOTAL, OfflineDeliveryObligation, OfflineDeliveryState, SCAN_PAGE_LIMIT,
+    SUBSCRIBER_CHANNEL_CAPACITY, decode_seq_u64, derive_user_drop_bucket, drop_item_kv_key,
+    drop_seq_kv_key, encode_seq_u64, expired_item_delete_ops,
 };
 use crate::engine::FabricBucket;
 use crate::wire::{AckScope, DropTtlMs, DurableAckV1, StorageClass};
@@ -515,7 +515,7 @@ impl crate::engine::FabricNode {
         // Sweep ONLY expired Drop items (and release their expired L2 RetentionPins) FIRST!
         let _ = self.sweep_expired_drop_items_locked().await?;
 
-        let (quota, existing_active, total_active, uploader_active, seq) = {
+        let (quota, existing_active, total_active, uploader_active, seq, total_count, bucket_count) = {
             let st = self
                 .drop
                 .lock()
@@ -534,7 +534,23 @@ impl crate::engine::FabricNode {
                 .get(&(parent_domain, bucket))
                 .copied()
                 .unwrap_or(NonZeroU64::MIN);
-            (custodian.quota, existing, total_act, up_act, next)
+            let total_items = custodian.stored_items.len();
+            let bucket_items = custodian
+                .stored_items
+                .range(
+                    (parent_domain, bucket, NonZeroU64::MIN)
+                        ..=(parent_domain, bucket, NonZeroU64::MAX),
+                )
+                .count();
+            (
+                custodian.quota,
+                existing,
+                total_act,
+                up_act,
+                next,
+                total_items,
+                bucket_items,
+            )
         };
 
         // Idempotent duplicate / renewal path: monotonically extend existing L2 RetentionPin
@@ -567,6 +583,12 @@ impl crate::engine::FabricNode {
                 seq: existing.seq,
                 custodian_boot_epoch,
             });
+        }
+
+        // Enforce hard item-count bounds alongside commitment-first byte quotas to prevent
+        // tiny-envelope key flooding.
+        if total_count >= MAX_DROP_ITEMS_TOTAL || bucket_count >= MAX_DROP_ITEMS_PER_BUCKET {
+            return Ok(crate::wire::PeerLinkResp::DropQuotaExceeded);
         }
 
         // Commitment-first elastic quota enforcement (1/4 headroom above 4 GiB disk floor).

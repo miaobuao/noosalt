@@ -52,6 +52,12 @@ pub const DEFAULT_DROP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_DROP_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Default custodian disk floor (4 GiB).
 pub const DEFAULT_DROP_DISK_FLOOR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Hard cap on active items retained in a single `(parent_domain, bucket)` on a custodian.
+pub const MAX_DROP_ITEMS_PER_BUCKET: usize = 4_096;
+/// Hard cap on total active items retained across all buckets on a custodian.
+pub const MAX_DROP_ITEMS_TOTAL: usize = 65_536;
+/// Periodic interval for background Drop expiry sweep, obligation refresh, and subscription reconcile.
+pub(crate) const DROP_MAINTENANCE_INTERVAL_MS: u64 = 30_000;
 /// Hard bound on receiver durable `PendingDependency` queue.
 pub const MAX_PENDING_DEP_QUEUE: usize = 2048;
 /// Bounded per-subscriber live push queue depth (prevents slow-client OOM).

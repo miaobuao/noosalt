@@ -2612,3 +2612,169 @@ async fn adversarial_isolation_revocation_pin_release_and_emptied_gap() {
     );
     let _ = obj_id;
 }
+
+#[tokio::test]
+async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_offline_update() {
+    use space_vfs::VfsBackend;
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(88, 1_760_000_000_000));
+    let alice = boot_drop_node(
+        &hub,
+        81,
+        181,
+        81,
+        StorageClass::Durable,
+        InMemoryRawStore::new(),
+        Arc::clone(&env),
+    )
+    .await;
+    let carol = boot_drop_node(
+        &hub,
+        82,
+        182,
+        82,
+        StorageClass::Durable,
+        InMemoryRawStore::new(),
+        Arc::clone(&env),
+    )
+    .await;
+    let custodian = boot_drop_node(
+        &hub,
+        83,
+        183,
+        83,
+        StorageClass::AlwaysOn,
+        InMemoryRawStore::new(),
+        Arc::clone(&env),
+    )
+    .await;
+    exchange_all_user_controls(&[&alice, &carol, &custodian]).await;
+
+    let parent_domain = AccessDomainId::from_bytes([0xD8; 32]);
+    alice
+        .fabric
+        .create_domain(DomainGenesisSpec {
+            domain: parent_domain,
+            parent_domain: None,
+            initial_members: BTreeMap::from([
+                (carol.user.user_id(), GrantableRole::Editor),
+                (custodian.user.user_id(), GrantableRole::Viewer),
+            ]),
+        })
+        .await
+        .expect("parent domain");
+    share_root_domain(&alice, &[&carol, &custodian], parent_domain).await;
+
+    let child_domain = AccessDomainId::from_bytes([0xD9; 32]);
+    alice
+        .os
+        .create_child_domain(
+            parent_domain,
+            child_domain,
+            "Private Hosting Test",
+            "/priv",
+            BTreeMap::from([(carol.user.user_id(), GrantableRole::Editor)]),
+            [0x88; 32],
+        )
+        .await
+        .expect("create private child");
+    share_root_domain(&alice, &[&carol], child_domain).await;
+
+    // Authenticate PeerLink once with Custodian so PeerCaps are discovered organically!
+    let _ = alice
+        .fabric
+        .sync_with_peer(custodian.endpoint, parent_domain)
+        .await;
+    let _ = carol
+        .fabric
+        .sync_with_peer(custodian.endpoint, parent_domain)
+        .await;
+
+    let child_head = alice
+        .local
+        .domain_state(child_domain)
+        .expect("st")
+        .expect("ex")
+        .head();
+    let child_bucket = derive_domain_drop_bucket(child_domain, child_head);
+
+    // Custodian is NOT in child_domain audience, yet MUST be discovered as top blind custodian!
+    let discovered = alice
+        .fabric
+        .discover_drop_custodians_for_domain(parent_domain, child_domain, child_bucket, 2)
+        .expect("discover custodians");
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered[0].endpoint, custodian.endpoint);
+    assert!(!discovered[0].is_in_audience);
+    assert_eq!(discovered[0].storage_class, StorageClass::AlwaysOn);
+
+    // Carol goes offline from Alice; Alice writes to private child and drops the blind record to Custodian.
+    hub.set_partition(alice.endpoint, carol.endpoint, true);
+    alice
+        .os
+        .namespace()
+        .write(
+            &VfsPath::parse("/priv/offline.txt").unwrap(),
+            b"auto-delivered",
+        )
+        .await
+        .expect("write private file");
+
+    let recs = alice
+        .local
+        .domain_records_async(child_domain)
+        .await
+        .expect("export records");
+    for rec in recs {
+        let decision = alice
+            .fabric
+            .drop_put(
+                discovered[0].endpoint,
+                parent_domain,
+                child_bucket,
+                DropEnvelopeV1::DomainRecord(rec),
+                DropTtlMs::clamped(60_000).expect("ttl"),
+            )
+            .await
+            .expect("drop put");
+        assert!(matches!(decision, DropPutDecision::Accepted { .. }));
+    }
+
+    // Carol runs a single maintenance tick -> auto-subscribes to discovered Custodian & receives private file!
+    carol.fabric.run_drop_maintenance_tick().await;
+    let carol_facade: Arc<dyn FabricFacade> = Arc::clone(&carol.fabric) as Arc<dyn FabricFacade>;
+    let mut delivered = false;
+    for _ in 0..40 {
+        let backend =
+            space_os::vfs::SpaceVfsBackend::for_domain(Arc::clone(&carol_facade), child_domain);
+        if let Ok(bytes) = backend.read(&VfsPath::parse("/offline.txt").unwrap()).await
+            && bytes == b"auto-delivered"
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        delivered,
+        "Carol's Drop maintenance loop must auto-discover Custodian and receive private child updates"
+    );
+
+    // Verify error code propagation for DiskFull / QuotaExceeded / IndeterminateCommit.
+    use space_os::runtime_services::error::{ClientErrorCode, map_node_error_code};
+    assert_eq!(
+        map_node_error_code(&node_substrate::NodeError::Hal(
+            node_substrate::HalError::DiskFull("enospc".into())
+        )),
+        ClientErrorCode::DiskFull
+    );
+    assert_eq!(
+        map_node_error_code(&node_substrate::NodeError::QuotaExceeded),
+        ClientErrorCode::QuotaExceeded
+    );
+    assert_eq!(
+        map_node_error_code(&node_substrate::NodeError::IndeterminateCommit("io".into())),
+        ClientErrorCode::IndeterminateCommit
+    );
+}

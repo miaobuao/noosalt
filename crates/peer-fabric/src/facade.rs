@@ -576,4 +576,5 @@ pub trait FabricFacade: Send + Sync {
         quota_bytes: Option<u64>,
     ) -> FabricFuture<'_, Result<(), FabricError>>;
     fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>>;
+    fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>>;
 }

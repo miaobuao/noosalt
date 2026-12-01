@@ -38,8 +38,8 @@ use node_substrate::hal::{
     TopicId,
 };
 pub use relay_config::{
-    CustomRelayPolicy, ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN, ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT,
-    ENV_CUSTOM_IROH_RELAY_URLS, RelayAuthToken, RelayPolicy,
+    CustomRelayPolicy, ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT, ENV_CUSTOM_IROH_RELAY_URLS,
+    RelayPolicy,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use zeroize::Zeroizing;
@@ -62,6 +62,14 @@ const MAX_INBOUND_CONNS_PER_PEER: usize = 8;
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 /// Maximum duration allowed for an inbound QUIC handshake before aborting.
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum duration allowed for an outbound QUIC connect or bidirectional stream open.
+const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(target_arch = "wasm32"))]
+/// Maximum duration allowed for DNS SSRF validation of an untrusted peer relay URL hint.
+const DNS_SSRF_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(not(target_arch = "wasm32"))]
+/// Bounded concurrency for background DNS SSRF checks on untrusted peer relay URL hints.
+const MAX_CONCURRENT_DNS_CHECKS: usize = 16;
 /// Bounded channel capacity for inbound raw streams and mesh events.
 const CHANNEL_CAPACITY: usize = 512;
 
@@ -107,7 +115,7 @@ impl Default for IrohTransportMode {
     fn default() -> Self {
         Self::RelayEnabled {
             bind_addr: None,
-            relay_policy: RelayPolicy::CompileEnv,
+            relay_policy: RelayPolicy::RuntimeEnv,
         }
     }
 }
@@ -150,7 +158,7 @@ impl IrohDriverConfig {
             #[cfg(not(target_arch = "wasm32"))]
             transport_mode: IrohTransportMode::default(),
             #[cfg(target_arch = "wasm32")]
-            relay_policy: RelayPolicy::CompileEnv,
+            relay_policy: RelayPolicy::RuntimeEnv,
         };
         cfg.ensure_alpns(required_alpns)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -169,7 +177,7 @@ impl IrohDriverConfig {
             } else {
                 IrohTransportMode::RelayEnabled {
                     bind_addr: parsed_addr,
-                    relay_policy: RelayPolicy::from_compile_env()?,
+                    relay_policy: RelayPolicy::from_runtime_env()?,
                 }
             };
         }
@@ -181,7 +189,7 @@ impl IrohDriverConfig {
                     "Web runtime requires relay connectivity".into(),
                 ));
             }
-            cfg.relay_policy = RelayPolicy::from_compile_env()?;
+            cfg.relay_policy = RelayPolicy::from_runtime_env()?;
         }
         Ok(cfg)
     }
@@ -235,6 +243,8 @@ pub struct IrohNetDriver {
     topic_gate: AsyncMutex<()>,
     mesh_rx: AsyncMutex<mpsc::Receiver<MeshEvent>>,
     inbound_rx: AsyncMutex<mpsc::Receiver<InboundRawStream>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dns_check_sem: Arc<Semaphore>,
     _accept_task: AbortOnDropHandle<()>,
 }
 
@@ -338,6 +348,8 @@ impl IrohNetDriver {
             topic_gate: AsyncMutex::new(()),
             mesh_rx: AsyncMutex::new(mesh_rx),
             inbound_rx: AsyncMutex::new(inbound_rx),
+            #[cfg(not(target_arch = "wasm32"))]
+            dns_check_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_CHECKS)),
             _accept_task: accept_task,
         }))
     }
@@ -424,11 +436,14 @@ impl IrohNetDriver {
 
         let remote_key = PublicKey::from_bytes(peer.as_bytes())
             .map_err(|e| HalError::Net(format!("invalid peer endpoint id: {e}")))?;
-        let conn = self
-            .endpoint
-            .connect(remote_key, alpn.as_bytes())
-            .await
-            .map_err(|e| HalError::Net(format!("iroh connect: {e}")))?;
+        let conn = tokio::select! {
+            res = self.endpoint.connect(remote_key, alpn.as_bytes()) => {
+                res.map_err(|e| HalError::Net(format!("iroh connect: {e}")))?
+            }
+            () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => {
+                return Err(HalError::Net("iroh connect timed out".into()));
+            }
+        };
 
         let displaced = {
             let mut guard = self
@@ -485,6 +500,8 @@ impl RawNetPort for IrohNetDriver {
         };
         let mut ep_addr = EndpointAddr::new(pk);
         let mut added = 0usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut hostname_relays: Vec<iroh::RelayUrl> = Vec::new();
         for raw in addrs {
             if added >= MAX_ADDRS_PER_PEER_HINT {
                 break;
@@ -502,12 +519,62 @@ impl RawNetPort for IrohNetDriver {
             } else if is_safe_peer_relay_url(trimmed)
                 && let Ok(url) = trimmed.parse::<iroh::RelayUrl>()
             {
-                ep_addr = ep_addr.with_relay_url(url);
-                added += 1;
+                let host_is_ip = url.host_str().is_some_and(|h| {
+                    h.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                });
+                if host_is_ip {
+                    ep_addr = ep_addr.with_relay_url(url);
+                    added += 1;
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        hostname_relays.push(url);
+                        added += 1;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ep_addr = ep_addr.with_relay_url(url);
+                        added += 1;
+                    }
+                }
             }
         }
-        if added > 0 {
+        if !ep_addr.addrs.is_empty() {
             self.memory_lookup.add_endpoint_info(ep_addr);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !hostname_relays.is_empty()
+            && let Ok(permit) = Arc::clone(&self.dns_check_sem).try_acquire_owned()
+        {
+            let lookup = self.memory_lookup.clone();
+            let _task = spawn(async move {
+                let _permit = permit;
+                let mut verified_addr = EndpointAddr::new(pk);
+                let mut any_verified = false;
+                for url in hostname_relays {
+                    let Some(host) = url.host_str().map(ToOwned::to_owned) else {
+                        continue;
+                    };
+                    let port = url.port().unwrap_or(443);
+                    let lookup_res = tokio::select! {
+                        res = tokio::net::lookup_host((host.as_str(), port)) => Some(res),
+                        () = n0_future::time::sleep(DNS_SSRF_CHECK_TIMEOUT) => None,
+                    };
+                    if let Some(Ok(addrs_iter)) = lookup_res {
+                        let ips: Vec<std::net::IpAddr> = addrs_iter.map(|s| s.ip()).collect();
+                        if verify_resolved_relay_ips(&ips) {
+                            verified_addr = verified_addr.with_relay_url(url);
+                            any_verified = true;
+                        }
+                    }
+                }
+                if any_verified {
+                    lookup.add_endpoint_info(verified_addr);
+                }
+            });
         }
     }
 
@@ -641,11 +708,15 @@ impl RawNetPort for IrohNetDriver {
         Box::pin(async move {
             let conn = self.get_or_connect(peer, &alpn).await?;
             let failed_id = conn.stable_id();
-            match conn.open_bi().await {
-                Ok((send, recv)) => {
+            let first_bi = tokio::select! {
+                res = conn.open_bi() => Some(res),
+                () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => None,
+            };
+            match first_bi {
+                Some(Ok((send, recv))) => {
                     Ok(Box::new(IrohByteStream::new(send, recv)) as Box<dyn ByteStream>)
                 }
-                Err(_) => {
+                _ => {
                     // Evict ONLY if the cached entry is still this exact failed connection (`stable_id`).
                     if let Ok(mut guard) = self.state.lock()
                         && let DriverState::Running(running) = &mut *guard
@@ -657,10 +728,14 @@ impl RawNetPort for IrohNetDriver {
                         running.outbound_conns.remove(&(peer, alpn.clone()));
                     }
                     let fresh = self.get_or_connect(peer, &alpn).await?;
-                    let (send, recv) = fresh
-                        .open_bi()
-                        .await
-                        .map_err(|e| HalError::Net(format!("iroh open_bi: {e}")))?;
+                    let (send, recv) = tokio::select! {
+                        res = fresh.open_bi() => {
+                            res.map_err(|e| HalError::Net(format!("iroh open_bi: {e}")))?
+                        }
+                        () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => {
+                            return Err(HalError::Net("iroh open_bi timed out".into()));
+                        }
+                    };
                     Ok(Box::new(IrohByteStream::new(send, recv)) as Box<dyn ByteStream>)
                 }
             }
@@ -914,8 +989,47 @@ fn is_forbidden_peer_socket_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Returns true strictly for globally routable public IPs safe for untrusted peer relay hints.
+fn is_public_relay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_relay_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // Allow only public global unicast (2000::/3 excluding 2001:db8::/32, 2002::/16, 2001::/32)
+            (seg[0] & 0xe000) == 0x2000
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+                && seg[0] != 0x2002
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+        }
+    }
+}
+
+/// Validates DNS-resolved IPs for an untrusted peer relay hint: must resolve to at least one
+/// address and EVERY resolved address must be a globally routable public IP (prevents SSRF
+/// via dual-record or private-IP DNS hints).
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_resolved_relay_ips(ips: &[std::net::IpAddr]) -> bool {
+    !ips.is_empty() && ips.iter().all(|&ip| is_public_relay_ip(ip))
+}
+
 /// Validates untrusted peer relay URL hints strictly against SSRF:
-/// requires `https://`, forbids userinfo/query/fragment, and rejects loopback/private/link-local hosts.
+/// requires `https://`, forbids userinfo/query/fragment, and rejects loopback/private/link-local
+/// IPs and local/internal/metadata DNS suffixes.
 fn is_safe_peer_relay_url(raw: &str) -> bool {
     if raw.contains('?') || raw.contains('#') {
         return false;
@@ -930,33 +1044,19 @@ fn is_safe_peer_relay_url(raw: &str) -> bool {
         return false;
     };
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower == "metadata.google.internal"
+    {
         return false;
     }
     let stripped = lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                !(v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || o[0] == 0
-                    || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                    || (o[0] == 192 && o[1] == 0 && o[2] == 0))
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg = v6.segments();
-                // Allow only public global unicast (2000::/3 excluding 2001:db8::/32, 2002::/16, 2001::/32)
-                (seg[0] & 0xe000) == 0x2000
-                    && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
-                    && seg[0] != 0x2002
-                    && !(seg[0] == 0x2001 && seg[1] == 0x0000)
-            }
-        };
+        return is_public_relay_ip(ip);
     }
     true
 }
@@ -1236,6 +1336,51 @@ mod tests {
         assert!(!rendered.contains("171"));
     }
 
+    #[test]
+    fn peer_relay_url_ssrf_guard_blocks_private_metadata_and_mixed_dns_records() {
+        for blocked in [
+            "http://relay.example.com",
+            "https://localhost:8443",
+            "https://sub.localhost",
+            "https://printer.local",
+            "https://metadata.google.internal",
+            "https://service.corp.internal",
+            "https://router.home.arpa",
+            "https://127.0.0.1:8443",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://169.254.169.254",
+            "https://100.64.0.1",
+            "https://198.18.0.1",
+            "https://[::1]:8443",
+            "https://[fc00::1]",
+            "https://[fe80::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://user:pass@relay.example.com",
+            "https://relay.example.com/?q=1",
+        ] {
+            assert!(
+                !is_safe_peer_relay_url(blocked),
+                "SSRF guard must reject {blocked}"
+            );
+        }
+        assert!(is_safe_peer_relay_url("https://relay.example.com:8443"));
+        assert!(is_safe_peer_relay_url("https://1.1.1.1:443"));
+
+        let pub_v4: std::net::IpAddr = "1.1.1.1".parse().expect("ip");
+        let priv_v4: std::net::IpAddr = "10.0.0.5".parse().expect("ip");
+        let meta_v4: std::net::IpAddr = "169.254.169.254".parse().expect("ip");
+        let pub_v6: std::net::IpAddr = "2606:4700:4700::1111".parse().expect("ip");
+        let mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().expect("ip");
+
+        assert!(!verify_resolved_relay_ips(&[]));
+        assert!(verify_resolved_relay_ips(&[pub_v4, pub_v6]));
+        assert!(!verify_resolved_relay_ips(&[pub_v4, priv_v4]));
+        assert!(!verify_resolved_relay_ips(&[pub_v4, meta_v4]));
+        assert!(!verify_resolved_relay_ips(&[mapped_loopback]));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "live network test: run with CUSTOM_IROH_RELAY_URLS=https://... cargo test -p driver-iroh -- --ignored --nocapture"]
     #[allow(
@@ -1243,22 +1388,20 @@ mod tests {
         reason = "manual ignored live-network smoke test prints observed home relay URLs"
     )]
     async fn live_custom_relay_end_to_end_stream_and_fallback_selection() {
-        let policy = RelayPolicy::from_compile_env().expect("compile env relay policy");
+        let policy = RelayPolicy::from_runtime_env().expect("runtime env relay policy");
         let RelayPolicy::Custom(ref custom) = policy else {
-            panic!(
-                "set {ENV_CUSTOM_IROH_RELAY_URLS} at compile time before running this ignored live test"
-            );
+            panic!("set {ENV_CUSTOM_IROH_RELAY_URLS} before running this ignored live test");
         };
         let expected_custom = custom.custom_urls()[0].to_string();
         let test_alpn = AlpnId::try_from_bytes(b"test/live-relay-smoke/1").expect("alpn");
 
-        // 1. Verify native iroh latency-based selection with CompileEnv (custom + default fallback).
+        // 1. Verify native iroh latency-based selection with RuntimeEnv (custom + default fallback).
         let probe_cfg = IrohDriverConfig {
             alpns: BTreeSet::from([test_alpn.clone()]),
             secret_key_bytes: None,
             transport_mode: IrohTransportMode::RelayEnabled {
                 bind_addr: None,
-                relay_policy: RelayPolicy::CompileEnv,
+                relay_policy: RelayPolicy::RuntimeEnv,
             },
         };
         let a = IrohNetDriver::bind(probe_cfg.clone())

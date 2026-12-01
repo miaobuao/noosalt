@@ -23,6 +23,18 @@ test("localizeSpaceKernelErrorCode translates all kernel error codes to zh and e
     localizeSpaceKernelErrorCode("StaleFocusGrant", "zh"),
     "窗口焦点授权已过期。",
   );
+  assert.equal(
+    localizeSpaceKernelErrorCode("DiskFull", "zh"),
+    "磁盘空间不足，请清理空间后重试。",
+  );
+  assert.equal(
+    localizeSpaceKernelErrorCode("QuotaExceeded", "en"),
+    "Storage quota exceeded. Reclaim cached space or raise the storage limit.",
+  );
+  assert.equal(
+    localizeSpaceKernelErrorCode("IndeterminateCommit", "zh"),
+    "本地存储写入中断，正在从磁盘恢复一致状态。",
+  );
 });
 
 test("localizeError prioritizes SpaceKernelError code over raw English message", () => {

@@ -3358,6 +3358,7 @@ name = "peer-fabric"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "n0-future",
  "node-substrate",
  "tokio",
  "zeroize",
@@ -4358,6 +4359,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "space-shell",
  "space-vfs",
  "tokio",

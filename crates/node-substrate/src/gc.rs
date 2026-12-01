@@ -1498,6 +1498,11 @@ impl LocalNode {
             });
         };
         if candidates.is_empty() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort WAL truncate & incremental vacuum during storage reclaim"
+            )]
+            let _ = self.store.checkpoint_storage().await;
             return Ok(StorageReclaimReport {
                 freed_bytes: 0,
                 freed_chunks: 0,
@@ -1507,6 +1512,11 @@ impl LocalNode {
         }
         let candidate_sizes = self.store.blob_chunk_sizes(&candidates).await?;
         let sweep_out = self.finish_gc_sweep(&candidates).await?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort WAL truncate & incremental vacuum during storage reclaim"
+        )]
+        let _ = self.store.checkpoint_storage().await;
         let remaining_physical_bytes = self.storage_stats()?.physical_bytes;
         match sweep_out {
             GcStepOutcome::ConservativeAbortPendingDeps => Ok(StorageReclaimReport {

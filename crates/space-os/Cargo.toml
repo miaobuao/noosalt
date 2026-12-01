@@ -15,6 +15,7 @@ n0-future.workspace = true
 peer-fabric.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 space-vfs.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 unicode-normalization.workspace = true

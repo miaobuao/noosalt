@@ -11,13 +11,15 @@ use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
 #[cfg(target_arch = "wasm32")]
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use bytes::Bytes;
+use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
-    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DomainControlId, Ed25519Signature,
+    AccessDomainId, AlpnId, BlobChunkId, ContentHash, DeviceRef, DomainControlId, Ed25519Signature,
     EndpointId, FabricKvOp, GcStepOutcome, HalError, HandshakeHello, KernelError, LeaseId,
     LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, ReconcileIndex, RecordId,
     STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, WireValue,
@@ -263,9 +265,16 @@ impl Drop for InFlightSyncGuard {
     }
 }
 
+pub(crate) struct ActiveDropSubscription {
+    pub(crate) buckets: Vec<crate::drop::DropBucketId>,
+    pub(crate) alive: Arc<AtomicBool>,
+    pub(crate) _handle: AbortOnDropHandle<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct FabricRuntimeState {
     pub(crate) known_peers: BTreeSet<EndpointId>,
+    pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
     pub(crate) topics: TopicRegistry,
     pub(crate) aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     pub(crate) converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
@@ -284,6 +293,8 @@ pub struct FabricNode {
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
+    pub(crate) drop_subscriptions:
+        AsyncMutex<BTreeMap<(EndpointId, AccessDomainId), ActiveDropSubscription>>,
     #[cfg(not(target_arch = "wasm32"))]
     stream_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -388,6 +399,7 @@ impl FabricNode {
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
+            drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_STREAMS)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -491,6 +503,29 @@ impl FabricNode {
         if let Ok(mut st) = self.state.lock() {
             st.known_peers.insert(peer);
         }
+    }
+
+    pub(crate) fn record_verified_peer(
+        &self,
+        endpoint: EndpointId,
+        peer: DeviceRef,
+        caps: PeerCaps,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            st.known_peers.insert(endpoint);
+            st.peer_caps.insert(endpoint, (peer, caps));
+        }
+    }
+
+    /// Spawns all portable runtime background tasks (inbound stream acceptance, mesh gossip
+    /// convergence, and Drop maintenance / custodian subscription reconciliation) across both
+    /// native and Web/WASM runtimes. All tasks abort cleanly when their handles are dropped.
+    pub fn spawn_background_tasks(self: &Arc<Self>) -> Vec<AbortOnDropHandle<()>> {
+        vec![
+            AbortOnDropHandle::new(spawn(Arc::clone(self).run_stream_accept_loop())),
+            AbortOnDropHandle::new(spawn(Arc::clone(self).run_mesh_event_loop())),
+            AbortOnDropHandle::new(spawn(Arc::clone(self).run_drop_maintenance_loop())),
+        ]
     }
 
     pub async fn step_conservative_gc(
@@ -675,6 +710,7 @@ impl FabricNode {
             negotiated_flags,
             self.caps.max_frame_bytes.min(client_caps.max_frame_bytes),
         );
+        self.record_verified_peer(inbound.peer, verified.peer(), verified.caps());
 
         let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, ReconcileIndex)> = None;
         for _ in 0..MAX_FRAMES_PER_PEER_STREAM {
@@ -778,15 +814,14 @@ impl FabricNode {
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
-        Ok((
-            VerifiedFabricPeerLink::new(
-                verified.peer(),
-                peer_caps,
-                negotiated_flags,
-                self.caps.max_frame_bytes.min(peer_caps.max_frame_bytes),
-            ),
-            stream,
-        ))
+        let verified_link = VerifiedFabricPeerLink::new(
+            verified.peer(),
+            peer_caps,
+            negotiated_flags,
+            self.caps.max_frame_bytes.min(peer_caps.max_frame_bytes),
+        );
+        self.record_verified_peer(peer, verified_link.peer(), verified_link.caps());
+        Ok((verified_link, stream))
     }
 
     pub(crate) async fn send_peer_request_verified(
