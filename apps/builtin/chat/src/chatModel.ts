@@ -1,5 +1,6 @@
 import type { BoardBackground } from "@spacekernel/board";
 import type { ImageMeta } from "@spacekernel/media-viewer";
+import { compareCodeUnits } from "@spacekernel/sdk";
 import type { ConversationAudioMeta } from "./audioCodec.ts";
 
 export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
@@ -211,12 +212,18 @@ export function groupConversations(items: ConversationSummary[]): ConversationGr
     const aGen = a.conversationId === "channel:general";
     const bGen = b.conversationId === "channel:general";
     if (aGen !== bGen) return aGen ? -1 : 1;
-    return a.title.localeCompare(b.title);
+    return compareCodeUnits(a.title, b.title);
   });
 
-  dms.sort((a, b) => b.createdAtMs - a.createdAtMs || a.conversationId.localeCompare(b.conversationId));
+  dms.sort(
+    (a, b) =>
+      b.createdAtMs - a.createdAtMs ||
+      compareCodeUnits(a.conversationId, b.conversationId),
+  );
   groups.sort(
-    (a, b) => b.createdAtMs - a.createdAtMs || a.conversationId.localeCompare(b.conversationId),
+    (a, b) =>
+      b.createdAtMs - a.createdAtMs ||
+      compareCodeUnits(a.conversationId, b.conversationId),
   );
 
   return { channels, dms, groups };
@@ -446,6 +453,15 @@ export function sanitizeBoardId(raw: unknown): string | null {
   return BOARD_ID_RE.test(clean) ? clean : null;
 }
 
+export function relativeBoardBundlePath(
+  sentAtMs: number,
+  boardId: string,
+): string | null {
+  const safeId = sanitizeBoardId(boardId);
+  if (!safeId) return null;
+  return `boards/${formatReactionMonthBucket(sentAtMs)}/${safeId}`;
+}
+
 export function boardShardDir(
   conversationRootPath: string,
   sentAtMs: number,
@@ -462,6 +478,32 @@ export function boardBundlePath(
   const safeId = sanitizeBoardId(boardId);
   if (!safeId) return null;
   return `${boardShardDir(conversationRootPath, sentAtMs)}/${safeId}`;
+}
+
+export function resolveWireBoardBundlePath(
+  rawPath: unknown,
+  conversationRootPath: string,
+): string | null {
+  if (
+    typeof rawPath !== "string" ||
+    !rawPath ||
+    rawPath.startsWith("/") ||
+    rawPath.includes("\\") ||
+    rawPath.includes("\0") ||
+    rawPath.includes("//")
+  ) {
+    return null;
+  }
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  if (!root || !root.startsWith("/")) return null;
+  if (!rawPath.startsWith("boards/")) return null;
+  const rest = rawPath.slice("boards/".length).split("/");
+  if (rest.length !== 2) return null;
+  const [bucket, boardId] = rest;
+  if (!bucket || !MONTH_BUCKET_RE.test(bucket) || !sanitizeBoardId(boardId)) {
+    return null;
+  }
+  return `${root}/${rawPath}`;
 }
 
 export function isSafeConversationBoardBundlePath(

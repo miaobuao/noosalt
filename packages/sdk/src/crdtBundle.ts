@@ -5,6 +5,14 @@ import type {
   PubsubServiceEvent,
   VfsLogEvent,
 } from "./types.ts";
+import {
+  compareCodeUnits,
+  isNotFoundVfsError,
+  isPlainJsonObject,
+  isVersionTooNewError,
+  parseVersionedJson,
+  serializeVersionedJson,
+} from "./versionedJson.ts";
 
 /**
  * Pure user-space CRDT Bundle over generic VFS primitives (`AppendLog` + `File` snapshot)
@@ -19,13 +27,15 @@ import type {
  */
 
 export interface CausalFrontierV1 {
-  schemaVersion: 1;
+  schema_version: 1;
   coveredRecordHexes: string[];
+  watermarkCursor?: string | null;
+  coveredCount?: number;
   updatedAtMs: number;
 }
 
 export interface CrdtSnapshotEnvelopeV1<TSnapshot = unknown> {
-  schemaVersion: 1;
+  schema_version: 1;
   frontier: CausalFrontierV1;
   snapshot: TSnapshot;
 }
@@ -87,41 +97,70 @@ function normalizeDir(dir: string): string {
   return trimmed || "/";
 }
 
-function parseSnapshotEnvelope(raw: unknown): CrdtSnapshotEnvelopeV1<unknown> | null {
-  if (!isPlainRecord(raw) || raw.schemaVersion !== 1) return null;
-  const frontier = raw.frontier;
-  if (
-    !isPlainRecord(frontier) ||
-    frontier.schemaVersion !== 1 ||
-    !Array.isArray(frontier.coveredRecordHexes) ||
-    typeof frontier.updatedAtMs !== "number" ||
-    !Number.isFinite(frontier.updatedAtMs)
-  ) {
-    return null;
-  }
-  const coveredRecordHexes = frontier.coveredRecordHexes.filter(
-    (recHex): recHex is string => typeof recHex === "string" && recHex.length > 0,
-  );
-  return {
-    schemaVersion: 1,
-    frontier: {
-      schemaVersion: 1,
-      coveredRecordHexes,
-      updatedAtMs: frontier.updatedAtMs,
+const SNAPSHOT_KNOWN_KEYS = new Set(["frontier", "snapshot"]);
+const MAX_FRONTIER_RECORD_HEXES = 4096;
+
+function parseSnapshotEnvelope(rawText: string): {
+  envelope: CrdtSnapshotEnvelopeV1<unknown>;
+  unknownFields: Record<string, unknown>;
+} {
+  const parsed = parseVersionedJson(rawText, {
+    documentName: "crdt snapshot",
+    knownKeys: SNAPSHOT_KNOWN_KEYS,
+    validate: (raw) => {
+      const frontier = raw.frontier;
+      if (
+        !isPlainJsonObject(frontier) ||
+        frontier.schema_version !== 1 ||
+        !Array.isArray(frontier.coveredRecordHexes) ||
+        typeof frontier.updatedAtMs !== "number" ||
+        !Number.isFinite(frontier.updatedAtMs)
+      ) {
+        throw new Error("Invalid CRDT snapshot frontier");
+      }
+      const coveredRecordHexes = frontier.coveredRecordHexes
+        .filter((recHex): recHex is string => typeof recHex === "string" && recHex.length > 0)
+        .sort(compareCodeUnits);
+      const watermarkCursor =
+        typeof frontier.watermarkCursor === "string" && frontier.watermarkCursor.length > 0
+          ? frontier.watermarkCursor
+          : null;
+      const coveredCount =
+        typeof frontier.coveredCount === "number" &&
+        Number.isInteger(frontier.coveredCount) &&
+        frontier.coveredCount >= coveredRecordHexes.length
+          ? frontier.coveredCount
+          : coveredRecordHexes.length;
+      return {
+        schema_version: 1 as const,
+        frontier: {
+          schema_version: 1 as const,
+          coveredRecordHexes,
+          ...(watermarkCursor ? { watermarkCursor } : {}),
+          ...(coveredCount > coveredRecordHexes.length ? { coveredCount } : {}),
+          updatedAtMs: frontier.updatedAtMs,
+        },
+        snapshot: raw.snapshot,
+      };
     },
-    snapshot: raw.snapshot,
+  });
+  return {
+    envelope: parsed.data,
+    unknownFields: parsed.unknownFields,
   };
 }
 
 const MAX_LOG_REPLAY_PAGES = 1024;
 
-async function readAllLogEvents(
+async function readLogEventsFromCursor(
   vfs: Pick<CrdtBundleVfs, "readLog">,
   opsPath: string,
+  startCursor: string | null,
   opts?: CallOptions,
-): Promise<VfsLogEvent[]> {
+): Promise<{ events: VfsLogEvent[]; lastPageCursor: string | null }> {
   const all: VfsLogEvent[] = [];
-  let cursor: string | null = null;
+  let cursor: string | null = startCursor;
+  let lastPageCursor: string | null = startCursor;
   for (let page = 0; page < MAX_LOG_REPLAY_PAGES; page += 1) {
     const res = await vfs.readLog(opsPath, {
       cursor,
@@ -132,7 +171,10 @@ async function readAllLogEvents(
     for (const ev of res.events) {
       all.push(ev);
     }
-    if (!res.nextCursor) return all;
+    if (!res.nextCursor) {
+      return { events: all, lastPageCursor };
+    }
+    lastPageCursor = res.nextCursor;
     cursor = res.nextCursor;
   }
   throw new Error(
@@ -163,6 +205,10 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
 
   let state: TState = codec.createInitialState();
   let snapshotVersionHex: string | null = null;
+  let snapshotUnknownFields: Record<string, unknown> = {};
+  let snapshotBlockedErr: unknown = null;
+  let snapshotWatermarkCursor: string | null = null;
+  let totalCoveredCount = 0;
   const appliedRecords = new Set<string>();
   let pendingSinceSnapshot = 0;
   let opQueue: Promise<unknown> = Promise.resolve();
@@ -180,25 +226,57 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     let nextState = codec.createInitialState();
     const nextSnapshotCovered = new Set<string>();
     let nextVersionHex: string | null = null;
+    let nextUnknownFields: Record<string, unknown> = {};
+    let nextWatermarkCursor: string | null = null;
+    let nextBaseCoveredCount = 0;
 
+    let rawText: string | null = null;
+    let st: Awaited<ReturnType<CrdtBundleVfs["stat"]>> | null = null;
     try {
-      const [rawText, st] = await Promise.all([
-        vfs.readText(snapshotPath, opts),
-        vfs.stat(snapshotPath, opts).catch(() => null),
-      ]);
-      const parsed = parseSnapshotEnvelope(JSON.parse(rawText));
-      if (parsed) {
-        nextState = codec.importSnapshot(parsed.snapshot);
-        for (const recHex of parsed.frontier.coveredRecordHexes) {
+      rawText = await vfs.readText(snapshotPath, opts);
+      st = await vfs.stat(snapshotPath, opts).catch(() => null);
+    } catch (err) {
+      if (isNotFoundVfsError(err)) {
+        rawText = null;
+        snapshotBlockedErr = null;
+      } else {
+        // Non-NotFound I/O error MUST NOT be treated as missing snapshot (would risk overwriting!).
+        snapshotBlockedErr = err;
+        throw err;
+      }
+    }
+
+    if (rawText !== null && rawText.trim().length > 0) {
+      try {
+        const { envelope, unknownFields } = parseSnapshotEnvelope(rawText);
+        nextState = codec.importSnapshot(envelope.snapshot);
+        for (const recHex of envelope.frontier.coveredRecordHexes) {
           nextSnapshotCovered.add(recHex);
         }
         nextVersionHex = st?.kind === "File" ? (st.versionHex ?? null) : null;
+        nextUnknownFields = unknownFields;
+        nextWatermarkCursor = envelope.frontier.watermarkCursor ?? null;
+        nextBaseCoveredCount =
+          envelope.frontier.coveredCount ?? envelope.frontier.coveredRecordHexes.length;
+        snapshotBlockedErr = null;
+      } catch (err) {
+        if (isVersionTooNewError(err)) {
+          // Latch write block so compact() NEVER overwrites a v2 snapshot with expectedVersionHex=null!
+          snapshotBlockedErr = err;
+          throw err;
+        }
+        // Snapshot exists with invalid v1 payload; preserve versionHex so CAS sees existing file,
+        // and replay ops from genesis to rebuild state safely.
+        nextVersionHex = st?.kind === "File" ? (st.versionHex ?? null) : null;
       }
-    } catch {
-      // No snapshot yet or invalid snapshot; replay ops from empty state.
     }
 
-    const events = await readAllLogEvents(vfs, opsPath, opts);
+    const { events, lastPageCursor } = await readLogEventsFromCursor(
+      vfs,
+      opsPath,
+      nextWatermarkCursor,
+      opts,
+    );
     const nextApplied = new Set<string>(nextSnapshotCovered);
     let tailCount = 0;
 
@@ -222,6 +300,9 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
 
     state = nextState;
     snapshotVersionHex = nextVersionHex;
+    snapshotUnknownFields = nextUnknownFields;
+    snapshotWatermarkCursor = lastPageCursor;
+    totalCoveredCount = Math.max(nextBaseCoveredCount + tailCount, nextApplied.size);
     appliedRecords.clear();
     for (const r of nextApplied) appliedRecords.add(r);
     pendingSinceSnapshot = tailCount;
@@ -229,20 +310,37 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
   }
 
   async function compactUnlocked(opts?: CallOptions): Promise<CausalFrontierV1> {
+    if (snapshotBlockedErr !== null) {
+      throw snapshotBlockedErr;
+    }
     await reloadUnlocked(opts);
+    if (snapshotBlockedErr !== null) {
+      throw snapshotBlockedErr;
+    }
+    const sortedCovered = Array.from(appliedRecords).sort(compareCodeUnits);
+    const compactedCovered =
+      sortedCovered.length > MAX_FRONTIER_RECORD_HEXES && snapshotWatermarkCursor
+        ? sortedCovered.slice(sortedCovered.length - MAX_FRONTIER_RECORD_HEXES)
+        : sortedCovered;
     const frontier: CausalFrontierV1 = {
-      schemaVersion: 1,
-      coveredRecordHexes: Array.from(appliedRecords).sort(),
+      schema_version: 1,
+      coveredRecordHexes: compactedCovered,
+      ...(snapshotWatermarkCursor ? { watermarkCursor: snapshotWatermarkCursor } : {}),
+      ...(totalCoveredCount > compactedCovered.length
+        ? { coveredCount: totalCoveredCount }
+        : {}),
       updatedAtMs: Date.now(),
     };
-    const envelope: CrdtSnapshotEnvelopeV1<TSnapshot> = {
-      schemaVersion: 1,
-      frontier,
-      snapshot: codec.exportSnapshot(state),
-    };
+    const serialized = serializeVersionedJson(
+      {
+        frontier,
+        snapshot: codec.exportSnapshot(state),
+      },
+      snapshotUnknownFields,
+    );
     const nextVer = await vfs.writeCas(
       snapshotPath,
-      JSON.stringify(envelope),
+      serialized,
       snapshotVersionHex,
       opts,
     );
@@ -277,7 +375,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
     opsPath,
     snapshotPath,
     getState: () => state,
-    getCoveredRecordHexes: () => Array.from(appliedRecords).sort(),
+    getCoveredRecordHexes: () => Array.from(appliedRecords).sort(compareCodeUnits),
     getPendingOpsSinceSnapshot: () => pendingSinceSnapshot,
     refresh: (opts) => enqueue(() => reloadUnlocked(opts)),
     applyDelta(delta, opts) {

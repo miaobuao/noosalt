@@ -1005,7 +1005,7 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   assert.equal(sameSlug.title, "#Ops Team");
   assert.equal(sameSlug.createdAtMs, created.createdAtMs);
 
-  // Untrusted message attachments escaping <conv>/attachments/<file> must be stripped
+  // Untrusted message attachments escaping attachments/<file> (including absolute /spaces/... paths!) must be stripped
   const dm = first.find((c) => c.domainHex === childHex);
   assert.ok(dm);
   await vfs.createLog(`${dm.rootPath}/messages`);
@@ -1019,9 +1019,10 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
         kind: "text",
         body: "click me",
         attachments: [
-          { name: "ok.txt", path: `${dm.rootPath}/attachments/m_evil_ok.txt`, size: 4 },
+          { name: "ok.txt", path: "attachments/m_evil_ok.txt", size: 4 },
+          { name: "abs.txt", path: `${dm.rootPath}/attachments/m_evil_abs.txt`, size: 4 },
           { name: "steal.txt", path: "/space/private.key", size: 4 },
-          { name: "trav.txt", path: `${dm.rootPath}/attachments/../meta.json`, size: 4 },
+          { name: "trav.txt", path: "attachments/../meta.json", size: 4 },
         ],
       },
     }),
@@ -2013,4 +2014,164 @@ test("computeNextStickState and shouldAutoLoadOlder enforce scroll stickiness an
     }),
     false,
   );
+});
+
+test("chatStore writes relative Space paths on wire (no /spaces/<hex>/ prefix) and enforces author_only monotonic CAS read receipts", async () => {
+  const alice = "1a".repeat(32);
+  const bob = "2b".repeat(32);
+  const spaceHex = "3c".repeat(32);
+  const domainHex = "4d".repeat(32);
+
+  const vfs = createMemoryChatVfs(alice);
+  const versions = new Map();
+  const policies = new Map();
+  let casCalls = 0;
+  let injectOneConflict = true;
+
+  const origWriteText = vfs.writeText.bind(vfs);
+  vfs.writeText = async (path, text, opts) => {
+    if (opts?.writePolicy) policies.set(path, opts.writePolicy);
+    await origWriteText(path, text);
+    versions.set(path, `v_${versions.size + 1}`);
+  };
+  vfs.stat = async (path) => {
+    if (!vfs.files.has(path)) {
+      const err = new Error(`NotFound: ${path}`);
+      err.code = "NotFound";
+      throw err;
+    }
+    return {
+      path,
+      kind: "File",
+      size: vfs.files.get(path).byteLength,
+      versionHex: versions.get(path) ?? "v_1",
+    };
+  };
+  vfs.writeCas = async (path, content, expectedVersionHex) => {
+    casCalls += 1;
+    const curVer = versions.get(path);
+    if (injectOneConflict) {
+      injectOneConflict = false;
+      const err = new Error("Conflict: concurrent receipt update");
+      err.code = "Conflict";
+      throw err;
+    }
+    assert.equal(expectedVersionHex, curVer, "CAS must pass current stat versionHex");
+    const text = typeof content === "string" ? content : new TextDecoder().decode(content);
+    await origWriteText(path, text);
+    const nextVer = `v_cas_${casCalls}`;
+    versions.set(path, nextVer);
+    return nextVer;
+  };
+
+  const spaceConv = {
+    conversationId: "channel:general",
+    kind: "SpaceChannel",
+    parentSpaceHex: spaceHex,
+    rootPath: `/spaces/${spaceHex}/data/Chats/general`,
+    title: "#general",
+    participantUserHexes: [alice, bob],
+    createdAtMs: 1,
+  };
+  await vfs.mkdir(spaceConv.rootPath);
+
+  // 1. Attachment & board wire payloads MUST store conversation-relative paths, NEVER /spaces/<hex>/...
+  const attMsg = await appendConversationMessage(vfs, spaceConv, {
+    clientMessageId: "m_att_rel",
+    body: "check file",
+    attachments: [
+      {
+        name: "spec.pdf",
+        path: `${spaceConv.rootPath}/attachments/m_att_rel_spec.pdf`,
+        size: 1024,
+      },
+    ],
+  });
+  assert.equal(
+    attMsg.content.attachments[0].path,
+    `${spaceConv.rootPath}/attachments/m_att_rel_spec.pdf`,
+  );
+
+  const boardMsg = await appendConversationMessage(vfs, spaceConv, {
+    clientMessageId: "m_board_rel",
+    kind: "board",
+    boardId: "b_rel",
+    title: "Rel Board",
+    background: "dot",
+  });
+  assert.ok(boardMsg.content.bundlePath.startsWith(`${spaceConv.rootPath}/boards/`));
+
+  const rawEvents = vfs.logs.get(`${spaceConv.rootPath}/messages`) ?? [];
+  assert.equal(rawEvents.length, 2);
+  const wireAtt = JSON.parse(new TextDecoder().decode(rawEvents[0].body));
+  const wireBoard = JSON.parse(new TextDecoder().decode(rawEvents[1].body));
+  assert.equal(wireAtt.content.attachments[0].path, "attachments/m_att_rel_spec.pdf");
+  assert.ok(!wireAtt.content.attachments[0].path.includes("/spaces/"));
+  assert.match(wireBoard.content.bundlePath, /^boards\/\d{4}-\d{2}\/b_rel$/);
+  assert.ok(!wireBoard.content.bundlePath.includes("/spaces/"));
+
+  // Reloading from a different mount root resolves the relative wire paths seamlessly!
+  const altRootConv = { ...spaceConv, rootPath: "/data/Chats/general" };
+  vfs.logs.set("/data/Chats/general/messages", rawEvents);
+  const reloadedAlt = await listConversationMessages(vfs, altRootConv, 50, alice);
+  assert.equal(
+    reloadedAlt[0].content.attachments[0].path,
+    "/data/Chats/general/attachments/m_att_rel_spec.pdf",
+  );
+  assert.match(
+    reloadedAlt[1].content.bundlePath,
+    /^\/data\/Chats\/general\/boards\/\d{4}-\d{2}\/b_rel$/,
+  );
+
+  // 2. Read receipts use writePolicy: "author_only", monotonic CAS with Conflict retry,
+  //    preserve unknown v1 fields, and refuse to overwrite schema_version: 2!
+  const dmConv = {
+    conversationId: `priv:${domainHex}`,
+    kind: "Dm",
+    domainHex,
+    parentSpaceHex: spaceHex,
+    rootPath: `/domains/${domainHex}`,
+    title: "DM",
+    participantUserHexes: [alice, bob],
+    createdAtMs: 1,
+    parentAccessBlocked: false,
+    removedParticipantHexes: [],
+  };
+  const receiptPath = `${dmConv.rootPath}/receipts/${alice}.json`;
+  await writeConversationReadReceipt(vfs, dmConv, alice, "m_10", 1000);
+  assert.equal(policies.get(receiptPath), "author_only");
+
+  // Inject an additive v1 unknown field into the persisted receipt
+  const seed = JSON.parse(await vfs.readText(receiptPath));
+  seed.deviceHint = "laptop";
+  await origWriteText(receiptPath, JSON.stringify(seed));
+
+  // Regression attempt (older timestamp 900 < 1000) MUST be a no-op!
+  await writeConversationReadReceipt(vfs, dmConv, alice, "m_09", 900);
+  assert.equal(casCalls, 0, "regressing watermark must not trigger writeCas");
+  assert.equal(JSON.parse(await vfs.readText(receiptPath)).upToMessageId, "m_10");
+
+  // Forward advance triggers CAS, retries once after Conflict, and preserves unknown v1 field
+  await writeConversationReadReceipt(vfs, dmConv, alice, "m_20", 2000);
+  assert.equal(casCalls, 2, "must retry CAS after Conflict");
+  const updated = JSON.parse(await vfs.readText(receiptPath));
+  assert.equal(updated.schema_version, 1);
+  assert.equal(updated.upToMessageId, "m_20");
+  assert.equal(updated.upToSentAtMs, 2000);
+  assert.equal(updated.deviceHint, "laptop");
+
+  // schema_version: 2 receipt MUST fail closed and NEVER be overwritten
+  const v2Receipt = JSON.stringify({
+    schema_version: 2,
+    userHex: alice,
+    upToMessageId: "m_99",
+    upToSentAtMs: 9999,
+    updatedAtMs: 9999,
+  });
+  await origWriteText(receiptPath, v2Receipt);
+  await assert.rejects(
+    () => writeConversationReadReceipt(vfs, dmConv, alice, "m_100", 10000),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
+  assert.equal(await vfs.readText(receiptPath), v2Receipt);
 });

@@ -1,5 +1,6 @@
 import { arr, bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import {
+  compareCodeUnits,
   resolveLocalizedText,
   type PackageSummary,
   type PermissionState,
@@ -89,13 +90,13 @@ export function extractExportedUserlandContracts(
     }
   }
   return Array.from(byContract.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodeUnits(a, b))
     .map(([contract, providers]) => ({
       contract,
       providers: providers
         .slice()
         .sort((a, b) =>
-          `${a.appId}:${a.unitId}`.localeCompare(`${b.appId}:${b.unitId}`),
+          compareCodeUnits(`${a.appId}:${a.unitId}`, `${b.appId}:${b.unitId}`),
         ),
     }));
 }

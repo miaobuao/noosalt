@@ -5,6 +5,12 @@ import {
 import { sanitizeImageMeta } from "@spacekernel/media-viewer";
 import {
   SpaceKernelError,
+  compareCodeUnits,
+  isConflictVfsError,
+  isNotFoundVfsError,
+  isVersionTooNewError,
+  parseVersionedJson,
+  serializeVersionedJson,
   type CallOptions,
   type DomainsServiceConnection,
   type MemberInfo,
@@ -20,16 +26,16 @@ import {
   findOwnReactionEvent,
   formatReactionMonthBucket,
   generateBoardId,
-  isSafeConversationBoardBundlePath,
   reactionShardDir,
   reactionShardPath,
   reactionTokenKey,
+  relativeBoardBundlePath,
+  resolveWireBoardBundlePath,
   sanitizeBoardId,
   sanitizeReactionShardMessageId,
   sanitizeReactionToken,
   slugifyChannelName,
   sortMessagesChronologically,
-  type BoardMessageContent,
   type ConversationAttachmentRef,
   type ConversationKind,
   type ConversationMessage,
@@ -69,11 +75,15 @@ function getMountedChildCache(
   return map;
 }
 
-function isNotFoundError(err: unknown): boolean {
-  if (!err) return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "NotFound") return true;
-  return String(err).includes("NotFound");
+function isSafeSingleAttachmentSegment(fileSegment: string): boolean {
+  return Boolean(
+    fileSegment &&
+      fileSegment !== "." &&
+      fileSegment !== ".." &&
+      !fileSegment.includes("/") &&
+      !fileSegment.includes("\\") &&
+      !fileSegment.includes("\0"),
+  );
 }
 
 export function isSafeConversationAttachmentPath(
@@ -87,16 +97,47 @@ export function isSafeConversationAttachmentPath(
   if (!root || !root.startsWith("/")) return false;
   const prefix = `${root}/attachments/`;
   if (!path.startsWith(prefix)) return false;
-  const fileSegment = path.slice(prefix.length);
-  if (
-    !fileSegment ||
-    fileSegment === "." ||
-    fileSegment === ".." ||
-    fileSegment.includes("/")
-  ) {
-    return false;
+  return isSafeSingleAttachmentSegment(path.slice(prefix.length));
+}
+
+export function toWireConversationAttachmentPath(
+  path: string,
+  conversationRootPath: string,
+): string | null {
+  if (!path || path.includes("\\") || path.includes("\0") || path.includes("//")) {
+    return null;
   }
-  return true;
+  if (path.startsWith("attachments/")) {
+    const seg = path.slice("attachments/".length);
+    return isSafeSingleAttachmentSegment(seg) ? `attachments/${seg}` : null;
+  }
+  if (!isSafeConversationAttachmentPath(path, conversationRootPath)) {
+    return null;
+  }
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  const seg = path.slice(`${root}/attachments/`.length);
+  return `attachments/${seg}`;
+}
+
+export function resolveWireConversationAttachmentPath(
+  rawPath: string,
+  conversationRootPath: string,
+): string | null {
+  if (
+    !rawPath ||
+    rawPath.startsWith("/") ||
+    rawPath.includes("\\") ||
+    rawPath.includes("\0") ||
+    rawPath.includes("//")
+  ) {
+    return null;
+  }
+  const root = conversationRootPath.trim().replace(/\/+$/, "");
+  if (!root || !root.startsWith("/")) return null;
+  if (!rawPath.startsWith("attachments/")) return null;
+  const seg = rawPath.slice("attachments/".length);
+  if (!isSafeSingleAttachmentSegment(seg)) return null;
+  return `${root}/attachments/${seg}`;
 }
 
 export type ChatVfs = Pick<
@@ -109,7 +150,26 @@ export type ChatVfs = Pick<
   | "appendLog"
   | "mutateLog"
   | "readLog"
->;
+> &
+  Partial<Pick<SpaceKernelApi["vfs"], "stat" | "writeCas">>;
+
+const CHANNEL_META_KNOWN_KEYS = new Set([
+  "schema_version",
+  "conversationId",
+  "kind",
+  "title",
+  "createdAtMs",
+]);
+
+const RECEIPT_FILE_KNOWN_KEYS = new Set([
+  "schema_version",
+  "userHex",
+  "upToMessageId",
+  "upToSentAtMs",
+  "updatedAtMs",
+]);
+
+const MAX_RECEIPT_CAS_RETRIES = 6;
 
 interface ChannelMetaV1 {
   schema_version: 1;
@@ -186,27 +246,28 @@ function sanitizeWireContent(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.kind === "text") {
-    const attachments: ConversationAttachmentRef[] = Array.isArray(obj.attachments)
-      ? obj.attachments
-          .filter(
-            (a): a is ConversationAttachmentRef =>
-              Boolean(a) &&
-              typeof a.name === "string" &&
-              typeof a.path === "string" &&
-              isSafeConversationAttachmentPath(a.path, conversationRootPath),
-          )
-          .map((a) => {
-            const audioMeta = sanitizeAudioMeta(a.audioMeta);
-            const imageMeta = sanitizeImageMeta(a.imageMeta);
-            return {
-              name: a.name,
-              path: a.path,
-              size: Number(a.size) || 0,
-              ...(audioMeta ? { audioMeta } : {}),
-              ...(imageMeta ? { imageMeta } : {}),
-            };
-          })
-      : [];
+    const attachments: ConversationAttachmentRef[] = [];
+    if (Array.isArray(obj.attachments)) {
+      for (const a of obj.attachments) {
+        if (!a || typeof a !== "object") continue;
+        const rec = a as Record<string, unknown>;
+        if (typeof rec.name !== "string" || typeof rec.path !== "string") continue;
+        const resolvedPath = resolveWireConversationAttachmentPath(
+          rec.path,
+          conversationRootPath,
+        );
+        if (!resolvedPath) continue;
+        const audioMeta = sanitizeAudioMeta(rec.audioMeta);
+        const imageMeta = sanitizeImageMeta(rec.imageMeta);
+        attachments.push({
+          name: rec.name,
+          path: resolvedPath,
+          size: Number(rec.size) || 0,
+          ...(audioMeta ? { audioMeta } : {}),
+          ...(imageMeta ? { imageMeta } : {}),
+        });
+      }
+    }
     return {
       kind: "text",
       body: typeof obj.body === "string" ? obj.body : "",
@@ -216,7 +277,11 @@ function sanitizeWireContent(
   if (obj.kind === "board") {
     const boardId = sanitizeBoardId(obj.boardId);
     if (!boardId) return null;
-    if (!isSafeConversationBoardBundlePath(obj.bundlePath, conversationRootPath)) {
+    const resolvedBundlePath = resolveWireBoardBundlePath(
+      obj.bundlePath,
+      conversationRootPath,
+    );
+    if (!resolvedBundlePath) {
       return null;
     }
     const rawTitle = typeof obj.title === "string" ? obj.title.trim() : "";
@@ -225,7 +290,7 @@ function sanitizeWireContent(
       kind: "board",
       boardId,
       title,
-      bundlePath: obj.bundlePath,
+      bundlePath: resolvedBundlePath,
       background: sanitizeBoardBackground(obj.background),
     };
   }
@@ -275,6 +340,14 @@ function normalizeDefaultChannelTitle(raw?: string): string {
   return trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
 }
 
+function parseChannelMetaJson(raw: string): Partial<ChannelMetaV1> {
+  return parseVersionedJson(raw, {
+    documentName: "channel meta",
+    knownKeys: CHANNEL_META_KNOWN_KEYS,
+    validate: (obj) => obj as Partial<ChannelMetaV1>,
+  }).data;
+}
+
 async function ensureGeneralChannel(
   vfs: ChatVfs,
   canWriteSpace: boolean,
@@ -289,7 +362,7 @@ async function ensureGeneralChannel(
   try {
     await vfs.readText(`${genDir}/meta.json`);
   } catch (err) {
-    if (isNotFoundError(err)) {
+    if (isNotFoundVfsError(err)) {
       shouldWriteMeta = true;
     }
   }
@@ -301,7 +374,12 @@ async function ensureGeneralChannel(
       title: normalizeDefaultChannelTitle(defaultChannelTitle),
       createdAtMs: Date.now(),
     };
-    await vfs.writeText(`${genDir}/meta.json`, JSON.stringify(meta)).catch(() => {});
+    await vfs
+      .writeText(
+        `${genDir}/meta.json`,
+        serializeVersionedJson(meta as unknown as Record<string, unknown>),
+      )
+      .catch(() => {});
   }
   await ensureLog(vfs, `${genDir}/messages`);
 }
@@ -324,7 +402,7 @@ export async function listDirectMessageSpaces(params: {
     let createdAtMs = 0;
     try {
       const raw = await vfs.readText(`${rootPath}/meta.json`);
-      const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
+      const meta = parseChannelMetaJson(raw);
       if (typeof meta.createdAtMs === "number") {
         createdAtMs = meta.createdAtMs;
       }
@@ -397,7 +475,7 @@ export async function listAllConversations(params: {
       const conversationId = `channel:${entry.name}`;
       try {
         const raw = await vfs.readText(`${rootPath}/meta.json`);
-        const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
+        const meta = parseChannelMetaJson(raw);
         if (typeof meta.title === "string" && meta.title.trim()) {
           title = meta.title.trim();
         }
@@ -418,7 +496,7 @@ export async function listAllConversations(params: {
       });
     }
   } catch (err) {
-    if (!isNotFoundError(err)) {
+    if (!isNotFoundVfsError(err)) {
       throw err;
     }
   }
@@ -463,7 +541,7 @@ export async function listAllConversations(params: {
     let createdAtMs = 0;
     try {
       const raw = await vfs.readText(`${mountPoint}/meta.json`);
-      const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
+      const meta = parseChannelMetaJson(raw);
       let metaCreatorTrusted = true;
       const ownerHex = (child.ownerHex || "").trim().toLowerCase();
       if (ownerHex) {
@@ -542,18 +620,19 @@ export async function createSpaceChannel(params: {
   let existingFound = false;
   try {
     const existingRaw = await vfs.readText(`${rootPath}/meta.json`);
-    const existingMeta = JSON.parse(existingRaw) as Partial<ChannelMetaV1>;
-    if (existingMeta && existingMeta.schema_version === 1) {
-      existingFound = true;
-      if (typeof existingMeta.title === "string" && existingMeta.title.trim()) {
-        resolvedTitle = existingMeta.title.trim();
-      }
-      if (typeof existingMeta.createdAtMs === "number") {
-        createdAtMs = existingMeta.createdAtMs;
-      }
+    const existingMeta = parseChannelMetaJson(existingRaw);
+    existingFound = true;
+    if (typeof existingMeta.title === "string" && existingMeta.title.trim()) {
+      resolvedTitle = existingMeta.title.trim();
+    }
+    if (typeof existingMeta.createdAtMs === "number") {
+      createdAtMs = existingMeta.createdAtMs;
     }
   } catch (err) {
-    if (!isNotFoundError(err)) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    if (!isNotFoundVfsError(err)) {
       throw err;
     }
   }
@@ -565,7 +644,10 @@ export async function createSpaceChannel(params: {
       title: resolvedTitle,
       createdAtMs,
     };
-    await vfs.writeText(`${rootPath}/meta.json`, JSON.stringify(meta));
+    await vfs.writeText(
+      `${rootPath}/meta.json`,
+      serializeVersionedJson(meta as unknown as Record<string, unknown>),
+    );
   }
   await ensureLog(vfs, `${rootPath}/messages`);
   return {
@@ -614,7 +696,10 @@ export async function createPrivateConversation(params: {
     title: label,
     createdAtMs,
   };
-  await vfs.writeText(`${rootPath}/meta.json`, JSON.stringify(meta));
+  await vfs.writeText(
+    `${rootPath}/meta.json`,
+    serializeVersionedJson(meta as unknown as Record<string, unknown>),
+  );
   await ensureLog(vfs, `${rootPath}/messages`);
   const participants = (snap.members || []).map((m) =>
     String(m.userHex || "").trim().toLowerCase(),
@@ -681,7 +766,7 @@ export async function listConversationMessagesPage(
     }
     return { messages: [], nextCursor: cursor ?? null };
   } catch (err) {
-    if (isNotFoundError(err)) {
+    if (isNotFoundVfsError(err)) {
       return { messages: [], nextCursor: null };
     }
     throw err;
@@ -734,45 +819,61 @@ export async function appendConversationMessage(
     const root = conv.rootPath.trim().replace(/\/+$/, "");
     const shardDir = boardShardDir(root, sentAtMs);
     const bundleDir = boardBundlePath(root, sentAtMs, boardId);
-    if (!bundleDir) {
+    const wireBundlePath = relativeBoardBundlePath(sentAtMs, boardId);
+    if (!bundleDir || !wireBundlePath) {
       throw new SpaceKernelError("InvalidInput", "Invalid board bundle path");
     }
     await ensureDir(vfs, `${root}/boards`);
     await ensureDir(vfs, shardDir);
     await ensureDir(vfs, bundleDir);
     await ensureLog(vfs, `${bundleDir}/ops`);
-    const boardContent: BoardMessageContent = {
+    const cleanTitle = input.title.trim().slice(0, 96);
+    const background = sanitizeBoardBackground(input.background);
+    wireContent = {
       kind: "board",
       boardId,
-      title: input.title.trim().slice(0, 96),
-      bundlePath: bundleDir,
-      background: sanitizeBoardBackground(input.background),
+      title: cleanTitle,
+      bundlePath: wireBundlePath,
+      background,
     };
-    wireContent = boardContent;
-    content = boardContent;
+    content = {
+      kind: "board",
+      boardId,
+      title: cleanTitle,
+      bundlePath: bundleDir,
+      background,
+    };
   } else {
-    const safeAttachments = (input.attachments ?? [])
-      .filter((a) => isSafeConversationAttachmentPath(a.path, conv.rootPath))
-      .map((a) => {
-        const audioMeta = sanitizeAudioMeta(a.audioMeta);
-        const imageMeta = sanitizeImageMeta(a.imageMeta);
-        return {
-          name: a.name,
-          path: a.path,
-          size: Number(a.size) || 0,
-          ...(audioMeta ? { audioMeta } : {}),
-          ...(imageMeta ? { imageMeta } : {}),
-        };
-      });
+    const wireAttachments: ConversationAttachmentRef[] = [];
+    const resolvedAttachments: ConversationAttachmentRef[] = [];
+    for (const a of input.attachments ?? []) {
+      const wireRelPath = toWireConversationAttachmentPath(a.path, conv.rootPath);
+      if (!wireRelPath) continue;
+      const resolvedPath = resolveWireConversationAttachmentPath(
+        wireRelPath,
+        conv.rootPath,
+      );
+      if (!resolvedPath) continue;
+      const audioMeta = sanitizeAudioMeta(a.audioMeta);
+      const imageMeta = sanitizeImageMeta(a.imageMeta);
+      const common = {
+        name: a.name,
+        size: Number(a.size) || 0,
+        ...(audioMeta ? { audioMeta } : {}),
+        ...(imageMeta ? { imageMeta } : {}),
+      };
+      wireAttachments.push({ ...common, path: wireRelPath });
+      resolvedAttachments.push({ ...common, path: resolvedPath });
+    }
     wireContent = {
       kind: "text",
       body: input.body,
-      ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+      ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
     };
     content = {
       kind: "text",
       body: input.body,
-      attachments: safeAttachments,
+      attachments: resolvedAttachments,
     };
   }
 
@@ -793,6 +894,21 @@ export async function appendConversationMessage(
   };
 }
 
+function isReceiptAheadOrEqual(
+  existing: Pick<ReceiptFileV1, "upToMessageId" | "upToSentAtMs">,
+  candidateMessageId: string,
+  candidateSentAtMs: number,
+): boolean {
+  if (existing.upToSentAtMs > candidateSentAtMs) return true;
+  if (
+    existing.upToSentAtMs === candidateSentAtMs &&
+    compareCodeUnits(existing.upToMessageId, candidateMessageId) >= 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function readConversationReceipts(
   vfs: ChatVfs,
   conv: ConversationSummary,
@@ -805,13 +921,16 @@ export async function readConversationReceipts(
       if (entry.kind !== "File" || !entry.name.endsWith(".json")) continue;
       try {
         const raw = await vfs.readText(`${receiptsDir}/${entry.name}`);
-        const parsed = JSON.parse(raw) as Partial<ReceiptFileV1>;
+        const env = parseVersionedJson(raw, {
+          documentName: "read receipt",
+          knownKeys: RECEIPT_FILE_KNOWN_KEYS,
+          validate: (obj) => obj as Partial<ReceiptFileV1>,
+        });
+        const parsed = env.data;
         const userHex =
-          typeof parsed?.userHex === "string" ? parsed.userHex.trim().toLowerCase() : "";
+          typeof parsed.userHex === "string" ? parsed.userHex.trim().toLowerCase() : "";
         const entryCreator = (entry.creatorUserHex ?? "").trim().toLowerCase();
         if (
-          parsed &&
-          parsed.schema_version === 1 &&
           HEX_64_RE.test(userHex) &&
           entry.name.toLowerCase() === `${userHex}.json` &&
           (!entryCreator || entryCreator === userHex) &&
@@ -824,11 +943,11 @@ export async function readConversationReceipts(
           });
         }
       } catch {
-        // Ignore malformed receipt files.
+        // Ignore malformed or newer-schema peer receipt files during read.
       }
     }
   } catch (err) {
-    if (!isNotFoundError(err)) {
+    if (!isNotFoundVfsError(err)) {
       throw err;
     }
   }
@@ -846,14 +965,102 @@ export async function writeConversationReadReceipt(
   if (!cleanSelf || conv.parentAccessBlocked) return;
   const receiptsDir = `${conv.rootPath}/receipts`;
   await ensureDir(vfs, receiptsDir);
-  const record: ReceiptFileV1 = {
-    schema_version: 1,
-    userHex: cleanSelf,
-    upToMessageId,
-    upToSentAtMs,
-    updatedAtMs: Date.now(),
-  };
-  await vfs.writeText(`${receiptsDir}/${cleanSelf}.json`, JSON.stringify(record));
+  const receiptPath = `${receiptsDir}/${cleanSelf}.json`;
+  const cleanSentAtMs =
+    Number.isFinite(upToSentAtMs) && upToSentAtMs >= 0 ? Math.floor(upToSentAtMs) : 0;
+
+  for (let attempt = 0; attempt < MAX_RECEIPT_CAS_RETRIES; attempt += 1) {
+    let existingVersionHex: string | null = null;
+    let existingReceipt: ReceiptFileV1 | null = null;
+    let unknownFields: Record<string, unknown> = {};
+    let fileExists = false;
+
+    try {
+      if (vfs.stat) {
+        const st = await vfs.stat(receiptPath);
+        existingVersionHex = st.kind === "File" ? (st.versionHex ?? null) : null;
+      }
+      const raw = await vfs.readText(receiptPath);
+      fileExists = true;
+      if (raw.trim().length > 0) {
+        const env = parseVersionedJson(raw, {
+          documentName: "read receipt",
+          knownKeys: RECEIPT_FILE_KNOWN_KEYS,
+          validate: (obj) => {
+            const upToMsg = typeof obj.upToMessageId === "string" ? obj.upToMessageId : "";
+            const upToTs =
+              typeof obj.upToSentAtMs === "number" && Number.isFinite(obj.upToSentAtMs)
+                ? obj.upToSentAtMs
+                : 0;
+            return {
+              schema_version: 1 as const,
+              userHex:
+                typeof obj.userHex === "string" ? obj.userHex.trim().toLowerCase() : cleanSelf,
+              upToMessageId: upToMsg,
+              upToSentAtMs: upToTs,
+              updatedAtMs:
+                typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
+                  ? obj.updatedAtMs
+                  : 0,
+            };
+          },
+        });
+        existingReceipt = env.data;
+        unknownFields = env.unknownFields;
+      }
+    } catch (err) {
+      if (isVersionTooNewError(err)) {
+        throw err;
+      }
+      if (!isNotFoundVfsError(err)) {
+        throw err;
+      }
+    }
+
+    if (
+      existingReceipt &&
+      isReceiptAheadOrEqual(existingReceipt, upToMessageId, cleanSentAtMs)
+    ) {
+      return;
+    }
+
+    const record: ReceiptFileV1 = {
+      schema_version: 1,
+      userHex: cleanSelf,
+      upToMessageId,
+      upToSentAtMs: cleanSentAtMs,
+      updatedAtMs: Math.max(Date.now(), (existingReceipt?.updatedAtMs ?? 0) + 1),
+    };
+    const body = serializeVersionedJson(
+      record as unknown as Record<string, unknown>,
+      unknownFields,
+    );
+
+    try {
+      if (!fileExists) {
+        await vfs.writeText(receiptPath, body, { writePolicy: "author_only" });
+        return;
+      }
+      if (vfs.writeCas && existingVersionHex) {
+        await vfs.writeCas(receiptPath, body, existingVersionHex);
+        return;
+      }
+      await vfs.writeText(receiptPath, body, { writePolicy: "author_only" });
+      return;
+    } catch (err) {
+      if (
+        (isConflictVfsError(err) ||
+          (err &&
+            typeof err === "object" &&
+            "code" in err &&
+            (err as { code?: unknown }).code === "AlreadyExists")) &&
+        attempt + 1 < MAX_RECEIPT_CAS_RETRIES
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 function parseLogEventToReaction(
@@ -898,13 +1105,6 @@ function parseLogEventToReaction(
   }
 }
 
-function isConflictError(err: unknown): boolean {
-  if (!err) return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === "Conflict") return true;
-  return String(err).includes("Conflict");
-}
-
 export async function readMessageReactions(
   vfs: ChatVfs,
   conv: ConversationSummary,
@@ -926,7 +1126,7 @@ export async function readMessageReactions(
     }
     return out;
   } catch (err) {
-    if (isNotFoundError(err)) {
+    if (isNotFoundVfsError(err)) {
       return [];
     }
     throw err;
@@ -977,7 +1177,7 @@ export async function listReactionsForMessages(
           }
         }
       } catch (err) {
-        if (!isNotFoundError(err)) {
+        if (!isNotFoundVfsError(err)) {
           throw err;
         }
       }
@@ -1082,7 +1282,7 @@ export async function upsertConversationReaction(
     try {
       return await tryMutateExisting(input.existingEvent);
     } catch (err) {
-      if (!isConflictError(err)) {
+      if (!isConflictVfsError(err)) {
         throw err;
       }
       // Refresh this single message's shard once to merge any concurrent multi-device tip.

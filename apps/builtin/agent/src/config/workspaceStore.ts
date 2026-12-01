@@ -6,7 +6,15 @@
  * (last-writer-wins per workspace id by `updatedAtMs` + tombstone preservation).
  * Fails closed if a persisted file declares a schema `version` newer than v1.
  */
-import type { SpaceKernelApi } from "@spacekernel/sdk";
+import {
+  JsonVersionTooNewError,
+  compareCodeUnits,
+  isVersionTooNewError,
+  mergeUnknownJsonFields,
+  parseVersionedJson,
+  serializeVersionedJson,
+  type SpaceKernelApi,
+} from "@spacekernel/sdk";
 import {
   SCRATCH_WORKSPACE_ID,
   type AgentWorkspace,
@@ -17,24 +25,21 @@ import { generateUuid } from "../utils/id.ts";
 import { extractAgentHomeSubpath, resolveHomeBase } from "./homeRoot.ts";
 
 export const WORKSPACES_SCHEMA_VERSION = 1 as const;
+const WORKSPACES_KNOWN_KEYS = new Set(["schema_version", "items"]);
 
 type StoredSyncRecord<T extends { id: string; updatedAtMs: number }> =
   | (T & { removed?: false })
   | { id: string; updatedAtMs: number; removed: true };
 
 interface WorkspacesDocumentV1 {
-  version: typeof WORKSPACES_SCHEMA_VERSION;
+  schema_version: typeof WORKSPACES_SCHEMA_VERSION;
   items: StoredSyncRecord<AgentWorkspace>[];
+  unknownFields?: Record<string, unknown>;
 }
 
-export class WorkspaceStoreVersionError extends Error {
-  readonly foundVersion: number;
+export class WorkspaceStoreVersionError extends JsonVersionTooNewError {
   constructor(foundVersion: number) {
-    super(
-      `Workspaces store version ${foundVersion} is newer than supported version ${WORKSPACES_SCHEMA_VERSION}.`,
-    );
-    this.name = "WorkspaceStoreVersionError";
-    this.foundVersion = foundVersion;
+    super("workspaces store", foundVersion, WORKSPACES_SCHEMA_VERSION);
   }
 }
 
@@ -233,31 +238,36 @@ function sanitizeWorkspaceRecord(raw: unknown): StoredSyncRecord<AgentWorkspace>
 function parseWorkspacesDoc(rawText: string): WorkspacesDocumentV1 {
   const trimmed = rawText.trim();
   if (!trimmed) {
-    return { version: WORKSPACES_SCHEMA_VERSION, items: [] };
+    return { schema_version: WORKSPACES_SCHEMA_VERSION, items: [], unknownFields: {} };
   }
-  const parsed: unknown = JSON.parse(trimmed);
-  if (!isPlainRecord(parsed)) {
-    throw new Error("Invalid workspaces document: expected JSON object");
+  try {
+    const env = parseVersionedJson(trimmed, {
+      documentName: "workspaces store",
+      knownKeys: WORKSPACES_KNOWN_KEYS,
+      validate: (parsed) => {
+        if (parsed.items !== undefined && !Array.isArray(parsed.items)) {
+          throw new Error("Invalid workspaces document: items must be an array");
+        }
+        const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+        const items: StoredSyncRecord<AgentWorkspace>[] = [];
+        for (const item of rawItems) {
+          const clean = sanitizeWorkspaceRecord(item);
+          if (clean) items.push(clean);
+        }
+        return items;
+      },
+    });
+    return {
+      schema_version: WORKSPACES_SCHEMA_VERSION,
+      items: env.data,
+      unknownFields: env.unknownFields,
+    };
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw new WorkspaceStoreVersionError(err.foundVersion);
+    }
+    throw err;
   }
-  if (typeof parsed.version === "number" && parsed.version > WORKSPACES_SCHEMA_VERSION) {
-    throw new WorkspaceStoreVersionError(parsed.version);
-  }
-  if (
-    parsed.version !== undefined &&
-    (typeof parsed.version !== "number" || !Number.isInteger(parsed.version) || parsed.version !== WORKSPACES_SCHEMA_VERSION)
-  ) {
-    throw new Error(`Invalid workspaces schema version: ${String(parsed.version)}`);
-  }
-  if (parsed.items !== undefined && !Array.isArray(parsed.items)) {
-    throw new Error("Invalid workspaces document: items must be an array");
-  }
-  const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
-  const items: StoredSyncRecord<AgentWorkspace>[] = [];
-  for (const item of rawItems) {
-    const clean = sanitizeWorkspaceRecord(item);
-    if (clean) items.push(clean);
-  }
-  return { version: WORKSPACES_SCHEMA_VERSION, items };
 }
 
 function mergeWorkspacesDocs(docs: WorkspacesDocumentV1[]): WorkspacesDocumentV1 {
@@ -277,13 +287,21 @@ function mergeWorkspacesDocs(docs: WorkspacesDocumentV1[]): WorkspacesDocumentV1
     }
   }
   const items = Array.from(byId.values()).sort((a, b) =>
-    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    compareCodeUnits(a.id, b.id),
   );
-  return { version: WORKSPACES_SCHEMA_VERSION, items };
+  return {
+    schema_version: WORKSPACES_SCHEMA_VERSION,
+    items,
+    unknownFields: mergeUnknownJsonFields(docs.map((d) => d.unknownFields)),
+  };
 }
 
 function serializeWorkspacesDoc(doc: WorkspacesDocumentV1): string {
-  return JSON.stringify(doc, null, 2);
+  return serializeVersionedJson(
+    { schema_version: WORKSPACES_SCHEMA_VERSION, items: doc.items },
+    doc.unknownFields,
+    true,
+  );
 }
 
 function extractLiveWorkspaces(doc: WorkspacesDocumentV1): AgentWorkspace[] {
@@ -295,7 +313,7 @@ function extractLiveWorkspaces(doc: WorkspacesDocumentV1): AgentWorkspace[] {
   }
   return live.sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    return a.createdAt - b.createdAt || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    return a.createdAt - b.createdAt || compareCodeUnits(a.name, b.name);
   });
 }
 
@@ -335,7 +353,9 @@ async function readWorkspacesDocWithTips(
     serialize: serializeWorkspacesDoc,
   });
   return {
-    doc: res.exists ? res.value : { version: WORKSPACES_SCHEMA_VERSION, items: [] },
+    doc: res.exists
+      ? res.value
+      : { schema_version: WORKSPACES_SCHEMA_VERSION, items: [], unknownFields: {} },
     tips: res.exists ? res.tipHexes : [],
     dir,
     path,
@@ -357,7 +377,7 @@ export async function upsertWorkspaceRecord(
   }
   const nextDoc = mergeWorkspacesDocs([
     doc,
-    { version: WORKSPACES_SCHEMA_VERSION, items: [clean] },
+    { schema_version: WORKSPACES_SCHEMA_VERSION, items: [clean] },
   ]);
   const written = await writeMergedSpaceFile<WorkspacesDocumentV1>({
     vfs,
@@ -387,7 +407,7 @@ export async function removeWorkspaceRecord(
   const nextDoc = mergeWorkspacesDocs([
     doc,
     {
-      version: WORKSPACES_SCHEMA_VERSION,
+      schema_version: WORKSPACES_SCHEMA_VERSION,
       items: [{ id: workspaceId, updatedAtMs: nextUpdatedAt, removed: true }],
     },
   ]);

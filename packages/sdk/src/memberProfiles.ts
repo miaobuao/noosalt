@@ -1,4 +1,12 @@
+import { AVATAR_SAFE_IMAGE_BOUNDS } from "./avatarLoader.ts";
 import { personalConfigPath } from "./pathUtil.ts";
+import {
+  compareCodeUnits,
+  isNotFoundVfsError,
+  isPlainJsonObject,
+  parseVersionedJson,
+  serializeVersionedJson,
+} from "./versionedJson.ts";
 import type {
   CallOptions,
   MemberAvatarInfo,
@@ -32,13 +40,7 @@ export function memberAliasesPath(personalSpaceHex: string): string {
 
 const PROFILE_LOG_PAGE_LIMIT = 200;
 const MAX_PROFILE_LOG_PAGES = 100;
-const AVATAR_BOUNDS = {
-  maxBytes: 2 * 1024 * 1024,
-  maxWidth: 1024,
-  maxHeight: 1024,
-  maxFrames: 120,
-  maxTotalPixels: 4_000_000,
-} as const;
+const AVATAR_BOUNDS = AVATAR_SAFE_IMAGE_BOUNDS;
 const VALID_AVATAR_MIMES = new Set([
   "image/png",
   "image/jpeg",
@@ -96,7 +98,7 @@ export interface MemberAliasRecord {
 }
 
 export interface MemberAliasesDocument {
-  version: 1;
+  schema_version: 1;
   aliases: Record<string, MemberAliasRecord>;
 }
 
@@ -660,53 +662,58 @@ export async function commitSelfProfileInMount(
   return committed;
 }
 
-export async function readMemberAliasesFile(
+const ALIASES_KNOWN_KEYS = new Set(["aliases"]);
+
+async function readMemberAliasesEnvelope(
   vfs: Pick<ProfileVfsSubset, "readText">,
   personalSpaceHex: string,
   opts?: CallOptions,
-): Promise<Record<string, string>> {
+): Promise<{ aliases: Record<string, string>; unknownFields: Record<string, unknown> }> {
   const aliasesPath = memberAliasesPath(personalSpaceHex);
   let rawText: string;
   try {
     rawText = await vfs.readText(aliasesPath, opts);
   } catch (err) {
-    if (isErrorCode(err, "NotFound")) {
-      return {};
+    if (isNotFoundVfsError(err)) {
+      return { aliases: {}, unknownFields: {} };
     }
     throw err;
   }
-  try {
-    const parsed = JSON.parse(rawText) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return {};
-    const ver = Number(parsed.version ?? 1);
-    if (ver > 1) {
-      throw new Error(`member aliases version ${ver} is newer than supported version 1`);
-    }
-    const map = parsed.aliases;
-    if (!map || typeof map !== "object") return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(map as Record<string, unknown>)) {
-      try {
-        const uid = normalizeUserHex(k);
-        const rawAlias =
-          typeof v === "string"
-            ? v
-            : v && typeof v === "object" && typeof (v as { alias?: unknown }).alias === "string"
-              ? (v as { alias: string }).alias
-              : null;
-        const clean = normalizeMemberName(rawAlias);
-        if (clean) out[uid] = clean;
-      } catch {
-        // Ignore malformed alias entries.
+  const envelope = parseVersionedJson(rawText, {
+    documentName: "member aliases",
+    knownKeys: ALIASES_KNOWN_KEYS,
+    validate: (parsed) => {
+      const map = parsed.aliases;
+      const out: Record<string, string> = {};
+      if (!isPlainJsonObject(map)) return out;
+      for (const [k, v] of Object.entries(map)) {
+        try {
+          const uid = normalizeUserHex(k);
+          const rawAlias =
+            typeof v === "string"
+              ? v
+              : isPlainJsonObject(v) && typeof v.alias === "string"
+                ? v.alias
+                : null;
+          const clean = normalizeMemberName(rawAlias);
+          if (clean) out[uid] = clean;
+        } catch {
+          // Ignore malformed alias entries.
+        }
       }
-    }
-    return out;
-  } catch (err) {
-    if (err instanceof Error && err.message.includes("newer than supported")) {
-      throw err;
-    }
-    return {};
-  }
+      return out;
+    },
+  });
+  return { aliases: envelope.data, unknownFields: envelope.unknownFields };
+}
+
+export async function readMemberAliasesFile(
+  vfs: Pick<ProfileVfsSubset, "readText">,
+  personalSpaceHex: string,
+  opts?: CallOptions,
+): Promise<Record<string, string>> {
+  const { aliases } = await readMemberAliasesEnvelope(vfs, personalSpaceHex, opts);
+  return aliases;
 }
 
 export async function writeMemberAliasFile(
@@ -726,22 +733,24 @@ export async function writeMemberAliasFile(
     );
   }
   const normalized = normalizeMemberName(alias);
-  const existing = await readMemberAliasesFile(vfs, personalSpaceHex, opts);
+  const { aliases: existing, unknownFields } = await readMemberAliasesEnvelope(
+    vfs,
+    personalSpaceHex,
+    opts,
+  );
   const nowMs = opts?.nowMs ?? Date.now();
   if (normalized === null) {
     delete existing[normTarget];
   } else {
     existing[normTarget] = normalized;
   }
-  const doc: MemberAliasesDocument = {
-    version: 1,
-    aliases: Object.fromEntries(
-      Object.entries(existing)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([uid, val]) => [uid, { alias: val, updatedAtMs: nowMs }]),
-    ),
-  };
-  await vfs.writeText(aliasesPath, JSON.stringify(doc, null, 2), opts);
+  const aliases = Object.fromEntries(
+    Object.entries(existing)
+      .sort(([a], [b]) => compareCodeUnits(a, b))
+      .map(([uid, val]) => [uid, { alias: val, updatedAtMs: nowMs }]),
+  );
+  const serialized = serializeVersionedJson({ aliases }, unknownFields, true);
+  await vfs.writeText(aliasesPath, serialized, opts);
   return normalized;
 }
 

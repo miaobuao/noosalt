@@ -1,8 +1,21 @@
-import { personalConfigPath, type CallOptions, type VfsFileTip } from "@spacekernel/sdk";
+import {
+  compareCodeUnits,
+  isNotFoundVfsError,
+  isVersionTooNewError,
+  mergeUnknownJsonFields,
+  parseVersionedJson,
+  parseVersionedJsonObject,
+  personalConfigPath,
+  serializeVersionedJson,
+  type CallOptions,
+  type VfsFileTip,
+} from "@spacekernel/sdk";
 
 export function placesStorePath(personalSpaceHex: string): string {
   return personalConfigPath(personalSpaceHex, "files", "places.json");
 }
+
+const PLACES_DOC_KNOWN_KEYS = new Set(["schema_version", "pins"]);
 
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -17,7 +30,7 @@ export interface PinnedPlaceEntry {
 }
 
 export interface PlacesDocument {
-  schemaVersion: 1;
+  schema_version: 1;
   pins: PinnedPlaceEntry[];
 }
 
@@ -57,13 +70,11 @@ export function makePlaceId(spaceHex: string, relativePath: string): string {
 }
 
 export function emptyPlacesDocument(): PlacesDocument {
-  return { schemaVersion: 1, pins: [] };
+  return { schema_version: 1, pins: [] };
 }
 
-export function parsePlacesDocument(raw: unknown): PlacesDocument {
-  if (!raw || typeof raw !== "object") return emptyPlacesDocument();
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1 || !Array.isArray(obj.pins)) {
+function validatePlacesObject(obj: Record<string, unknown>): PlacesDocument {
+  if (!Array.isArray(obj.pins)) {
     return emptyPlacesDocument();
   }
   const pins: PinnedPlaceEntry[] = [];
@@ -102,7 +113,22 @@ export function parsePlacesDocument(raw: unknown): PlacesDocument {
       ...(deleted ? { deleted: true } : {}),
     });
   }
-  return mergePlacesDocuments([{ schemaVersion: 1, pins }]);
+  return mergePlacesDocuments([{ schema_version: 1, pins }]);
+}
+
+export function parsePlacesDocument(raw: unknown): PlacesDocument {
+  try {
+    return parseVersionedJsonObject(raw, {
+      documentName: "places store",
+      knownKeys: PLACES_DOC_KNOWN_KEYS,
+      validate: validatePlacesObject,
+    }).data;
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return emptyPlacesDocument();
+  }
 }
 
 function comparePinPrecedence(a: PinnedPlaceEntry, b: PinnedPlaceEntry): number {
@@ -110,9 +136,9 @@ function comparePinPrecedence(a: PinnedPlaceEntry, b: PinnedPlaceEntry): number 
   const aDel = a.deleted === true ? 1 : 0;
   const bDel = b.deleted === true ? 1 : 0;
   if (aDel !== bDel) return aDel - bDel;
-  const labelCmp = a.label.localeCompare(b.label);
+  const labelCmp = compareCodeUnits(a.label, b.label);
   if (labelCmp !== 0) return labelCmp;
-  return (a.group ?? "").localeCompare(b.group ?? "");
+  return compareCodeUnits(a.group ?? "", b.group ?? "");
 }
 
 /**
@@ -143,13 +169,13 @@ export function mergePlacesDocuments(docs: readonly PlacesDocument[]): PlacesDoc
     }
   }
   const pins = Array.from(byId.values()).sort((a, b) => {
-    const grp = (a.group ?? "").localeCompare(b.group ?? "");
+    const grp = compareCodeUnits(a.group ?? "", b.group ?? "");
     if (grp !== 0) return grp;
-    const lbl = a.label.localeCompare(b.label);
+    const lbl = compareCodeUnits(a.label, b.label);
     if (lbl !== 0) return lbl;
-    return a.id.localeCompare(b.id);
+    return compareCodeUnits(a.id, b.id);
   });
-  return { schemaVersion: 1, pins };
+  return { schema_version: 1, pins };
 }
 
 export function activePinnedPlaces(doc: PlacesDocument): PinnedPlaceEntry[] {
@@ -175,7 +201,7 @@ export function upsertPinnedPlace(
     ...(entry.group ? { group: entry.group.trim() } : {}),
     updatedAtMs: Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1),
   };
-  return mergePlacesDocuments([doc, { schemaVersion: 1, pins: [next] }]);
+  return mergePlacesDocuments([doc, { schema_version: 1, pins: [next] }]);
 }
 
 export function removePinnedPlace(
@@ -198,34 +224,61 @@ export function removePinnedPlace(
     updatedAtMs: Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1),
     deleted: true,
   };
-  return mergePlacesDocuments([doc, { schemaVersion: 1, pins: [tombstone] }]);
+  return mergePlacesDocuments([doc, { schema_version: 1, pins: [tombstone] }]);
 }
 
 async function readAllTipsMerged(
   vfs: PlacesVfsAdapter,
   path: string,
   opts?: CallOptions,
-): Promise<{ doc: PlacesDocument; tipHexes: string[]; validTipCount: number }> {
+): Promise<{
+  doc: PlacesDocument;
+  tipHexes: string[];
+  validTipCount: number;
+  unknownFields: Record<string, unknown>;
+}> {
   let tips: VfsFileTip[] = [];
   try {
     tips = await vfs.readTips(path, opts);
   } catch (err) {
-    const code = (err as { code?: string } | null)?.code;
-    if (code === "NotFound") {
-      return { doc: emptyPlacesDocument(), tipHexes: [], validTipCount: 0 };
+    if (isNotFoundVfsError(err)) {
+      return {
+        doc: emptyPlacesDocument(),
+        tipHexes: [],
+        validTipCount: 0,
+        unknownFields: {},
+      };
     }
     throw err;
   }
   if (tips.length === 0) {
-    return { doc: emptyPlacesDocument(), tipHexes: [], validTipCount: 0 };
+    return {
+      doc: emptyPlacesDocument(),
+      tipHexes: [],
+      validTipCount: 0,
+      unknownFields: {},
+    };
   }
+  const orderedTips = [...tips].sort((a, b) =>
+    compareCodeUnits(a.versionHex, b.versionHex),
+  );
   const parsedDocs: PlacesDocument[] = [];
-  for (const tip of tips) {
+  const unknownSources: Array<Record<string, unknown>> = [];
+  for (const tip of orderedTips) {
     // Propagate I/O or transport errors so unread tips are NEVER silently clobbered.
     const text = await vfs.readVersionText(path, tip.versionHex, opts);
     try {
-      parsedDocs.push(parsePlacesDocument(JSON.parse(text)));
-    } catch {
+      const env = parseVersionedJson(text, {
+        documentName: "places store",
+        knownKeys: PLACES_DOC_KNOWN_KEYS,
+        validate: validatePlacesObject,
+      });
+      parsedDocs.push(env.data);
+      unknownSources.push(env.unknownFields);
+    } catch (err) {
+      if (isVersionTooNewError(err)) {
+        throw err;
+      }
       // Skip malformed JSON tip while preserving valid concurrent tips.
     }
   }
@@ -235,6 +288,7 @@ async function readAllTipsMerged(
     doc: merged,
     tipHexes: tips.map((t) => t.versionHex),
     validTipCount: parsedDocs.length,
+    unknownFields: mergeUnknownJsonFields(unknownSources),
   };
 }
 
@@ -267,9 +321,24 @@ export async function loadAndReconcilePlaces(
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
-  const { doc, tipHexes, validTipCount } = await readAllTipsMerged(vfs, path, opts);
+  const { doc, tipHexes, validTipCount, unknownFields } = await readAllTipsMerged(
+    vfs,
+    path,
+    opts,
+  );
   if (tipHexes.length > 1 && validTipCount > 0) {
-    await vfs.mergeWrite(path, tipHexes, JSON.stringify(doc, null, 2), opts).catch(() => {});
+    await vfs
+      .mergeWrite(
+        path,
+        tipHexes,
+        serializeVersionedJson(
+          doc as unknown as Record<string, unknown>,
+          unknownFields,
+          true,
+        ),
+        opts,
+      )
+      .catch(() => {});
   }
   return doc;
 }
@@ -280,9 +349,17 @@ export async function mutatePlacesDocument(
   path: string,
   opts?: CallOptions,
 ): Promise<PlacesDocument> {
-  const { doc: current, tipHexes } = await readAllTipsMerged(vfs, path, opts);
+  const { doc: current, tipHexes, unknownFields } = await readAllTipsMerged(
+    vfs,
+    path,
+    opts,
+  );
   const next = updater(current);
-  const serialized = JSON.stringify(next, null, 2);
+  const serialized = serializeVersionedJson(
+    next as unknown as Record<string, unknown>,
+    unknownFields,
+    true,
+  );
   if (tipHexes.length > 0) {
     await vfs.mergeWrite(path, tipHexes, serialized, opts);
   } else {

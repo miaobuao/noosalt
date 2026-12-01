@@ -199,7 +199,7 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
 
   // Huge timestamps are clamped safely below MAX_SAFE_INTEGER.
   const clamped = parseWorkbenchPrefsDocument({
-    schemaVersion: 1,
+    schema_version: 1,
     spaceOrder: { order: [PERSONAL], updatedAtMs: 1e20 },
     dockPins: { items: [{ appId: "sys.files", spaceHex: null }], updatedAtMs: 1e20 },
     aliases: [{ spaceHex: TEAM_A, alias: "X", updatedAtMs: 1e20 }],
@@ -208,6 +208,35 @@ test("workbenchPrefs logical-clock bumps let re-aliasing beat tombstones and mov
   assert.ok(clamped.spaceOrder.updatedAtMs < Number.MAX_SAFE_INTEGER);
   assert.ok(clamped.dockPins.updatedAtMs < Number.MAX_SAFE_INTEGER);
   assert.ok(clamped.aliases[0].updatedAtMs < Number.MAX_SAFE_INTEGER);
+
+  // Unknown additive v1 fields survive multi-tip reconciliation, and v2 tips fail closed!
+  const withUnknownVfs = createMockPrefsVfs([
+    {
+      versionHex: "3".repeat(64),
+      text: JSON.stringify({
+        ...setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_A, "One", 10),
+        future_sidebar_width: 312,
+      }),
+    },
+    {
+      versionHex: "4".repeat(64),
+      text: JSON.stringify(setSpaceAliasInPrefs(emptyWorkbenchPrefsDocument(), TEAM_B, "Two", 11)),
+    },
+  ]);
+  await loadAndReconcileWorkbenchPrefs(withUnknownVfs, PERSONAL);
+  const reconciledObj = JSON.parse(withUnknownVfs.mergedWrites[0].text);
+  assert.equal(reconciledObj.schema_version, 1);
+  assert.equal(reconciledObj.future_sidebar_width, 312);
+
+  const v2Vfs = createMockPrefsVfs([
+    { versionHex: "5".repeat(64), text: JSON.stringify({ schema_version: 2, aliases: [] }) },
+  ]);
+  await assert.rejects(
+    () => mutateWorkbenchPrefsDocument(v2Vfs, PERSONAL, (d) => setSpaceAliasInPrefs(d, TEAM_A, "No", 1)),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
+  assert.equal(v2Vfs.mergedWrites.length, 0);
+  assert.equal(v2Vfs.writes.length, 0);
 });
 
 test("workbenchPrefs syncs customizable dockPins with dynamic defaults, Space shortcuts, reordering, and commutative merge", () => {

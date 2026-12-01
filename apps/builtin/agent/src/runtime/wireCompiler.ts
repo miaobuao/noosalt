@@ -13,6 +13,7 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import { resolveTranscript, toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
+import { compareCodeUnits } from "@spacekernel/sdk";
 import type {
   ThreadEvent,
   ThreadState,
@@ -70,7 +71,7 @@ export function computeWirePrefixDigest(messages: ReadonlyArray<AgentMessage>): 
 }
 
 function stableFactsCanonical(facts: Readonly<Record<string, string>>): string {
-  const entries = Object.entries(facts).sort(([a], [b]) => a.localeCompare(b));
+  const entries = Object.entries(facts).sort(([a], [b]) => compareCodeUnits(a, b));
   return JSON.stringify(entries);
 }
 
@@ -78,7 +79,7 @@ function formatRuntimeContextBlock(
   facts: Readonly<Record<string, string>>,
   version: number,
 ): string {
-  const entries = Object.entries(facts).sort(([a], [b]) => a.localeCompare(b));
+  const entries = Object.entries(facts).sort(([a], [b]) => compareCodeUnits(a, b));
   const attrs =
     version > 1
       ? `version="${version}" supersedes="v${version - 1}"`

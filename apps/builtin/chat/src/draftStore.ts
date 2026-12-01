@@ -1,3 +1,11 @@
+import {
+  compareCodeUnits,
+  isNotFoundVfsError,
+  isVersionTooNewError,
+  parseVersionedJson,
+  serializeVersionedJson,
+} from "@spacekernel/sdk";
+
 export interface ChatAttachmentFile {
   name: string;
   bytes: Uint8Array;
@@ -6,6 +14,26 @@ export interface ChatAttachmentFile {
 export const DRAFTS_DIR = "/var/drafts";
 export const DRAFT_SCHEMA_VERSION = 1;
 export const DEFAULT_DRAFT_CHUNK_BYTES = 2 * 1024 * 1024;
+
+const COMPOSER_DRAFT_KNOWN_KEYS = new Set([
+  "schema_version",
+  "conversationId",
+  "text",
+  "attachment",
+  "draftNonce",
+  "updatedAtMs",
+]);
+
+const FAILED_DRAFT_KNOWN_KEYS = new Set([
+  "schema_version",
+  "conversationId",
+  "clientMessageId",
+  "body",
+  "errorMessage",
+  "attachment",
+  "supersedesComposerNonce",
+  "updatedAtMs",
+]);
 
 export interface DraftVfsAdapter {
   mkdir(path: string): Promise<void>;
@@ -279,6 +307,42 @@ async function readAttachmentChunks(
   return { kind: "ready", file: { name: meta.name, bytes: combined } };
 }
 
+async function readExistingDraftUnknownFields(
+  vfs: DraftVfsAdapter,
+  path: string,
+  knownKeys: ReadonlySet<string>,
+  documentName: string,
+): Promise<{ unknownFields: Record<string, unknown>; attachment: AttachmentMetaV1 | null }> {
+  let raw: string;
+  try {
+    raw = await vfs.readText(path);
+  } catch (err) {
+    if (isNotFoundVfsError(err)) {
+      return { unknownFields: {}, attachment: null };
+    }
+    throw err;
+  }
+  if (!raw.trim()) {
+    return { unknownFields: {}, attachment: null };
+  }
+  try {
+    const env = parseVersionedJson(raw, {
+      documentName,
+      knownKeys,
+      validate: (obj) =>
+        obj.attachment && typeof obj.attachment === "object"
+          ? (obj.attachment as AttachmentMetaV1)
+          : null,
+    });
+    return { unknownFields: env.unknownFields, attachment: env.data };
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return { unknownFields: {}, attachment: null };
+  }
+}
+
 async function readComposerDraftNonce(
   vfs: DraftVfsAdapter,
   conversationId: string,
@@ -288,40 +352,22 @@ async function readComposerDraftNonce(
   const prefix = composerBasePrefix(cleanId);
   try {
     const raw = await vfs.readText(metaPath(prefix));
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (
-      parsed &&
-      parsed.schema_version === DRAFT_SCHEMA_VERSION &&
-      typeof parsed.draftNonce === "string" &&
-      parsed.draftNonce.length > 0
-    ) {
-      return parsed.draftNonce;
+    const env = parseVersionedJson(raw, {
+      documentName: "composer draft",
+      knownKeys: COMPOSER_DRAFT_KNOWN_KEYS,
+      validate: (obj) =>
+        typeof obj.draftNonce === "string" && obj.draftNonce.length > 0
+          ? obj.draftNonce
+          : undefined,
+    });
+    return env.data;
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
     }
-  } catch {
     // No persisted composer draft (or unreadable); supersession nonce not needed.
   }
   return undefined;
-}
-
-async function readExistingComposerAttachmentMeta(
-  vfs: DraftVfsAdapter,
-  prefix: string,
-): Promise<AttachmentMetaV1 | null> {
-  try {
-    const raw = await vfs.readText(metaPath(prefix));
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (
-      parsed &&
-      parsed.schema_version === DRAFT_SCHEMA_VERSION &&
-      parsed.attachment &&
-      typeof parsed.attachment === "object"
-    ) {
-      return parsed.attachment as AttachmentMetaV1;
-    }
-  } catch {
-    // Missing or unreadable existing metadata.
-  }
-  return null;
 }
 
 export async function saveComposerDraft(
@@ -338,16 +384,21 @@ export async function saveComposerDraft(
     return;
   }
   await ensureDraftsDir(vfs);
+  const existing = await readExistingDraftUnknownFields(
+    vfs,
+    metaPath(prefix),
+    COMPOSER_DRAFT_KNOWN_KEYS,
+    "composer draft",
+  );
   const preserveCorruptAttachment = draft.attachment.kind === "corrupt";
   let attMeta: AttachmentMetaV1 | null;
   if (draft.attachment.kind === "corrupt") {
-    attMeta =
-      (await readExistingComposerAttachmentMeta(vfs, prefix)) ?? {
-        name: draft.attachment.name.length > 0 ? draft.attachment.name : "attachment",
-        size: -1,
-        chunkCount: 1,
-        generation: "corrupt",
-      };
+    attMeta = existing.attachment ?? {
+      name: draft.attachment.name.length > 0 ? draft.attachment.name : "attachment",
+      size: -1,
+      chunkCount: 1,
+      generation: "corrupt",
+    };
   } else {
     attMeta = await writeImmutableAttachmentChunks(
       vfs,
@@ -365,7 +416,13 @@ export async function saveComposerDraft(
     updatedAtMs: Date.now(),
   };
   try {
-    await vfs.writeText(metaPath(prefix), JSON.stringify(record));
+    await vfs.writeText(
+      metaPath(prefix),
+      serializeVersionedJson(
+        record as unknown as Record<string, unknown>,
+        existing.unknownFields,
+      ),
+    );
   } catch (err) {
     if (!preserveCorruptAttachment) {
       await cleanupGenerationParts(vfs, prefix, attMeta);
@@ -403,6 +460,12 @@ export async function saveFailedDraft(
   if (!cleanMsgId) return;
   const prefix = failedBasePrefix(cleanMsgId);
   await ensureDraftsDir(vfs);
+  const existing = await readExistingDraftUnknownFields(
+    vfs,
+    metaPath(prefix),
+    FAILED_DRAFT_KNOWN_KEYS,
+    "failed draft",
+  );
   const attMeta = await writeImmutableAttachmentChunks(
     vfs,
     prefix,
@@ -420,7 +483,13 @@ export async function saveFailedDraft(
     updatedAtMs: Date.now(),
   };
   try {
-    await vfs.writeText(metaPath(prefix), JSON.stringify(record));
+    await vfs.writeText(
+      metaPath(prefix),
+      serializeVersionedJson(
+        record as unknown as Record<string, unknown>,
+        existing.unknownFields,
+      ),
+    );
   } catch (err) {
     await cleanupGenerationParts(vfs, prefix, attMeta);
     throw err;
@@ -576,7 +645,7 @@ export async function loadAllPersistedDrafts(
   failedWithTs.sort(
     (a, b) =>
       a.updatedAtMs - b.updatedAtMs ||
-      a.draft.clientMessageId.localeCompare(b.draft.clientMessageId),
+      compareCodeUnits(a.draft.clientMessageId, b.draft.clientMessageId),
   );
 
   return {

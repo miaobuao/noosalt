@@ -6,7 +6,9 @@ import {
   SpaceKernelError,
   createAvatarLoader,
   getSpaceKernel,
+  isNotFoundVfsError,
   isSpaceKernelError,
+  isVersionTooNewError,
   memberAvatarPath,
   resolveHostAssetMedia,
   type CompositorEvent,
@@ -95,8 +97,9 @@ import {
 import {
   buildPersistedSession,
   collectReferencedSurfaceIds,
-  parsePersistedSession,
+  parsePersistedSessionEnvelope,
   remapPersistedSession,
+  serializePersistedSession,
   type PersistedWorkbenchSession,
 } from "./storage/workbenchSession";
 
@@ -383,8 +386,11 @@ export default function App() {
     );
   });
 
+  let sessionUnknownFields: Record<string, unknown> = {};
+  let sessionWriteBlocked = false;
+
   function persistSessionNow(): void {
-    if (restoringSession) return;
+    if (restoringSession || sessionWriteBlocked) return;
     if (persistTimer !== null) {
       window.clearTimeout(persistTimer);
       persistTimer = null;
@@ -396,7 +402,10 @@ export default function App() {
       activeSurfaceId(),
     );
     api.vfs
-      .writeText(LAYOUT_STORE_PATH, JSON.stringify(payload))
+      .writeText(
+        LAYOUT_STORE_PATH,
+        serializePersistedSession(payload, sessionUnknownFields),
+      )
       .catch(() => {});
   }
 
@@ -1593,9 +1602,21 @@ export default function App() {
     let persisted: PersistedWorkbenchSession | null = null;
     try {
       const raw = await api.vfs.readText(LAYOUT_STORE_PATH);
-      persisted = parsePersistedSession(JSON.parse(raw), viewport().width);
-    } catch {
-      // Fresh workbench layout on first boot.
+      const env = parsePersistedSessionEnvelope(raw, viewport().width);
+      if (env) {
+        persisted = env.session;
+        sessionUnknownFields = env.unknownFields;
+        sessionWriteBlocked = false;
+      }
+    } catch (err) {
+      if (isNotFoundVfsError(err)) {
+        sessionWriteBlocked = false;
+      } else if (isVersionTooNewError(err)) {
+        sessionWriteBlocked = true;
+      } else {
+        // Refuse silent overwrite after non-NotFound I/O error.
+        sessionWriteBlocked = true;
+      }
     }
 
     await api.compositor

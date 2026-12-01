@@ -1,5 +1,5 @@
 import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { SpaceKernelApi } from "@spacekernel/sdk";
+import { compareCodeUnits, type SpaceKernelApi } from "@spacekernel/sdk";
 import type { McpServerProfile } from "../../../domain/types.ts";
 import type { Plugin } from "../../../kernel/kernel.ts";
 import { TOKENS } from "../../../kernel/tokens.ts";
@@ -33,7 +33,7 @@ export function formatMcpServersSection(
   const enabled = servers
     .filter((s) => s.enabled)
     .slice()
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .sort((a, b) => compareCodeUnits(a.id, b.id));
   if (enabled.length === 0) return null;
 
   const lines = [

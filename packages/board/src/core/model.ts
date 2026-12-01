@@ -71,10 +71,12 @@ export type BoardObject =
   | BoardTextObject;
 
 export interface BoardObjectRecord {
-  object: BoardObject;
+  object: BoardObject | null;
   zIndex: number;
   hlc: number;
   recordHex: string;
+  payloadHlc?: number;
+  payloadRecordHex?: string;
   authorId: string;
   deleted: boolean;
 }
@@ -593,19 +595,23 @@ export function hitTestBoardObject(
 
 export function getActiveBoardObjects(state: BoardCrdtState): BoardObject[] {
   return Object.values(state.objects)
-    .filter((rec) => !rec.deleted)
-    .sort((a, b) => a.zIndex - b.zIndex || (a.object.id < b.object.id ? -1 : 1))
+    .filter((rec): rec is BoardObjectRecord & { object: BoardObject } => !rec.deleted && rec.object !== null)
+    .sort(
+      (a, b) =>
+        a.zIndex - b.zIndex ||
+        (a.object.id < b.object.id ? -1 : a.object.id > b.object.id ? 1 : 0),
+    )
     .map((rec) => rec.object);
 }
 
 export function getBoardContributorIds(state: BoardCrdtState): string[] {
   const authors = new Set<string>();
   for (const rec of Object.values(state.objects)) {
-    if (!rec.deleted && rec.authorId) {
+    if (!rec.deleted && rec.object !== null && rec.authorId) {
       authors.add(rec.authorId.trim().toLowerCase());
     }
   }
-  return Array.from(authors).sort();
+  return Array.from(authors).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function authorCursorColor(authorId: string): string {
@@ -635,14 +641,56 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
-function deltaWins(
-  prev: BoardObjectRecord | undefined,
-  hlc: number,
-  recordHex: string,
-): boolean {
-  if (!prev) return true;
-  if (hlc !== prev.hlc) return hlc > prev.hlc;
-  return recordHex > prev.recordHex;
+function compareVersion(
+  aHlc: number,
+  aRecHex: string,
+  bHlc: number,
+  bRecHex: string,
+): number {
+  if (aHlc !== bHlc) return aHlc - bHlc;
+  return aRecHex < bRecHex ? -1 : aRecHex > bRecHex ? 1 : 0;
+}
+
+function payloadVersionOf(rec: BoardObjectRecord): { hlc: number; recordHex: string } {
+  return {
+    hlc: rec.payloadHlc ?? (rec.object !== null ? rec.hlc : -1),
+    recordHex: rec.payloadRecordHex ?? (rec.object !== null ? rec.recordHex : ""),
+  };
+}
+
+function mergeBoardRecords(
+  a: BoardObjectRecord,
+  b: BoardObjectRecord,
+): BoardObjectRecord {
+  const lifecycleWinner =
+    compareVersion(b.hlc, b.recordHex, a.hlc, a.recordHex) > 0 ? b : a;
+
+  let payloadWinner: BoardObjectRecord;
+  if (a.object === null && b.object === null) {
+    payloadWinner = lifecycleWinner;
+  } else if (a.object === null) {
+    payloadWinner = b;
+  } else if (b.object === null) {
+    payloadWinner = a;
+  } else {
+    const av = payloadVersionOf(a);
+    const bv = payloadVersionOf(b);
+    payloadWinner =
+      compareVersion(bv.hlc, bv.recordHex, av.hlc, av.recordHex) > 0 ? b : a;
+  }
+
+  const pv = payloadVersionOf(payloadWinner);
+  return {
+    object: payloadWinner.object,
+    zIndex: payloadWinner.object !== null ? payloadWinner.zIndex : 0,
+    hlc: lifecycleWinner.hlc,
+    recordHex: lifecycleWinner.recordHex,
+    ...(payloadWinner.object !== null
+      ? { payloadHlc: pv.hlc, payloadRecordHex: pv.recordHex }
+      : {}),
+    authorId: payloadWinner.object !== null ? payloadWinner.authorId : "",
+    deleted: lifecycleWinner.deleted,
+  };
 }
 
 export function mergeBoardStates(
@@ -653,9 +701,7 @@ export function mergeBoardStates(
   for (const [id, rec] of Object.entries(overlay.objects)) {
     if (!isSafeBoardObjectId(id)) continue;
     const prev = Object.hasOwn(next, id) ? next[id] : undefined;
-    if (deltaWins(prev, rec.hlc, rec.recordHex)) {
-      next[id] = rec;
-    }
+    next[id] = prev ? mergeBoardRecords(prev, rec) : rec;
   }
   return { objects: next };
 }
@@ -669,6 +715,7 @@ export const boardCrdtCodec: BoardCrdtCodec = {
       if (!clean) throw new Error("Invalid board object delta");
       return textEncoder.encode(
         JSON.stringify({
+          schema_version: 1,
           kind: "upsert",
           object: clean,
           zIndex: Number.isFinite(delta.zIndex) ? delta.zIndex : delta.hlc,
@@ -681,6 +728,7 @@ export const boardCrdtCodec: BoardCrdtCodec = {
     }
     return textEncoder.encode(
       JSON.stringify({
+        schema_version: 1,
         kind: delta.kind,
         objectId: delta.objectId,
         hlc: delta.hlc,
@@ -692,6 +740,11 @@ export const boardCrdtCodec: BoardCrdtCodec = {
     const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
     if (!isPlainRecord(parsed)) {
       throw new Error("Board delta must be an object");
+    }
+    if (parsed.schema_version !== 1) {
+      throw new Error(
+        `Unsupported board delta schema_version ${String(parsed.schema_version)}`,
+      );
     }
     const hlc = Number(parsed.hlc);
     if (!Number.isFinite(hlc) || hlc < 0) {
@@ -721,31 +774,36 @@ export const boardCrdtCodec: BoardCrdtCodec = {
       const prev = Object.hasOwn(state.objects, obj.id)
         ? state.objects[obj.id]
         : undefined;
-      if (!deltaWins(prev, delta.hlc, recHex)) return state;
-      const next = Object.assign(emptyObjectMap(), state.objects);
-      next[obj.id] = {
+      const incoming: BoardObjectRecord = {
         object: obj,
-        zIndex: prev ? prev.zIndex : delta.zIndex,
+        zIndex: Number.isFinite(delta.zIndex) ? delta.zIndex : delta.hlc,
         hlc: delta.hlc,
         recordHex: recHex,
-        authorId: author || prev?.authorId || "",
+        payloadHlc: delta.hlc,
+        payloadRecordHex: recHex,
+        authorId: author,
         deleted: false,
       };
+      const merged = prev ? mergeBoardRecords(prev, incoming) : incoming;
+      const next = Object.assign(emptyObjectMap(), state.objects);
+      next[obj.id] = merged;
       return { objects: next };
     }
 
     const id = delta.objectId;
     if (!isSafeBoardObjectId(id)) return state;
     const prev = Object.hasOwn(state.objects, id) ? state.objects[id] : undefined;
-    if (!prev) return state;
-    if (!deltaWins(prev, delta.hlc, recHex)) return state;
-    const next = Object.assign(emptyObjectMap(), state.objects);
-    next[id] = {
-      ...prev,
+    const incoming: BoardObjectRecord = {
+      object: null,
+      zIndex: 0,
       hlc: delta.hlc,
       recordHex: recHex,
+      authorId: "",
       deleted: delta.kind === "delete",
     };
+    const merged = prev ? mergeBoardRecords(prev, incoming) : incoming;
+    const next = Object.assign(emptyObjectMap(), state.objects);
+    next[id] = merged;
     return { objects: next };
   },
 
@@ -756,7 +814,7 @@ export const boardCrdtCodec: BoardCrdtCodec = {
         out[id] = rec;
       }
     }
-    return { objects: out };
+    return { schema_version: 1, objects: out } as unknown as BoardCrdtState;
   },
 
   importSnapshot(raw) {
@@ -764,18 +822,29 @@ export const boardCrdtCodec: BoardCrdtCodec = {
     if (!isPlainRecord(raw) || !isPlainRecord(raw.objects)) {
       throw new Error("Invalid board snapshot");
     }
+    if (
+      raw.schema_version !== undefined &&
+      raw.schema_version !== 1
+    ) {
+      throw new Error(`Unsupported board snapshot schema_version ${String(raw.schema_version)}`);
+    }
     for (const [id, entry] of Object.entries(raw.objects)) {
       if (!isSafeBoardObjectId(id) || !isPlainRecord(entry)) continue;
-      const obj = sanitizeBoardObject(entry.object);
-      if (!obj || obj.id !== id) continue;
+      const obj = entry.object === null ? null : sanitizeBoardObject(entry.object);
+      if (entry.object !== null && (!obj || obj.id !== id)) continue;
       const hlc = Number(entry.hlc);
       const zIndex = Number(entry.zIndex);
       if (!Number.isFinite(hlc)) continue;
+      const payloadHlc = Number(entry.payloadHlc);
+      const payloadRecordHex =
+        typeof entry.payloadRecordHex === "string" ? entry.payloadRecordHex : undefined;
       objects[id] = {
         object: obj,
         zIndex: Number.isFinite(zIndex) ? zIndex : hlc,
         hlc,
         recordHex: typeof entry.recordHex === "string" ? entry.recordHex : "",
+        ...(obj !== null && Number.isFinite(payloadHlc) ? { payloadHlc } : {}),
+        ...(obj !== null && payloadRecordHex !== undefined ? { payloadRecordHex } : {}),
         authorId: typeof entry.authorId === "string" ? entry.authorId : "",
         deleted: Boolean(entry.deleted),
       };

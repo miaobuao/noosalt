@@ -284,7 +284,7 @@ export function App() {
   function selectViewMode(mode: FilesViewMode) {
     setViewMode(mode);
     if (!window.matchMedia("(max-width: 540px)").matches) {
-      prefsSaver.schedule({ schemaVersion: 1, desktopViewMode: mode });
+      prefsSaver.schedule({ schema_version: 1, desktopViewMode: mode });
     }
   }
 

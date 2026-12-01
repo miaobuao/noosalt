@@ -205,12 +205,12 @@ test("placesStore deterministically merges concurrent multi-device tips via read
 
   // Device A pins /docs in SPACE_A; Device B concurrently pins /assets in SPACE_B.
   const docA = upsertPinnedPlace(
-    { schemaVersion: 1, pins: [] },
+    { schema_version: 1, pins: [] },
     { spaceHex: SPACE_A, relativePath: "/docs", label: "Docs" },
     1000,
   );
   const docB = upsertPinnedPlace(
-    { schemaVersion: 1, pins: [] },
+    { schema_version: 1, pins: [] },
     { spaceHex: SPACE_B, relativePath: "/assets", label: "Assets" },
     1005,
   );
