@@ -18,6 +18,9 @@ pub enum ClientErrorCode {
     StorageBusy,
     StorageCorrupt,
     StorageVersionTooNew,
+    DiskFull,
+    QuotaExceeded,
+    IndeterminateCommit,
     StorageError,
     MissingObject,
     NetworkError,
@@ -119,9 +122,10 @@ pub fn map_kernel_error_code(err: &KernelError) -> ClientErrorCode {
         KernelError::MissingPhaseSecret | KernelError::MissingBlobChunk => {
             ClientErrorCode::MissingObject
         }
-        KernelError::PreRotationBarrierActive
-        | KernelError::ClosedPhase
-        | KernelError::QuotaExceeded => ClientErrorCode::Conflict,
+        KernelError::PreRotationBarrierActive | KernelError::ClosedPhase => {
+            ClientErrorCode::Conflict
+        }
+        KernelError::QuotaExceeded => ClientErrorCode::QuotaExceeded,
         KernelError::Decode(_) => ClientErrorCode::StorageCorrupt,
         _ => ClientErrorCode::InvalidInput,
     }
@@ -132,13 +136,14 @@ pub fn map_node_error_code(err: &NodeError) -> ClientErrorCode {
         NodeError::Locked => ClientErrorCode::PermissionDenied,
         NodeError::Kernel(k) => map_kernel_error_code(k),
         NodeError::SessionNotFound => ClientErrorCode::NotFound,
-        NodeError::QuotaExceeded => ClientErrorCode::Conflict,
-        NodeError::IndeterminateCommit(_) => ClientErrorCode::StorageError,
+        NodeError::QuotaExceeded => ClientErrorCode::QuotaExceeded,
+        NodeError::IndeterminateCommit(_) => ClientErrorCode::IndeterminateCommit,
         NodeError::Hal(hal) => match hal {
             HalError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
             HalError::Busy(_) => ClientErrorCode::StorageBusy,
             HalError::Corrupt(_) => ClientErrorCode::StorageCorrupt,
-            HalError::Store(_) | HalError::DiskFull(_) => ClientErrorCode::StorageError,
+            HalError::DiskFull(_) => ClientErrorCode::DiskFull,
+            HalError::Store(_) => ClientErrorCode::StorageError,
             HalError::Key(_) => ClientErrorCode::KeyHostUnavailable,
             HalError::Net(_) | HalError::Closed => ClientErrorCode::NetworkError,
         },

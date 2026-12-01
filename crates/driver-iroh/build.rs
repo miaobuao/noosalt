@@ -8,7 +8,6 @@ use std::env;
 
 const ENV_CUSTOM_IROH_RELAY_URLS: &str = "CUSTOM_IROH_RELAY_URLS";
 const ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT: &str = "CUSTOM_IROH_RELAY_INCLUDE_DEFAULT";
-const ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN: &str = "CUSTOM_IROH_RELAY_AUTH_TOKEN";
 
 /// Number of built-in production relays shipped in `iroh::RelayMode::Default`.
 const DEFAULT_RELAY_COUNT: usize = 4;
@@ -18,22 +17,14 @@ const IROH_QAD_MAX_RELAYS: usize = 5;
 fn main() {
     println!("cargo::rerun-if-env-changed={ENV_CUSTOM_IROH_RELAY_URLS}");
     println!("cargo::rerun-if-env-changed={ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT}");
-    println!("cargo::rerun-if-env-changed={ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN}");
 
     let include_default =
         parse_include_default(env::var(ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT).ok());
     let custom_urls = parse_custom_urls(env::var(ENV_CUSTOM_IROH_RELAY_URLS).ok());
-    let auth_token = parse_auth_token(env::var(ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN).ok());
 
     if !include_default && custom_urls.is_empty() {
         panic!(
             "{ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT}=false requires at least one valid URL in {ENV_CUSTOM_IROH_RELAY_URLS}"
-        );
-    }
-
-    if auth_token.is_some() && custom_urls.is_empty() {
-        panic!(
-            "{ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN} is set, but {ENV_CUSTOM_IROH_RELAY_URLS} is empty"
         );
     }
 
@@ -71,20 +62,6 @@ fn parse_include_default(raw: Option<String>) -> bool {
             "invalid {ENV_CUSTOM_IROH_RELAY_INCLUDE_DEFAULT} value '{other}'; expected one of: true, false, 1, 0, yes, no"
         ),
     }
-}
-
-fn parse_auth_token(raw: Option<String>) -> Option<String> {
-    let val = raw?;
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        panic!(
-            "{ENV_CUSTOM_IROH_RELAY_AUTH_TOKEN} must not contain whitespace or control characters"
-        );
-    }
-    Some(trimmed.to_owned())
 }
 
 fn parse_custom_urls(raw: Option<String>) -> Vec<String> {

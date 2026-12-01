@@ -1,19 +1,23 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
+use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
     AccessDomainId, DomainControlId, DomainControlOp, DomainTopology, EndpointId, FabricKvOp,
     NodeError, Role, UserId, WireValue, derive_content_hash,
 };
 
 use super::{
-    DropBucketId, DropBucketRange, DropBucketWatermark, DropCursorState, DropEnvelopeV1,
-    DropPendingEntry, DropPutDecision, DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1,
-    MAX_PENDING_DEP_QUEUE, UserDropPayloadV1, derive_user_drop_bucket, drop_cursor_kv_key,
-    verify_drop_put_ack,
+    DROP_MAINTENANCE_INTERVAL_MS, DropBucketId, DropBucketRange, DropBucketWatermark,
+    DropCandidate, DropCursorState, DropEnvelopeV1, DropPendingEntry, DropPutDecision,
+    DropStreamFrame, DropSubscribeCursor, DropUserEnvelopeV1, MAX_PENDING_DEP_QUEUE,
+    UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket, drop_cursor_kv_key,
+    select_drop_custodians, verify_drop_put_ack,
 };
-use crate::engine::FabricBucket;
+use crate::engine::{ActiveDropSubscription, FabricBucket};
 use crate::wire::{DropTtlMs, StorageClass};
 
 #[derive(Debug)]
@@ -128,13 +132,25 @@ impl crate::engine::FabricNode {
 
     /// Opens a zero-polling long-lived `Drop(Subscribe)` push stream to `custodian`,
     /// awaits the initial `Hello` (immediately detecting any `boot_epoch` change or `seq` gap
-    /// and triggering fallback `Sync`), and spawns the push receiver task.
+    /// and triggering fallback `Sync`), and spawns the portable push receiver task.
     pub async fn subscribe_drop(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         custodian: EndpointId,
         parent_domain: AccessDomainId,
         buckets: Vec<DropBucketId>,
-    ) -> Result<tokio::task::JoinHandle<()>, crate::engine::FabricError> {
+    ) -> Result<AbortOnDropHandle<()>, crate::engine::FabricError> {
+        let (_, handle) = self
+            .subscribe_drop_tracked(custodian, parent_domain, buckets)
+            .await?;
+        Ok(handle)
+    }
+
+    async fn subscribe_drop_tracked(
+        self: &Arc<Self>,
+        custodian: EndpointId,
+        parent_domain: AccessDomainId,
+        buckets: Vec<DropBucketId>,
+    ) -> Result<(Arc<AtomicBool>, AbortOnDropHandle<()>), crate::engine::FabricError> {
         let (_verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
         let subscriptions: Vec<DropSubscribeCursor> = {
             let st = self
@@ -195,8 +211,10 @@ impl crate::engine::FabricNode {
             }
         };
 
-        let fabric = std::sync::Arc::clone(self);
-        let handle = tokio::spawn(async move {
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_task = Arc::clone(&alive);
+        let fabric = Arc::clone(self);
+        let handle = AbortOnDropHandle::new(spawn(async move {
             while let Ok(Some(bytes)) = stream.recv_frame().await {
                 let Ok(DropStreamFrame::Item {
                     bucket,
@@ -227,8 +245,9 @@ impl crate::engine::FabricNode {
                 }
             }
             stream.close().await;
-        });
-        Ok(handle)
+            alive_task.store(false, Ordering::Release);
+        }));
+        Ok((alive, handle))
     }
 
     async fn process_drop_hello(
@@ -1113,6 +1132,192 @@ impl crate::engine::FabricNode {
             }
         }
         Ok(admitted_total)
+    }
+
+    /// Discovers eligible Drop custodians for `target_domain` from authenticated peers whose
+    /// `PeerCaps` have been verified over `PeerLink`.
+    ///
+    /// For private managed child domains, custodians are discovered among active members of
+    /// `parent_domain` with `is_in_audience` distinguishing target-domain members from
+    /// blind parent-Space custodians (such as `AlwaysOn` hosting nodes).
+    pub fn discover_drop_custodians_for_domain(
+        &self,
+        parent_domain: AccessDomainId,
+        target_domain: AccessDomainId,
+        bucket: DropBucketId,
+        k: usize,
+    ) -> Result<Vec<DropCandidate>, crate::engine::FabricError> {
+        let snapshot: Vec<(EndpointId, node_substrate::DeviceRef, crate::wire::PeerCaps)> = self
+            .state
+            .lock()
+            .map(|st| {
+                st.peer_caps
+                    .iter()
+                    .map(|(&ep, &(dev, caps))| (ep, dev, caps))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut candidates = Vec::new();
+        for (endpoint, dev, caps) in snapshot {
+            if !self.node.is_device_active(dev)? {
+                continue;
+            }
+            if self.node.effective_role(parent_domain, dev.user)?.is_none() {
+                continue;
+            }
+            let is_in_audience = self.node.effective_role(target_domain, dev.user)?.is_some();
+            candidates.push(DropCandidate {
+                endpoint,
+                storage_class: caps.storage_class,
+                is_in_audience,
+            });
+        }
+        Ok(select_drop_custodians(
+            bucket,
+            self.endpoint_id(),
+            &candidates,
+            k,
+        ))
+    }
+
+    /// Runs one portable Drop maintenance pass:
+    /// 1. Sweeps expired custodian items and releases expired retention pins.
+    /// 2. Refreshes sender offline delivery obligation TTLs.
+    /// 3. Drains pending out-of-order Drop dependencies.
+    /// 4. Retries durable gap-sync fallback domains against known peers.
+    /// 5. Reconciles live `Drop(Subscribe)` push streams across discovered Space custodians
+    ///    for both `drop-user` onboarding/grant buckets and active root/child `drop-domain` buckets.
+    pub async fn run_drop_maintenance_tick(self: &Arc<Self>) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort periodic Drop expiry sweep"
+        )]
+        let _ = self.sweep_expired_drop_items().await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort periodic offline obligation TTL evaluation"
+        )]
+        let _ = self.refresh_offline_obligations().await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort pending Drop dependency drain"
+        )]
+        let _ = self.drain_pending_dependencies().await;
+
+        let gap_domains = self.pending_drop_gap_sync_domains();
+        if !gap_domains.is_empty() {
+            let peers = self.known_peers_snapshot();
+            for domain in gap_domains {
+                let mut synced_any = false;
+                for &peer in &peers {
+                    if self.sync_with_peer(peer, domain).await.is_ok() {
+                        synced_any = true;
+                    }
+                }
+                if synced_any {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort clear of durable Drop gap-sync marker"
+                    )]
+                    let _ = self.clear_drop_gap_sync_domain(domain).await;
+                }
+            }
+        }
+
+        self.reconcile_drop_subscriptions().await;
+    }
+
+    async fn reconcile_drop_subscriptions(self: &Arc<Self>) {
+        let Ok(local_dev) = self.node.local_device() else {
+            return;
+        };
+        let local_user = local_dev.user_id();
+        let Ok(domains) = self.node.list_domains() else {
+            return;
+        };
+
+        // Group active domains by their root `parent_domain` so each custodian stream per Space
+        // carries the local user's `drop-user` bucket plus every active root & child `drop-domain` bucket.
+        let mut buckets_by_parent: BTreeMap<AccessDomainId, BTreeSet<DropBucketId>> =
+            BTreeMap::new();
+        for domain in domains {
+            let Ok(Some(dom_state)) = self.node.domain_state(domain) else {
+                continue;
+            };
+            let Ok(Some(_)) = self.node.effective_role(domain, local_user) else {
+                continue;
+            };
+            let parent_domain = match dom_state.genesis().topology {
+                DomainTopology::Root => domain,
+                DomainTopology::ManagedChild { parent_domain, .. } => parent_domain,
+            };
+            let Ok(Some(_)) = self.node.effective_role(parent_domain, local_user) else {
+                continue;
+            };
+            let user_bucket = derive_user_drop_bucket(parent_domain, local_user);
+            let domain_bucket = derive_domain_drop_bucket(domain, dom_state.head());
+            self.register_drop_bucket_domain(domain_bucket, domain);
+            let set = buckets_by_parent.entry(parent_domain).or_default();
+            set.insert(user_bucket);
+            set.insert(domain_bucket);
+        }
+
+        const SUBSCRIBED_CUSTODIANS_PER_SPACE: usize = 2;
+        let mut desired: BTreeMap<(EndpointId, AccessDomainId), Vec<DropBucketId>> =
+            BTreeMap::new();
+        for (parent_domain, bucket_set) in buckets_by_parent {
+            let user_bucket = derive_user_drop_bucket(parent_domain, local_user);
+            let Ok(custodians) = self.discover_drop_custodians_for_domain(
+                parent_domain,
+                parent_domain,
+                user_bucket,
+                SUBSCRIBED_CUSTODIANS_PER_SPACE,
+            ) else {
+                continue;
+            };
+            let sorted_buckets: Vec<DropBucketId> = bucket_set.into_iter().collect();
+            for cand in custodians {
+                desired.insert((cand.endpoint, parent_domain), sorted_buckets.clone());
+            }
+        }
+
+        let to_connect: Vec<(EndpointId, AccessDomainId, Vec<DropBucketId>)> = {
+            let mut subs = self.drop_subscriptions.lock().await;
+            subs.retain(|key, sub| {
+                sub.alive.load(Ordering::Acquire)
+                    && desired.get(key).is_some_and(|want| *want == sub.buckets)
+            });
+            desired
+                .into_iter()
+                .filter(|(key, _)| !subs.contains_key(key))
+                .map(|((ep, parent), buckets)| (ep, parent, buckets))
+                .collect()
+        };
+
+        for (custodian, parent_domain, buckets) in to_connect {
+            if let Ok((alive, handle)) = self
+                .subscribe_drop_tracked(custodian, parent_domain, buckets.clone())
+                .await
+            {
+                let mut subs = self.drop_subscriptions.lock().await;
+                subs.insert(
+                    (custodian, parent_domain),
+                    ActiveDropSubscription {
+                        buckets,
+                        alive,
+                        _handle: handle,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Portable periodic background loop executing [`Self::run_drop_maintenance_tick`].
+    pub async fn run_drop_maintenance_loop(self: Arc<Self>) {
+        loop {
+            self.node.env().sleep_ms(DROP_MAINTENANCE_INTERVAL_MS).await;
+            self.run_drop_maintenance_tick().await;
+        }
     }
 
     // ==================== Separated `OfflineDeliveryObligation` ====================

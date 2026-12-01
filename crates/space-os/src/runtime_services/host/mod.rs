@@ -22,6 +22,9 @@ use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
 
+pub use crate::runtime_services::export::{
+    SpaceExportEntry, SpaceExportEntryKind, SpaceExportManifest, export_space_content,
+};
 pub use crate::runtime_services::service_bus::{
     srv_call, srv_call_with_handles, srv_connect, srv_connect_target, srv_disconnect,
     srv_list_contract_providers, srv_list_instances, srv_ready, srv_report_provider_launch_error,
@@ -31,7 +34,9 @@ pub use crate::runtime_services::shell::{
     shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
     shell_pty_write, shell_reset,
 };
-pub use crate::runtime_services::storage::{reclaim_storage, set_storage_quota, storage_overview};
+pub use crate::runtime_services::storage::{
+    reclaim_storage, recover_node_storage, set_storage_quota, storage_overview,
+};
 
 pub use apps::{
     bindings_clear_privileged_contract, bindings_set_privileged_contract,

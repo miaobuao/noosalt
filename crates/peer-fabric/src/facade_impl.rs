@@ -1485,4 +1485,8 @@ impl FabricFacade for FabricNode {
     fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>> {
         Box::pin(async move { Ok(self.node.reclaim_storage(256, 512).await?) })
     }
+
+    fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { FabricNode::recover_from_store(self).await })
+    }
 }

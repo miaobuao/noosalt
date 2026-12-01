@@ -32,10 +32,10 @@ pub use drop::{
     CustodianCoverage, DEFAULT_DROP_DISK_FLOOR_BYTES, DEFAULT_DROP_TTL_MS, DropBucketId,
     DropBucketRange, DropBucketWatermark, DropCandidate, DropCursorState, DropEnvelopeV1,
     DropPendingEntry, DropPutDecision, DropQuotaPolicy, DropStoredMeta, DropStreamFrame,
-    DropSubscribeCursor, DropUserEnvelopeV1, MAX_DROP_ENVELOPE_BYTES, MAX_DROP_TTL_MS,
-    MAX_PENDING_DEP_QUEUE, OfflineDeliveryObligation, OfflineDeliveryState, UserDropPayloadV1,
-    derive_domain_drop_bucket, derive_user_drop_bucket, select_drop_custodians,
-    verify_drop_put_ack,
+    DropSubscribeCursor, DropUserEnvelopeV1, MAX_DROP_ENVELOPE_BYTES, MAX_DROP_ITEMS_PER_BUCKET,
+    MAX_DROP_ITEMS_TOTAL, MAX_DROP_TTL_MS, MAX_PENDING_DEP_QUEUE, OfflineDeliveryObligation,
+    OfflineDeliveryState, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
+    select_drop_custodians, verify_drop_put_ack,
 };
 pub use engine::{FabricError, FabricNode};
 pub use facade::{

@@ -405,9 +405,14 @@ pub trait RawStorePort: Send + Sync {
     }
 
     /// Returns currently available storage bytes on the underlying volume / browser storage quota,
-    /// if observable by the driver (used by L3 Drop elastic quota: `1/4` above a 4 GiB floor).
+    /// if observable by the driver (used by Drop elastic quota: `1/4` above a 4 GiB floor).
     fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
         Box::pin(async { None })
+    }
+
+    /// Reclaims free KV pages and truncates write-ahead journals back to disk after storage GC.
+    fn checkpoint_storage(&self) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

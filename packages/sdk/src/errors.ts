@@ -16,6 +16,11 @@ const ERROR_MESSAGES_EN: Record<SpaceKernelErrorCode, string> = {
   StorageCorrupt: "Local storage integrity check failed.",
   StorageVersionTooNew:
     "Local workspace data was created by a newer version. Please update the app.",
+  DiskFull: "Insufficient disk space. Free up space and try again.",
+  QuotaExceeded:
+    "Storage quota exceeded. Reclaim cached space or raise the storage limit.",
+  IndeterminateCommit:
+    "Storage write outcome was interrupted. Reloading state from disk.",
   StorageError: "Local storage operation failed.",
   MissingObject: "Encrypted file blocks are still syncing.",
   NetworkError: "Peer connection or transfer failed.",
@@ -46,6 +51,9 @@ const ERROR_MESSAGES_ZH: Record<SpaceKernelErrorCode, string> = {
   StorageBusy: "工作区存储正在被其他窗口或进程占用。",
   StorageCorrupt: "本地存储完整性校验失败。",
   StorageVersionTooNew: "本地工作区数据由更新版本创建，请升级应用后再试。",
+  DiskFull: "磁盘空间不足，请清理空间后重试。",
+  QuotaExceeded: "已超出本地存储配额，请回收缓存或调高存储上限。",
+  IndeterminateCommit: "本地存储写入中断，正在从磁盘恢复一致状态。",
   StorageError: "本地存储操作失败。",
   MissingObject: "文件密文块仍在同步中，请稍候。",
   NetworkError: "对等网络连接或传输失败。",

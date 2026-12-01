@@ -355,6 +355,17 @@ pub async fn reclaim_storage(node_id: u64) -> Result<StorageReclaimResult, Clien
     .await
 }
 
+pub async fn recover_node_storage(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        fabric
+            .recover_from_store()
+            .await
+            .map_err(|e| ClientError::from_fabric("recover storage", &e))
+    })
+    .await
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

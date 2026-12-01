@@ -15,10 +15,7 @@ use driver_keyhost as kh;
 #[cfg(not(target_arch = "wasm32"))]
 pub use driver_keyhost::NativeKeyMode;
 use driver_storage as st;
-use n0_future::{
-    task::{AbortOnDropHandle, spawn},
-    time::sleep,
-};
+use n0_future::{task::AbortOnDropHandle, time::sleep};
 use node_substrate::{
     DeviceIdentity, LocalNode,
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
@@ -130,10 +127,7 @@ async fn boot_core(
     let fabric = FabricNode::boot(Arc::clone(&local), caps)
         .await
         .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
-    let bg_tasks = vec![
-        AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_stream_accept_loop())),
-        AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_mesh_event_loop())),
-    ];
+    let bg_tasks = fabric.spawn_background_tasks();
     let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
     Ok(BootstrappedNode {
         local,

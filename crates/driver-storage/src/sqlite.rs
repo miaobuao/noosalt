@@ -941,6 +941,24 @@ impl RawStorePort for SqliteRawStore {
         })
     }
 
+    fn checkpoint_storage(&self) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async move {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
+            if matches!(guard.backing, SqliteBacking::DurableDisk { .. }) {
+                guard
+                    .conn
+                    .execute_batch(
+                        "PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(TRUNCATE);",
+                    )
+                    .map_err(map_sql_err)?;
+            }
+            Ok(())
+        })
+    }
+
     fn available_storage_bytes(&self) -> HalFuture<'_, Option<u64>> {
         Box::pin(async move {
             #[cfg(unix)]
@@ -1184,5 +1202,36 @@ mod tests {
                 .expect("get kernel"),
             Some(Bytes::from_static(b"kernel-val"))
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_storage_truncates_wal_file_on_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("sqlite-wal-checkpoint-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SqliteRawStore::open(&dir).expect("open disk sqlite");
+        for i in 0..64u32 {
+            store
+                .commit_batch(vec![KvWriteOp::Put {
+                    ns: KvNamespace::Kernel(0),
+                    key: format!("k-{i:04}").into_bytes(),
+                    value: Bytes::from(vec![0xAB; 4096]),
+                }])
+                .await
+                .expect("commit");
+        }
+        let wal_path = dir.join("substrate.sqlite3-wal");
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_before > 0, "expected non-empty WAL before checkpoint");
+
+        store
+            .checkpoint_storage()
+            .await
+            .expect("checkpoint_storage");
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_after, 0, "WAL file must be truncated to 0 bytes");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
