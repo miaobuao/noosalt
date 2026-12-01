@@ -73,6 +73,8 @@ export function SyntheticEnvelopeCard(props: {
             isDark={props.isDark}
             copyLabel={props.t().copyCode}
             copiedLabel={props.t().copied}
+            viewDiagramLabel={props.t().viewDiagram}
+            viewCodeLabel={props.t().viewCode}
             highlightQuery={props.highlightQuery}
           />
         </div>
@@ -128,6 +130,8 @@ export function SyntheticEnvelopeCard(props: {
               isDark={props.isDark}
               copyLabel={props.t().copyCode}
               copiedLabel={props.t().copied}
+              viewDiagramLabel={props.t().viewDiagram}
+              viewCodeLabel={props.t().viewCode}
               highlightQuery={props.highlightQuery}
             />
           </div>
@@ -178,6 +182,8 @@ export function SyntheticEnvelopeCard(props: {
               isDark={props.isDark}
               copyLabel={props.t().copyCode}
               copiedLabel={props.t().copied}
+              viewDiagramLabel={props.t().viewDiagram}
+              viewCodeLabel={props.t().viewCode}
               highlightQuery={props.highlightQuery}
             />
           </div>
@@ -216,6 +222,8 @@ export function SyntheticEnvelopeCard(props: {
               isDark={props.isDark}
               copyLabel={props.t().copyCode}
               copiedLabel={props.t().copied}
+              viewDiagramLabel={props.t().viewDiagram}
+              viewCodeLabel={props.t().viewCode}
               highlightQuery={props.highlightQuery}
             />
           </div>
@@ -265,6 +273,8 @@ export function SyntheticEnvelopeCard(props: {
             isDark={props.isDark}
             copyLabel={props.t().copyCode}
             copiedLabel={props.t().copied}
+            viewDiagramLabel={props.t().viewDiagram}
+            viewCodeLabel={props.t().viewCode}
             highlightQuery={props.highlightQuery}
           />
         </div>

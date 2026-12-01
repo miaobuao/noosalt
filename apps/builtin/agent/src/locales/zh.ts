@@ -57,6 +57,8 @@ export const zh: AgentMessages = {
   copyCode: "复制",
   copyMessage: "复制消息",
   copied: "已复制",
+  viewDiagram: "查看图表",
+  viewCode: "查看源码",
   mergedSyncNotice: (count: number) => `已自动合并来自多设备的 ${count} 个同步分支。`,
   readWriteTag: "可写",
   readOnlyTag: "只读",

@@ -108,6 +108,7 @@ export interface MarkdownEditorProps {
   largeFileMode: boolean;
   placeholderText: string;
   clickToEditTableHint: string;
+  clickToEditDiagramHint: string;
   visible: boolean;
   onControllerReady: (controller: MarkdownEditorController) => void;
   onDocChange: (docLength: number) => void;
@@ -254,6 +255,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
         readingOnly: props.mode === "reading",
         writable: !props.readOnly,
         clickToEditTableHint: props.clickToEditTableHint,
+        clickToEditDiagramHint: props.clickToEditDiagramHint,
       }),
       ...(props.mode === "live" ? [closeBrackets()] : []),
     ];
@@ -616,6 +618,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
     void props.readOnly;
     void props.largeFileMode;
     void props.clickToEditTableHint;
+    void props.clickToEditDiagramHint;
     void props.showSourceLineNumbers;
     view?.dispatch({
       effects: [

@@ -104,6 +104,8 @@ export function ProposedPlanCard(props: {
             isDark={Boolean(props.isDark)}
             copyLabel={props.t().copyCode}
             copiedLabel={props.t().copied}
+            viewDiagramLabel={props.t().viewDiagram}
+            viewCodeLabel={props.t().viewCode}
           />
         </div>
       </NsCollapsibleContent>

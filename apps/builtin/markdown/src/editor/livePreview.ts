@@ -12,12 +12,18 @@ import {
   WidgetType,
   type DecorationSet,
 } from "@codemirror/view";
+import {
+  isMermaidLanguage,
+  mountMermaidSvgInto,
+  renderMermaidSvg,
+} from "@spacekernel/ui/mermaid";
 import { parseMarkdownTable, type ParsedMarkdownTable } from "./markdownUtils";
 
 export interface LivePreviewOptions {
   readingOnly: boolean;
   writable: boolean;
   clickToEditTableHint: string;
+  clickToEditDiagramHint: string;
 }
 
 class CheckboxWidget extends WidgetType {
@@ -230,6 +236,71 @@ class TableWidget extends WidgetType {
   }
 }
 
+class MermaidWidget extends WidgetType {
+  private disposed = false;
+
+  constructor(
+    readonly source: string,
+    readonly blockFrom: number,
+    readonly readingOnly: boolean,
+    readonly clickHint: string,
+  ) {
+    super();
+  }
+
+  override eq(other: MermaidWidget): boolean {
+    return (
+      other.source === this.source &&
+      other.blockFrom === this.blockFrom &&
+      other.readingOnly === this.readingOnly
+    );
+  }
+
+  override toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "cm-md-mermaid-wrap";
+    wrap.setAttribute("data-mermaid-widget", "true");
+    wrap.setAttribute("data-mermaid-rendered", "false");
+    if (!this.readingOnly) {
+      wrap.title = this.clickHint;
+      wrap.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        view.dispatch({
+          selection: EditorSelection.cursor(this.blockFrom),
+        });
+        view.focus();
+      });
+    }
+
+    const fallbackPre = document.createElement("pre");
+    fallbackPre.className = "cm-md-mermaid-fallback";
+    const fallbackCode = document.createElement("code");
+    fallbackCode.textContent = this.source;
+    fallbackPre.appendChild(fallbackCode);
+    wrap.appendChild(fallbackPre);
+
+    void renderMermaidSvg(this.source).then((result) => {
+      if (this.disposed || !result.ok) return;
+      const canvas = document.createElement("div");
+      canvas.className = "ns-mermaid-canvas cm-md-mermaid-canvas";
+      if (!mountMermaidSvgInto(canvas, result.svg)) return;
+      wrap.replaceChildren(canvas);
+      wrap.setAttribute("data-mermaid-rendered", "true");
+      view.requestMeasure();
+    });
+
+    return wrap;
+  }
+
+  override destroy(): void {
+    this.disposed = true;
+  }
+
+  override ignoreEvent(): boolean {
+    return !this.readingOnly;
+  }
+}
+
 function selectionTouchesRange(
   state: EditorState,
   from: number,
@@ -408,12 +479,44 @@ function buildLiveDecorations(
         return false;
       }
 
-      // Fenced Code Blocks (card surface + language badge + subtle fences)
+      // Fenced Code Blocks (Mermaid diagram widget when inactive, otherwise code card)
       if (name === "FencedCode") {
         const startLine = doc.lineAt(from).number;
         const endLine = doc.lineAt(to).number;
         const active =
           !opts.readingOnly && selectionTouchesLineRange(state, from, to);
+        const openLine = doc.line(startLine);
+        const closeLine = doc.line(endLine);
+        const infoNode = node.node.getChild("CodeInfo");
+        const langLabel = infoNode
+          ? doc.sliceString(infoNode.from, infoNode.to).trim()
+          : "";
+
+        if (
+          !active &&
+          isMermaidLanguage(langLabel) &&
+          endLine > startLine + 1 &&
+          /^\s*(?:`{3,}|~{3,})\s*$/.test(closeLine.text)
+        ) {
+          const innerFrom = doc.line(startLine + 1).from;
+          const innerTo = doc.line(endLine - 1).to;
+          const source = doc.sliceString(innerFrom, innerTo);
+          if (source.trim().length > 0) {
+            decos.push(
+              Decoration.replace({
+                widget: new MermaidWidget(
+                  source,
+                  from,
+                  opts.readingOnly,
+                  opts.clickToEditDiagramHint,
+                ),
+                block: true,
+              }).range(from, to),
+            );
+            return false;
+          }
+        }
+
         for (let n = startLine; n <= endLine; n++) {
           const line = doc.line(n);
           const parts = ["cm-md-codeblock"];
@@ -424,13 +527,6 @@ function buildLiveDecorations(
           }
           decos.push(Decoration.line({ class: parts.join(" ") }).range(line.from));
         }
-
-        const openLine = doc.line(startLine);
-        const closeLine = doc.line(endLine);
-        const infoNode = node.node.getChild("CodeInfo");
-        const langLabel = infoNode
-          ? doc.sliceString(infoNode.from, infoNode.to).trim()
-          : "";
 
         if (!active) {
           if (openLine.from < openLine.to) {

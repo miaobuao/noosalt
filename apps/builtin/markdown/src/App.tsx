@@ -929,6 +929,7 @@ export function App() {
             largeFileMode={isLargeFile()}
             placeholderText={dict().startWriting}
             clickToEditTableHint={dict().clickToEditTable}
+            clickToEditDiagramHint={dict().clickToEditDiagram}
             visible={isEditorVisible()}
             onControllerReady={(ctrl) => {
               controller = ctrl;

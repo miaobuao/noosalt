@@ -57,6 +57,8 @@ export const en = {
   copyCode: "Copy",
   copyMessage: "Copy message",
   copied: "Copied",
+  viewDiagram: "View diagram",
+  viewCode: "View source",
   mergedSyncNotice: (count: number) => `Merged ${count} synced device branch(es) into this conversation.`,
   readWriteTag: "RW",
   readOnlyTag: "RO",
