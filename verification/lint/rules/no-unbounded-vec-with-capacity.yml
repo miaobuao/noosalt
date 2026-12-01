@@ -4,7 +4,6 @@ severity: error
 message: Avoid `Vec::with_capacity(... as usize)` in production Rust; use `Decoder::decode_vec` / `Decoder::bounded_vec` for wire decoders or `usize::try_from` for non-wire lengths.
 files:
   - crates/*/src/**/*.rs
-ignores:
-  - crates/gui-bridge/src/frb_generated.rs
+  - apps/host/src-tauri/src/**/*.rs
 rule:
   pattern: Vec::with_capacity($LEN as usize)

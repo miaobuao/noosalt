@@ -1,9 +1,13 @@
 id: no-web-sandbox-same-origin
-language: Dart
+language: TypeScript
 severity: error
-message: Web flat compositor stage iframes in compositor_stage_web.dart must remain opaque-origin (never allow-same-origin).
+message: Web opaque srcdoc stage and worker sandbox builders must never add allow-same-origin.
 files:
-  - apps/gui/lib/src/compositor/compositor_stage_web.dart
+  - apps/host/src/stage/webSandbox.ts
+  - apps/host/src/stage/workerSandbox.ts
 rule:
-  kind: string_literal
-  regex: allow-same-origin
+  any:
+    - kind: string
+      regex: allow-same-origin
+    - kind: template_string
+      regex: allow-same-origin

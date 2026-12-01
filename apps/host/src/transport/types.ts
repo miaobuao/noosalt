@@ -13,6 +13,9 @@ export type ClientErrorCode =
   | "StorageBusy"
   | "StorageCorrupt"
   | "StorageVersionTooNew"
+  | "DiskFull"
+  | "QuotaExceeded"
+  | "IndeterminateCommit"
   | "StorageError"
   | "MissingObject"
   | "NetworkError"
@@ -25,6 +28,7 @@ export type ClientErrorCode =
   | "StaleFocusGrant"
   | "Cancelled"
   | "Unsupported"
+  | "Unavailable"
   | "Internal";
 
 export class HostClientError extends Error {
@@ -327,10 +331,147 @@ export interface HostVersionManifest {
   shellWasmBg?: string;
 }
 
+export type SpaceBindingInfo =
+  | { kind: "all" }
+  | { kind: "selected"; spaceHexes: string[] };
+
+export interface SpaceMountBindingInput {
+  capabilityKey: string;
+  binding: SpaceBindingInfo;
+}
+
+export interface ServiceProviderCandidateInfo {
+  appId: string;
+  sourceSpaceHex: string | null;
+  packageRefKey: string;
+  unitId: string;
+  unitKind: "surface" | "service" | "oneshot";
+  name: Record<string, string>;
+  iconDataUrl: string | null;
+  isBound: boolean;
+}
+
+export interface OpenTargetInfo {
+  handleId: string;
+  path: string;
+  displayPath: string;
+  name: string;
+  mime: string;
+  action: "view" | "edit";
+  writable: boolean;
+}
+
+export interface OpenHandlerCandidateInfo {
+  appId: string;
+  sourceSpaceHex: string | null;
+  name: Record<string, string>;
+  iconDataUrl: string | null;
+  handlerId: string;
+  tier: "exact" | "family" | "fallback";
+  matchReason: string;
+}
+
+export interface OpenResolutionInfo {
+  path: string;
+  fileName: string;
+  mime: string;
+  extension: string;
+  action: "view" | "edit";
+  writable: boolean;
+  decision:
+    | { kind: "autoLaunch"; appId: string; sourceSpaceHex: string | null }
+    | { kind: "choose" }
+    | { kind: "noHandler" };
+  activePref: {
+    scope: "global" | "space";
+    target: { appId: string; sourceSpaceHex: string | null };
+  } | null;
+  candidates: OpenHandlerCandidateInfo[];
+}
+
+export interface CommittedOpenInfo {
+  outcome:
+    | { kind: "reusedExisting"; value: { pid: number } }
+    | { kind: "spawnedNew"; value: LaunchedProcessInfo };
+  target: OpenTargetInfo;
+}
+
+export interface SpacePickerEntryInfo {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+}
+
+export interface DeviceInfo {
+  deviceHex: string;
+  endpointHex: string;
+  isLocal: boolean;
+  status: "managementHost" | "active" | "retired";
+}
+
+export interface PairingCandidateInfo {
+  userHex: string;
+  deviceHex: string;
+}
+
+export type ApproverPairingStateInfo =
+  | { kind: "offered" }
+  | { kind: "verified"; candidate: PairingCandidateInfo }
+  | { kind: "approved"; candidate: PairingCandidateInfo }
+  | { kind: "rejected"; candidate: PairingCandidateInfo | null };
+
+export interface ApproverPairingInfo {
+  ceremonyHex: string;
+  state: ApproverPairingStateInfo;
+}
+
+export interface EnrolleePairingInfo {
+  ceremonyHex: string;
+  phase: "approverVerified" | "enrolled" | "rejected";
+  userHex: string;
+  deviceHex: string;
+}
+
+export interface PairingOfferInfo {
+  ceremonyHex: string;
+  bundleHex: string;
+}
+
+export interface BundlePreview {
+  kind: "pairing" | "invitation" | "recoveryAssist";
+  idHex: string;
+  userHex: string | null;
+  addrs: string[];
+}
+
+export interface RecoveryCardPreview {
+  cardType: string;
+  userHex: string;
+  hint: string | null;
+}
+
+export interface PackageSummary {
+  appId: string;
+  sourceSpaceHex?: string | null;
+  sourceSpaceName?: string | null;
+  name: Record<string, string>;
+  iconDataUrl?: string | null;
+  requestedCapabilities: string[];
+  grantedCapabilities?: string[];
+  installStatus?: string;
+  sourceHashHex?: string | null;
+  installedHashHex?: string | null;
+  fileHandlers?: unknown[];
+  services?: unknown[];
+  units?: unknown[];
+}
+
 export interface HostBridge {
   readonly kind: "tauri" | "web";
   init(): Promise<void>;
   defaultRootDir(): Promise<string>;
+  getManifest?(): HostVersionManifest;
   invoke<T = unknown>(
     command: string,
     params?: Record<string, unknown>,

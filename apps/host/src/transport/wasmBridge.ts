@@ -198,7 +198,14 @@ export class WasmHostBridge implements HostBridge {
   }
 
   async defaultRootDir(): Promise<string> {
-    return "web-opfs";
+    try {
+      const params = new URLSearchParams(window.location.search || "");
+      const raw = (params.get("profile") ?? "").replace(/[^a-zA-Z0-9_-]/g, "");
+      const profile = raw.length > 0 ? raw : "default";
+      return `web-${profile}`;
+    } catch {
+      return "web-default";
+    }
   }
 
   async invoke<T = unknown>(
@@ -219,11 +226,11 @@ export class WasmHostBridge implements HostBridge {
         resolve: resolve as (value: HostInvokeResponse) => void,
         reject,
       });
-      if (binary && binary.byteLength > 0) {
+      if (binary !== null) {
         const owned = binary.slice();
         worker.postMessage(
           { type: "invoke", id, command, paramsJson, binary: owned },
-          [owned.buffer],
+          owned.byteLength > 0 ? [owned.buffer] : [],
         );
       } else {
         worker.postMessage({ type: "invoke", id, command, paramsJson, binary: null });

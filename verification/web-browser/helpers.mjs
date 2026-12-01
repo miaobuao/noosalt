@@ -17,14 +17,14 @@ export async function bootApp(page, url) {
 
   try {
     await page.goto(url, { waitUntil: "domcontentloaded" });
-    const placeholder = page.locator("flt-semantics-placeholder");
-    await placeholder.waitFor({ state: "attached", timeout: 25000 });
-    await placeholder.evaluate((el) => el.click());
     await page.waitForFunction(
-      () =>
-        document.querySelectorAll('[role="button"], [role="tab"], [role="textbox"]').length > 0 ||
-        Boolean(document.querySelector("flt-semantics")?.textContent?.trim()) ||
-        Boolean(document.querySelector('iframe[data-surface-id="wm"]')),
+      () => {
+        if (!document.querySelector("[data-host-runtime]")) return false;
+        const hasInteractive =
+          document.querySelectorAll('button, [role="tab"], input, textarea').length > 0;
+        const hasWorkbench = Boolean(document.querySelector('iframe[data-surface-id="wm"]'));
+        return hasInteractive || hasWorkbench;
+      },
       { timeout: 25000 },
     );
     if (pageErrors.length > 0) {
@@ -35,21 +35,18 @@ export async function bootApp(page, url) {
   }
 }
 
-export async function fillFlutterTextBox(page, text, { nth = -1 } = {}) {
-  const boxes = page.locator('[role="textbox"], input, textarea');
-  await boxes.first().waitFor({ state: "attached", timeout: 15000 });
+export async function fillHostTextBox(page, text, { nth = -1 } = {}) {
+  const boxes = page
+    .locator(
+      'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, [role="textbox"]',
+    )
+    .filter({ visible: true });
+  await boxes.first().waitFor({ state: "visible", timeout: 15000 });
   const count = await boxes.count();
   const idx = nth < 0 ? count - 1 : nth;
   const target = boxes.nth(idx);
-  await target.click({ force: true });
-  await sleep(80);
-  // After tapping a Flutter semantics textbox, Flutter focuses a real <input> or <textarea>.
-  const activeEditable = page.locator("input:focus, textarea:focus");
-  if ((await activeEditable.count()) > 0) {
-    await activeEditable.first().fill(text);
-  } else {
-    await target.fill(text);
-  }
+  await target.click();
+  await target.fill(text);
 }
 
 export async function fillCodeEditor(page, editorFrame, text) {
@@ -88,17 +85,11 @@ export async function waitForButtonEnabled(page, name, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for button "${name}" to become enabled`);
 }
 
-export async function fillFlutterFieldByName(page, name, text) {
-  const target = page.getByRole("textbox", { name }).first();
-  await target.waitFor({ state: "attached", timeout: 15000 });
-  await target.click({ force: true });
-  await sleep(80);
-  const activeEditable = page.locator("input:focus, textarea:focus");
-  if ((await activeEditable.count()) > 0) {
-    await activeEditable.first().fill(text);
-  } else {
-    await target.fill(text);
-  }
+export async function fillHostFieldByName(page, name, text) {
+  const target = page.getByLabel(name).or(page.getByRole("textbox", { name })).first();
+  await target.waitFor({ state: "visible", timeout: 15000 });
+  await target.click();
+  await target.fill(text);
 }
 
 export async function waitForClipboardMatch(page, regex, label, timeoutMs = 10000) {
@@ -116,7 +107,7 @@ export async function waitForClipboardMatch(page, regex, label, timeoutMs = 1000
 export async function waitForClipboardHex(page, timeoutMs = 10000) {
   return waitForClipboardMatch(
     page,
-    /^[0-9a-fA-F]{32,}$/,
+    /^(?:sk-(?:invite|pair|recover)-v1-)?[0-9a-fA-F]{32,}(?:-[0-9a-fA-F]{8})?$/,
     "hex bundle",
     timeoutMs,
   );
@@ -127,10 +118,10 @@ export async function createIdentity(
   { password = "pw-recovery-pass-1234", hint = "" } = {},
 ) {
   await page.getByRole("button", { name: "Create Identity", exact: true }).click();
-  await fillFlutterFieldByName(page, /^Recovery Password/, password);
-  await fillFlutterFieldByName(page, /^Confirm Recovery Password/, password);
+  await fillHostFieldByName(page, /^Recovery Password/, password);
+  await fillHostFieldByName(page, /^Confirm Recovery Password/, password);
   if (hint) {
-    await fillFlutterFieldByName(page, /^Password Hint/, hint);
+    await fillHostFieldByName(page, /^Password Hint/, hint);
   }
   const genBtn = page.getByRole("button", {
     name: "Generate Encrypted Card",
@@ -303,7 +294,7 @@ export async function createSpaceViaFiles(page, spaceName) {
     await places.waitFor({ state: "visible", timeout: 15000 });
   }
   await filesFrame.locator('[data-testid="places-create-space-btn"]').click();
-  await fillFlutterTextBox(page, spaceName);
+  await fillHostTextBox(page, spaceName);
   await page.getByRole("button", { name: "Create", exact: true }).click();
 }
 

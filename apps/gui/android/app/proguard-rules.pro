@@ -1,1 +1,0 @@
--keep class spacekernel.host.AndroidKeystoreHelper { *; }

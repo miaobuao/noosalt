@@ -5,7 +5,7 @@ import {
   bootApp,
   createIdentity,
   createSpaceAndSaveFile,
-  fillFlutterTextBox,
+  fillHostTextBox,
   getBaseUrl,
   getWorkbenchFrame,
   openSpaceAndFile,
@@ -24,7 +24,7 @@ async function renameAccountInOpenSwitcher(page, rowIndex, label) {
     .first();
   await renameItem.waitFor({ timeout: 10000 });
   await renameItem.click();
-  await fillFlutterTextBox(page, label);
+  await fillHostTextBox(page, label);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.getByRole("group", { name: new RegExp(label) }).first().waitFor({ timeout: 15000 });
 }

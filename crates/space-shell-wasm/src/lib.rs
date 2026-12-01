@@ -10,7 +10,7 @@
 
 //! Standalone lazy-loaded WebAssembly module exposing `space-shell`
 //! (`bashkit` interpreter + interactive `vt100` PTY) over a JS 9P bridge without
-//! adding any bundle weight to the main `gui-bridge` WebAssembly binary.
+//! adding any bundle weight to the main `host-wasm` WebAssembly binary.
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {

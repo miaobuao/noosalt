@@ -4,8 +4,8 @@ import {
   bootApp,
   createIdentity,
   createSpaceAndSaveFile,
-  fillFlutterFieldByName,
-  fillFlutterTextBox,
+  fillHostFieldByName,
+  fillHostTextBox,
   getBaseUrl,
   openDevicesInTrustedSettings,
   openSpaceAndFile,
@@ -48,7 +48,7 @@ test("dual isolated browser pairing & encrypted Relay sync", async ({ browser })
 
     await bootApp(pageB, `${baseUrl}/?profile=pw-sync-b`);
     await pageB.getByRole("tab", { name: "Pair Device", exact: true }).click();
-    await fillFlutterTextBox(pageB, offerHex);
+    await fillHostTextBox(pageB, offerHex);
     await pageB.getByRole("button", { name: "Join Pairing", exact: true }).click();
     await pageB
       .getByText(/Connecting & verifying device|Awaiting Approval/)
@@ -131,11 +131,11 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
 
     await bootApp(pageB, `${baseUrl}/?profile=pw-recover-b`);
     await pageB.getByRole("tab", { name: "Recover", exact: true }).click();
-    await fillFlutterFieldByName(pageB, /^Or paste encrypted recovery text/, armor);
+    await fillHostFieldByName(pageB, /^Or paste encrypted recovery text/, armor);
     await pageB.getByText(/favorite coffee shop/).first().waitFor({ timeout: 15000 });
 
-    await fillFlutterFieldByName(pageB, /^Recovery Password/, "wrong-pass-000");
-    await fillFlutterFieldByName(pageB, /^Recovery Assist Code/, assistBundle);
+    await fillHostFieldByName(pageB, /^Recovery Password/, "wrong-pass-000");
+    await fillHostFieldByName(pageB, /^Recovery Assist Code/, assistBundle);
     await waitForButtonEnabled(pageB, "Verify & Recover", 15000);
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
     await pageB
@@ -143,7 +143,7 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
       .first()
       .waitFor({ timeout: 25000 });
 
-    await fillFlutterFieldByName(pageB, /^Recovery Password/, password);
+    await fillHostFieldByName(pageB, /^Recovery Password/, password);
     await waitForButtonEnabled(pageB, "Verify & Recover", 10000);
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
 

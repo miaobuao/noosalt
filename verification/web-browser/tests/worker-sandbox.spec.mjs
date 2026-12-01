@@ -4,113 +4,50 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "@playwright/test";
+import {
+  buildIsolatedWorkerPreludeJs,
+  buildWebWorkerBootstrapHtml,
+  NATIVE_WORKER_SCRIPT_CSP,
+} from "../../../apps/host/src/stage/workerSandbox.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 /**
- * Extracts the exact production worker prelude JS and Native Worker CSP header
- * directly from `apps/gui/lib/src/runtime/worker_sandbox.dart` so browser tests
- * execute the real production sandbox prelude with zero drift.
+ * Loads the exact production worker prelude JS and Native Worker CSP header
+ * directly from `apps/host/src/stage/workerSandbox.ts` and cross-checks that
+ * the native Rust loopback server (`apps/host/src-tauri/src/local_origin.rs`)
+ * enforces the identical CSP string with zero drift.
  */
 function loadProductionWorkerSandboxPieces() {
-  const dartSrc = fs.readFileSync(
-    path.join(REPO_ROOT, "apps/gui/lib/src/runtime/worker_sandbox.dart"),
+  const preludeJs = buildIsolatedWorkerPreludeJs();
+  assert(preludeJs.includes("spacekernel:worker-init"), "expected production worker prelude JS");
+
+  const rustSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "apps/host/src-tauri/src/local_origin.rs"),
     "utf8",
   );
-  const preludeMatch = dartSrc.match(
-    /String buildIsolatedWorkerPreludeJs\(\)\s*\{\s*return r'''([\s\S]*?)''';/,
+  const rustCspMatch = rustSrc.match(
+    /pub const NATIVE_WORKER_SCRIPT_CSP:\s*&str\s*=\s*"([^"]+)";/,
   );
-  assert(preludeMatch, "failed to extract buildIsolatedWorkerPreludeJs from worker_sandbox.dart");
-  const cspMatch = dartSrc.match(
-    /const String kNativeWorkerScriptCsp =\s*((?:"[^"]*"\s*)+);/,
+  assert(
+    rustCspMatch,
+    "failed to extract NATIVE_WORKER_SCRIPT_CSP from apps/host/src-tauri/src/local_origin.rs",
   );
-  assert(cspMatch, "failed to extract kNativeWorkerScriptCsp from worker_sandbox.dart");
-  const nativeWorkerCsp = [...cspMatch[1].matchAll(/"([^"]*)"/g)]
-    .map((m) => m[1])
-    .join("");
-  return { preludeJs: preludeMatch[1], nativeWorkerCsp };
+  assert.equal(
+    rustCspMatch[1],
+    NATIVE_WORKER_SCRIPT_CSP,
+    "Rust local_origin.rs and TypeScript workerSandbox.ts NATIVE_WORKER_SCRIPT_CSP must match byte-for-byte",
+  );
+  return { preludeJs, nativeWorkerCsp: NATIVE_WORKER_SCRIPT_CSP };
 }
 
-function buildWebBootstrapSrcdoc({ bootNonce, attachNonce, workerId, preludeJs }) {
-  const csp = [
-    "default-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-    `script-src 'nonce-${bootNonce}' blob: 'wasm-unsafe-eval'`,
-    "worker-src blob:",
-    "child-src blob:",
-    "connect-src 'none'",
-    "frame-src 'none'",
-    "object-src 'none'",
-  ].join("; ") + ";";
-
-  const cfg = JSON.stringify({ attachNonce, workerId });
-  const preludeJson = JSON.stringify(preludeJs);
-  const js = `
-(function(cfg, preludeSource) {
-  'use strict';
-  try { if (document.currentScript) document.currentScript.remove(); } catch (_) {}
-  const ctrlCh = new MessageChannel();
-  const ctrlPort = ctrlCh.port1;
-  let worker = null;
-  let preludeUrl = null;
-  let terminated = false;
-  function revokePreludeUrl() {
-    if (!preludeUrl) return;
-    const u = preludeUrl;
-    preludeUrl = null;
-    try { URL.revokeObjectURL(u); } catch (_) {}
-  }
-  function killWorker() {
-    if (terminated) return;
-    terminated = true;
-    revokePreludeUrl();
-    const w = worker;
-    worker = null;
-    if (w) { try { w.terminate(); } catch (_) {} }
-    try { ctrlPort.postMessage({ type: 'spacekernel:worker-terminated', workerId: cfg.workerId }); } catch (_) {}
-    try { ctrlPort.close(); } catch (_) {}
-  }
-  ctrlPort.onmessage = function(ev) {
-    const msg = ev && ev.data;
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'spacekernel:worker-terminate') { killWorker(); return; }
-    if (msg.type === 'spacekernel:worker-start') {
-      if (terminated || worker) return;
-      const rpcPort = msg.rpcPort;
-      preludeUrl = URL.createObjectURL(new Blob([preludeSource], { type: 'text/javascript' }));
-      worker = new Worker(preludeUrl, { name: cfg.workerId });
-      worker.onmessage = function(wev) {
-        if (wev && wev.data && wev.data.type === 'spacekernel:prelude-loaded') {
-          revokePreludeUrl();
-          if (worker) worker.onmessage = null;
-        }
-      };
-      worker.onerror = function(errEv) {
-        revokePreludeUrl();
-        console.error('[boot worker.onerror]', errEv && errEv.message, errEv);
-      };
-      worker.postMessage({
-        type: 'spacekernel:worker-init',
-        port: rpcPort,
-        meta: msg.meta || {},
-        entryPath: msg.entryPath || '',
-        entryCode: msg.entryCode || '',
-        files: Array.isArray(msg.files) ? msg.files : [],
-      }, [rpcPort]);
-      ctrlPort.postMessage({ type: 'spacekernel:worker-spawned', workerId: cfg.workerId });
-    }
-  };
-  ctrlPort.start();
-  window.parent.postMessage({
-    type: 'spacekernel:worker-attach',
-    attachNonce: cfg.attachNonce,
-    workerId: cfg.workerId,
-  }, '*', [ctrlCh.port2]);
-})(${cfg}, ${preludeJson});
-`;
-  return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="${csp}" /><script nonce="${bootNonce}">${js.replace(/<\/(script)/gi, "<\\/$1")}</script></head><body></body></html>`;
+function buildWebBootstrapSrcdoc({ bootNonce, attachNonce, workerId }) {
+  return buildWebWorkerBootstrapHtml({
+    bootNonce,
+    attachNonce,
+    workerId,
+  });
 }
 
 async function startTempServer(handler) {

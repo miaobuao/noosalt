@@ -61,7 +61,7 @@ export class TauriHostBridge implements HostBridge {
     const response = await tauriInvoke<TauriInvokeResultWire>("host_invoke", {
       command,
       paramsJson: JSON.stringify(params),
-      binaryBase64: binary && binary.byteLength > 0 ? bytesToBase64(binary) : null,
+      binaryBase64: binary !== null ? bytesToBase64(binary) : null,
     });
     if (!response.ok) {
       throw new HostClientError(
@@ -71,7 +71,10 @@ export class TauriHostBridge implements HostBridge {
     }
     return {
       result: response.result as T,
-      binary: response.binaryBase64 ? base64ToBytes(response.binaryBase64) : null,
+      binary:
+        response.binaryBase64 !== undefined && response.binaryBase64 !== null
+          ? base64ToBytes(response.binaryBase64)
+          : null,
     };
   }
 

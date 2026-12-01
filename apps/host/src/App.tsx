@@ -1,16 +1,56 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { RefreshCw } from "lucide-solid";
 import { getMessages, resolveLocale } from "./i18n/index.ts";
+import {
+  AccountSwitcherDialog,
+  RemoveAccountDialog,
+  RenameAccountDialog,
+} from "./modals/AccountModals.tsx";
+import {
+  GovernanceConfirmDialog,
+  TrustedInviteDialog,
+} from "./modals/InviteAndGovernanceModals.tsx";
+import type {
+  GovernanceConfirmRequest,
+  HostPermissionConfirmRequest,
+  HostUiModalsDelegate,
+  OpenWithChoice,
+  PackageApprovalRequest,
+  PackageApprovalResult,
+  PermissionPromptRequest,
+  PermissionPromptResult,
+  PortalPickRequest,
+  PortalPickResult,
+  SaveAsRequest,
+  SaveAsResult,
+  TrustedInviteRequest,
+  TrustedInviteResult,
+} from "./modals/modalTypes.ts";
+import { OnboardingScreen } from "./modals/OnboardingScreen.tsx";
+import { PackageApprovalDialog } from "./modals/PackageModals.tsx";
+import { DevicesPairingDialog } from "./modals/PairingModals.tsx";
+import {
+  HostPermissionConfirmDialog,
+  PermissionGrantDialog,
+} from "./modals/PermissionGrantDialog.tsx";
+import {
+  OpenWithDialog,
+  PortalPickerDialog,
+  SaveAsDialog,
+  triggerBrowserDeviceFilePick,
+} from "./modals/PickerModals.tsx";
+import { SafeModeView } from "./modals/SafeModeView.tsx";
+import {
+  CreateSpaceDialog,
+  JoinSpaceDialog,
+  RemoveSpaceDialog,
+} from "./modals/SpaceModals.tsx";
 import { type PwaUpdateHandle, registerHostServiceWorker } from "./pwa/registerSw.ts";
 import {
   checkDesktopSelftestEnabled,
   runDesktopIsolationSelftest,
 } from "./selftest/desktopSelftest.ts";
-import { OnboardingScreen } from "./modals/OnboardingScreen.tsx";
-import { PermissionGrantDialog } from "./modals/PermissionGrantDialog.tsx";
-import { SafeModeView } from "./modals/SafeModeView.tsx";
 import { HostStage } from "./stage/HostStage.tsx";
-import type { PermissionPromptRequest, PermissionPromptResult } from "./stage/rpcDispatcher.ts";
 import {
   applyTokensToDocument,
   buildDesignTokens,
@@ -19,12 +59,16 @@ import {
   resolveEffectiveUiScale,
 } from "./theme/designTokens.ts";
 import { getHostBridge } from "./transport/hostBridge.ts";
-import type {
-  AccountsWorkspace,
-  ClientPreferences,
-  NodeStatus,
-  PermissionDecisionKind,
-  SpaceInfo,
+import {
+  type AccountSessionInfo,
+  type AccountsWorkspace,
+  type ClientErrorCode,
+  type ClientPreferences,
+  type HostAssetInfo,
+  HostClientError,
+  type NodeStatus,
+  type OpenResolutionInfo,
+  type SpaceInfo,
 } from "./transport/types.ts";
 
 function detectInitialSafeMode(): boolean {
@@ -62,12 +106,14 @@ export function App() {
   const bridge = getHostBridge();
 
   const [bootState, setBootState] = createSignal<"loading" | "ready" | "error">("loading");
+  const [bootErrorCode, setBootErrorCode] = createSignal<ClientErrorCode | null>(null);
   const [bootError, setBootError] = createSignal<string | null>(null);
-  const [rootDir, setRootDir] = createSignal("web-opfs");
+  const [rootDir, setRootDir] = createSignal("web-default");
   const [workspace, setWorkspace] = createSignal<AccountsWorkspace | null>(null);
   const [nodeId, setNodeId] = createSignal<number | null>(null);
   const [nodeStatus, setNodeStatus] = createSignal<NodeStatus | null>(null);
   const [spaces, setSpaces] = createSignal<SpaceInfo[]>([]);
+  const [hostAssets, setHostAssets] = createSignal<Record<string, HostAssetInfo>>({});
   const [preferences, setPreferences] = createSignal<ClientPreferences>(DEFAULT_PREFS);
   const [safeMode, setSafeMode] = createSignal(detectInitialSafeMode());
   const [systemDark, setSystemDark] = createSignal(detectSystemDark());
@@ -78,11 +124,48 @@ export function App() {
   const [updateAvailable, setUpdateAvailable] = createSignal(false);
   let pwaHandle: PwaUpdateHandle | null = null;
 
-  // Trusted Top-Layer permission prompt queue
-  const [activePermPrompt, setActivePermPrompt] = createSignal<{
+  // Trusted Top-Layer Modal States
+  const [permPrompt, setPermPrompt] = createSignal<{
     request: PermissionPromptRequest;
     resolve: (res: PermissionPromptResult) => void;
   } | null>(null);
+  const [hostPermConfirm, setHostPermConfirm] = createSignal<{
+    request: HostPermissionConfirmRequest;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+  const [packagePrompt, setPackagePrompt] = createSignal<{
+    request: PackageApprovalRequest;
+    resolve: (res: PackageApprovalResult | null) => void;
+  } | null>(null);
+  const [portalPickPrompt, setPortalPickPrompt] = createSignal<{
+    request: PortalPickRequest;
+    resolve: (res: PortalPickResult | null) => void;
+  } | null>(null);
+  const [openWithPrompt, setOpenWithPrompt] = createSignal<{
+    resolution: OpenResolutionInfo;
+    resolve: (res: OpenWithChoice | null) => void;
+  } | null>(null);
+  const [saveAsPrompt, setSaveAsPrompt] = createSignal<{
+    request: SaveAsRequest;
+    resolve: (res: SaveAsResult | null) => void;
+  } | null>(null);
+  const [invitePrompt, setInvitePrompt] = createSignal<{
+    request: TrustedInviteRequest;
+    resolve: (res: TrustedInviteResult | null) => void;
+  } | null>(null);
+  const [govConfirm, setGovConfirm] = createSignal<{
+    request: GovernanceConfirmRequest;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+
+  // Security action dialogs
+  const [createSpaceOpen, setCreateSpaceOpen] = createSignal(false);
+  const [joinSpaceOpen, setJoinSpaceOpen] = createSignal(false);
+  const [removeSpaceTarget, setRemoveSpaceTarget] = createSignal<SpaceInfo | null>(null);
+  const [accountSwitcherOpen, setAccountSwitcherOpen] = createSignal(false);
+  const [directRenameOpen, setDirectRenameOpen] = createSignal(false);
+  const [directRemoveOpen, setDirectRemoveOpen] = createSignal(false);
+  const [devicesPairingOpen, setDevicesPairingOpen] = createSignal(false);
 
   const isDark = createMemo(() => {
     const mode = preferences().themeMode;
@@ -115,6 +198,12 @@ export function App() {
     return list.find((s) => !s.isPersonal) ?? list[0] ?? null;
   });
 
+  const activeAccount = createMemo(() => {
+    const ws = workspace();
+    if (!ws) return null;
+    return ws.accounts.find((a) => a.accountId === ws.activeAccountId) ?? ws.accounts[0] ?? null;
+  });
+
   const appEnv = createMemo(() => {
     const status = nodeStatus();
     const userHex = status?.identity.kind === "unlocked" ? status.identity.userHex : null;
@@ -127,14 +216,31 @@ export function App() {
       viewportWidth: viewport().width,
       viewportHeight: viewport().height,
       surfacePrefs: preferences().surfacePrefs,
-      hostAssets: {},
+      hostAssets: hostAssets(),
       userHex,
       activeSpace: activeSpace(),
       availableSpaces: spaces(),
     });
   });
 
-  const hasActiveTopModal = createMemo(() => activePermPrompt() !== null);
+  const hasActiveTopModal = createMemo(
+    () =>
+      permPrompt() !== null ||
+      hostPermConfirm() !== null ||
+      packagePrompt() !== null ||
+      portalPickPrompt() !== null ||
+      openWithPrompt() !== null ||
+      saveAsPrompt() !== null ||
+      invitePrompt() !== null ||
+      govConfirm() !== null ||
+      createSpaceOpen() ||
+      joinSpaceOpen() ||
+      removeSpaceTarget() !== null ||
+      accountSwitcherOpen() ||
+      directRenameOpen() ||
+      directRemoveOpen() ||
+      devicesPairingOpen(),
+  );
 
   createEffect(() => {
     applyTokensToDocument(tokens(), isDark());
@@ -149,21 +255,54 @@ export function App() {
     }
   });
 
-  const refreshNodeState = async (activeNodeId: number) => {
+  const refreshNodeState = async (activeNodeId: number): Promise<SpaceInfo[]> => {
     const status = (await bridge.invoke<NodeStatus>("node_status", { nodeId: activeNodeId })).result;
     setNodeStatus(status);
     if (status.identity.kind === "unlocked") {
       const spaceList = (await bridge.invoke<SpaceInfo[]>("list_spaces", { nodeId: activeNodeId }))
         .result;
       setSpaces(spaceList);
-    } else {
+      return spaceList;
+    }
+    setSpaces([]);
+    return [];
+  };
+
+  const applyWorkspaceSnapshot = async (ws: AccountsWorkspace) => {
+    setWorkspace(ws);
+    setPreferences(ws.preferences);
+    setHostAssets({});
+    const active =
+      ws.accounts.find((a) => a.accountId === ws.activeAccountId) ?? ws.accounts[0] ?? null;
+    if (active && active.nodeState.kind === "open") {
+      setBootError(null);
+      setBootErrorCode(null);
+      setNodeId(active.nodeState.nodeId);
+      await refreshNodeState(active.nodeState.nodeId);
+      setBootState("ready");
+    } else if (active && active.nodeState.kind === "failed") {
+      setNodeId(null);
+      setNodeStatus(null);
       setSpaces([]);
+      setBootErrorCode(active.nodeState.error.code);
+      setBootError(
+        active.nodeState.error.code === "StorageBusy"
+          ? messages().storageBusyMessage
+          : `${active.nodeState.error.code}: ${active.nodeState.error.message}`,
+      );
+      setBootState("error");
+    } else {
+      setNodeId(null);
+      setNodeStatus(null);
+      setSpaces([]);
+      setBootState("ready");
     }
   };
 
   const bootWorkspace = async () => {
     setBootState("loading");
     setBootError(null);
+    setBootErrorCode(null);
     try {
       await bridge.init();
       const dir = await bridge.defaultRootDir();
@@ -173,21 +312,16 @@ export function App() {
           rootDir: dir,
         })
       ).result;
-      setWorkspace(ws);
-      setPreferences(ws.preferences);
-
-      const active =
-        ws.accounts.find((a) => a.accountId === ws.activeAccountId) ?? ws.accounts[0] ?? null;
-      if (active && active.nodeState.kind === "open") {
-        setNodeId(active.nodeState.nodeId);
-        await refreshNodeState(active.nodeState.nodeId);
-      } else if (active && active.nodeState.kind === "failed") {
-        setBootError(`${active.nodeState.error.code}: ${active.nodeState.error.message}`);
-        setSafeMode(true);
-      }
-      setBootState("ready");
+      await applyWorkspaceSnapshot(ws);
     } catch (err) {
-      setBootError(err instanceof Error ? err.message : String(err));
+      if (err instanceof HostClientError) {
+        setBootErrorCode(err.code);
+        setBootError(
+          err.code === "StorageBusy" ? messages().storageBusyMessage : err.message,
+        );
+      } else {
+        setBootError(err instanceof Error ? err.message : String(err));
+      }
       setBootState("error");
     }
   };
@@ -218,25 +352,148 @@ export function App() {
     void handleUpdatePreferences({ ...preferences(), locale: nextLocale });
   };
 
-  const handleRequestPermissionPrompt = (
-    request: PermissionPromptRequest,
-  ): Promise<PermissionPromptResult> => {
-    return new Promise((resolve) => {
-      setActivePermPrompt({ request, resolve });
+  const handleSwitchAccount = async (accountId: string) => {
+    await bridge.teardownForAccountSwitch?.().catch(() => {});
+    setNodeId(null);
+    await bridge.invoke<string>("set_active_account", {
+      rootDir: rootDir(),
+      accountId,
     });
+    const ws = (
+      await bridge.invoke<AccountsWorkspace>("open_accounts_workspace", {
+        rootDir: rootDir(),
+      })
+    ).result;
+    await applyWorkspaceSnapshot(ws);
   };
 
-  const handlePermissionDecision = (decision: PermissionDecisionKind) => {
-    const current = activePermPrompt();
-    if (!current) return;
-    setActivePermPrompt(null);
-    current.resolve({ decision });
+  const handleAddAccount = async () => {
+    await bridge.teardownForAccountSwitch?.().catch(() => {});
+    setNodeId(null);
+    const created = (
+      await bridge.invoke<AccountSessionInfo>("create_account_slot", {
+        rootDir: rootDir(),
+      })
+    ).result;
+    await bridge.invoke<string>("set_active_account", {
+      rootDir: rootDir(),
+      accountId: created.accountId,
+    });
+    const ws = (
+      await bridge.invoke<AccountsWorkspace>("open_accounts_workspace", {
+        rootDir: rootDir(),
+      })
+    ).result;
+    await applyWorkspaceSnapshot(ws);
   };
 
-  const handleOpenSecurityAction = async (action: string) => {
-    if (action === "safe_mode" || action === "session_rescue") {
-      setSafeMode(true);
+  const handleRenameAccount = async (accountId: string, label: string | null) => {
+    await bridge.invoke<string | null>("rename_account", {
+      rootDir: rootDir(),
+      accountId,
+      label,
+    });
+    const ws = (
+      await bridge.invoke<AccountsWorkspace>("open_accounts_workspace", {
+        rootDir: rootDir(),
+      })
+    ).result;
+    setWorkspace(ws);
+  };
+
+  const handleRemoveAccount = async (accountId: string) => {
+    const wasActive = workspace()?.activeAccountId === accountId;
+    if (wasActive) {
+      await bridge.teardownForAccountSwitch?.().catch(() => {});
+      setNodeId(null);
     }
+    const ws = (
+      await bridge.invoke<AccountsWorkspace>("remove_account", {
+        rootDir: rootDir(),
+        accountId,
+      })
+    ).result;
+    if (wasActive) {
+      await applyWorkspaceSnapshot(ws);
+    } else {
+      setWorkspace(ws);
+    }
+  };
+
+  const uiModals: HostUiModalsDelegate = {
+    requestPermissionPrompt: (request) =>
+      new Promise((resolve) => {
+        setPermPrompt({ request, resolve });
+      }),
+    confirmHostPermissionChange: (request) =>
+      new Promise((resolve) => {
+        setHostPermConfirm({ request, resolve });
+      }),
+    showPackageApproval: (request) =>
+      new Promise((resolve) => {
+        setPackagePrompt({ request, resolve });
+      }),
+    pickPortalHandles: async (request) => {
+      if (request.kind === "file" && request.source === "device") {
+        const files = await triggerBrowserDeviceFilePick(request.multiple);
+        return files && files.length > 0 ? { kind: "device", files } : null;
+      }
+      return new Promise((resolve) => {
+        setPortalPickPrompt({ request, resolve });
+      });
+    },
+    showOpenWithChooser: (resolution) =>
+      new Promise((resolve) => {
+        setOpenWithPrompt({ resolution, resolve });
+      }),
+    showSaveAs: (request) =>
+      new Promise((resolve) => {
+        setSaveAsPrompt({ request, resolve });
+      }),
+    showTrustedInvite: (request) =>
+      new Promise((resolve) => {
+        setInvitePrompt({ request, resolve });
+      }),
+    confirmGovernanceAction: (request) =>
+      new Promise((resolve) => {
+        setGovConfirm({ request, resolve });
+      }),
+    openSecurityAction: async (action, spaceHex) => {
+      if (action === "safe_mode" || action === "session_rescue") {
+        setSafeMode(true);
+        return;
+      }
+      if (action === "create_space") {
+        setCreateSpaceOpen(true);
+        return;
+      }
+      if (action === "join_space") {
+        setJoinSpaceOpen(true);
+        return;
+      }
+      if (action === "remove_space" && spaceHex) {
+        const target = spaces().find(
+          (s) => !s.isPersonal && s.spaceHex.toLowerCase() === spaceHex.toLowerCase(),
+        );
+        if (target) setRemoveSpaceTarget(target);
+        return;
+      }
+      if (action === "accounts") {
+        setAccountSwitcherOpen(true);
+        return;
+      }
+      if (action === "devices_pairing") {
+        setDevicesPairingOpen(true);
+        return;
+      }
+      if (action === "rename_account") {
+        setDirectRenameOpen(true);
+        return;
+      }
+      if (action === "remove_account") {
+        setDirectRemoveOpen(true);
+      }
+    },
   };
 
   onMount(() => {
@@ -263,10 +520,9 @@ export function App() {
       });
     }
 
-    // Expose safe diagnostic trigger for verifying Top-Layer modal + inert Stage behavior.
     const hostDebug = {
       openDemoPermissionModal: () =>
-        handleRequestPermissionPrompt({
+        uiModals.requestPermissionPrompt({
           pid: 1,
           appName: "Files",
           target: { kind: "httpEndpoint", scheme: "https", host: "example.com", port: 443 },
@@ -286,7 +542,13 @@ export function App() {
           openDemoModal: () => {
             void hostDebug.openDemoPermissionModal();
           },
-          closeDemoModal: () => handlePermissionDecision("deny"),
+          closeDemoModal: () => {
+            const cur = permPrompt();
+            if (cur) {
+              setPermPrompt(null);
+              cur.resolve({ decision: "deny" });
+            }
+          },
           enterSafeMode: () => setSafeMode(true),
         });
         return;
@@ -368,10 +630,20 @@ export function App() {
             }}
           >
             <h1 class="text-lg font-semibold">{messages().bootErrorTitle}</h1>
-            <p class="text-sm host-mono break-words" style={{ color: "var(--ui-error)" }}>
-              {bootError()}
+            <p class="text-sm break-words" style={{ color: "var(--ui-error)" }}>
+              {bootErrorCode() === "StorageBusy" ? messages().storageBusyMessage : bootError()}
             </p>
-            <div class="flex justify-end gap-2.5">
+            <div class="flex flex-wrap justify-end gap-2.5">
+              <Show when={(workspace()?.accounts.length ?? 0) > 1}>
+                <button
+                  type="button"
+                  class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
+                  style={{ "border-color": "var(--ui-border)" }}
+                  onClick={() => setAccountSwitcherOpen(true)}
+                >
+                  {messages().switchAccount}
+                </button>
+              </Show>
               <button
                 type="button"
                 class="px-4 h-9 rounded-xl text-sm font-medium border cursor-pointer"
@@ -419,49 +691,248 @@ export function App() {
         <OnboardingScreen
           bridge={bridge}
           nodeId={nodeId()!}
+          accounts={workspace()?.accounts ?? []}
           messages={messages()}
           isDark={isDark()}
           locale={resolvedLocale()}
           onToggleTheme={handleToggleTheme}
           onToggleLocale={handleToggleLocale}
           onEnterSafeMode={() => setSafeMode(true)}
+          onOpenAccountSwitcher={() => setAccountSwitcherOpen(true)}
+          onSwitchToAccount={handleSwitchAccount}
           onIdentityReady={async () => {
             const id = nodeId();
             if (id !== null) {
               await refreshNodeState(id);
             }
+            const ws = (
+              await bridge.invoke<AccountsWorkspace>("open_accounts_workspace", {
+                rootDir: rootDir(),
+              })
+            ).result;
+            setWorkspace(ws);
           }}
         />
       </Show>
 
       <Show when={bootState() === "ready" && !safeMode() && isIdentityUnlocked() && nodeId() !== null}>
-        <HostStage
-          bridge={bridge}
-          nodeId={nodeId()!}
-          rootDir={rootDir()}
-          inert={hasActiveTopModal()}
-          isDark={isDark()}
-          tokens={tokens()}
-          appEnv={appEnv()}
-          preferences={preferences()}
-          spaces={spaces()}
-          nodeStatus={nodeStatus()}
-          onUpdatePreferences={handleUpdatePreferences}
-          onRequestPermissionPrompt={handleRequestPermissionPrompt}
-          onOpenSecurityAction={handleOpenSecurityAction}
-          onSpacesDirty={() => {
-            const id = nodeId();
-            if (id !== null) {
-              void refreshNodeState(id);
-            }
-          }}
-        />
+        <Show when={nodeId()} keyed>
+          {(activeNodeId) => (
+            <HostStage
+              bridge={bridge}
+              nodeId={activeNodeId}
+              rootDir={rootDir()}
+              workspace={workspace()}
+              inert={hasActiveTopModal()}
+              safeMode={false}
+              isDark={isDark()}
+              effectiveUiScale={effectiveUiScale()}
+              tokens={tokens()}
+              appEnv={appEnv()}
+              preferences={preferences()}
+              spaces={spaces()}
+              nodeStatus={nodeStatus()}
+              onUpdatePreferences={handleUpdatePreferences}
+              onSpacesDirty={async () => refreshNodeState(activeNodeId)}
+              onHostAssetUpdated={(slot, asset) => {
+                setHostAssets((prev) => {
+                  const cur = prev[slot] ?? null;
+                  if (asset === null && cur === null) return prev;
+                  if (
+                    asset !== null &&
+                    cur !== null &&
+                    cur.revision === asset.revision &&
+                    cur.sizeBytes === asset.sizeBytes &&
+                    cur.mime === asset.mime &&
+                    cur.fileName === asset.fileName
+                  ) {
+                    return prev;
+                  }
+                  const next = { ...prev };
+                  if (asset) next[slot] = asset;
+                  else delete next[slot];
+                  return next;
+                });
+              }}
+              onSafeModeTriggered={() => setSafeMode(true)}
+              uiModals={uiModals}
+            />
+          )}
+        </Show>
       </Show>
 
+      {/* Trusted Top-Layer Host Modals */}
       <PermissionGrantDialog
-        request={activePermPrompt()?.request ?? null}
+        request={permPrompt()?.request ?? null}
+        spaces={spaces()}
         messages={messages()}
-        onDecide={handlePermissionDecision}
+        onDecide={(res) => {
+          const cur = permPrompt();
+          if (!cur) return;
+          setPermPrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <HostPermissionConfirmDialog
+        request={hostPermConfirm()?.request ?? null}
+        messages={messages()}
+        onResolve={(ok) => {
+          const cur = hostPermConfirm();
+          if (!cur) return;
+          setHostPermConfirm(null);
+          cur.resolve(ok);
+        }}
+      />
+
+      <PackageApprovalDialog
+        request={packagePrompt()?.request ?? null}
+        spaces={spaces()}
+        messages={messages()}
+        onResolve={(res) => {
+          const cur = packagePrompt();
+          if (!cur) return;
+          setPackagePrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <PortalPickerDialog
+        request={portalPickPrompt()?.request ?? null}
+        bridge={bridge}
+        nodeId={nodeId()}
+        spaces={spaces()}
+        messages={messages()}
+        onResolve={(res) => {
+          const cur = portalPickPrompt();
+          if (!cur) return;
+          setPortalPickPrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <OpenWithDialog
+        resolution={openWithPrompt()?.resolution ?? null}
+        messages={messages()}
+        onResolve={(res) => {
+          const cur = openWithPrompt();
+          if (!cur) return;
+          setOpenWithPrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <SaveAsDialog
+        request={saveAsPrompt()?.request ?? null}
+        spaces={spaces()}
+        messages={messages()}
+        onResolve={(res) => {
+          const cur = saveAsPrompt();
+          if (!cur) return;
+          setSaveAsPrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <TrustedInviteDialog
+        request={invitePrompt()?.request ?? null}
+        messages={messages()}
+        onResolve={(res) => {
+          const cur = invitePrompt();
+          if (!cur) return;
+          setInvitePrompt(null);
+          cur.resolve(res);
+        }}
+      />
+
+      <GovernanceConfirmDialog
+        request={govConfirm()?.request ?? null}
+        messages={messages()}
+        onResolve={(ok) => {
+          const cur = govConfirm();
+          if (!cur) return;
+          setGovConfirm(null);
+          cur.resolve(ok);
+        }}
+      />
+
+      <CreateSpaceDialog
+        open={createSpaceOpen()}
+        messages={messages()}
+        onClose={() => setCreateSpaceOpen(false)}
+        onSubmit={async (name) => {
+          const nid = nodeId();
+          if (nid === null) return;
+          await bridge.invoke("create_space", { nodeId: nid, name });
+          await refreshNodeState(nid);
+        }}
+      />
+
+      <JoinSpaceDialog
+        open={joinSpaceOpen()}
+        messages={messages()}
+        onClose={() => setJoinSpaceOpen(false)}
+        onSubmit={async (bundleHex) => {
+          const nid = nodeId();
+          if (nid === null) return;
+          await bridge.invoke("claim_invitation", { nodeId: nid, bundleHex });
+          await refreshNodeState(nid);
+        }}
+      />
+
+      <RemoveSpaceDialog
+        spaceName={removeSpaceTarget()?.name ?? null}
+        messages={messages()}
+        onClose={() => setRemoveSpaceTarget(null)}
+        onConfirm={async () => {
+          const nid = nodeId();
+          const sp = removeSpaceTarget();
+          if (nid === null || !sp) return;
+          await bridge.invoke("remove_space", { nodeId: nid, spaceHex: sp.spaceHex });
+          await refreshNodeState(nid);
+        }}
+      />
+
+      <AccountSwitcherDialog
+        open={accountSwitcherOpen()}
+        workspace={workspace()}
+        messages={messages()}
+        onClose={() => setAccountSwitcherOpen(false)}
+        onSwitchAccount={handleSwitchAccount}
+        onAddAccount={handleAddAccount}
+        onRenameAccount={handleRenameAccount}
+        onRemoveAccount={handleRemoveAccount}
+      />
+
+      <RenameAccountDialog
+        open={directRenameOpen()}
+        initialLabel={activeAccount()?.label ?? ""}
+        messages={messages()}
+        onClose={() => setDirectRenameOpen(false)}
+        onSubmit={async (label) => {
+          const acct = activeAccount();
+          if (!acct) return;
+          await handleRenameAccount(acct.accountId, label);
+        }}
+      />
+
+      <RemoveAccountDialog
+        open={directRemoveOpen()}
+        messages={messages()}
+        onClose={() => setDirectRemoveOpen(false)}
+        onConfirm={async () => {
+          const acct = activeAccount();
+          if (!acct) return;
+          await handleRemoveAccount(acct.accountId);
+        }}
+      />
+
+      <DevicesPairingDialog
+        open={devicesPairingOpen()}
+        bridge={bridge}
+        nodeId={nodeId()}
+        messages={messages()}
+        onClose={() => setDevicesPairingOpen(false)}
       />
     </div>
   );

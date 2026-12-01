@@ -8,7 +8,7 @@ import {
   createIdentity,
   createSpaceViaFiles,
   fillCodeEditor,
-  fillFlutterTextBox,
+  fillHostTextBox,
   getBaseUrl,
   getWorkbenchAndFilesFrames,
   getWorkbenchFrame,
@@ -46,7 +46,7 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
   const { filesIframeEl, filesFrame } = await getWorkbenchAndFilesFrames(page, "Desktop Space");
   assert(
     (await page.getByRole("button", { name: "Desktop", exact: true }).count()) === 0,
-    "Legacy dual-track Desktop toggle must not exist in outer Flutter chrome",
+    "Legacy dual-track Desktop toggle must not exist in outer host chrome",
   );
   assert(
     (await workbenchIframeEl.getAttribute("sandbox")) === "allow-scripts",
@@ -215,7 +215,7 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
   await scratchEditor.locator("#saveBtn").click();
 
   await page.getByText("Save As").first().waitFor({ timeout: 15000 });
-  await fillFlutterTextBox(page, "scratch.txt", { nth: -1 });
+  await fillHostTextBox(page, "scratch.txt", { nth: -1 });
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await scratchEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 

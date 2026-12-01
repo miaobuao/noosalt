@@ -36,7 +36,6 @@ exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "space-os" },
   { allow = ["AGPL-3.0-only"], crate = "sys-apps" },
   { allow = ["AGPL-3.0-only"], crate = "node-bootstrap" },
-  { allow = ["AGPL-3.0-only"], crate = "gui-bridge" },
   { allow = ["AGPL-3.0-only"], crate = "host-wasm" },
   { allow = ["AGPL-3.0-only"], crate = "space-host" },
   # Unmodified weak file-level copyleft (MPL-2.0) crates required transitively by Tauri v2
@@ -48,13 +47,6 @@ exceptions = [
   { allow = ["MPL-2.0"], crate = "option-ext" },
 ]
 confidence-threshold = 0.8
-
-[[licenses.clarify]]
-name = "allo-isolate"
-expression = "Apache-2.0"
-license-files = [
-  { path = "LICENSE", hash = 0x475e5f61 },
-]
 
 [bans]
 multiple-versions = "allow"

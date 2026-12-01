@@ -56,6 +56,28 @@ export class CompositorStateMachine {
   private hostModalActive = false;
   private readonly grants = new Map<string, FocusGrant>();
   private readonly knownSurfaces = new Set<string>([CompositorStateMachine.SEAT_WM]);
+  private wmCrashTimestamps: number[] = [];
+
+  recordWmCrash(nowMs = Date.now()): boolean {
+    const windowMs = 30_000;
+    this.wmCrashTimestamps = this.wmCrashTimestamps.filter((t) => nowMs - t <= windowMs);
+    this.wmCrashTimestamps.push(nowMs);
+    return this.wmCrashTimestamps.length >= 2;
+  }
+
+  issueWmInteractiveGrant(nowMs = Date.now()): FocusGrant {
+    const id = `fg-wm-${this.controlEpoch}-${this.nextGrantNum++}`;
+    const grant: FocusGrant = {
+      id,
+      kind: "wmInteractive",
+      targetSurfaceId: CompositorStateMachine.SEAT_WM,
+      issuedEpoch: this.seatInteractionEpoch,
+      expiresAtMs: nowMs + CompositorStateMachine.GRANT_TTL_MS,
+      consumed: false,
+    };
+    this.grants.set(id, grant);
+    return grant;
+  }
 
   getControlEpoch(): number {
     return this.controlEpoch;
