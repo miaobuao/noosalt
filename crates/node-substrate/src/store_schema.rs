@@ -11,8 +11,9 @@ use bytes::Bytes;
 use replica_kernel::{
     AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, Decoder, DeviceIdentity,
     DomainControlId, Encoder, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
-    LocalWorkReason, MAX_MERGEABLE_PARENTS, ObjectHeadStateV1, ObjectId, ObjectNonce, PhaseSecret,
-    RecordId, RecordMetaV1, SchemaVersion, SignedRecordV1, SymmetricKey, UserId, WireValue,
+    LocalWorkReason, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ManifestBranchRef,
+    ObjectHeadCoreV1, ObjectId, ObjectNonce, PhaseSecret, RecordId, RecordMetaV1, RefScope,
+    RetentionRef, SchemaVersion, SignedRecordV1, SubkeyId, SymmetricKey, UserId, WireValue,
     aead_decrypt, aead_encrypt, derive_content_hash, domain_separated_hash,
 };
 use zeroize::Zeroizing;
@@ -39,6 +40,12 @@ pub(crate) enum KernelBucket {
     KeyShards = 12,
     SealedLocalKv = 13,
     RejectedRecords = 14,
+    ObjectGenesis = 15,
+    ObjectTips = 16,
+    ObjectActiveRefs = 17,
+    TreeBlobOwners = 18,
+    PendingManifestIndex = 19,
+    RecordHeightIndex = 20,
 }
 
 pub(crate) const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
@@ -64,18 +71,59 @@ pub(crate) const NS_SEALED_LOCAL_KV: KvNamespace =
     KvNamespace::Kernel(KernelBucket::SealedLocalKv as u8);
 pub(crate) const NS_REJECTED_RECORDS: KvNamespace =
     KvNamespace::Kernel(KernelBucket::RejectedRecords as u8);
+pub(crate) const NS_OBJECT_GENESIS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::ObjectGenesis as u8);
+pub(crate) const NS_OBJECT_TIPS: KvNamespace = KvNamespace::Kernel(KernelBucket::ObjectTips as u8);
+pub(crate) const NS_OBJECT_ACTIVE_REFS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::ObjectActiveRefs as u8);
+pub(crate) const NS_TREE_BLOB_OWNERS: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::TreeBlobOwners as u8);
+pub(crate) const NS_PENDING_MANIFEST_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::PendingManifestIndex as u8);
+pub(crate) const NS_RECORD_HEIGHT_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::RecordHeightIndex as u8);
+
+/// Exhaustive list of every kernel KV namespace checked by empty-store detection.
+pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
+    NS_META,
+    NS_USERS,
+    NS_DOMAINS,
+    NS_PHASE_SECRETS,
+    NS_OBJECTS,
+    NS_RECORDS,
+    NS_PHASE_RECORDS,
+    NS_RECORD_INDEX,
+    NS_BLOB_REFCOUNTS,
+    NS_PENDING_DEPS,
+    NS_LOCAL_WORKS,
+    NS_RETENTION_PINS,
+    NS_KEY_SHARDS,
+    NS_SEALED_LOCAL_KV,
+    NS_REJECTED_RECORDS,
+    NS_OBJECT_GENESIS,
+    NS_OBJECT_TIPS,
+    NS_OBJECT_ACTIVE_REFS,
+    NS_TREE_BLOB_OWNERS,
+    NS_PENDING_MANIFEST_INDEX,
+    NS_RECORD_HEIGHT_INDEX,
+];
 
 pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
 pub(crate) const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
 pub(crate) const META_KEY_KERNEL_STORE_VERSION: &[u8] = b"kernel_store_version";
 pub(crate) const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
 pub(crate) const META_KEY_PHYSICAL_QUOTA_BYTES: &[u8] = b"physical_quota_bytes_v1";
+pub(crate) const META_KEY_PHYSICAL_BLOB_BYTES: &[u8] = b"physical_blob_bytes_v1";
 
 const AAD_SEALED_DEVICE: &[u8] = b"spacekernel/substrate/sealed-device/v1";
 const AAD_SEALED_LOCAL_KV: &[u8] = b"spacekernel/substrate/local-kv/v1";
 const AAD_PHASE_SECRET: &[u8] = b"spacekernel/substrate/phase-secret/v1";
 const AAD_OBJECT_HEAD: &[u8] = b"spacekernel/substrate/object-head/v1";
+const AAD_OBJECT_ACTIVE_REFS: &[u8] = b"spacekernel/substrate/object-active-refs/v1";
+const AAD_PENDING_MANIFEST: &[u8] = b"spacekernel/substrate/pending-manifest/v1";
 const MAC_RECORD_ROW: &[u8] = b"spacekernel/substrate/record-row-mac/v1";
+const MAC_OBJECT_GENESIS: &[u8] = b"spacekernel/substrate/object-genesis-mac/v1";
+const MAC_OBJECT_TIP: &[u8] = b"spacekernel/substrate/object-tip-mac/v1";
 
 pub(crate) const MAX_COALESCED_ADMIT_BATCH: usize = 64;
 
@@ -312,6 +360,108 @@ pub(crate) fn key_shard_prefix(domain: AccessDomainId, phase: DomainControlId) -
     k
 }
 
+pub(crate) fn object_active_ref_key(
+    domain: AccessDomainId,
+    object: ObjectId,
+    scope: RefScope,
+    record_id: RecordId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(129);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    match scope {
+        RefScope::Object => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 32]);
+        }
+        RefScope::Subkey(sid) => {
+            k.push(1);
+            k.extend_from_slice(sid.as_bytes());
+        }
+    }
+    k.extend_from_slice(record_id.as_bytes());
+    k
+}
+
+pub(crate) fn parse_object_active_ref_key(
+    key: &[u8],
+) -> Result<(AccessDomainId, ObjectId, RefScope, RecordId), NodeError> {
+    if key.len() != 129 {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt object active ref key length".into(),
+        )));
+    }
+    let mut d = [0u8; 32];
+    let mut o = [0u8; 32];
+    let mut s = [0u8; 32];
+    let mut r = [0u8; 32];
+    d.copy_from_slice(&key[0..32]);
+    o.copy_from_slice(&key[32..64]);
+    s.copy_from_slice(&key[65..97]);
+    r.copy_from_slice(&key[97..129]);
+    let scope = match key[64] {
+        0 if s == [0u8; 32] => RefScope::Object,
+        1 => RefScope::Subkey(SubkeyId::from_bytes(s)),
+        _ => {
+            return Err(NodeError::Hal(HalError::Corrupt(
+                "corrupt object active ref scope tag".into(),
+            )));
+        }
+    };
+    Ok((
+        AccessDomainId::from_bytes(d),
+        ObjectId::from_bytes(o),
+        scope,
+        RecordId::from_bytes(r),
+    ))
+}
+
+pub(crate) fn record_height_index_key(
+    domain: AccessDomainId,
+    object: ObjectId,
+    causal_height: u64,
+    record_id: RecordId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(104);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k.extend_from_slice(&causal_height.to_be_bytes());
+    k.extend_from_slice(record_id.as_bytes());
+    k
+}
+
+pub(crate) fn parse_record_height_index_key(
+    key: &[u8],
+) -> Result<(AccessDomainId, ObjectId, u64, RecordId), NodeError> {
+    if key.len() != 104 {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt record height index key length".into(),
+        )));
+    }
+    let mut d = [0u8; 32];
+    let mut o = [0u8; 32];
+    let mut h = [0u8; 8];
+    let mut r = [0u8; 32];
+    d.copy_from_slice(&key[0..32]);
+    o.copy_from_slice(&key[32..64]);
+    h.copy_from_slice(&key[64..72]);
+    r.copy_from_slice(&key[72..104]);
+    Ok((
+        AccessDomainId::from_bytes(d),
+        ObjectId::from_bytes(o),
+        u64::from_be_bytes(h),
+        RecordId::from_bytes(r),
+    ))
+}
+
+pub(crate) fn tree_blob_owner_key(domain: AccessDomainId, chunk: BlobChunkId) -> Vec<u8> {
+    blob_refcount_key(domain, chunk)
+}
+
+pub(crate) fn pending_manifest_key(domain: AccessDomainId, chunk: BlobChunkId) -> Vec<u8> {
+    blob_refcount_key(domain, chunk)
+}
+
 // ==================== Row-Level AEAD & MAC Authentication ====================
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -473,12 +623,12 @@ fn object_head_aad(store_id: &[u8; 32], domain: AccessDomainId, object: ObjectId
     )
 }
 
-/// Seals one `ObjectHeadStateV1` row under `(master_key, store_id, domain, object)` AEAD.
+/// Seals one fixed-size `ObjectHeadCoreV1` row under `(master_key, store_id, domain, object)` AEAD.
 pub(crate) fn seal_object_head_row(
     master_key: &[u8; 32],
     store_id: &[u8; 32],
     nonce: [u8; 24],
-    head: &ObjectHeadStateV1,
+    head: &ObjectHeadCoreV1,
 ) -> Result<Bytes, NodeError> {
     let key = SymmetricKey::from_bytes(*master_key);
     let aad = object_head_aad(store_id, head.domain, head.object);
@@ -499,7 +649,7 @@ pub(crate) fn unseal_object_head_row(
     expected_domain: AccessDomainId,
     expected_object: ObjectId,
     bytes: &[u8],
-) -> Result<ObjectHeadStateV1, NodeError> {
+) -> Result<ObjectHeadCoreV1, NodeError> {
     let mut dec = Decoder::new(bytes);
     dec.array(2).map_err(KernelError::from)?;
     SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
@@ -512,13 +662,257 @@ pub(crate) fn unseal_object_head_row(
             "corrupt or transplanted object head row".into(),
         ))
     })?);
-    let head = ObjectHeadStateV1::from_canonical_bytes(&pt).map_err(KernelError::from)?;
+    let head = ObjectHeadCoreV1::from_canonical_bytes(&pt).map_err(KernelError::from)?;
     if head.domain != expected_domain || head.object != expected_object {
         return Err(NodeError::Hal(HalError::Corrupt(
             "object head row domain/object mismatch".into(),
         )));
     }
     Ok(head)
+}
+
+pub(crate) fn compute_object_genesis_mac(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+) -> Bytes {
+    let tag = domain_separated_hash(
+        MAC_OBJECT_GENESIS,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            record_id.as_bytes(),
+        ],
+    );
+    Bytes::copy_from_slice(&tag)
+}
+
+pub(crate) fn verify_object_genesis_mac(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+    raw: &[u8],
+) -> Result<(), NodeError> {
+    let actual: [u8; 32] = raw.try_into().map_err(|_| {
+        NodeError::Hal(HalError::Corrupt(
+            "corrupt object genesis row mac length".into(),
+        ))
+    })?;
+    let expected = domain_separated_hash(
+        MAC_OBJECT_GENESIS,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            record_id.as_bytes(),
+        ],
+    );
+    if !ct_eq_32(&actual, &expected) {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt object genesis row mac mismatch".into(),
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn compute_object_tip_mac(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+) -> Bytes {
+    let tag = domain_separated_hash(
+        MAC_OBJECT_TIP,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            record_id.as_bytes(),
+        ],
+    );
+    Bytes::copy_from_slice(&tag)
+}
+
+pub(crate) fn verify_object_tip_mac(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    record_id: RecordId,
+    raw: &[u8],
+) -> Result<(), NodeError> {
+    let actual: [u8; 32] = raw.try_into().map_err(|_| {
+        NodeError::Hal(HalError::Corrupt(
+            "corrupt object tip row mac length".into(),
+        ))
+    })?;
+    let expected = domain_separated_hash(
+        MAC_OBJECT_TIP,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            record_id.as_bytes(),
+        ],
+    );
+    if !ct_eq_32(&actual, &expected) {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt object tip row mac mismatch".into(),
+        )));
+    }
+    Ok(())
+}
+
+fn object_active_refs_aad(
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    scope: RefScope,
+    record_id: RecordId,
+) -> [u8; 32] {
+    let scope_bytes = scope.to_canonical_bytes();
+    domain_separated_hash(
+        AAD_OBJECT_ACTIVE_REFS,
+        &[
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            &scope_bytes,
+            record_id.as_bytes(),
+        ],
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row-level AEAD binds master_key, store_id, full composite key, nonce, and refs"
+)]
+pub(crate) fn seal_active_refs_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    scope: RefScope,
+    record_id: RecordId,
+    nonce: [u8; 24],
+    refs: &[RetentionRef],
+) -> Result<Bytes, NodeError> {
+    let mut pt_enc = Encoder::default();
+    pt_enc.array(refs.len() as u64);
+    for r in refs {
+        r.encode(&mut pt_enc);
+    }
+    let pt = Zeroizing::new(pt_enc.into_bytes());
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = object_active_refs_aad(store_id, domain, object, scope, record_id);
+    let boxed =
+        aead_encrypt(&key, ObjectNonce::from_bytes(nonce), &aad, &pt).map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(Bytes::from(enc.into_bytes()))
+}
+
+pub(crate) fn unseal_active_refs_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    scope: RefScope,
+    record_id: RecordId,
+    bytes: &[u8],
+) -> Result<Vec<RetentionRef>, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = object_active_refs_aad(store_id, domain, object, scope, record_id);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(|_| {
+        NodeError::Hal(HalError::Corrupt(
+            "corrupt or transplanted object active refs row".into(),
+        ))
+    })?);
+    let mut pt_dec = Decoder::new(&pt);
+    let len = pt_dec
+        .bounded_array_len_max(MAX_RETAINED_REFS_PER_RECORD)
+        .map_err(KernelError::from)?;
+    let mut out = Vec::new();
+    for _ in 0..len {
+        out.push(RetentionRef::decode(&mut pt_dec).map_err(KernelError::from)?);
+    }
+    pt_dec.finish().map_err(KernelError::from)?;
+    Ok(out)
+}
+
+fn pending_manifest_aad(
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    chunk_id: BlobChunkId,
+) -> [u8; 32] {
+    domain_separated_hash(
+        AAD_PENDING_MANIFEST,
+        &[store_id, domain.as_bytes(), chunk_id.as_bytes()],
+    )
+}
+
+pub(crate) fn seal_pending_manifest_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    nonce: [u8; 24],
+    branch_ref: &ManifestBranchRef,
+) -> Result<Bytes, NodeError> {
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = pending_manifest_aad(store_id, domain, branch_ref.chunk_id());
+    let pt = Zeroizing::new(branch_ref.to_canonical_bytes());
+    let boxed =
+        aead_encrypt(&key, ObjectNonce::from_bytes(nonce), &aad, &pt).map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(Bytes::from(enc.into_bytes()))
+}
+
+pub(crate) fn unseal_pending_manifest_row(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    expected_chunk_id: BlobChunkId,
+    bytes: &[u8],
+) -> Result<ManifestBranchRef, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = SymmetricKey::from_bytes(*master_key);
+    let aad = pending_manifest_aad(store_id, domain, expected_chunk_id);
+    let pt = Zeroizing::new(aead_decrypt(&key, &boxed, &aad).map_err(|_| {
+        NodeError::Hal(HalError::Corrupt(
+            "corrupt or transplanted pending manifest row".into(),
+        ))
+    })?);
+    let branch_ref = ManifestBranchRef::from_canonical_bytes(&pt).map_err(KernelError::from)?;
+    if branch_ref.chunk_id() != expected_chunk_id || branch_ref.domain_id() != domain {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "pending manifest row binding mismatch".into(),
+        )));
+    }
+    Ok(branch_ref)
 }
 
 /// Authenticated row persisted in `NS_RECORDS[(domain, object, record_id)]`.

@@ -29,11 +29,6 @@ pub const MAX_RETAINED_REFS_PER_RECORD: usize = 64;
 pub const MAX_MERGEABLE_PARENTS: u16 = 64;
 pub const MAX_LOG_PARENTS: u8 = 8;
 
-/// Local persisted row decode bounds for `ObjectHeadStateV1` (per-object; no global object cap).
-pub const MAX_OBJECT_GENESIS_IDS: usize = 4_096;
-pub const MAX_OBJECT_HEAD_TIPS: usize = 65_536;
-pub const MAX_OBJECT_HEAD_ACTIVE_SCOPES: usize = 65_536;
-
 const PURPOSE_SIGNED_RECORD: &[u8] = b"spacekernel/signed-record/v1";
 
 /// Validated object-level immutable flags (rejects unknown reserved bits on construction & decode).
@@ -1047,8 +1042,94 @@ impl WireValue for RecordMetaV1 {
 }
 
 /// Compact per-object head state persisted as one independent row per `(domain, object)` in
-/// `node-substrate` (size is strictly $O(\text{tips} + \text{active\_scopes})$, independent of
-/// historical record count and imposing zero global object-count ceiling).
+/// Fixed-size per-object core metadata persisted in `NS_OBJECTS[(domain, object)]`.
+/// Unbounded per-object sets (`genesis_record_ids`, `tips`, `active_refs`) live in dedicated
+/// normalized KV sub-buckets so single-row serialization never imposes a per-object ceiling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectHeadCoreV1 {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub genesis: ObjectGenesisV1,
+    pub canonical_genesis_id: RecordId,
+    pub genesis_active_ref_id: Option<RecordId>,
+    pub genesis_count: u64,
+    pub admitted_count: u64,
+}
+
+impl ObjectHeadCoreV1 {
+    pub const fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub const fn object(&self) -> ObjectId {
+        self.object
+    }
+
+    pub const fn genesis(&self) -> &ObjectGenesisV1 {
+        &self.genesis
+    }
+
+    pub const fn canonical_genesis_id(&self) -> RecordId {
+        self.canonical_genesis_id
+    }
+
+    pub const fn genesis_active_ref_id(&self) -> Option<RecordId> {
+        self.genesis_active_ref_id
+    }
+
+    pub const fn genesis_count(&self) -> u64 {
+        self.genesis_count
+    }
+
+    pub const fn admitted_count(&self) -> u64 {
+        self.admitted_count
+    }
+
+    pub const fn has_non_genesis(&self) -> bool {
+        self.admitted_count > self.genesis_count
+    }
+}
+
+impl WireValue for ObjectHeadCoreV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(8);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        self.object.encode(encoder);
+        self.genesis.encode(encoder);
+        self.canonical_genesis_id.encode(encoder);
+        encoder.option(self.genesis_active_ref_id.as_ref());
+        encoder.unsigned(self.genesis_count);
+        encoder.unsigned(self.admitted_count);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(8)?;
+        SchemaVersion::decode(decoder)?;
+        let domain = AccessDomainId::decode(decoder)?;
+        let object = ObjectId::decode(decoder)?;
+        let genesis = ObjectGenesisV1::decode(decoder)?;
+        let canonical_genesis_id = RecordId::decode(decoder)?;
+        let genesis_active_ref_id = decoder.option()?;
+        let genesis_count = decoder.unsigned()?;
+        let admitted_count = decoder.unsigned()?;
+        if genesis_count == 0 || admitted_count < genesis_count {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            domain,
+            object,
+            genesis,
+            canonical_genesis_id,
+            genesis_active_ref_id,
+            genesis_count,
+            admitted_count,
+        })
+    }
+}
+
+/// Assembled in-memory per-object head summary (reconstructed from normalized KV rows or
+/// maintained directly in `MemoryReplica`). Never serialized into a single KV row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectHeadStateV1 {
     pub domain: AccessDomainId,
@@ -1087,6 +1168,62 @@ impl ObjectHeadStateV1 {
 
     pub const fn admitted_count(&self) -> u64 {
         self.admitted_count
+    }
+
+    pub fn core(&self) -> ObjectHeadCoreV1 {
+        let canonical_genesis_id = self
+            .genesis_record_ids
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or_else(|| RecordId::from_bytes([0u8; 32]));
+        let genesis_active_ref_id = self
+            .genesis_record_ids
+            .iter()
+            .copied()
+            .find(|gid| self.active_refs.contains_key(&(RefScope::Object, *gid)));
+        ObjectHeadCoreV1 {
+            domain: self.domain,
+            object: self.object,
+            genesis: self.genesis.clone(),
+            canonical_genesis_id,
+            genesis_active_ref_id,
+            genesis_count: self.genesis_record_ids.len() as u64,
+            admitted_count: self.admitted_count,
+        }
+    }
+
+    pub fn from_first_accept_delta(delta: &RecordAcceptDelta) -> Self {
+        let mut head = Self {
+            domain: delta.updated_core.domain,
+            object: delta.updated_core.object,
+            genesis: delta.updated_core.genesis.clone(),
+            genesis_record_ids: BTreeSet::new(),
+            tips: BTreeSet::new(),
+            active_refs: BTreeMap::new(),
+            admitted_count: 0,
+        };
+        head.apply_accept_delta(delta);
+        head
+    }
+
+    pub fn apply_accept_delta(&mut self, delta: &RecordAcceptDelta) {
+        self.admitted_count = delta.updated_core.admitted_count;
+        if let Some(gid) = delta.genesis_added {
+            self.genesis_record_ids.insert(gid);
+        }
+        for rid in &delta.tips_removed {
+            self.tips.remove(rid);
+        }
+        for rid in &delta.tips_added {
+            self.tips.insert(*rid);
+        }
+        for key in &delta.active_refs_removed {
+            self.active_refs.remove(key);
+        }
+        if let Some((key, refs)) = &delta.active_refs_added {
+            self.active_refs.insert(*key, refs.clone());
+        }
     }
 
     pub fn live_causal_refs(&self) -> BTreeSet<RetentionRef> {
@@ -1139,98 +1276,6 @@ impl ObjectHeadStateV1 {
             }
         }
         out
-    }
-}
-
-impl WireValue for ObjectHeadStateV1 {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(8);
-        SchemaVersion.encode(encoder);
-        self.domain.encode(encoder);
-        self.object.encode(encoder);
-        self.genesis.encode(encoder);
-        encoder.array(self.genesis_record_ids.len() as u64);
-        for gid in &self.genesis_record_ids {
-            gid.encode(encoder);
-        }
-        encoder.array(self.tips.len() as u64);
-        for tid in &self.tips {
-            tid.encode(encoder);
-        }
-        encoder.array(self.active_refs.len() as u64);
-        for ((scope, rid), refs) in &self.active_refs {
-            encoder.array(3);
-            scope.encode(encoder);
-            rid.encode(encoder);
-            encoder.array(refs.len() as u64);
-            for r in refs {
-                r.encode(encoder);
-            }
-        }
-        encoder.unsigned(self.admitted_count);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(8)?;
-        SchemaVersion::decode(decoder)?;
-        let domain = AccessDomainId::decode(decoder)?;
-        let object = ObjectId::decode(decoder)?;
-        let genesis = ObjectGenesisV1::decode(decoder)?;
-
-        let g_len = decoder.bounded_array_len_max(MAX_OBJECT_GENESIS_IDS)?;
-        let mut genesis_record_ids = BTreeSet::new();
-        let mut prev_g: Option<RecordId> = None;
-        for _ in 0..g_len {
-            let gid = RecordId::decode(decoder)?;
-            if prev_g.is_some_and(|p| p >= gid) {
-                return Err(DecodeError::NonCanonical);
-            }
-            prev_g = Some(gid);
-            genesis_record_ids.insert(gid);
-        }
-
-        let t_len = decoder.bounded_array_len_max(MAX_OBJECT_HEAD_TIPS)?;
-        let mut tips = BTreeSet::new();
-        let mut prev_t: Option<RecordId> = None;
-        for _ in 0..t_len {
-            let tid = RecordId::decode(decoder)?;
-            if prev_t.is_some_and(|p| p >= tid) {
-                return Err(DecodeError::NonCanonical);
-            }
-            prev_t = Some(tid);
-            tips.insert(tid);
-        }
-
-        let a_len = decoder.bounded_array_len_max(MAX_OBJECT_HEAD_ACTIVE_SCOPES)?;
-        let mut active_refs = BTreeMap::new();
-        let mut prev_k: Option<(RefScope, RecordId)> = None;
-        for _ in 0..a_len {
-            decoder.array(3)?;
-            let scope = RefScope::decode(decoder)?;
-            let rid = RecordId::decode(decoder)?;
-            let key = (scope, rid);
-            if prev_k.is_some_and(|p| p >= key) {
-                return Err(DecodeError::NonCanonical);
-            }
-            prev_k = Some(key);
-            let r_len = decoder.bounded_array_len_max(MAX_RETAINED_REFS_PER_RECORD)?;
-            let mut refs = Vec::new();
-            for _ in 0..r_len {
-                refs.push(RetentionRef::decode(decoder)?);
-            }
-            active_refs.insert(key, refs);
-        }
-
-        let admitted_count = decoder.unsigned()?;
-        Ok(Self {
-            domain,
-            object,
-            genesis,
-            genesis_record_ids,
-            tips,
-            active_refs,
-            admitted_count,
-        })
     }
 }
 
@@ -1396,33 +1441,43 @@ pub fn validate_no_compression_flag(
 // ==================== Pure Single-Step Admission & Eviction ====================
 
 /// Minimal read-only context view supplied by the caller (`node-substrate` or test driver)
-/// for single-step synchronous record admission.
+/// for O(1) single-step synchronous record admission.
 pub struct AdmissionContextView<'a> {
     pub domain: Option<&'a DomainState>,
     pub parent_domain: Option<&'a DomainState>,
     pub author_user: Option<&'a UserControlState>,
     pub phase_secret: Option<&'a PhaseSecret>,
-    pub object_head: Option<&'a ObjectHeadStateV1>,
+    pub object_core: Option<&'a ObjectHeadCoreV1>,
     /// Prior admission state & scope of `record_id` itself if already known.
     pub existing_record_state: Option<(RecordAdmissionState, Option<RefScope>)>,
     /// Admission state for any known parent in `record.context.parents`.
     pub parent_states: &'a BTreeMap<RecordId, RecordAdmissionState>,
     /// Metadata for admitted parents in `record.context.parents` (at most 64).
     pub parent_metas: &'a BTreeMap<RecordId, RecordMetaV1>,
+    /// Current active retention refs ONLY for candidate superseded `(scope, parent_id)` entries
+    /// (at most `parents.len() + 1` entries — strictly O(1) w.r.t. total object size).
+    pub parent_active_refs: &'a BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>,
 }
 
-/// Structured state delta produced when a single record is admitted.
+/// Structured O(1) state delta produced when a single record is admitted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordAcceptDelta {
     pub record_id: RecordId,
     pub record: Box<SignedRecordV1>,
     pub plaintext: Box<RecordPlaintextV1>,
     pub meta: RecordMetaV1,
-    pub updated_head: ObjectHeadStateV1,
+    pub updated_core: ObjectHeadCoreV1,
+    pub genesis_added: Option<RecordId>,
+    pub tips_removed: Vec<RecordId>,
+    pub tips_added: Vec<RecordId>,
+    pub active_refs_removed: Vec<(RefScope, RecordId)>,
+    pub active_refs_added: Option<((RefScope, RecordId), Vec<RetentionRef>)>,
     pub superseded_parents: Vec<RecordId>,
     pub new_refs: Vec<RetentionRef>,
     /// Exact signed per-chunk refcount changes (`+1` added, `-1` superseded) for `NS_BLOB_REFCOUNTS`.
     pub blob_refcount_deltas: BTreeMap<BlobChunkId, i64>,
+    pub added_tree_roots: Vec<ManifestBranchRef>,
+    pub removed_tree_roots: Vec<ManifestBranchRef>,
     pub is_genesis_idempotent_replay: bool,
 }
 
@@ -1702,51 +1757,75 @@ pub fn verify_and_plan_accept(
                 same_domain_refs: same_domain_refs.clone(),
             };
 
-            if let Some(existing) = view.object_head {
+            if let Some(existing) = view.object_core {
                 if existing.genesis != *spec {
                     return AcceptPlan::Rejected {
                         record_id,
                         err: KernelError::InvalidGenesisBinding,
                     };
                 }
-                let mut updated_head = existing.clone();
-                let has_non_genesis =
-                    updated_head.admitted_count > (updated_head.genesis_record_ids.len() as u64);
-                updated_head.genesis_record_ids.insert(record_id);
-                updated_head.admitted_count = updated_head.admitted_count.saturating_add(1);
-                if !has_non_genesis
-                    && let Some(&canonical_tip) = updated_head.genesis_record_ids.iter().next()
-                {
-                    updated_head.tips.clear();
-                    updated_head.tips.insert(canonical_tip);
+                let has_non_genesis = existing.has_non_genesis();
+                let new_canonical = existing.canonical_genesis_id.min(record_id);
+                let mut tips_removed = Vec::new();
+                let mut tips_added = Vec::new();
+                if !has_non_genesis && new_canonical != existing.canonical_genesis_id {
+                    tips_removed.push(existing.canonical_genesis_id);
+                    tips_added.push(new_canonical);
                 }
+                let updated_core = ObjectHeadCoreV1 {
+                    domain: existing.domain,
+                    object: existing.object,
+                    genesis: existing.genesis.clone(),
+                    canonical_genesis_id: new_canonical,
+                    genesis_active_ref_id: existing.genesis_active_ref_id,
+                    genesis_count: existing.genesis_count.saturating_add(1),
+                    admitted_count: existing.admitted_count.saturating_add(1),
+                };
                 return AcceptPlan::Admit(Box::new(RecordAcceptDelta {
                     record_id,
                     record: Box::new(record),
                     plaintext: Box::new(plaintext),
                     meta,
-                    updated_head,
+                    updated_core,
+                    genesis_added: Some(record_id),
+                    tips_removed,
+                    tips_added,
+                    active_refs_removed: Vec::new(),
+                    active_refs_added: None,
                     superseded_parents: Vec::new(),
                     new_refs: Vec::new(),
                     blob_refcount_deltas: BTreeMap::new(),
+                    added_tree_roots: Vec::new(),
+                    removed_tree_roots: Vec::new(),
                     is_genesis_idempotent_replay: true,
                 }));
             }
 
-            let mut active_refs = BTreeMap::new();
             let mut blob_refcount_deltas = BTreeMap::new();
-            if !same_domain_refs.is_empty() {
+            let mut added_tree_roots = Vec::new();
+            let mut active_refs_added = None;
+            let genesis_active_ref_id = if !same_domain_refs.is_empty() {
                 add_blob_refcount_delta(&mut blob_refcount_deltas, &same_domain_refs, 1);
                 blob_refcount_deltas.retain(|_, v| *v != 0);
-                active_refs.insert((RefScope::Object, record_id), same_domain_refs.clone());
-            }
-            let updated_head = ObjectHeadStateV1 {
+                for r in &same_domain_refs {
+                    if let RetentionRef::Blob(blob) = r
+                        && let Some(root) = blob.tree_root()
+                    {
+                        added_tree_roots.push(root.clone());
+                    }
+                }
+                active_refs_added = Some(((RefScope::Object, record_id), same_domain_refs.clone()));
+                Some(record_id)
+            } else {
+                None
+            };
+            let updated_core = ObjectHeadCoreV1 {
                 domain: record.context.domain,
                 object: record.context.object,
                 genesis: spec.clone(),
-                genesis_record_ids: BTreeSet::from([record_id]),
-                tips: BTreeSet::from([record_id]),
-                active_refs,
+                canonical_genesis_id: record_id,
+                genesis_active_ref_id,
+                genesis_count: 1,
                 admitted_count: 1,
             };
             AcceptPlan::Admit(Box::new(RecordAcceptDelta {
@@ -1754,10 +1833,17 @@ pub fn verify_and_plan_accept(
                 record: Box::new(record),
                 plaintext: Box::new(plaintext),
                 meta,
-                updated_head,
+                updated_core,
+                genesis_added: Some(record_id),
+                tips_removed: Vec::new(),
+                tips_added: vec![record_id],
+                active_refs_removed: Vec::new(),
+                active_refs_added,
                 superseded_parents: Vec::new(),
                 new_refs: same_domain_refs,
                 blob_refcount_deltas,
+                added_tree_roots,
+                removed_tree_roots: Vec::new(),
                 is_genesis_idempotent_replay: false,
             }))
         }
@@ -1790,7 +1876,7 @@ pub fn verify_and_plan_accept(
                 };
             }
 
-            let Some(existing_head) = view.object_head else {
+            let Some(existing_core) = view.object_core else {
                 if !author_role.can_edit() {
                     return AcceptPlan::PendingTransient { record_id };
                 }
@@ -1802,7 +1888,7 @@ pub fn verify_and_plan_accept(
                 };
             };
 
-            let genesis = &existing_head.genesis;
+            let genesis = &existing_core.genesis;
             if let Err(err) = validate_no_compression_flag(
                 genesis.flags,
                 Some(payload),
@@ -1898,16 +1984,11 @@ pub fn verify_and_plan_accept(
                 };
             }
 
-            if scope == RefScope::Object {
-                for &gid in &existing_head.genesis_record_ids {
-                    if existing_head
-                        .active_refs
-                        .contains_key(&(RefScope::Object, gid))
-                        && !superseded_parents.contains(&gid)
-                    {
-                        superseded_parents.push(gid);
-                    }
-                }
+            if scope == RefScope::Object
+                && let Some(gid) = existing_core.genesis_active_ref_id
+                && !superseded_parents.contains(&gid)
+            {
+                superseded_parents.push(gid);
             }
 
             let same_domain_refs: Vec<RetentionRef> = plaintext
@@ -1920,29 +2001,56 @@ pub fn verify_and_plan_accept(
                 .cloned()
                 .collect();
 
-            let mut updated_head = existing_head.clone();
-            let mut blob_refcount_deltas = BTreeMap::new();
-            for &p in record.context.parents.iter() {
-                updated_head.tips.remove(&p);
+            let mut tips_removed: Vec<RecordId> = record.context.parents.iter().copied().collect();
+            if !tips_removed.contains(&existing_core.canonical_genesis_id) {
+                tips_removed.push(existing_core.canonical_genesis_id);
             }
-            for &gid in &updated_head.genesis_record_ids {
-                updated_head.tips.remove(&gid);
-            }
-            updated_head.tips.insert(record_id);
 
+            let mut blob_refcount_deltas = BTreeMap::new();
+            let mut active_refs_removed = Vec::new();
+            let mut removed_tree_roots = Vec::new();
             for &sup in &superseded_parents {
-                if let Some(old_refs) = updated_head.active_refs.remove(&(scope, sup)) {
-                    add_blob_refcount_delta(&mut blob_refcount_deltas, &old_refs, -1);
+                if let Some(old_refs) = view.parent_active_refs.get(&(scope, sup)) {
+                    add_blob_refcount_delta(&mut blob_refcount_deltas, old_refs, -1);
+                    for r in old_refs {
+                        if let RetentionRef::Blob(blob) = r
+                            && let Some(root) = blob.tree_root()
+                        {
+                            removed_tree_roots.push(root.clone());
+                        }
+                    }
+                    active_refs_removed.push((scope, sup));
                 }
             }
-            if !same_domain_refs.is_empty() {
+            let mut added_tree_roots = Vec::new();
+            let active_refs_added = if !same_domain_refs.is_empty() {
                 add_blob_refcount_delta(&mut blob_refcount_deltas, &same_domain_refs, 1);
-                updated_head
-                    .active_refs
-                    .insert((scope, record_id), same_domain_refs.clone());
-            }
+                for r in &same_domain_refs {
+                    if let RetentionRef::Blob(blob) = r
+                        && let Some(root) = blob.tree_root()
+                    {
+                        added_tree_roots.push(root.clone());
+                    }
+                }
+                Some(((scope, record_id), same_domain_refs.clone()))
+            } else {
+                None
+            };
             blob_refcount_deltas.retain(|_, v| *v != 0);
-            updated_head.admitted_count = updated_head.admitted_count.saturating_add(1);
+
+            let updated_core = ObjectHeadCoreV1 {
+                domain: existing_core.domain,
+                object: existing_core.object,
+                genesis: existing_core.genesis.clone(),
+                canonical_genesis_id: existing_core.canonical_genesis_id,
+                genesis_active_ref_id: if scope == RefScope::Object {
+                    None
+                } else {
+                    existing_core.genesis_active_ref_id
+                },
+                genesis_count: existing_core.genesis_count,
+                admitted_count: existing_core.admitted_count.saturating_add(1),
+            };
 
             let meta = RecordMetaV1 {
                 record_id,
@@ -1962,10 +2070,17 @@ pub fn verify_and_plan_accept(
                 record: Box::new(record),
                 plaintext: Box::new(plaintext),
                 meta,
-                updated_head,
+                updated_core,
+                genesis_added: None,
+                tips_removed,
+                tips_added: vec![record_id],
+                active_refs_removed,
+                active_refs_added,
                 superseded_parents,
                 new_refs: same_domain_refs,
                 blob_refcount_deltas,
+                added_tree_roots,
+                removed_tree_roots,
                 is_genesis_idempotent_replay: false,
             }))
         }
@@ -2341,7 +2456,7 @@ mod tests {
             meta
         );
 
-        let head = ObjectHeadStateV1 {
+        let core = ObjectHeadCoreV1 {
             domain: dom,
             object: oid,
             genesis: ObjectGenesisV1 {
@@ -2353,21 +2468,15 @@ mod tests {
                 creation_nonce: [0xAA; 32],
                 initial_content_root: None,
             },
-            genesis_record_ids: BTreeSet::from([rid]),
-            tips: BTreeSet::from([rid]),
-            active_refs: BTreeMap::from([(
-                (RefScope::Object, rid),
-                vec![RetentionRef::Object {
-                    domain: dom,
-                    object: ObjectId::from_bytes([9; 32]),
-                }],
-            )]),
+            canonical_genesis_id: rid,
+            genesis_active_ref_id: Some(rid),
+            genesis_count: 1,
             admitted_count: 1,
         };
-        let hbytes = head.to_canonical_bytes();
+        let hbytes = core.to_canonical_bytes();
         assert_eq!(
-            ObjectHeadStateV1::from_canonical_bytes(&hbytes).expect("decode head"),
-            head
+            ObjectHeadCoreV1::from_canonical_bytes(&hbytes).expect("decode core"),
+            core
         );
     }
 
@@ -2494,13 +2603,13 @@ mod tests {
         )
         .expect("r2");
 
-        let head = ObjectHeadStateV1 {
+        let core = ObjectHeadCoreV1 {
             domain: dom_id,
             object: oid,
             genesis: spec,
-            genesis_record_ids: BTreeSet::from([r0.record_id()]),
-            tips: BTreeSet::from([r1.record_id()]),
-            active_refs: BTreeMap::from([((RefScope::Object, r1.record_id()), Vec::new())]),
+            canonical_genesis_id: r0.record_id(),
+            genesis_active_ref_id: None,
+            genesis_count: 1,
             admitted_count: 2,
         };
         let r1_meta = RecordMetaV1 {
@@ -2517,15 +2626,17 @@ mod tests {
         };
         let parent_states = BTreeMap::from([(r1.record_id(), RecordAdmissionState::Admitted)]);
         let parent_metas = BTreeMap::from([(r1.record_id(), r1_meta)]);
+        let parent_active_refs = BTreeMap::new();
         let view = AdmissionContextView {
             domain: Some(&domain),
             parent_domain: None,
             author_user: users.get(&owner.user_id()),
             phase_secret: Some(&sec),
-            object_head: Some(&head),
+            object_core: Some(&core),
             existing_record_state: None,
             parent_states: &parent_states,
             parent_metas: &parent_metas,
+            parent_active_refs: &parent_active_refs,
         };
         let plan = verify_and_plan_accept(&view, r2_inverted, AdmissionOrigin::Remote);
         assert!(matches!(

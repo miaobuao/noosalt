@@ -2,7 +2,7 @@
 //! plus `NS_KEY_SHARDS` sharded HPKE storage and O(log S) user-range lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use bytes::Bytes;
 use replica_kernel::{
@@ -14,13 +14,15 @@ use replica_kernel::{
     can_user_edit_object, open_manifest_branch,
 };
 
-use crate::hal::{HalError, KvWriteOp};
-use crate::lifecycle::{LocalNode, NodeError};
+use crate::hal::{HalError, KeyRange, KvWriteOp, PageCursor};
+use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
 use crate::store_schema::{
-    NS_BLOB_REFCOUNTS, NS_KEY_SHARDS, NS_OBJECTS, NS_PHASE_RECORDS, NS_RECORD_INDEX, NS_RECORDS,
-    NS_REJECTED_RECORDS, StoredRecordRowV1, blob_refcount_key, decode_key_shard_bundle,
-    encode_key_shard_bundle, key_shard_key, key_shard_prefix, parse_phase_record_key,
-    phase_record_prefix, record_index_key, record_object_prefix, unseal_object_head_row,
+    NS_BLOB_REFCOUNTS, NS_KEY_SHARDS, NS_OBJECT_TIPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
+    NS_RECORD_HEIGHT_INDEX, NS_RECORD_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_TREE_BLOB_OWNERS,
+    StoredRecordRowV1, blob_refcount_key, decode_key_shard_bundle, encode_key_shard_bundle,
+    key_shard_key, key_shard_prefix, parse_phase_record_key, parse_record_height_index_key,
+    phase_record_prefix, record_height_index_key, record_index_key, record_object_prefix,
+    record_row_key, tree_blob_owner_key, unseal_pending_manifest_row, verify_object_tip_mac,
 };
 
 /// Bounded pagination limit (`1..=256`, default `64`) for `LocalNode::read_tips`.
@@ -751,7 +753,7 @@ impl LocalNode {
         object: ObjectId,
         user: UserId,
     ) -> Result<bool, NodeError> {
-        let Some(head) = self.load_object_head_cached(domain, object).await? else {
+        let Some(core) = self.load_object_core_cached(domain, object).await? else {
             return Ok(false);
         };
         let guard = self.lock_inner()?;
@@ -760,37 +762,98 @@ impl LocalNode {
             return Ok(false);
         };
         let parent = guard.parent_domain_of(dom);
-        Ok(can_user_edit_object(dom, parent, &head.genesis, user))
+        Ok(can_user_edit_object(dom, parent, &core.genesis, user))
     }
 
     pub async fn read_tips(&self, query: TipsQuery) -> Result<RecordSummaryPage, NodeError> {
-        let snapshot_rev = {
-            let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-            guard.snapshot_rev
+        let (snapshot_rev, store_id, master_key, cached_small_tips) = {
+            let mut guard = self.lock_inner()?;
+            let snapshot_rev = guard.snapshot_rev;
+            let store_id = guard.store_id;
+            let unlocked = guard.unlocked_mut()?;
+            let cached = unlocked
+                .object_cache
+                .get(&(query.domain, query.object))
+                .and_then(|c| c.small_tips.clone());
+            (snapshot_rev, store_id, unlocked.master_key.clone(), cached)
         };
-        let Some(head) = self
-            .load_object_head_cached(query.domain, query.object)
+        if let Some(tips) = cached_small_tips {
+            let limit = usize::from(query.limit.get());
+            let tip_range = match query.cursor {
+                Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
+                None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
+            };
+            let mut selected = Vec::with_capacity(limit.min(tips.len()));
+            let mut has_more = false;
+            for &rid in tips.range(tip_range) {
+                if selected.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                selected.push(rid);
+            }
+            let mut items = Vec::with_capacity(selected.len());
+            for rid in selected {
+                let (height, scope) = match self
+                    .load_record_meta_cached(query.domain, query.object, rid)
+                    .await?
+                {
+                    Some(meta) => (meta.causal_height, meta.scope),
+                    None => (0, RefScope::Object),
+                };
+                items.push(RecordSummary {
+                    record_id: rid,
+                    causal_height: height,
+                    scope,
+                });
+            }
+            return Ok(RecordSummaryPage::new(items, has_more, snapshot_rev));
+        }
+
+        let Some(core) = self
+            .load_object_core_cached(query.domain, query.object)
             .await?
         else {
             return Ok(RecordSummaryPage::new(Vec::new(), false, snapshot_rev));
         };
-        let limit = usize::from(query.limit.get());
-        let tip_range = match query.cursor {
-            Some(cur) => (std::ops::Bound::Excluded(cur), std::ops::Bound::Unbounded),
-            None => (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
-        };
-        let mut selected = Vec::with_capacity(limit.min(head.tips().len()));
-        let mut has_more = false;
-        for &rid in head.tips().range(tip_range) {
-            if selected.len() == limit {
-                has_more = true;
-                break;
+        let prefix = record_object_prefix(query.domain, query.object);
+        let cursor = query
+            .cursor
+            .map(|cur| PageCursor(record_row_key(query.domain, query.object, cur)));
+        let page_limit = NonZeroU32::new(u32::from(query.limit.get())).unwrap_or(NonZeroU32::MIN);
+        let (entries, next_cursor) = self
+            .store
+            .scan_range(NS_OBJECT_TIPS, KeyRange { prefix }, cursor, page_limit)
+            .await?
+            .into_parts();
+        let has_more = next_cursor.is_some();
+        let mut items = Vec::with_capacity(entries.len());
+        let mut verified_tips =
+            if query.cursor.is_none() && !has_more && entries.len() <= MAX_CACHED_TIPS_PER_OBJECT {
+                Some(BTreeSet::new())
+            } else {
+                None
+            };
+        for (key, raw_mac) in entries {
+            if key.len() != 96 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt object tip key length".into(),
+                )));
             }
-            selected.push(rid);
-        }
-        let mut items = Vec::with_capacity(selected.len());
-        for rid in selected {
+            let mut rid_bytes = [0u8; 32];
+            rid_bytes.copy_from_slice(&key[64..96]);
+            let rid = RecordId::from_bytes(rid_bytes);
+            verify_object_tip_mac(
+                &master_key,
+                &store_id,
+                query.domain,
+                query.object,
+                rid,
+                &raw_mac,
+            )?;
+            if let Some(set) = &mut verified_tips {
+                set.insert(rid);
+            }
             let (height, scope) = match self
                 .load_record_meta_cached(query.domain, query.object, rid)
                 .await?
@@ -803,6 +866,18 @@ impl LocalNode {
                 causal_height: height,
                 scope,
             });
+        }
+        if let Some(small_tips) = verified_tips {
+            let mut guard = self.lock_inner()?;
+            if let Ok(unlocked) = guard.unlocked_mut() {
+                unlocked.object_cache.insert(
+                    (query.domain, query.object),
+                    CachedObjectHead {
+                        core,
+                        small_tips: Some(small_tips),
+                    },
+                );
+            }
         }
         Ok(RecordSummaryPage::new(items, has_more, snapshot_rev))
     }
@@ -912,28 +987,86 @@ impl LocalNode {
         &self,
         query: ObjectRecordQuery,
     ) -> Result<AdmittedObjectRecordPage, NodeError> {
-        let snapshot_rev = {
+        let (snapshot_rev, store_id, master_key, phase_secrets) = {
             let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-            guard.snapshot_rev
+            let mk = guard.unlocked()?.master_key.clone();
+            let start = (query.domain, DomainControlId::from_bytes([0u8; 32]));
+            let end = (query.domain, DomainControlId::from_bytes([0xFF; 32]));
+            let secrets: BTreeMap<DomainControlId, PhaseSecret> = guard
+                .phase_secrets
+                .range(start..=end)
+                .map(|(&(_, p), s)| (p, s.clone()))
+                .collect();
+            (guard.snapshot_rev, guard.store_id, mk, secrets)
         };
-        let all = self
-            .object_records_async(query.domain, query.object)
-            .await?;
-        let limit = usize::from(query.limit.get());
-        let mut items = Vec::with_capacity(limit.min(all.len()));
-        let mut has_more = false;
-        for rec in all {
-            if let Some(cur) = query.cursor
-                && (rec.causal_height, rec.record_id) <= (cur.causal_height, cur.record_id)
-            {
-                continue;
+        let prefix = record_object_prefix(query.domain, query.object);
+        let cursor = query.cursor.map(|cur| {
+            PageCursor(record_height_index_key(
+                query.domain,
+                query.object,
+                cur.causal_height,
+                cur.record_id,
+            ))
+        });
+        let page_limit = NonZeroU32::new(u32::from(query.limit.get())).unwrap_or(NonZeroU32::MIN);
+        let (entries, next_cursor) = self
+            .store
+            .scan_range(
+                NS_RECORD_HEIGHT_INDEX,
+                KeyRange { prefix },
+                cursor,
+                page_limit,
+            )
+            .await?
+            .into_parts();
+        let has_more = next_cursor.is_some();
+        if entries.is_empty() {
+            return Ok(AdmittedObjectRecordPage::new(
+                Vec::new(),
+                false,
+                snapshot_rev,
+            ));
+        }
+
+        let mut indexed: Vec<(u64, RecordId)> = Vec::with_capacity(entries.len());
+        let mut row_keys: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+        for (key, _) in entries {
+            let (d, o, height, rid) = parse_record_height_index_key(&key)?;
+            if d != query.domain || o != query.object {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt record height index prefix binding".into(),
+                )));
             }
-            if items.len() == limit {
-                has_more = true;
-                break;
+            indexed.push((height, rid));
+            row_keys.push(record_row_key(query.domain, query.object, rid));
+        }
+
+        let raw_rows = self.store.multi_get(NS_RECORDS, &row_keys).await?;
+        let mut items = Vec::with_capacity(indexed.len());
+        for ((expected_height, rid), raw_opt) in indexed.into_iter().zip(raw_rows) {
+            let Some(raw) = raw_opt else {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "record height index references missing record row".into(),
+                )));
+            };
+            let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+            row.verify_authenticated(&master_key, &store_id, query.domain, query.object, rid)?;
+            if row.meta.causal_height != expected_height {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "record height index causal_height mismatch".into(),
+                )));
             }
-            items.push(rec);
+            let secret = phase_secrets
+                .get(&row.signed.context.policy_phase)
+                .ok_or(KernelError::MissingPhaseSecret)?;
+            let pt = row.signed.open_plaintext(secret)?;
+            items.push(AdmittedObjectRecord {
+                record_id: rid,
+                signed: row.signed,
+                plaintext: pt,
+                causal_height: row.meta.causal_height,
+                scope: row.meta.scope,
+            });
         }
         Ok(AdmittedObjectRecordPage::new(items, has_more, snapshot_rev))
     }
@@ -1090,64 +1223,17 @@ impl LocalNode {
         Ok(rids.into_iter().collect())
     }
 
-    /// Loads all verified `ObjectHeadStateV1` rows for `domain` (or a specific object subset).
-    async fn load_domain_heads_in_scope(
-        &self,
-        domain: AccessDomainId,
-        scope_objects: Option<&CanonicalSet<ObjectId>>,
-    ) -> Result<Vec<ObjectHeadStateV1>, NodeError> {
-        match scope_objects {
-            Some(set) => {
-                let mut out = Vec::with_capacity(set.len());
-                for &oid in set.iter() {
-                    if let Some(head) = self.load_object_head_cached(domain, oid).await? {
-                        out.push(head);
-                    }
-                }
-                Ok(out)
-            }
-            None => {
-                let (store_id, master_key) = {
-                    let guard = self.lock_inner()?;
-                    let mk = guard.unlocked()?.master_key.clone();
-                    (guard.store_id, mk)
-                };
-                let rows =
-                    Self::scan_prefix_all(&self.store, NS_OBJECTS, domain.as_bytes().to_vec())
-                        .await?;
-                let mut out = Vec::with_capacity(rows.len());
-                for (key, raw) in rows {
-                    if key.len() != 64 {
-                        return Err(NodeError::Hal(HalError::Corrupt(
-                            "corrupt object head key length".into(),
-                        )));
-                    }
-                    let mut oid_bytes = [0u8; 32];
-                    oid_bytes.copy_from_slice(&key[32..64]);
-                    let oid = ObjectId::from_bytes(oid_bytes);
-                    out.push(unseal_object_head_row(
-                        &master_key,
-                        &store_id,
-                        domain,
-                        oid,
-                        &raw,
-                    )?);
-                }
-                Ok(out)
-            }
-        }
-    }
-
     pub async fn domain_owns_blob_chunk_async(
         &self,
         domain: AccessDomainId,
         chunk: BlobChunkId,
     ) -> Result<bool, NodeError> {
-        {
+        let (store_id, master_key) = {
             let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-        }
-        // O(1) fast path via `NS_BLOB_REFCOUNTS`.
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        // 1. O(1) lookup for inline chunks and tree roots via `NS_BLOB_REFCOUNTS`.
         if self
             .store
             .get(NS_BLOB_REFCOUNTS, &blob_refcount_key(domain, chunk))
@@ -1156,11 +1242,56 @@ impl LocalNode {
         {
             return Ok(true);
         }
-        // Slow path for Merkle B-tree manifest branches / leaf data chunks under tree roots.
-        let heads = self.load_domain_heads_in_scope(domain, None).await?;
-        let mut stack: Vec<ManifestBranchRef> = Vec::new();
-        for head in heads {
-            stack.extend(head.live_manifest_roots());
+        // 2. O(1) lookup for indexed Merkle B-tree branch & leaf chunks via `NS_TREE_BLOB_OWNERS`.
+        if self
+            .store
+            .get(NS_TREE_BLOB_OWNERS, &tree_blob_owner_key(domain, chunk))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // 3. O(1) fast-exit when `NS_PENDING_MANIFEST_INDEX` has no unexpanded branches for `domain`.
+        let first_pending = self
+            .store
+            .scan_range(
+                NS_PENDING_MANIFEST_INDEX,
+                KeyRange {
+                    prefix: domain.as_bytes().to_vec(),
+                },
+                None,
+                NonZeroU32::MIN,
+            )
+            .await?;
+        if first_pending.entries().is_empty() {
+            return Ok(false);
+        }
+
+        // Only when unexpanded branches exist (e.g. mid-backfill before `put_raw_blob_chunk`
+        // indexed them), check whether any pending branch subtree now present in storage owns `chunk`.
+        let pending_rows = Self::scan_prefix_all(
+            &self.store,
+            NS_PENDING_MANIFEST_INDEX,
+            domain.as_bytes().to_vec(),
+        )
+        .await?;
+        let mut stack: Vec<ManifestBranchRef> = Vec::with_capacity(pending_rows.len());
+        for (key, raw) in pending_rows {
+            if key.len() != 64 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt pending manifest index key length".into(),
+                )));
+            }
+            let mut cid_bytes = [0u8; 32];
+            cid_bytes.copy_from_slice(&key[32..64]);
+            let cid = BlobChunkId::from_bytes(cid_bytes);
+            stack.push(unseal_pending_manifest_row(
+                &master_key,
+                &store_id,
+                domain,
+                cid,
+                &raw,
+            )?);
         }
         let mut visited = BTreeSet::new();
         while let Some(branch_ref) = stack.pop() {
@@ -1200,22 +1331,37 @@ impl LocalNode {
         Ok(false)
     }
 
+    async fn resolve_domain_object_ids_in_scope(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<Vec<ObjectId>, NodeError> {
+        match scope_objects {
+            Some(set) => Ok(set.iter().copied().collect()),
+            None => self.list_domain_object_ids_from_store(domain).await,
+        }
+    }
+
     pub async fn domain_live_blob_closure_async(
         &self,
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
     ) -> Result<Option<BTreeSet<BlobChunkId>>, NodeError> {
-        let heads = self
-            .load_domain_heads_in_scope(domain, scope_objects)
+        let obj_ids = self
+            .resolve_domain_object_ids_in_scope(domain, scope_objects)
             .await?;
         let mut closure = BTreeSet::new();
         let mut roots = Vec::new();
         let mut seen_roots = BTreeSet::new();
-        for head in heads {
-            closure.extend(head.live_blob_chunks());
-            for root in head.live_manifest_roots() {
-                if seen_roots.insert(root.chunk_id()) {
-                    roots.push(root);
+        for oid in obj_ids {
+            if let Some((live_chunks, live_roots, _)) =
+                self.load_object_live_refs_for_gc(domain, oid).await?
+            {
+                closure.extend(live_chunks);
+                for root in live_roots {
+                    if seen_roots.insert(root.chunk_id()) {
+                        roots.push(root);
+                    }
                 }
             }
         }
@@ -1233,17 +1379,21 @@ impl LocalNode {
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
     ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
-        let heads = self
-            .load_domain_heads_in_scope(domain, scope_objects)
+        let obj_ids = self
+            .resolve_domain_object_ids_in_scope(domain, scope_objects)
             .await?;
         let mut immediate_ids = BTreeSet::new();
         let mut roots = Vec::new();
         let mut seen_roots = BTreeSet::new();
-        for head in heads {
-            immediate_ids.extend(head.live_blob_chunks());
-            for root in head.live_manifest_roots() {
-                if seen_roots.insert(root.chunk_id()) {
-                    roots.push(root);
+        for oid in obj_ids {
+            if let Some((live_chunks, live_roots, _)) =
+                self.load_object_live_refs_for_gc(domain, oid).await?
+            {
+                immediate_ids.extend(live_chunks);
+                for root in live_roots {
+                    if seen_roots.insert(root.chunk_id()) {
+                        roots.push(root);
+                    }
                 }
             }
         }

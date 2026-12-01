@@ -818,6 +818,33 @@ impl RawStorePort for SqliteRawStore {
         })
     }
 
+    fn blob_chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeMap<BlobChunkId, u64>, HalError>> {
+        let ids_owned = ids.to_vec();
+        Box::pin(async move {
+            if ids_owned.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.chunk_sizes(&ids_owned),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    let mut out = BTreeMap::new();
+                    for id in ids_owned {
+                        if let Some(raw) = guard.get(&id) {
+                            out.insert(id, raw.len() as u64);
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+        })
+    }
+
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
         let ids_owned = ids.to_vec();
         Box::pin(async move {
@@ -885,15 +912,14 @@ impl RawStorePort for SqliteRawStore {
                     let max = usize::try_from(limit.get()).unwrap_or(usize::MAX);
                     let mut entries = Vec::with_capacity(max.min(guard.len()));
                     let mut has_more = false;
-                    let iter: Box<dyn Iterator<Item = (&BlobChunkId, &Bytes)>> = match cursor {
-                        Some(after) => Box::new(
-                            guard.range((
+                    let iter: Box<dyn Iterator<Item = (&BlobChunkId, &Bytes)>> =
+                        match cursor {
+                            Some(after) => Box::new(guard.range((
                                 std::ops::Bound::Excluded(after),
                                 std::ops::Bound::Unbounded,
-                            )),
-                        ),
-                        None => Box::new(guard.iter()),
-                    };
+                            ))),
+                            None => Box::new(guard.iter()),
+                        };
                     for (&id, bytes) in iter {
                         if entries.len() < max {
                             entries.push((id, bytes.len() as u64));

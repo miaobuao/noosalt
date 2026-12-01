@@ -239,6 +239,7 @@ impl MemoryReplica {
             .phase_secrets
             .get(&(domain_id, record.context.policy_phase));
         let object_head = self.object_heads.get(&(domain_id, object_id));
+        let object_core = object_head.map(ObjectHeadStateV1::core);
         let existing_record_state = self
             .record_states
             .get(&record_id)
@@ -247,13 +248,28 @@ impl MemoryReplica {
 
         let mut parent_states = BTreeMap::new();
         let mut parent_metas = BTreeMap::new();
+        let mut parent_active_refs = BTreeMap::new();
         for &p in record.context.parents.iter() {
             if let Some(&st) = self.record_states.get(&p) {
                 parent_states.insert(p, st);
             }
             if let Some((_, _, meta)) = self.records.get(&(domain_id, object_id, p)) {
+                if let Some(head) = object_head
+                    && let Some(refs) = head.active_refs.get(&(meta.scope, p))
+                {
+                    parent_active_refs.insert((meta.scope, p), refs.clone());
+                }
                 parent_metas.insert(p, meta.clone());
             }
+        }
+        if let Some(core) = &object_core
+            && let Some(gid) = core.genesis_active_ref_id
+            && let Some(head) = object_head
+            && let Some(refs) = head
+                .active_refs
+                .get(&(crate::causal::RefScope::Object, gid))
+        {
+            parent_active_refs.insert((crate::causal::RefScope::Object, gid), refs.clone());
         }
 
         let view = AdmissionContextView {
@@ -261,10 +277,11 @@ impl MemoryReplica {
             parent_domain,
             author_user,
             phase_secret,
-            object_head,
+            object_core: object_core.as_ref(),
             existing_record_state,
             parent_states: &parent_states,
             parent_metas: &parent_metas,
+            parent_active_refs: &parent_active_refs,
         };
         let plan = verify_and_plan_accept(&view, record, origin);
         let outcome = plan.to_outcome();
@@ -295,8 +312,14 @@ impl MemoryReplica {
                     .entry((domain_id, delta.meta.policy_phase))
                     .or_default()
                     .insert(object_id);
-                self.object_heads
-                    .insert((domain_id, object_id), delta.updated_head);
+                if let Some(existing_head) = self.object_heads.get_mut(&(domain_id, object_id)) {
+                    existing_head.apply_accept_delta(&delta);
+                } else {
+                    self.object_heads.insert(
+                        (domain_id, object_id),
+                        ObjectHeadStateV1::from_first_accept_delta(&delta),
+                    );
+                }
                 self.records.insert(
                     (domain_id, object_id, delta.record_id),
                     (*delta.record, *delta.plaintext, delta.meta),

@@ -354,11 +354,11 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'Any non-genesis Append MUST supersede all alternate Genesis encapsulations from tips',
     file: 'crates/replica-kernel/src/causal.rs',
-    before: `            for &gid in &updated_head.genesis_record_ids {
-                updated_head.tips.remove(&gid);
+    before: `            if !tips_removed.contains(&existing_core.canonical_genesis_id) {
+                tips_removed.push(existing_core.canonical_genesis_id);
             }`,
-    after: `            for &gid in &updated_head.genesis_record_ids {
-                let _ = gid;
+    after: `            if false && !tips_removed.contains(&existing_core.canonical_genesis_id) {
+                tips_removed.push(existing_core.canonical_genesis_id);
             }`,
     cargoArgs: [
       'test',
@@ -967,7 +967,7 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'node-substrate',
     invariant: 'LocalNode::open_store MUST refuse bootstrapping a non-empty kernel store missing META_KEY_KERNEL_STORE_VERSION',
     file: 'crates/node-substrate/src/lifecycle.rs',
-    before: `            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+    before: `            for &ns in ALL_KERNEL_NAMESPACES {
                 if !store
                     .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
                     .await?
@@ -978,7 +978,7 @@ export const CODE_SECURITY_MUTATIONS = [
                     break;
                 }
             }`,
-    after: `            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+    after: `            for &ns in ALL_KERNEL_NAMESPACES {
                 if false
                     && !store
                         .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
@@ -1080,10 +1080,14 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'node-substrate',
     invariant: 'finish_gc_sweep MUST re-walk live NS_OBJECTS heads under write_sweep_gate to protect concurrently admitted chunks',
     file: 'crates/node-substrate/src/gc.rs',
-    before: `            if let Some(head) = self.load_object_head_cached(dom_id, obj_id).await? {
-                protected.extend(head.live_blob_chunks());`,
-    after: `            if let Some(head) = self.load_object_head_cached(dom_id, obj_id).await? {
-                let _ = head.live_blob_chunks();`,
+    before: `            if let Some((live_chunks, live_roots, live_objs)) =
+                self.load_object_live_refs_for_gc(dom_id, obj_id).await?
+            {
+                protected.extend(live_chunks);`,
+    after: `            if let Some((live_chunks, live_roots, live_objs)) =
+                self.load_object_live_refs_for_gc(dom_id, obj_id).await?
+            {
+                let _ = live_chunks;`,
     cargoArgs: [
       'test',
       '-p',

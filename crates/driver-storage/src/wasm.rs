@@ -15,7 +15,7 @@
 //! - Serializes all IDB writes under an async `write_gate` (strict Persist-Before-Commit).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -1432,19 +1432,23 @@ impl RawStorePort for WasmIdbRawStore {
             match &*self.blobs {
                 WasmBlobBacking::Opfs(opfs) => opfs.put_chunks(&chunks).await,
                 WasmBlobBacking::IdbFallback => {
-                    run_strict_write_tx_stores(&self.db, &[STORE_BLOBS, STORE_BLOB_META], move |tx| {
-                        let blob_store = tx.object_store(STORE_BLOBS)?;
-                        let meta_store = tx.object_store(STORE_BLOB_META)?;
-                        for (id, bytes) in chunks {
-                            let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                            let len_bytes = (bytes.len() as u64).to_le_bytes();
-                            let v = Uint8Array::from(bytes.as_ref());
-                            let _req = blob_store.put_with_key(&v.into(), &k)?;
-                            let mv = Uint8Array::from(len_bytes.as_slice());
-                            let _mreq = meta_store.put_with_key(&mv.into(), &k)?;
-                        }
-                        Ok(())
-                    })
+                    run_strict_write_tx_stores(
+                        &self.db,
+                        &[STORE_BLOBS, STORE_BLOB_META],
+                        move |tx| {
+                            let blob_store = tx.object_store(STORE_BLOBS)?;
+                            let meta_store = tx.object_store(STORE_BLOB_META)?;
+                            for (id, bytes) in chunks {
+                                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                                let len_bytes = (bytes.len() as u64).to_le_bytes();
+                                let v = Uint8Array::from(bytes.as_ref());
+                                let _req = blob_store.put_with_key(&v.into(), &k)?;
+                                let mv = Uint8Array::from(len_bytes.as_slice());
+                                let _mreq = meta_store.put_with_key(&mv.into(), &k)?;
+                            }
+                            Ok(())
+                        },
+                    )
                     .await
                 }
             }
@@ -1510,6 +1514,56 @@ impl RawStorePort for WasmIdbRawStore {
         Box::pin(fut)
     }
 
+    fn blob_chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeMap<BlobChunkId, u64>, HalError>> {
+        let ids_owned = ids.to_vec();
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            if ids_owned.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.chunk_sizes(&ids_owned).await,
+                WasmBlobBacking::IdbFallback => {
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(
+                            STORE_BLOB_META,
+                            IdbTransactionMode::Readonly,
+                        )
+                        .map_err(|_| {
+                            HalError::Store("idb readonly blob_chunk_sizes tx failed".into())
+                        })?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_BLOB_META)
+                        .map_err(|_| HalError::Store("blob_meta missing".into()))?;
+                    let mut pending = Vec::new();
+                    for id in ids_owned {
+                        let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                        let req = store
+                            .get(&k)
+                            .map_err(|_| HalError::Store("blob_meta get failed".into()))?;
+                        pending.push((id, observe_request(req)));
+                    }
+                    let mut out = BTreeMap::new();
+                    for (id, (_guard, fut)) in pending {
+                        let val = fut.await?;
+                        if !val.is_null() && !val.is_undefined() {
+                            out.insert(id, decode_blob_size_bytes(val)?);
+                        }
+                    }
+                    observed.finish().await?;
+                    Ok(out)
+                }
+            }
+        });
+        Box::pin(fut)
+    }
+
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
         let ids_owned = ids.to_vec();
         let fut = SendWrapper::new(async move {
@@ -1522,16 +1576,20 @@ impl RawStorePort for WasmIdbRawStore {
             match &*self.blobs {
                 WasmBlobBacking::Opfs(opfs) => opfs.delete_chunks(&ids_owned).await,
                 WasmBlobBacking::IdbFallback => {
-                    run_strict_write_tx_stores(&self.db, &[STORE_BLOBS, STORE_BLOB_META], move |tx| {
-                        let blob_store = tx.object_store(STORE_BLOBS)?;
-                        let meta_store = tx.object_store(STORE_BLOB_META)?;
-                        for id in ids_owned {
-                            let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                            let _req = blob_store.delete(&k)?;
-                            let _mreq = meta_store.delete(&k)?;
-                        }
-                        Ok(())
-                    })
+                    run_strict_write_tx_stores(
+                        &self.db,
+                        &[STORE_BLOBS, STORE_BLOB_META],
+                        move |tx| {
+                            let blob_store = tx.object_store(STORE_BLOBS)?;
+                            let meta_store = tx.object_store(STORE_BLOB_META)?;
+                            for id in ids_owned {
+                                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                                let _req = blob_store.delete(&k)?;
+                                let _mreq = meta_store.delete(&k)?;
+                            }
+                            Ok(())
+                        },
+                    )
                     .await
                 }
             }
@@ -1558,18 +1616,20 @@ impl RawStorePort for WasmIdbRawStore {
                 WasmBlobBacking::IdbFallback => {
                     let tx = self
                         .db
-                        .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
+                        .transaction_with_str_and_mode(
+                            STORE_BLOB_META,
+                            IdbTransactionMode::Readonly,
+                        )
                         .map_err(|_| HalError::Store("idb readonly blob_meta tx failed".into()))?;
                     let observed = ObservedTx::new(tx);
                     let store = observed
                         .tx()
                         .object_store(STORE_BLOB_META)
                         .map_err(|_| HalError::Store("blob_meta missing".into()))?;
-                    let (_g1, keys_fut) = observe_request(
-                        store
-                            .get_all_keys()
-                            .map_err(|_| HalError::Store("blob_meta get_all_keys failed".into()))?,
-                    );
+                    let (_g1, keys_fut) =
+                        observe_request(store.get_all_keys().map_err(|_| {
+                            HalError::Store("blob_meta get_all_keys failed".into())
+                        })?);
                     let (_g2, vals_fut) = observe_request(
                         store
                             .get_all()
@@ -1619,13 +1679,18 @@ impl RawStorePort for WasmIdbRawStore {
                                 &JsValue::from_str(&hex::encode(after.as_bytes())),
                                 true,
                             )
-                            .map_err(|_| HalError::Store("idb blob page key range failed".into()))?,
+                            .map_err(|_| {
+                                HalError::Store("idb blob page key range failed".into())
+                            })?,
                         ),
                         None => None,
                     };
                     let tx = self
                         .db
-                        .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
+                        .transaction_with_str_and_mode(
+                            STORE_BLOB_META,
+                            IdbTransactionMode::Readonly,
+                        )
                         .map_err(|_| HalError::Store("idb readonly blob page tx failed".into()))?;
                     let observed = ObservedTx::new(tx);
                     let store = observed
