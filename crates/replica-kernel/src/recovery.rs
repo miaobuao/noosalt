@@ -37,16 +37,12 @@ pub const MAX_RECOVERY_DISPLAY_NAME_BYTES: usize = 128;
 pub const MAX_RECOVERY_DISPLAY_NAME_CHARS: usize = 64;
 
 /// Canonical client identity profile identifier (Schema v1).
-pub const CLIENT_IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([
-    0x6e, 0x6f, 0x6f, 0x73, 0x61, 0x6c, 0x74, 0x2d, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79,
-    0x2d, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2d, 0x76, 0x31, 0x00, 0x00, 0x00, 0x00, 0x01,
-]);
+pub const CLIENT_IDENTITY_PROFILE: IdentityProfileId =
+    IdentityProfileId::from_bytes(*b"spacekernel-identity-profile-v1\x01");
 
 /// Canonical client protocol profile identifier (Schema v1).
-pub const CLIENT_PROTOCOL_PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([
-    0x6e, 0x6f, 0x6f, 0x73, 0x61, 0x6c, 0x74, 0x2d, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x63, 0x6f, 0x6c,
-    0x2d, 0x70, 0x72, 0x6f, 0x66, 0x69, 0x6c, 0x65, 0x2d, 0x76, 0x31, 0x00, 0x00, 0x00, 0x00, 0x01,
-]);
+pub const CLIENT_PROTOCOL_PROFILE: ProtocolProfileId =
+    ProtocolProfileId::from_bytes(*b"spacekernel-protocol-profile-v1\x01");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
@@ -60,6 +56,7 @@ pub enum RecoveryError {
     HintTooLong,
     DisplayNameTooLong,
     WrongRecoveryPassword,
+    InsufficientMemory,
 }
 
 impl fmt::Display for RecoveryError {
@@ -75,6 +72,7 @@ impl fmt::Display for RecoveryError {
             Self::HintTooLong => "recovery hint exceeds maximum length",
             Self::DisplayNameTooLong => "display name exceeds maximum length",
             Self::WrongRecoveryPassword => "incorrect recovery password",
+            Self::InsufficientMemory => "insufficient memory for key derivation",
         })
     }
 }
@@ -225,7 +223,7 @@ impl RecoveryCard {
             let profile = IdentityProfileId::decode(&mut decoder)?;
             let user = UserId::decode(&mut decoder)?;
             let public_key = RecoveryPublicKey::decode(&mut decoder)?;
-            let words = decoder.text(512)?;
+            let words = Zeroizing::new(decoder.text(512)?);
             let raw_display_name = decoder.optional_text(MAX_RECOVERY_DISPLAY_NAME_BYTES)?;
             decoder.finish()?;
             Ok((
@@ -244,8 +242,8 @@ impl RecoveryCard {
             Some(ref text) => Some(parse_strict_display_name(text)?),
             None => None,
         };
-        let phrase = RecoveryPhrase::import(&words, "").map_err(|_| invalid())?;
-        if phrase.expose_words().as_str() != words
+        let phrase = RecoveryPhrase::import(words.as_str(), "").map_err(|_| invalid())?;
+        if phrase.expose_words().as_str() != words.as_str()
             || phrase.user_id() != binding.user
             || phrase.recovery_public_key() != binding.public_key
         {
@@ -791,7 +789,12 @@ fn derive_argon2_key(
     params: Argon2idParams,
 ) -> Result<Zeroizing<[u8; 32]>, RecoveryError> {
     let argon_params = params.to_argon_params()?;
-    let mut blocks = vec![Block::new(); argon_params.block_count()];
+    let block_count = argon_params.block_count();
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(block_count)
+        .map_err(|_| RecoveryError::InsufficientMemory)?;
+    blocks.resize_with(block_count, Block::new);
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = Zeroizing::new([0_u8; 32]);
     let res = argon2.hash_password_into_with_memory(
@@ -961,6 +964,24 @@ mod tests {
             )
             .err(),
             Some(RecoveryError::DisplayNameTooLong)
+        );
+    }
+
+    #[test]
+    fn canonical_profile_constants_are_distinct_and_brand_neutral() {
+        assert_ne!(
+            CLIENT_IDENTITY_PROFILE.as_bytes(),
+            CLIENT_PROTOCOL_PROFILE.as_bytes()
+        );
+        assert!(
+            CLIENT_IDENTITY_PROFILE
+                .as_bytes()
+                .starts_with(b"spacekernel-identity-profile-v1")
+        );
+        assert!(
+            CLIENT_PROTOCOL_PROFILE
+                .as_bytes()
+                .starts_with(b"spacekernel-protocol-profile-v1")
         );
     }
 }

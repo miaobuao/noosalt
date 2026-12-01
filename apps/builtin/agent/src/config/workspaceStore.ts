@@ -235,17 +235,21 @@ function parseWorkspacesDoc(rawText: string): WorkspacesDocumentV1 {
   if (!trimmed) {
     return { version: WORKSPACES_SCHEMA_VERSION, items: [] };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { version: WORKSPACES_SCHEMA_VERSION, items: [] };
-  }
+  const parsed: unknown = JSON.parse(trimmed);
   if (!isPlainRecord(parsed)) {
-    return { version: WORKSPACES_SCHEMA_VERSION, items: [] };
+    throw new Error("Invalid workspaces document: expected JSON object");
   }
   if (typeof parsed.version === "number" && parsed.version > WORKSPACES_SCHEMA_VERSION) {
     throw new WorkspaceStoreVersionError(parsed.version);
+  }
+  if (
+    parsed.version !== undefined &&
+    (typeof parsed.version !== "number" || !Number.isInteger(parsed.version) || parsed.version !== WORKSPACES_SCHEMA_VERSION)
+  ) {
+    throw new Error(`Invalid workspaces schema version: ${String(parsed.version)}`);
+  }
+  if (parsed.items !== undefined && !Array.isArray(parsed.items)) {
+    throw new Error("Invalid workspaces document: items must be an array");
   }
   const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
   const items: StoredSyncRecord<AgentWorkspace>[] = [];
@@ -272,7 +276,9 @@ function mergeWorkspacesDocs(docs: WorkspacesDocumentV1[]): WorkspacesDocumentV1
       }
     }
   }
-  const items = Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+  const items = Array.from(byId.values()).sort((a, b) =>
+    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+  );
   return { version: WORKSPACES_SCHEMA_VERSION, items };
 }
 
@@ -289,7 +295,7 @@ function extractLiveWorkspaces(doc: WorkspacesDocumentV1): AgentWorkspace[] {
   }
   return live.sort((a, b) => {
     if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    return a.createdAt - b.createdAt || a.name.localeCompare(b.name);
+    return a.createdAt - b.createdAt || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   });
 }
 
@@ -303,26 +309,14 @@ export async function loadWorkspaces(
   hasHomeMount: boolean,
 ): Promise<AgentWorkspace[]> {
   const path = workspaceConfigPath(hasHomeMount);
-  let versionError: WorkspaceStoreVersionError | null = null;
-  const parseChecked = (raw: string): WorkspacesDocumentV1 => {
-    try {
-      return parseWorkspacesDoc(raw);
-    } catch (err) {
-      if (err instanceof WorkspaceStoreVersionError) {
-        versionError = err;
-      }
-      throw err;
-    }
-  };
   const res = await readMergedSpaceFile<WorkspacesDocumentV1>({
     vfs,
     path,
     useTips: hasHomeMount,
-    parse: parseChecked,
+    parse: parseWorkspacesDoc,
     merge: mergeWorkspacesDocs,
     serialize: serializeWorkspacesDoc,
   });
-  if (versionError) throw versionError;
   return res.exists ? extractLiveWorkspaces(res.value) : [];
 }
 
@@ -332,26 +326,14 @@ async function readWorkspacesDocWithTips(
 ): Promise<{ doc: WorkspacesDocumentV1; tips: string[]; dir: string; path: string }> {
   const dir = workspaceConfigDir(hasHomeMount);
   const path = workspaceConfigPath(hasHomeMount);
-  let versionError: WorkspaceStoreVersionError | null = null;
-  const parseChecked = (raw: string): WorkspacesDocumentV1 => {
-    try {
-      return parseWorkspacesDoc(raw);
-    } catch (err) {
-      if (err instanceof WorkspaceStoreVersionError) {
-        versionError = err;
-      }
-      throw err;
-    }
-  };
   const res = await readMergedSpaceFile<WorkspacesDocumentV1>({
     vfs,
     path,
     useTips: hasHomeMount,
-    parse: parseChecked,
+    parse: parseWorkspacesDoc,
     merge: mergeWorkspacesDocs,
     serialize: serializeWorkspacesDoc,
   });
-  if (versionError) throw versionError;
   return {
     doc: res.exists ? res.value : { version: WORKSPACES_SCHEMA_VERSION, items: [] },
     tips: res.exists ? res.tipHexes : [],

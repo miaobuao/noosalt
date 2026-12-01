@@ -1687,6 +1687,36 @@ export function checkApplicationParity({ rustFiles, dartFiles, frontendFiles }) 
   return errors;
 }
 
+export function checkFrontendTestParity({ packageJsonText, frontendTestFiles }) {
+  const errors = [];
+  if (!packageJsonText) return errors;
+  let parsed;
+  try {
+    parsed = JSON.parse(packageJsonText);
+  } catch (err) {
+    errors.push(`package.json: invalid JSON (${err.message})`);
+    return errors;
+  }
+  const testScript = typeof parsed?.scripts?.test === 'string' ? parsed.scripts.test : '';
+  const referenced = new Set(
+    testScript
+      .split(/\s+/)
+      .filter((tok) => tok.endsWith('.test.mjs')),
+  );
+  const actual = new Set(frontendTestFiles);
+  for (const relPath of [...actual].sort()) {
+    if (!referenced.has(relPath)) {
+      errors.push(`package.json scripts.test is missing frontend test file '${relPath}'`);
+    }
+  }
+  for (const relPath of [...referenced].sort()) {
+    if (!actual.has(relPath)) {
+      errors.push(`package.json scripts.test references non-existent frontend test file '${relPath}'`);
+    }
+  }
+  return errors;
+}
+
 export function runAllStaticLintChecks(repoRoot = root) {
   const metadataJson = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps'], {
     cwd: repoRoot,
@@ -1833,6 +1863,18 @@ export function runAllStaticLintChecks(repoRoot = root) {
     relPath: relative(repoRoot, full).replaceAll('\\', '/'),
     text: readFileSync(full, 'utf8'),
   }));
+  const packageJsonPath = join(repoRoot, 'package.json');
+  const packageJsonText = existsSync(packageJsonPath) ? readFileSync(packageJsonPath, 'utf8') : null;
+  const frontendTestFiles = [
+    ...walkFiles(
+      join(repoRoot, 'packages'),
+      (p) => p.includes('/tests/') && p.endsWith('.test.mjs'),
+    ),
+    ...walkFiles(
+      join(repoRoot, 'apps/builtin'),
+      (p) => p.includes('/tests/') && p.endsWith('.test.mjs'),
+    ),
+  ].map((full) => relative(repoRoot, full).replaceAll('\\', '/'));
 
   const allErrors = [
     ...legacyManifestErrors,
@@ -1844,6 +1886,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkRustPurity(rustFiles),
     ...checkKaniAuthenticityAndParity(rustFiles, miseTomlText),
     ...checkWasmTestParity(rustFiles, rustIntegrationTestFiles, miseTomlText, ciYmlText),
+    ...checkFrontendTestParity({ packageJsonText, frontendTestFiles }),
     ...checkAuthzNoWildcardAllow(rustFiles),
     ...checkConstantTimeSecretCompareInCeremonies(rustFiles),
     ...checkNodeBootstrapThinness(rustFiles),

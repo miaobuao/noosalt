@@ -411,21 +411,32 @@ function mergeByIdLww<T extends { id: string; updatedAtMs: number }>(
       }
     }
   }
-  return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+  return Array.from(byId.values()).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 function parseConfigDoc<T extends { id: string; updatedAtMs: number }>(
   raw: string,
 ): VersionedConfigDoc<StoredSyncRecord<T>> {
-  try {
-    const parsed = JSON.parse(raw) as Partial<VersionedConfigDoc<StoredSyncRecord<T>>>;
-    if (parsed && Array.isArray(parsed.items)) {
-      return { version: 1, items: parsed.items };
-    }
-  } catch {
-    // Corrupt/empty file -> treat as empty
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { version: 1, items: [] };
   }
-  return { version: 1, items: [] };
+  const parsed = JSON.parse(trimmed) as Partial<VersionedConfigDoc<StoredSyncRecord<T>>> | null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid agent config document: expected JSON object");
+  }
+  if (
+    parsed.version !== undefined &&
+    (typeof parsed.version !== "number" || !Number.isInteger(parsed.version) || parsed.version !== 1)
+  ) {
+    throw new Error(
+      `Unsupported agent config schema version ${String(parsed.version)} (supported: 1)`,
+    );
+  }
+  if (!Array.isArray(parsed.items)) {
+    throw new Error("Invalid agent config document: missing items array");
+  }
+  return { version: 1, items: parsed.items };
 }
 
 const configKnownTips = new Map<string, string[]>();
@@ -689,7 +700,7 @@ export function parseDiscoveredModels(
         }
       }
     }
-    ids.sort((a, b) => a.localeCompare(b));
+    ids.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     return ids;
   } catch {
     return [];

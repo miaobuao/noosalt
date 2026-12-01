@@ -141,7 +141,9 @@ export function createThreadEvents(opts?: {
 }
 
 export function sortEventsDeterministic(events: ReadonlyArray<ThreadEvent>): ThreadEvent[] {
-  return [...events].sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.id.localeCompare(b.id)));
+  return [...events].sort((a, b) =>
+    a.ts !== b.ts ? a.ts - b.ts : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+  );
 }
 
 export function mergeThreadEventLogs(
