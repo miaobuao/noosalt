@@ -145,12 +145,19 @@ impl LocalNode {
         let domain_id = record.domain;
         let cid = record.control_id();
 
-        let (already_present, staged_domain, delta_opt, store_id, master_key_opt) = {
+        let (already_present, staged_domain, delta_opt, staged_children, store_id, master_key_opt) = {
             let guard = self.lock_inner()?;
             let mk_opt = guard.unlocked().ok().map(|u| u.master_key.clone());
             if let Some(existing) = guard.domains.get(&domain_id) {
                 if existing.has_control(cid) {
-                    (true, existing.clone(), None, guard.store_id, mk_opt)
+                    (
+                        true,
+                        existing.clone(),
+                        None,
+                        Vec::new(),
+                        guard.store_id,
+                        mk_opt,
+                    )
                 } else {
                     let parent = guard.parent_domain_of(existing);
                     let mut staged = existing.clone();
@@ -160,7 +167,15 @@ impl LocalNode {
                         parent,
                         replay_prefix,
                     )?;
-                    (false, staged, Some(delta), guard.store_id, mk_opt)
+                    let mut children = Vec::new();
+                    for (&child_id, child_state) in &guard.domains {
+                        if child_state.genesis().parent_domain() == Some(domain_id) {
+                            let mut staged_child = child_state.clone();
+                            let child_delta = staged_child.refresh_with_parent(Some(&staged));
+                            children.push((child_id, staged_child, child_delta));
+                        }
+                    }
+                    (false, staged, Some(delta), children, guard.store_id, mk_opt)
                 }
             } else {
                 let parent_id = match &record.op {
@@ -174,7 +189,7 @@ impl LocalNode {
                     parent,
                     replay_prefix,
                 )?;
-                (false, staged, None, guard.store_id, mk_opt)
+                (false, staged, None, Vec::new(), guard.store_id, mk_opt)
             }
         };
 
@@ -188,29 +203,69 @@ impl LocalNode {
             });
         }
 
-        // Track post-commit in-memory cache/pending updates for retroactive eviction.
-        let mut evicted_cache_heads: BTreeMap<ObjectId, Option<ObjectHeadStateV1>> =
-            BTreeMap::new();
-        let mut evicted_record_keys: Vec<(ObjectId, RecordId)> = Vec::new();
+        // Track post-commit in-memory cache/pending updates for retroactive eviction across both
+        // `domain_id` and any `ManagedChild` domains invalidated by parent refresh.
+        let mut evicted_cache_heads: BTreeMap<
+            (AccessDomainId, ObjectId),
+            Option<ObjectHeadStateV1>,
+        > = BTreeMap::new();
+        let mut evicted_record_keys: Vec<(AccessDomainId, ObjectId, RecordId)> = Vec::new();
         let mut cascade_rejected_pending: BTreeSet<RecordId> = BTreeSet::new();
 
         if let Some(delta) = &delta_opt
             && delta.requires_record_reconciliation()
         {
-            let Some(master_key) = master_key_opt else {
+            let Some(master_key) = master_key_opt.as_ref() else {
                 return Err(NodeError::Locked);
             };
+            let mut domain_heads = BTreeMap::new();
+            let mut domain_keys = Vec::new();
             self.plan_domain_control_eviction_ops(
                 domain_id,
                 delta,
                 &store_id,
-                &master_key,
+                master_key,
                 &mut kv_ops,
-                &mut evicted_cache_heads,
-                &mut evicted_record_keys,
+                &mut domain_heads,
+                &mut domain_keys,
                 &mut cascade_rejected_pending,
             )
             .await?;
+            for (oid, head_opt) in domain_heads {
+                evicted_cache_heads.insert((domain_id, oid), head_opt);
+            }
+            for (oid, rid) in domain_keys {
+                evicted_record_keys.push((domain_id, oid, rid));
+            }
+        }
+
+        for (child_id, _, child_delta_opt) in &staged_children {
+            if let Some(child_delta) = child_delta_opt
+                && child_delta.requires_record_reconciliation()
+            {
+                let Some(master_key) = master_key_opt.as_ref() else {
+                    return Err(NodeError::Locked);
+                };
+                let mut child_heads = BTreeMap::new();
+                let mut child_keys = Vec::new();
+                self.plan_domain_control_eviction_ops(
+                    *child_id,
+                    child_delta,
+                    &store_id,
+                    master_key,
+                    &mut kv_ops,
+                    &mut child_heads,
+                    &mut child_keys,
+                    &mut cascade_rejected_pending,
+                )
+                .await?;
+                for (oid, head_opt) in child_heads {
+                    evicted_cache_heads.insert((*child_id, oid), head_opt);
+                }
+                for (oid, rid) in child_keys {
+                    evicted_record_keys.push((*child_id, oid, rid));
+                }
+            }
         }
 
         if !kv_ops.is_empty() {
@@ -220,35 +275,22 @@ impl LocalNode {
         if !already_present {
             let mut guard = self.lock_inner()?;
             guard.domains.insert(domain_id, staged_domain);
-
-            // Refresh any ManagedChild domains whose parent is `domain_id`.
-            let child_ids: Vec<AccessDomainId> = guard
-                .domains
-                .iter()
-                .filter_map(|(&id, d)| {
-                    (d.genesis().parent_domain() == Some(domain_id)).then_some(id)
-                })
-                .collect();
-            for child_id in child_ids {
-                if let Some(mut child) = guard.domains.remove(&child_id) {
-                    let parent_ref = guard.domains.get(&domain_id);
-                    child.refresh_with_parent(parent_ref);
-                    guard.domains.insert(child_id, child);
-                }
+            for (child_id, staged_child, _) in staged_children {
+                guard.domains.insert(child_id, staged_child);
             }
 
             for rid in cascade_rejected_pending {
                 guard.clear_pending_dep(rid);
             }
             if let Ok(unlocked) = guard.unlocked_mut() {
-                for (oid, head_opt) in evicted_cache_heads {
+                for ((ev_dom, oid), head_opt) in evicted_cache_heads {
                     match head_opt {
-                        Some(head) => unlocked.object_cache.insert((domain_id, oid), head),
-                        None => unlocked.object_cache.remove(&(domain_id, oid)),
+                        Some(head) => unlocked.object_cache.insert((ev_dom, oid), head),
+                        None => unlocked.object_cache.remove(&(ev_dom, oid)),
                     }
                 }
-                for (oid, rid) in evicted_record_keys {
-                    unlocked.record_meta_cache.remove(&(domain_id, oid, rid));
+                for (ev_dom, oid, rid) in evicted_record_keys {
+                    unlocked.record_meta_cache.remove(&(ev_dom, oid, rid));
                 }
             }
             let _ = guard.gc.bump_generation();

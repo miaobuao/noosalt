@@ -21,7 +21,8 @@ use replica_kernel::{
     ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret, RecordAdmissionState,
     RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecoveryCard, RetentionRef,
     SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy,
+    UserIdentity, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
 };
 
 struct SplitMix64(u64);
@@ -515,20 +516,39 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     let seal_set =
                         BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(seal_vec)
                             .expect("seal set");
-                    let dc_rot = DomainControlRecordV1::sign_with_seal(
+                    let seq_byte = u8::try_from((ctrl_depth + 1) % 256).expect("seq byte");
+                    let new_secret = PhaseSecret::from_bytes([seq_byte.wrapping_add(0x50); 32]);
+                    let parents = BoundedCanonicalSet::singleton(current_phase).expect("p");
+                    let commit = derive_phase_secret_commit(dom_id, &new_secret);
+                    let recipients = vec![
+                        (owner_dev.device_ref(), owner_dev.hpke_public_key()),
+                        (editor_dev.device_ref(), editor_dev.hpke_public_key()),
+                        (viewer_dev.device_ref(), viewer_dev.hpke_public_key()),
+                    ];
+                    let sealed_kd = seal_sharded_key_distribution(
                         dom_id,
-                        BoundedCanonicalSet::singleton(current_phase).expect("p"),
+                        derive_parents_digest(parents.as_slice()),
+                        0,
+                        &new_secret,
+                        commit,
+                        &recipients,
+                        || [seq_byte.wrapping_add(0x11); 32],
+                    )
+                    .expect("seal kd");
+                    let dc_rot = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+                        dom_id,
+                        parents,
                         ctrl_depth,
                         0,
                         None,
                         DomainControlOp::RotatePhase,
                         Some(HistorySealV1::Inline(seal_set)),
+                        Some(commit),
+                        Some(sealed_kd.payload),
                         &owner_dev,
                     );
                     ctrl_depth += 1;
                     let new_phase = dc_rot.control_id();
-                    let seq_byte = u8::try_from(ctrl_depth % 256).expect("seq byte");
-                    let new_secret = PhaseSecret::from_bytes([seq_byte.wrapping_add(0x50); 32]);
                     replica
                         .apply_domain_control(dc_rot.clone())
                         .expect("rotate");
