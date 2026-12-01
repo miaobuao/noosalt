@@ -2751,6 +2751,7 @@ fn wire__crate__api__shell_exec_impl(
             let api_cwd = <Option<String>>::sse_decode(&mut deserializer);
             let api_command = <String>::sse_decode(&mut deserializer);
             let api_read_only = <bool>::sse_decode(&mut deserializer);
+            let api_allowed_roots = <Option<Vec<String>>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
@@ -2761,6 +2762,7 @@ fn wire__crate__api__shell_exec_impl(
                             api_cwd,
                             api_command,
                             api_read_only,
+                            api_allowed_roots,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -6798,6 +6800,17 @@ impl SseDecode for Option<crate::api::dto::vfs::VfsWritePolicyDto> {
             return Some(<crate::api::dto::vfs::VfsWritePolicyDto>::sse_decode(
                 deserializer,
             ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<String>>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -12887,6 +12900,16 @@ impl SseEncode for Option<crate::api::dto::vfs::VfsWritePolicyDto> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::dto::vfs::VfsWritePolicyDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<String>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<String>>::sse_encode(value, serializer);
         }
     }
 }

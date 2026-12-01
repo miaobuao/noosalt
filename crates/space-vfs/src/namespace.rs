@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
-    VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
-    VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
+    ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
+    VfsLogEvent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind,
+    VfsPath, VfsReadChunk, VfsSegment, VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -117,6 +117,71 @@ impl Namespace {
         Ok(Self {
             invalidated: AtomicBool::new(false),
             mounts: RwLock::new(snapshot),
+            handles: Mutex::new(BTreeMap::new()),
+            next_handle: AtomicU64::new(1),
+            mount_revocation_epoch: AtomicU64::new(1),
+        })
+    }
+
+    /// Creates a strictly narrowed child namespace exposing ONLY subtrees rooted at
+    /// `allowed_roots`. Mounts outside `allowed_roots` are omitted completely (`NotFound`),
+    /// and an allowed root pointing strictly inside a parent mount is sliced through
+    /// [`SubtreeBackend`] so sibling directories (such as private app configuration or
+    /// credential files) cannot be enumerated or traversed.
+    pub fn fork_scoped(&self, allowed_roots: &[VfsPath]) -> Result<Self, VfsError> {
+        self.ensure_valid()?;
+        let mounts = self
+            .mounts
+            .read()
+            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+        let mut scoped: BTreeMap<VfsPath, MountEntry> = BTreeMap::new();
+
+        for root in allowed_roots {
+            // 1. Include every existing mount sitting at or strictly beneath `root`.
+            for (mp, entry) in mounts.iter() {
+                if mp.strip_prefix(root).is_some() {
+                    scoped.insert(mp.clone(), entry.clone());
+                }
+            }
+            // 2. If `root` sits strictly inside an existing mount (longest-prefix match),
+            //    expose only that sliced subtree at `root`.
+            if !scoped.contains_key(root) {
+                let mut best: Option<(&VfsPath, &MountEntry, VfsPath)> = None;
+                for (mp, entry) in mounts.iter() {
+                    if let Some(rel) = root.strip_prefix(mp)
+                        && !rel.is_root()
+                    {
+                        let replace = best.as_ref().is_none_or(|(prev_mp, _, _)| {
+                            mp.as_str().len() >= prev_mp.as_str().len()
+                        });
+                        if replace {
+                            best = Some((mp, entry, rel));
+                        }
+                    }
+                }
+                if let Some((_, entry, rel)) = best {
+                    let sliced: Arc<dyn VfsBackend> =
+                        Arc::new(SubtreeBackend::new(Arc::clone(&entry.backend), rel));
+                    let stored: Arc<dyn VfsBackend> = if entry.writable {
+                        sliced
+                    } else {
+                        Arc::new(ReadOnlyBackend::new(sliced))
+                    };
+                    scoped.insert(
+                        root.clone(),
+                        MountEntry {
+                            backend: stored,
+                            writable: entry.writable,
+                            label: entry.label.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            invalidated: AtomicBool::new(false),
+            mounts: RwLock::new(scoped),
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
             mount_revocation_epoch: AtomicU64::new(1),
@@ -906,6 +971,155 @@ mod tests {
                     .await
                     .unwrap(),
                 b"hello"
+            );
+        });
+    }
+
+    #[test]
+    fn fork_scoped_isolates_subtrees_and_hides_sibling_secrets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let parent = Namespace::new();
+            let home_mem = Arc::new(MemoryBackend::new());
+            let open_mem = Arc::new(MemoryBackend::new());
+            let var_mem = Arc::new(MemoryBackend::new());
+
+            for dir in ["/config", "/sessions", "/scratch"] {
+                home_mem.mkdir(&VfsPath::parse(dir).unwrap()).await.unwrap();
+            }
+            for dir in ["/config", "/scratch"] {
+                var_mem.mkdir(&VfsPath::parse(dir).unwrap()).await.unwrap();
+            }
+
+            home_mem
+                .write(
+                    &VfsPath::parse("/config/providers.json").unwrap(),
+                    b"{\"apiKey\":\"sk-top-secret\"}",
+                )
+                .await
+                .unwrap();
+            home_mem
+                .write(
+                    &VfsPath::parse("/sessions/s1.jsonl").unwrap(),
+                    b"private-history",
+                )
+                .await
+                .unwrap();
+            home_mem
+                .write(&VfsPath::parse("/scratch/note.txt").unwrap(), b"scratch-ok")
+                .await
+                .unwrap();
+            open_mem
+                .write(&VfsPath::parse("/readme.md").unwrap(), b"open-ok")
+                .await
+                .unwrap();
+            var_mem
+                .write(
+                    &VfsPath::parse("/config/mcp.json").unwrap(),
+                    b"bearer-secret",
+                )
+                .await
+                .unwrap();
+            var_mem
+                .write(&VfsPath::parse("/scratch/tmp.txt").unwrap(), b"var-ok")
+                .await
+                .unwrap();
+
+            parent
+                .bind(
+                    VfsPath::parse("/spaces/personal/data/.config/agent").unwrap(),
+                    home_mem,
+                    true,
+                    "home",
+                )
+                .unwrap();
+            parent
+                .bind(
+                    VfsPath::parse("/open/ws1").unwrap(),
+                    open_mem,
+                    true,
+                    "handle:ws1",
+                )
+                .unwrap();
+            parent
+                .bind(VfsPath::parse("/var").unwrap(), var_mem, true, "var")
+                .unwrap();
+
+            let allowed = vec![
+                VfsPath::parse("/open").unwrap(),
+                VfsPath::parse("/var/scratch").unwrap(),
+                VfsPath::parse("/spaces/personal/data/.config/agent/scratch").unwrap(),
+            ];
+            let scoped = parent.fork_scoped(&allowed).unwrap();
+
+            // Allowed roots remain readable and writable.
+            assert_eq!(
+                scoped
+                    .read(&VfsPath::parse("/open/ws1/readme.md").unwrap())
+                    .await
+                    .unwrap(),
+                b"open-ok"
+            );
+            assert_eq!(
+                scoped
+                    .read(&VfsPath::parse("/var/scratch/tmp.txt").unwrap())
+                    .await
+                    .unwrap(),
+                b"var-ok"
+            );
+            assert_eq!(
+                scoped
+                    .read(
+                        &VfsPath::parse("/spaces/personal/data/.config/agent/scratch/note.txt")
+                            .unwrap()
+                    )
+                    .await
+                    .unwrap(),
+                b"scratch-ok"
+            );
+            scoped
+                .write(
+                    &VfsPath::parse("/spaces/personal/data/.config/agent/scratch/out.txt").unwrap(),
+                    b"written",
+                )
+                .await
+                .unwrap();
+
+            // Sibling secret paths are completely absent from the scoped namespace.
+            for hidden in [
+                "/spaces/personal/data/.config/agent/config/providers.json",
+                "/spaces/personal/data/.config/agent/config",
+                "/spaces/personal/data/.config/agent/sessions/s1.jsonl",
+                "/var/config/mcp.json",
+                "/var/config",
+            ] {
+                let p = VfsPath::parse(hidden).unwrap();
+                assert_eq!(scoped.stat(&p).await.err(), Some(VfsError::NotFound));
+                assert_eq!(scoped.read(&p).await.err(), Some(VfsError::NotFound));
+            }
+
+            // Virtual ancestor directory listings expose ONLY the explicitly scoped subtrees.
+            let agent_entries = scoped
+                .readdir(&VfsPath::parse("/spaces/personal/data/.config/agent").unwrap())
+                .await
+                .unwrap();
+            let agent_names: Vec<&str> = agent_entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(agent_names, vec!["scratch"]);
+
+            let var_entries = scoped
+                .readdir(&VfsPath::parse("/var").unwrap())
+                .await
+                .unwrap();
+            let var_names: Vec<&str> = var_entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(var_names, vec!["scratch"]);
+
+            // Invalidated parent refuses scoped forks.
+            parent.invalidate();
+            assert_eq!(
+                parent.fork_scoped(&allowed).err(),
+                Some(VfsError::SessionInvalidated)
             );
         });
     }

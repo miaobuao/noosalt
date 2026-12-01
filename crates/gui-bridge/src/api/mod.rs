@@ -890,8 +890,9 @@ pub async fn shell_exec(
     cwd: Option<String>,
     command: String,
     read_only: bool,
+    allowed_roots: Option<Vec<String>>,
 ) -> Result<ShellExecDto, ClientErrorDto> {
-    host::shell_exec(node_id, pid, cwd, command, read_only)
+    host::shell_exec(node_id, pid, cwd, command, read_only, allowed_roots)
         .await
         .map(Into::into)
         .map_err(Into::into)

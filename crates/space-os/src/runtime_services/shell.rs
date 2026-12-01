@@ -85,6 +85,7 @@ pub async fn shell_exec(
     cwd: Option<String>,
     command: String,
     read_only: bool,
+    allowed_roots: Option<Vec<String>>,
 ) -> Result<ShellExecInfo, ClientError> {
     run_on_runtime(async move {
         let (_, pm) = get_node_vfs(node_id)?;
@@ -99,7 +100,7 @@ pub async fn shell_exec(
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (&cwd, &command, read_only);
+            let _ = (&cwd, &command, read_only, &allowed_roots);
             Err(ClientError::new(
                 ClientErrorCode::Unsupported,
                 "shell runs in lazy web wasm module",
@@ -107,17 +108,71 @@ pub async fn shell_exec(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if proc_ref.namespace.is_invalidated() {
+                return Err(ClientError::from_vfs(
+                    "shell namespace",
+                    &space_vfs::VfsError::SessionInvalidated,
+                ));
+            }
+            let policy = if read_only {
+                ShellFsPolicy::ReadOnly
+            } else {
+                ShellFsPolicy::ReadWrite
+            };
+
+            if let Some(raw_roots) = allowed_roots {
+                let mut parsed_roots = Vec::with_capacity(raw_roots.len());
+                for raw in raw_roots {
+                    let parsed = VfsPath::parse(&raw)
+                        .map_err(|e| ClientError::from_vfs("shell allowed_root", &e))?;
+                    if parsed.is_root() {
+                        return Err(ClientError::invalid_input(
+                            "shell allowed_roots cannot contain '/'",
+                        ));
+                    }
+                    parsed_roots.push(parsed);
+                }
+                let scoped_ns = Arc::new(
+                    proc_ref
+                        .namespace
+                        .fork_scoped(&parsed_roots)
+                        .map_err(|e| ClientError::from_vfs("shell fork_scoped", &e))?,
+                );
+                let cwd_path = match cwd {
+                    Some(raw_cwd) => {
+                        let p = VfsPath::parse(&raw_cwd)
+                            .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
+                        let stat = scoped_ns
+                            .stat(&p)
+                            .await
+                            .map_err(|e| ClientError::from_vfs("shell cwd", &e))?;
+                        if stat.kind != CoreVfsNodeKind::Directory {
+                            return Err(ClientError::new(
+                                ClientErrorCode::NotADirectory,
+                                "cwd is not a directory",
+                            ));
+                        }
+                        Some(p)
+                    }
+                    None => None,
+                };
+                let mut shell = ShellSession::new(scoped_ns);
+                let out = shell
+                    .execute_with_policy(cwd_path.as_ref(), &command, policy)
+                    .await;
+                return Ok(ShellExecInfo {
+                    stdout: out.stdout,
+                    stderr: out.stderr,
+                    exit_code: out.exit_code,
+                    cwd: out.cwd.as_str().to_owned(),
+                });
+            }
+
             let shell_state = get_node_shell_state(node_id)?;
             let existing_shell = { shell_state.shells.lock().await.get(&pid).cloned() };
             let shell_arc = match existing_shell {
                 Some(arc) => arc,
                 None => {
-                    if proc_ref.namespace.is_invalidated() {
-                        return Err(ClientError::from_vfs(
-                            "shell namespace",
-                            &space_vfs::VfsError::SessionInvalidated,
-                        ));
-                    }
                     let shell_ns = Arc::clone(&proc_ref.namespace);
                     let mut guard = shell_state.shells.lock().await;
                     Arc::clone(guard.entry(pid).or_insert_with(|| {
@@ -143,11 +198,6 @@ pub async fn shell_exec(
                     Some(p)
                 }
                 None => None,
-            };
-            let policy = if read_only {
-                ShellFsPolicy::ReadOnly
-            } else {
-                ShellFsPolicy::ReadWrite
             };
             let out = {
                 let mut shell = shell_arc.lock().await;

@@ -1,3 +1,4 @@
+import { getActiveAgentHomeRoot } from "../../../../config/homeRoot.ts";
 import type { Plugin } from "../../../../kernel/kernel.ts";
 import { TOKENS } from "../../../../kernel/tokens.ts";
 import {
@@ -33,6 +34,7 @@ export function createShellToolsPlugin(shell: BashToolShell): Plugin {
               ctx.policy.interactionMode === "plan" ||
               ctx.policy.runtimeMode === "read-only",
             defaultCwd: resolved?.primaryRoot ?? null,
+            homeRoot: getActiveAgentHomeRoot(),
             ensureDir: workspace
               ? async (dirPath) => {
                   await workspace.ensureScratchDir(dirPath);

@@ -2807,6 +2807,9 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
             cwd: cwd ?? null,
             command,
             ...(opts?.readOnly ? { readOnly: true } : {}),
+            ...(opts?.allowedRoots !== undefined
+              ? { allowedRoots: opts.allowedRoots }
+              : {}),
           },
           undefined,
           opts,

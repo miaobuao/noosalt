@@ -777,12 +777,14 @@ Future<ShellExecDto> shellExec({
   String? cwd,
   required String command,
   required bool readOnly,
+  List<String>? allowedRoots,
 }) => GuiBridgeLib.instance.api.crateApiShellExec(
   nodeId: nodeId,
   pid: pid,
   cwd: cwd,
   command: command,
   readOnly: readOnly,
+  allowedRoots: allowedRoots,
 );
 
 Future<ShellPtyOpenDto> shellPtyOpen({

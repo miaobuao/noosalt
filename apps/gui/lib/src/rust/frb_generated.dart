@@ -436,6 +436,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     String? cwd,
     required String command,
     required bool readOnly,
+    List<String>? allowedRoots,
   });
 
   Future<void> crateApiShellPtyClose({
@@ -3222,6 +3223,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     String? cwd,
     required String command,
     required bool readOnly,
+    List<String>? allowedRoots,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -3232,6 +3234,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           sse_encode_opt_String(cwd, serializer);
           sse_encode_String(command, serializer);
           sse_encode_bool(readOnly, serializer);
+          sse_encode_opt_list_String(allowedRoots, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -3244,7 +3247,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
           decodeErrorData: sse_decode_client_error_dto,
         ),
         constMeta: kCrateApiShellExecConstMeta,
-        argValues: [nodeId, pid, cwd, command, readOnly],
+        argValues: [nodeId, pid, cwd, command, readOnly, allowedRoots],
         apiImpl: this,
       ),
     );
@@ -3252,7 +3255,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
   TaskConstMeta get kCrateApiShellExecConstMeta => const TaskConstMeta(
     debugName: "shell_exec",
-    argNames: ["nodeId", "pid", "cwd", "command", "readOnly"],
+    argNames: ["nodeId", "pid", "cwd", "command", "readOnly", "allowedRoots"],
   );
 
   @override
@@ -6648,6 +6651,12 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
   }
 
   @protected
+  List<String>? dco_decode_opt_list_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_list_String(raw);
+  }
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
@@ -9479,6 +9488,17 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_vfs_write_policy_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  List<String>? sse_decode_opt_list_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_list_String(deserializer));
     } else {
       return null;
     }
@@ -12405,6 +12425,19 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_vfs_write_policy_dto(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_list_String(
+    List<String>? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_list_String(self, serializer);
     }
   }
 

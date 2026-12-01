@@ -492,6 +492,7 @@ abstract interface class ClientGateway {
     String? cwd,
     required String command,
     bool readOnly = false,
+    List<String>? allowedRoots,
   });
 
   Future<ShellPtyOpenDto> shellPtyOpen({
@@ -1479,6 +1480,7 @@ class FrbClientGateway implements ClientGateway {
     String? cwd,
     required String command,
     bool readOnly = false,
+    List<String>? allowedRoots,
   }) =>
       frb.shellExec(
         nodeId: nodeId,
@@ -1486,6 +1488,7 @@ class FrbClientGateway implements ClientGateway {
         cwd: cwd,
         command: command,
         readOnly: readOnly,
+        allowedRoots: allowedRoots,
       );
 
   @override
