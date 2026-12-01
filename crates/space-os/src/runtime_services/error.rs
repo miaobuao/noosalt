@@ -138,7 +138,7 @@ pub fn map_node_error_code(err: &NodeError) -> ClientErrorCode {
             HalError::VersionTooNew { .. } => ClientErrorCode::StorageVersionTooNew,
             HalError::Busy(_) => ClientErrorCode::StorageBusy,
             HalError::Corrupt(_) => ClientErrorCode::StorageCorrupt,
-            HalError::Store(_) => ClientErrorCode::StorageError,
+            HalError::Store(_) | HalError::DiskFull(_) => ClientErrorCode::StorageError,
             HalError::Key(_) => ClientErrorCode::KeyHostUnavailable,
             HalError::Net(_) | HalError::Closed => ClientErrorCode::NetworkError,
         },

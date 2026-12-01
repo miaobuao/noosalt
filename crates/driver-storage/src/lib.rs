@@ -9,20 +9,25 @@
 )]
 
 //! Peripheral domain-agnostic storage driver implementing ONLY `node_substrate::hal::RawStorePort`:
-//! - Native: SQLite WAL (`PRAGMA synchronous=FULL`, `fullfsync=ON`, exclusive writer lock) with
-//!   ordered KV table (`WITHOUT ROWID`) and flat content-addressed opaque Blob chunk table.
-//! - Web (`wasm32`): Strict-durability IndexedDB (`durability: "strict"`) with synchronized
-//!   in-memory read index and atomic write-through batches.
+//! - Native: SQLite WAL (`PRAGMA synchronous=FULL`, `fullfsync=ON`, exclusive writer lock) for
+//!   ordered KV metadata (`WITHOUT ROWID`), paired with a 2-level hex-sharded content-addressed
+//!   filesystem blob store (`blobs/<aa>/<bb>/<64-hex>`) for zero-amplification large blob I/O.
+//! - Web (`wasm32`): Strict-durability IndexedDB (`durability: "strict"`) for ordered KV metadata,
+//!   paired with OPFS content-addressed sharded blob files (with IndexedDB fallback).
 
 use std::sync::Arc;
 
 use node_substrate::hal::{HalError, RawStorePort};
 
 #[cfg(not(target_arch = "wasm32"))]
+mod fs_blobs;
+#[cfg(not(target_arch = "wasm32"))]
 mod sqlite;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::SqliteRawStore;
 
+#[cfg(target_arch = "wasm32")]
+mod opfs_blobs;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 #[cfg(target_arch = "wasm32")]

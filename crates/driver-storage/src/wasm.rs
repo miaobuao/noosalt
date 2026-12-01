@@ -26,8 +26,8 @@ use std::task::{Poll, Waker};
 use bytes::Bytes;
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use node_substrate::hal::{
-    BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
-    RawStorePort, STORAGE_VERSION_V1,
+    BlobChunkId, BlobChunkPage, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
+    PageCursor, RawStorePort, STORAGE_VERSION_V1,
 };
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex as AsyncMutex;
@@ -37,16 +37,18 @@ use web_sys::{
     IdbTransactionMode,
 };
 
-const DB_PREFIX: &str = "spacekernel-rawstore-v1:";
-const LOCK_PREFIX: &str = "spacekernel-rawstore-writer-v1:";
-const REGISTRY_DB_PREFIX: &str = "spacekernel-registry-v1:";
-const REGISTRY_LOCK_PREFIX: &str = "spacekernel-registry-lock-v1:";
+use crate::opfs_blobs::OpfsBlobStore;
+
+const DB_PREFIX: &str = "spacekernel-rawstore:";
+const LOCK_PREFIX: &str = "spacekernel-rawstore-writer:";
+const REGISTRY_DB_PREFIX: &str = "spacekernel-registry:";
+const REGISTRY_LOCK_PREFIX: &str = "spacekernel-registry-lock:";
 const IDB_SCHEMA_VERSION: u32 = 1;
 const STORE_KV: &str = "kv_store";
 const STORE_BLOBS: &str = "blob_chunks";
 const STORE_BLOB_META: &str = "blob_meta";
 const STORE_REGISTRY: &str = "registry";
-const REGISTRY_KEY: &str = "accounts_v1";
+const REGISTRY_KEY: &str = "accounts";
 
 struct DbCloseGuard(IdbDatabase);
 impl Drop for DbCloseGuard {
@@ -210,12 +212,19 @@ fn ensure_open(closed: &AtomicBool) -> Result<(), HalError> {
     Ok(())
 }
 
-/// Web IndexedDB (`durability: "strict"`) domain-agnostic [`RawStorePort`].
+enum WasmBlobBacking {
+    Opfs(OpfsBlobStore),
+    IdbFallback,
+}
+
+/// Web IndexedDB (`durability: "strict"`) + OPFS content-addressed [`RawStorePort`].
 /// Acquires an exclusive Web Lock per namespace, closes cleanly on `versionchange`,
-/// serves all KV & blob operations lazily on demand (zero cold-boot memory hydration),
-/// and serializes every batch/blob write through strict IDB transactions.
+/// keeps ordered KV metadata in IndexedDB, stores content-addressed blob chunks in OPFS
+/// (falling back to IndexedDB `blob_chunks` if OPFS is unavailable), and serializes every
+/// batch/blob write under an async `write_gate`.
 pub struct WasmIdbRawStore {
     db: SendWrapper<IdbDatabase>,
+    blobs: SendWrapper<WasmBlobBacking>,
     _on_versionchange: SendWrapper<Closure<dyn FnMut(Event)>>,
     _lock: SendWrapper<WebExclusiveLock>,
     write_gate: AsyncMutex<()>,
@@ -283,13 +292,17 @@ async fn request_persistent_storage_best_effort() {
 }
 
 impl WasmIdbRawStore {
-    /// Opens or creates the IndexedDB store for `namespace` under an exclusive Web Lock
+    /// Opens or creates the IndexedDB + OPFS store for `namespace` under an exclusive Web Lock
     /// without loading KV values or blob payloads into WASM linear memory.
     pub async fn open(namespace: &str) -> Result<Self, HalError> {
         let lock_name = format!("{LOCK_PREFIX}{namespace}");
         let lock = acquire_web_lock_with_microtask_retry(&lock_name).await?;
         let name = format!("{DB_PREFIX}{namespace}");
         let db = open_idb(&name).await?;
+        let blobs = match OpfsBlobStore::try_open(namespace).await? {
+            Some(opfs) => WasmBlobBacking::Opfs(opfs),
+            None => WasmBlobBacking::IdbFallback,
+        };
         let closed = Arc::new(AtomicBool::new(false));
         let db_for_vc = db.clone();
         let closed_for_vc = Arc::clone(&closed);
@@ -301,6 +314,7 @@ impl WasmIdbRawStore {
         request_persistent_storage_best_effort().await;
         Ok(Self {
             db: SendWrapper::new(db),
+            blobs: SendWrapper::new(blobs),
             _on_versionchange: SendWrapper::new(on_versionchange),
             _lock: SendWrapper::new(lock),
             write_gate: AsyncMutex::new(()),
@@ -319,23 +333,66 @@ struct DeleteReqGuard {
     blocked_timer: BlockedTimerSlot,
 }
 
+fn clear_blocked_timer(blocked_timer: &BlockedTimerSlot) {
+    if let Ok(mut slot) = blocked_timer.try_borrow_mut()
+        && let Some((id, _cb)) = slot.take()
+        && let Ok(clear_val) = Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+        && let Ok(clear_fn) = clear_val.dyn_into::<Function>()
+    {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate clearTimeout JS exceptions"
+        )]
+        let _ = clear_fn.call1(&js_sys::global(), &id);
+    }
+}
+
+fn make_blocked_handler<T: 'static>(
+    slot: Rc<RefCell<OneshotState<T>>>,
+    blocked_timer: BlockedTimerSlot,
+    message: &'static str,
+) -> Closure<dyn FnMut(Event)> {
+    Closure::<dyn FnMut(Event)>::new(move |_| {
+        if let Ok(mut guard) = blocked_timer.try_borrow_mut() {
+            if guard.is_some() {
+                return;
+            }
+            let global = js_sys::global();
+            if let Ok(set_timeout_val) = Reflect::get(&global, &JsValue::from_str("setTimeout"))
+                && let Ok(set_timeout) = set_timeout_val.dyn_into::<Function>()
+            {
+                let timeout_slot = Rc::clone(&slot);
+                let cb = Closure::once(move || {
+                    resolve_oneshot(&timeout_slot, Err(HalError::Busy(message.into())));
+                });
+                if let Ok(id) = set_timeout.call2(
+                    &global,
+                    cb.as_ref().unchecked_ref(),
+                    &JsValue::from(5_000_i32),
+                ) {
+                    *guard = Some((id, cb));
+                    return;
+                }
+            }
+        }
+        resolve_oneshot(&slot, Err(HalError::Busy(message.into())));
+    })
+}
+
+fn is_quota_exceeded_js(err: &JsValue) -> bool {
+    Reflect::get(err, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .as_deref()
+        == Some("QuotaExceededError")
+}
+
 impl Drop for DeleteReqGuard {
     fn drop(&mut self) {
         self.req.set_onsuccess(None);
         self.req.set_onerror(None);
         self.req.set_onblocked(None);
-        if let Ok(mut slot) = self.blocked_timer.try_borrow_mut()
-            && let Some((id, _cb)) = slot.take()
-            && let Ok(clear_val) =
-                Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
-            && let Ok(clear_fn) = clear_val.dyn_into::<Function>()
-        {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "Drop cannot propagate clearTimeout JS exceptions"
-            )]
-            let _ = clear_fn.call1(&js_sys::global(), &id);
-        }
+        clear_blocked_timer(&self.blocked_timer);
     }
 }
 
@@ -412,10 +469,11 @@ async fn acquire_web_lock_for_destroy(lock_name: &str) -> Result<WebExclusiveLoc
     acquire_web_lock(lock_name, true).await
 }
 
-/// Deletes the IndexedDB database backing `namespace` under an exclusive Web Lock.
+/// Deletes the OPFS blobs and IndexedDB database backing `namespace` under an exclusive Web Lock.
 pub async fn destroy_namespace(namespace: &str) -> Result<(), HalError> {
     let lock_name = format!("{LOCK_PREFIX}{namespace}");
     let _lock = acquire_web_lock_for_destroy(&lock_name).await?;
+    OpfsBlobStore::destroy_namespace(namespace).await;
     let factory = idb_factory()?;
     let db_name = format!("{DB_PREFIX}{namespace}");
     let req: IdbOpenDbRequest = factory
@@ -528,13 +586,22 @@ async fn open_registry_idb(root_key: &str) -> Result<DbCloseGuard, HalError> {
             )),
         );
     });
+    let blocked_timer: BlockedTimerSlot = Rc::new(RefCell::new(None));
+    let on_blocked = make_blocked_handler(
+        Rc::clone(&slot),
+        Rc::clone(&blocked_timer),
+        "registry indexedDB open blocked by another tab",
+    );
     request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    request.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
     let _guard = OpenReqGuard {
         req: request,
         _on_upgrade: on_upgrade,
         _on_success: on_success,
         _on_error: on_error,
+        _on_blocked: on_blocked,
+        blocked_timer,
     };
     Ok(DbCloseGuard(fut.await?))
 }
@@ -660,6 +727,8 @@ struct OpenReqGuard {
     _on_upgrade: Closure<dyn FnMut(Event)>,
     _on_success: Closure<dyn FnMut(Event)>,
     _on_error: Closure<dyn FnMut(Event)>,
+    _on_blocked: Closure<dyn FnMut(Event)>,
+    blocked_timer: BlockedTimerSlot,
 }
 
 impl Drop for OpenReqGuard {
@@ -667,6 +736,8 @@ impl Drop for OpenReqGuard {
         self.req.set_onupgradeneeded(None);
         self.req.set_onsuccess(None);
         self.req.set_onerror(None);
+        self.req.set_onblocked(None);
+        clear_blocked_timer(&self.blocked_timer);
     }
 }
 
@@ -692,6 +763,16 @@ struct ObservedTx {
     _on_abort: Closure<dyn FnMut(Event)>,
 }
 
+fn dom_error_name(target: &JsValue) -> Option<String> {
+    let err = Reflect::get(target, &JsValue::from_str("error")).ok()?;
+    if err.is_null() || err.is_undefined() {
+        return None;
+    }
+    Reflect::get(&err, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
 impl ObservedTx {
     fn new(tx: IdbTransaction) -> Self {
         let slot = Rc::new(RefCell::new(OneshotState::Pending(None)));
@@ -700,8 +781,14 @@ impl ObservedTx {
             resolve_oneshot(&slot_ok, Ok(()));
         });
         let slot_err = Rc::clone(&slot);
+        let tx_for_abort = tx.clone();
         let on_abort = Closure::<dyn FnMut(Event)>::new(move |_| {
-            resolve_oneshot(&slot_err, Err(HalError::Store("idb tx aborted".into())));
+            let err = match dom_error_name(tx_for_abort.as_ref()).as_deref() {
+                Some("QuotaExceededError") => HalError::DiskFull("indexedDB quota exceeded".into()),
+                Some(name) => HalError::Store(format!("idb tx aborted: {name}")),
+                None => HalError::Store("idb tx aborted".into()),
+            };
+            resolve_oneshot(&slot_err, Err(err));
         });
         tx.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
         tx.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
@@ -807,8 +894,14 @@ fn observe_request(
         resolve_oneshot(&slot_ok, res);
     });
     let slot_err = Rc::clone(&slot);
+    let req_err = req.clone();
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
-        resolve_oneshot(&slot_err, Err(HalError::Store("idb request error".into())));
+        let err = match dom_error_name(req_err.as_ref()).as_deref() {
+            Some("QuotaExceededError") => HalError::DiskFull("indexedDB quota exceeded".into()),
+            Some(name) => HalError::Store(format!("idb request error: {name}")),
+            None => HalError::Store("idb request error".into()),
+        };
+        resolve_oneshot(&slot_err, Err(err));
     });
     req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -823,9 +916,7 @@ fn observe_request(
 }
 
 fn idb_open_error_to_hal(req: &IdbOpenDbRequest, fallback: &str) -> HalError {
-    if let Ok(Some(err)) = req.error()
-        && err.name() == "VersionError"
-    {
+    if dom_error_name(req.as_ref()).as_deref() == Some("VersionError") {
         return HalError::VersionTooNew {
             found: None,
             supported: STORAGE_VERSION_V1,
@@ -888,14 +979,23 @@ async fn open_idb(name: &str) -> Result<IdbDatabase, HalError> {
             Err(idb_open_error_to_hal(&req_err, "indexedDB open error")),
         );
     });
+    let blocked_timer: BlockedTimerSlot = Rc::new(RefCell::new(None));
+    let on_blocked = make_blocked_handler(
+        Rc::clone(&slot),
+        Rc::clone(&blocked_timer),
+        "indexedDB open blocked by another tab",
+    );
     request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    request.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
 
     let _guard = OpenReqGuard {
         req: request,
         _on_upgrade: on_upgrade,
         _on_success: on_success,
         _on_error: on_error,
+        _on_blocked: on_blocked,
+        blocked_timer,
     };
     fut.await
 }
@@ -943,7 +1043,7 @@ async fn run_strict_write_tx_stores(
     submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
 ) -> Result<(), HalError> {
     let observed = open_strict_write_tx(db, store_names)?;
-    if submit(observed.tx()).is_err() {
+    if let Err(js_err) = submit(observed.tx()) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "idb abort may throw if transaction already terminated"
@@ -954,6 +1054,9 @@ async fn run_strict_write_tx_stores(
             reason = "aborted transaction finish result is intentionally discarded to return submission error"
         )]
         let _ = observed.finish().await;
+        if is_quota_exceeded_js(&js_err) {
+            return Err(HalError::DiskFull("indexedDB quota exceeded".into()));
+        }
         return Err(HalError::Store("idb tx request submission failed".into()));
     }
     observed.finish().await
@@ -1326,32 +1429,25 @@ impl RawStorePort for WasmIdbRawStore {
             }
             let _write_guard = self.write_gate.lock().await;
             ensure_open(&self.closed)?;
-            let has_meta = self.db.object_store_names().contains(STORE_BLOB_META);
-            let stores: &[&str] = if has_meta {
-                &[STORE_BLOBS, STORE_BLOB_META]
-            } else {
-                &[STORE_BLOBS]
-            };
-            run_strict_write_tx_stores(&self.db, stores, move |tx| {
-                let blob_store = tx.object_store(STORE_BLOBS)?;
-                let meta_store = if has_meta {
-                    Some(tx.object_store(STORE_BLOB_META)?)
-                } else {
-                    None
-                };
-                for (id, bytes) in chunks {
-                    let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                    let len_bytes = (bytes.len() as u64).to_le_bytes();
-                    let v = Uint8Array::from(bytes.as_ref());
-                    let _req = blob_store.put_with_key(&v.into(), &k)?;
-                    if let Some(meta) = &meta_store {
-                        let mv = Uint8Array::from(len_bytes.as_slice());
-                        let _mreq = meta.put_with_key(&mv.into(), &k)?;
-                    }
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.put_chunks(&chunks).await,
+                WasmBlobBacking::IdbFallback => {
+                    run_strict_write_tx_stores(&self.db, &[STORE_BLOBS, STORE_BLOB_META], move |tx| {
+                        let blob_store = tx.object_store(STORE_BLOBS)?;
+                        let meta_store = tx.object_store(STORE_BLOB_META)?;
+                        for (id, bytes) in chunks {
+                            let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                            let len_bytes = (bytes.len() as u64).to_le_bytes();
+                            let v = Uint8Array::from(bytes.as_ref());
+                            let _req = blob_store.put_with_key(&v.into(), &k)?;
+                            let mv = Uint8Array::from(len_bytes.as_slice());
+                            let _mreq = meta_store.put_with_key(&mv.into(), &k)?;
+                        }
+                        Ok(())
+                    })
+                    .await
                 }
-                Ok(())
-            })
-            .await
+            }
         });
         Box::pin(fut)
     }
@@ -1359,7 +1455,10 @@ impl RawStorePort for WasmIdbRawStore {
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         let fut = SendWrapper::new(async move {
             ensure_open(&self.closed)?;
-            read_blob_chunk_from_idb(&self.db, id).await
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.get_chunk(id).await,
+                WasmBlobBacking::IdbFallback => read_blob_chunk_from_idb(&self.db, id).await,
+            }
         });
         Box::pin(fut)
     }
@@ -1374,32 +1473,39 @@ impl RawStorePort for WasmIdbRawStore {
             if ids_owned.is_empty() {
                 return Ok(BTreeSet::new());
             }
-            let tx = self
-                .db
-                .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
-                .map_err(|_| HalError::Store("idb readonly has_blob_chunks tx failed".into()))?;
-            let observed = ObservedTx::new(tx);
-            let store = observed
-                .tx()
-                .object_store(STORE_BLOBS)
-                .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
-            let mut pending = Vec::new();
-            for id in ids_owned {
-                let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                let req = store
-                    .count_with_key(&k)
-                    .map_err(|_| HalError::Store("blob count failed".into()))?;
-                pending.push((id, observe_request(req)));
-            }
-            let mut present = BTreeSet::new();
-            for (id, (_guard, count_fut)) in pending {
-                let count_val = count_fut.await?;
-                if js_count_to_u64(&count_val)? > 0 {
-                    present.insert(id);
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.has_chunks(&ids_owned).await,
+                WasmBlobBacking::IdbFallback => {
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(STORE_BLOBS, IdbTransactionMode::Readonly)
+                        .map_err(|_| {
+                            HalError::Store("idb readonly has_blob_chunks tx failed".into())
+                        })?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_BLOBS)
+                        .map_err(|_| HalError::Store("blob_chunks missing".into()))?;
+                    let mut pending = Vec::new();
+                    for id in ids_owned {
+                        let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                        let req = store
+                            .count_with_key(&k)
+                            .map_err(|_| HalError::Store("blob count failed".into()))?;
+                        pending.push((id, observe_request(req)));
+                    }
+                    let mut present = BTreeSet::new();
+                    for (id, (_guard, count_fut)) in pending {
+                        let count_val = count_fut.await?;
+                        if js_count_to_u64(&count_val)? > 0 {
+                            present.insert(id);
+                        }
+                    }
+                    observed.finish().await?;
+                    Ok(present)
                 }
             }
-            observed.finish().await?;
-            Ok(present)
         });
         Box::pin(fut)
     }
@@ -1413,29 +1519,22 @@ impl RawStorePort for WasmIdbRawStore {
             }
             let _write_guard = self.write_gate.lock().await;
             ensure_open(&self.closed)?;
-            let has_meta = self.db.object_store_names().contains(STORE_BLOB_META);
-            let stores: &[&str] = if has_meta {
-                &[STORE_BLOBS, STORE_BLOB_META]
-            } else {
-                &[STORE_BLOBS]
-            };
-            run_strict_write_tx_stores(&self.db, stores, move |tx| {
-                let blob_store = tx.object_store(STORE_BLOBS)?;
-                let meta_store = if has_meta {
-                    Some(tx.object_store(STORE_BLOB_META)?)
-                } else {
-                    None
-                };
-                for id in ids_owned {
-                    let k = JsValue::from_str(&hex::encode(id.as_bytes()));
-                    let _req = blob_store.delete(&k)?;
-                    if let Some(meta) = &meta_store {
-                        let _mreq = meta.delete(&k)?;
-                    }
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.delete_chunks(&ids_owned).await,
+                WasmBlobBacking::IdbFallback => {
+                    run_strict_write_tx_stores(&self.db, &[STORE_BLOBS, STORE_BLOB_META], move |tx| {
+                        let blob_store = tx.object_store(STORE_BLOBS)?;
+                        let meta_store = tx.object_store(STORE_BLOB_META)?;
+                        for id in ids_owned {
+                            let k = JsValue::from_str(&hex::encode(id.as_bytes()));
+                            let _req = blob_store.delete(&k)?;
+                            let _mreq = meta_store.delete(&k)?;
+                        }
+                        Ok(())
+                    })
+                    .await
                 }
-                Ok(())
-            })
-            .await
+            }
         });
         Box::pin(fut)
     }
@@ -1443,7 +1542,10 @@ impl RawStorePort for WasmIdbRawStore {
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
         let fut = SendWrapper::new(async move {
             ensure_open(&self.closed)?;
-            list_blob_ids_from_idb(&self.db).await
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.list_all_ids().await,
+                WasmBlobBacking::IdbFallback => list_blob_ids_from_idb(&self.db).await,
+            }
         });
         Box::pin(fut)
     }
@@ -1451,58 +1553,150 @@ impl RawStorePort for WasmIdbRawStore {
     fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
         let fut = SendWrapper::new(async move {
             ensure_open(&self.closed)?;
-            if self.db.object_store_names().contains(STORE_BLOB_META) {
-                let tx = self
-                    .db
-                    .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
-                    .map_err(|_| HalError::Store("idb readonly blob_meta tx failed".into()))?;
-                let observed = ObservedTx::new(tx);
-                let store = observed
-                    .tx()
-                    .object_store(STORE_BLOB_META)
-                    .map_err(|_| HalError::Store("blob_meta missing".into()))?;
-                let (_g1, keys_fut) = observe_request(
-                    store
-                        .get_all_keys()
-                        .map_err(|_| HalError::Store("blob_meta get_all_keys failed".into()))?,
-                );
-                let (_g2, vals_fut) = observe_request(
-                    store
-                        .get_all()
-                        .map_err(|_| HalError::Store("blob_meta get_all failed".into()))?,
-                );
-                let keys_val = keys_fut.await?;
-                let vals_val = vals_fut.await?;
-                observed.finish().await?;
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.list_all_sizes().await,
+                WasmBlobBacking::IdbFallback => {
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
+                        .map_err(|_| HalError::Store("idb readonly blob_meta tx failed".into()))?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_BLOB_META)
+                        .map_err(|_| HalError::Store("blob_meta missing".into()))?;
+                    let (_g1, keys_fut) = observe_request(
+                        store
+                            .get_all_keys()
+                            .map_err(|_| HalError::Store("blob_meta get_all_keys failed".into()))?,
+                    );
+                    let (_g2, vals_fut) = observe_request(
+                        store
+                            .get_all()
+                            .map_err(|_| HalError::Store("blob_meta get_all failed".into()))?,
+                    );
+                    let keys_val = keys_fut.await?;
+                    let vals_val = vals_fut.await?;
+                    observed.finish().await?;
 
-                let keys = Array::from(&keys_val);
-                let vals = Array::from(&vals_val);
-                if keys.length() != vals.length() {
-                    return Err(HalError::Corrupt(
-                        "corrupt IDB blob_meta key/value count mismatch".into(),
-                    ));
-                }
-                let mut out = Vec::new();
-                for i in 0..keys.length() {
-                    let k_str = keys.get(i).as_string().ok_or_else(|| {
-                        HalError::Corrupt("corrupt non-string key in IDB blob_meta".into())
-                    })?;
-                    let id = decode_blob_id_hex(&k_str)?;
-                    let size = decode_blob_size_bytes(vals.get(i))?;
-                    out.push((id, size));
-                }
-                return Ok(out);
-            }
-
-            // Fallback for any pre-existing v1 dev store without `blob_meta`.
-            let ids = list_blob_ids_from_idb(&self.db).await?;
-            let mut out = Vec::new();
-            for id in ids {
-                if let Some(raw) = read_blob_chunk_from_idb(&self.db, id).await? {
-                    out.push((id, raw.len() as u64));
+                    let keys = Array::from(&keys_val);
+                    let vals = Array::from(&vals_val);
+                    if keys.length() != vals.length() {
+                        return Err(HalError::Corrupt(
+                            "corrupt IDB blob_meta key/value count mismatch".into(),
+                        ));
+                    }
+                    let mut out = Vec::new();
+                    for i in 0..keys.length() {
+                        let k_str = keys.get(i).as_string().ok_or_else(|| {
+                            HalError::Corrupt("corrupt non-string key in IDB blob_meta".into())
+                        })?;
+                        let id = decode_blob_id_hex(&k_str)?;
+                        let size = decode_blob_size_bytes(vals.get(i))?;
+                        out.push((id, size));
+                    }
+                    Ok(out)
                 }
             }
-            Ok(out)
+        });
+        Box::pin(fut)
+    }
+
+    fn list_blob_chunks_page(
+        &self,
+        cursor: Option<BlobChunkId>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<BlobChunkPage, HalError>> {
+        let fut = SendWrapper::new(async move {
+            ensure_open(&self.closed)?;
+            match &*self.blobs {
+                WasmBlobBacking::Opfs(opfs) => opfs.list_page(cursor, limit).await,
+                WasmBlobBacking::IdbFallback => {
+                    let fetch_limit = limit.get().saturating_add(1);
+                    let range_opt = match cursor {
+                        Some(after) => Some(
+                            IdbKeyRange::lower_bound_with_open(
+                                &JsValue::from_str(&hex::encode(after.as_bytes())),
+                                true,
+                            )
+                            .map_err(|_| HalError::Store("idb blob page key range failed".into()))?,
+                        ),
+                        None => None,
+                    };
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(STORE_BLOB_META, IdbTransactionMode::Readonly)
+                        .map_err(|_| HalError::Store("idb readonly blob page tx failed".into()))?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_BLOB_META)
+                        .map_err(|_| HalError::Store("blob_meta missing".into()))?;
+                    let (keys_req, vals_req) = match &range_opt {
+                        Some(range) => {
+                            let r: &JsValue = range.as_ref();
+                            (
+                                store
+                                    .get_all_keys_with_key_and_limit(r, fetch_limit)
+                                    .map_err(|_| {
+                                        HalError::Store("blob_meta page keys failed".into())
+                                    })?,
+                                store
+                                    .get_all_with_key_and_limit(r, fetch_limit)
+                                    .map_err(|_| {
+                                        HalError::Store("blob_meta page vals failed".into())
+                                    })?,
+                            )
+                        }
+                        None => (
+                            store
+                                .get_all_keys_with_key_and_limit(&JsValue::UNDEFINED, fetch_limit)
+                                .map_err(|_| {
+                                    HalError::Store("blob_meta page keys failed".into())
+                                })?,
+                            store
+                                .get_all_with_key_and_limit(&JsValue::UNDEFINED, fetch_limit)
+                                .map_err(|_| {
+                                    HalError::Store("blob_meta page vals failed".into())
+                                })?,
+                        ),
+                    };
+                    let (_g1, keys_fut) = observe_request(keys_req);
+                    let (_g2, vals_fut) = observe_request(vals_req);
+                    let keys_val = keys_fut.await?;
+                    let vals_val = vals_fut.await?;
+                    observed.finish().await?;
+
+                    let keys = Array::from(&keys_val);
+                    let vals = Array::from(&vals_val);
+                    if keys.length() != vals.length() {
+                        return Err(HalError::Corrupt(
+                            "corrupt IDB blob_meta page key/value mismatch".into(),
+                        ));
+                    }
+                    let max_items = limit.get();
+                    let has_more = keys.length() > max_items;
+                    let take_count = keys.length().min(max_items);
+                    let mut entries = Vec::new();
+                    for i in 0..take_count {
+                        let k_str = keys.get(i).as_string().ok_or_else(|| {
+                            HalError::Corrupt("corrupt non-string key in IDB blob_meta".into())
+                        })?;
+                        let id = decode_blob_id_hex(&k_str)?;
+                        let size = decode_blob_size_bytes(vals.get(i))?;
+                        entries.push((id, size));
+                    }
+                    Ok(BlobChunkPage::new(entries, has_more))
+                }
+            }
+        });
+        Box::pin(fut)
+    }
+
+    fn has_any_blob_chunks(&self) -> HalFuture<'_, Result<bool, HalError>> {
+        let fut = SendWrapper::new(async move {
+            let page = self.list_blob_chunks_page(None, NonZeroU32::MIN).await?;
+            Ok(!page.entries().is_empty())
         });
         Box::pin(fut)
     }
@@ -1661,6 +1855,15 @@ mod tests {
             store2.list_blob_chunk_sizes().await.expect("list sizes"),
             vec![(chunk_id, chunk_bytes.len() as u64)]
         );
+        assert!(store2.has_any_blob_chunks().await.expect("has_any"));
+        let blob_page = store2
+            .list_blob_chunks_page(None, NonZeroU32::new(4).expect("nonzero"))
+            .await
+            .expect("list_blob_chunks_page");
+        assert_eq!(
+            blob_page.into_parts(),
+            (vec![(chunk_id, chunk_bytes.len() as u64)], None)
+        );
         assert_eq!(
             store2.get_blob_chunk(chunk_id).await.expect("get blob"),
             Some(chunk_bytes)
@@ -1673,6 +1876,7 @@ mod tests {
             store2.get_blob_chunk(chunk_id).await.expect("deleted"),
             None
         );
+        assert!(!store2.has_any_blob_chunks().await.expect("has_any empty"));
         assert!(
             store2
                 .list_blob_chunk_sizes()
