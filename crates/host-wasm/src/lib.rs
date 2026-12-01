@@ -193,4 +193,26 @@ mod tests {
         let parsed: Value = serde_json::from_str(&meta).expect("json");
         assert!(parsed["version"].is_string());
     }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn wasm_invoke_validates_bundle_and_recovery_helpers() {
+        let (hdr_pair, _) =
+            invoke_json("inspect_pairing_bundle", r#"{"bundleHex":"zz"}"#, None).await;
+        let val_pair: Value = serde_json::from_str(&hdr_pair).expect("json");
+        assert_eq!(val_pair["ok"], false);
+
+        let (hdr_card, _) = invoke_json("inspect_recovery_card", "{}", Some(Vec::new())).await;
+        let val_card: Value = serde_json::from_str(&hdr_card).expect("json");
+        assert_eq!(val_card["ok"], false);
+
+        let (hdr_discard, _) = invoke_json(
+            "discard_prepared_recovery_card",
+            r#"{"preparationId":"nonexistent"}"#,
+            None,
+        )
+        .await;
+        let val_discard: Value = serde_json::from_str(&hdr_discard).expect("json");
+        assert_eq!(val_discard["ok"], true);
+    }
 }

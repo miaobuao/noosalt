@@ -31,6 +31,7 @@ use crate::http_proxy::{
 };
 
 pub const SPACEKERNEL_FRAME_MIME: &str = "application/x-spacekernel-frame";
+pub const NATIVE_WORKER_SCRIPT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; child-src 'none'; connect-src 'none';";
 const BOOT_ENTRY_PREFIX: &str = "/_spacekernel_boot_";
 const HOST_ASSET_ROUTE_PREFIX: &str = "/_spacekernel/host-asset/";
 const MAX_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;

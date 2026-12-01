@@ -1,5 +1,0 @@
-rust_input: crate::api
-rust_root: .
-rust_output: src/frb_generated.rs
-dart_output: ../../apps/gui/lib/src/rust
-dart_entrypoint_class_name: GuiBridgeLib

@@ -234,7 +234,7 @@ test("userland /srv bus E2E: headless directory worker, backdrop handle passing,
     if (!personal) throw new Error("Personal Space not found in spaces.list");
     await globalThis.spacekernel.vfs.writeText(
       `/spaces/${personal.spaceHex}/data/.config/members/aliases.json`,
-      JSON.stringify({ version: 1, aliases: { [peer]: { alias: "Peer Private Alias", updatedAtMs: 1 } } }),
+      JSON.stringify({ schema_version: 1, aliases: { [peer]: { alias: "Peer Private Alias", updatedAtMs: 1 } } }),
     );
     return shared.spaceHex;
   }, peerHex);

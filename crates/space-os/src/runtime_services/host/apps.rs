@@ -654,7 +654,7 @@ pub async fn proc_session_snapshot_json(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "host bridge entry maps directly to FRB instance spawn parameters"
+    reason = "host bridge entry maps directly to instance spawn parameters"
 )]
 pub async fn proc_spawn_instance(
     node_id: u64,

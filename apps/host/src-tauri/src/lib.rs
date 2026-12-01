@@ -335,23 +335,21 @@ mod native_app {
             }
         };
         let binary = match binary_base64 {
-            Some(b64) if !b64.is_empty() => {
-                match base64::engine::general_purpose::STANDARD.decode(b64) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => {
-                        return Ok(TauriInvokeWire {
-                            ok: false,
-                            result: None,
-                            binary_base64: None,
-                            code: Some(
-                                space_os::runtime_services::error::ClientErrorCode::InvalidInput,
-                            ),
-                            message: Some(format!("invalid base64 payload: {err}")),
-                        });
-                    }
+            Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    return Ok(TauriInvokeWire {
+                        ok: false,
+                        result: None,
+                        binary_base64: None,
+                        code: Some(
+                            space_os::runtime_services::error::ClientErrorCode::InvalidInput,
+                        ),
+                        message: Some(format!("invalid base64 payload: {err}")),
+                    });
                 }
-            }
-            _ => None,
+            },
+            None => None,
         };
 
         let revoke_http_pid = if matches!(

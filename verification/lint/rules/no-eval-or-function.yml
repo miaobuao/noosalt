@@ -1,9 +1,10 @@
 id: no-eval-or-function-ts
 language: TypeScript
 severity: error
-message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
+message: Disallow dynamic code evaluation (eval / new Function) in host and sys-apps frontend.
 files:
   - apps/builtin/*/src/**
+  - apps/host/src/**
   - packages/**
 rule:
   any:
@@ -13,9 +14,10 @@ rule:
 id: no-eval-or-function-tsx
 language: Tsx
 severity: error
-message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
+message: Disallow dynamic code evaluation (eval / new Function) in host and sys-apps frontend.
 files:
   - apps/builtin/*/src/**
+  - apps/host/src/**
   - packages/**
 rule:
   any:

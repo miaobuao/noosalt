@@ -3,12 +3,10 @@ rust = "1.99.1"
 node = "24.21.0"
 pnpm = "12.15.0"
 "npm:wrangler" = "4.160.0"
-flutter = "3.47.9"
 java = "temurin-21.0.13+9.0.LTS"
 "aqua:WebAssembly/binaryen" = "133"
 "cargo:wasm-bindgen-cli" = "0.2.130"
 "cargo:cargo-nextest" = "0.9.151"
-"cargo:flutter_rust_bridge_codegen" = "2.13.0"
 "cargo:cargo-expand" = "1.0.127"
 "cargo:resvg" = "0.49.0"
 "cargo:cargo-ndk" = "4.1.2"
@@ -21,8 +19,8 @@ description = "Sync commercial brand metadata from brand.json into generated hos
 run = "node tool/sync_brand.mjs"
 
 [tasks.gen-icons]
-description = "Generate all platform icons from apps/gui/assets/brand/logo.svg"
-run = "node apps/gui/tool/generate_icons.mjs"
+description = "Generate PWA and desktop icons from apps/host/public/favicon.svg"
+run = "node apps/host/scripts/build-web-assets.mjs --icons-only"
 
 [tasks.build-sys-apps]
 description = "Typecheck and build embedded system applications with SolidJS and Vite 8 (Rolldown)"
@@ -68,7 +66,7 @@ description = "Run deterministic multi-node chaos simulation engine"
 run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
 [tasks.check-frontend]
-description = "Lint, typecheck and test workspace packages and built-in apps"
+description = "Lint, typecheck and test workspace packages, built-in apps, and host shell"
 wait_for = ["build-sys-apps"]
 run = [
   "pnpm run lint",
@@ -76,9 +74,13 @@ run = [
   "pnpm run test",
 ]
 
-[tasks.check-ui]
-description = "Analyze and test Flutter client GUI"
-run = "bash -lc 'cd apps/gui && flutter analyze --no-pub --fatal-infos --fatal-warnings && flutter test && node --test test/gui_bridge_worker_test.mjs'"
+[tasks.check-host]
+description = "Verify unified SolidJS + Tauri v2 host shell bundle and native host tests"
+depends = ["build-sys-apps"]
+run = [
+  "pnpm --filter @spacekernel/host run build",
+  "cargo test -p space-host --locked",
+]
 
 [tasks.check-static]
 description = "Run supply-chain, AST, and verification harness checks"
@@ -99,17 +101,17 @@ run = [
 ]
 
 [tasks.check]
-description = "Check protocol contracts, identity rules, exhaustive tests, frontend, and Flutter UI"
-depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "check-ui"]
+description = "Check protocol contracts, identity rules, exhaustive tests, frontend, and host shell"
+depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "check-host"]
 
 [tasks.check-wasm]
 description = "Check WASM32 build, lazy sys-apps feature, tree purity (zero bashkit/space-shell/loro), and tests"
 depends = ["build-sys-apps"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
-  "cargo clippy -p node-bootstrap -p gui-bridge --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,gui-bridge/web-lazy-sys-apps --locked -- -D warnings",
-  "bash -lc '! cargo tree -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq \"\\\\b(bashkit|space-shell|loro)\\\\b\"'",
-  "node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p gui-bridge -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked",
+  "cargo clippy -p node-bootstrap -p host-wasm --all-targets --target wasm32-unknown-unknown --features node-bootstrap/web-lazy-sys-apps,host-wasm/web-lazy-sys-apps --locked -- -D warnings",
+  "bash -lc '! cargo tree -p host-wasm --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq \"\\\\b(bashkit|space-shell|loro)\\\\b\"'",
+  "node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked",
 ]
 
 [tasks.check-wasm.env]
@@ -120,7 +122,7 @@ description = "Run IndexedDB, Web Locks and keyhost durability tests in a real b
 run = [
   "cargo test -p driver-storage --target wasm32-unknown-unknown --locked --lib",
   "cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --lib",
-  "cargo test -p gui-bridge --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p host-wasm --target wasm32-unknown-unknown --locked --lib",
 ]
 
 [tasks.check-web-storage.env]
@@ -132,32 +134,21 @@ description = "Run parallel Playwright E2E checks (multi-tab, IDB blocked, SIGKI
 run = "pnpm exec playwright test -c verification/web-browser/playwright.config.mjs"
 
 [tasks.build-android]
-description = "Build size-optimized per-ABI Android release APKs (arm64-v8a, armeabi-v7a, x86_64)"
+description = "Build Android release APK via Tauri v2"
 depends = ["build-sys-apps"]
-run = "bash -lc 'SDK=\"${ANDROID_HOME:-$(grep -m1 \"^sdk.dir=\" apps/gui/android/local.properties 2>/dev/null | cut -d= -f2-)}\"; export ANDROID_HOME=\"$SDK\" ANDROID_SDK_ROOT=\"$SDK\"; cd apps/gui && flutter build apk --release --split-per-abi'"
+run = "bash -lc 'cd apps/host && pnpm run build && cargo tauri android build --apk'"
 
 [tasks.check-android-smoke]
 description = "Boot headless Android emulator, install release APK via ADB, verify cold start, interaction, resume, and zero crash/panic logcat"
 run = "node verification/android-smoke/check.mjs"
 
-[tasks.frb-gen]
-description = "Regenerate Flutter Rust Bridge bindings for crates/gui-bridge and apps/gui"
-run = "flutter_rust_bridge_codegen generate --no-deps-check --config-file crates/gui-bridge/flutter_rust_bridge.yaml"
-
 [tasks.build-web]
-description = "Build WASM FRB bridge and Flutter Web bundle"
+description = "Build Web PWA host shell, content-hashed WASM bundles, and atomic Service Worker"
 depends = ["build-sys-apps"]
-run = [
-  "mise run gen-icons",
-  "cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --features web-lazy-sys-apps --locked",
-  "cargo build -p space-shell-wasm --target wasm32-unknown-unknown --profile wasm-release --locked",
-  "bash -lc 'rm -rf apps/gui/web/sys-apps && cp -R crates/sys-apps/dist apps/gui/web/sys-apps'",
-  "bash -lc 'TARGET_DIR=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/gui_bridge.wasm\" && wasm-bindgen --target web --no-typescript --out-dir apps/gui/web/pkg --out-name space_shell_wasm \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/space_shell_wasm.wasm\" && if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && mv apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm && mv apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm; fi'",
-  "bash -lc 'cd apps/gui && flutter build web --no-web-resources-cdn'",
-]
+run = "node apps/host/scripts/build-web-assets.mjs"
 
 [tasks.deploy-web]
-description = "Build and deploy Flutter Web to Cloudflare Workers"
+description = "Build and deploy Web PWA to Cloudflare Workers"
 depends = ["build-web"]
 run = "wrangler deploy"
 

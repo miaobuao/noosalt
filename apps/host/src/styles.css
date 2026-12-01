@@ -81,6 +81,23 @@ dialog.host-top-dialog:not([open]) {
   color: var(--ui-muted, #606775);
 }
 
+dialog.host-top-dialog input:focus,
+dialog.host-top-dialog textarea:focus,
+dialog.host-top-dialog select:focus {
+  outline: none;
+  border-color: var(--ui-primary, #2563eb);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-primary, #2563eb) 22%, transparent);
+}
+
+dialog.host-top-dialog button:focus {
+  outline: none;
+}
+
+dialog.host-top-dialog button:focus-visible {
+  outline: 2px solid var(--ui-primary, #2563eb);
+  outline-offset: 2px;
+}
+
 .host-mono {
   font-family: var(--ui-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }

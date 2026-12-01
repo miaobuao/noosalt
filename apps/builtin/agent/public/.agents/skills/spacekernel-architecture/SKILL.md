@@ -12,7 +12,7 @@ description: Understand Space Kernel's layered architecture, Plan 9 per-process 
 - **Node Substrate & Peripheral Drivers (`node-substrate`, `driver-iroh`, `driver-storage`, `driver-keyhost`)**: Single-node transactional storage, GC, retention pins, and domain-agnostic HAL ports.
 - **Peer Fabric (`peer-fabric`)**: Event-driven P2P gossip (`RecordPush`, `StateDigest`, `Ephemeral`), authenticated `PeerLink` (`Sync` / `Fetch` / `DurableAck`), blind `Drop` store-and-forward, and ceremony workflows.
 - **Space OS & Runtime (`space-os`, `space-vfs`, `space-shell`, `space-shell-wasm`, `sys-apps`)**: Deterministic type projectors, Plan 9 capability VFS (`File | Directory | AppendLog`), general `/srv` services (`sys.domains@1`, `sys.pubsub@1`), process/package runtime, and embedded system apps.
-- **Bootstrap & Host Shell (`node-bootstrap`, `gui-bridge`, `apps/gui`)**: Thin composition root, Flutter Rust Bridge boundary, and pure Flutter shell host.
+- **Bootstrap & Host Shell (`node-bootstrap`, `host-wasm`, `apps/host`)**: Thin composition root, WebAssembly host bridge, and unified Tauri v2 + SolidJS + Web PWA host shell.
 
 ## 2. Plan 9 Per-Process Namespace (VFS)
 
@@ -34,7 +34,7 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 
 - All apps execute inside `<iframe sandbox="allow-scripts">` (NEVER `allow-same-origin`).
 - Strict CSP (`connect-src 'none'`, no `'unsafe-eval'`) blocks direct outbound `fetch()` or `eval()` from sandboxed apps.
-- Communication with the Flutter Host flows exclusively over a single bound `MessagePort` (`window.spacekernel` / `@spacekernel/sdk`).
+- Communication with the Host flows exclusively over a single bound `MessagePort` on Web (or an authenticated per-PID loopback origin on Native) via `window.spacekernel` / `@spacekernel/sdk`.
 - **General `/srv` capability services**: Apps build domain-specific protocols (chat, collaborative CRDT bundles, presence) purely in user-space over `api.vfs` (`File`, `Directory`, `AppendLog`), `sys.domains@1` (child encrypted domains), and `sys.pubsub@1` (VFS watch & ephemeral gossip).
 - **Host-managed HTTP boundary**: Outbound HTTP requests flow through the capability-gated `io:http` Host proxy (`api.http`).
 
@@ -44,11 +44,11 @@ Every running app process gets an isolated virtual filesystem namespace exposing
 - `crates/node-substrate`, `crates/driver-iroh`, `crates/driver-storage`, `crates/driver-keyhost` — Durable node engine & peripheral HAL drivers.
 - `crates/peer-fabric` — Gossip, PeerLink sync/fetch, blind Drop, ceremonies.
 - `crates/space-vfs`, `crates/space-shell`, `crates/space-shell-wasm`, `crates/space-os` — Plan 9 VFS, shell, type projectors, process/package runtime, and general `/srv` bus.
-- `crates/node-bootstrap` & `crates/gui-bridge` — Thin composition root and Flutter Rust Bridge FFI/WASM boundary (`mise run frb-gen`).
+- `crates/node-bootstrap` & `crates/host-wasm` — Thin composition root and minimal WebAssembly host bridge.
 - `crates/sys-apps` — Embedded `/sys` assets crate (`build.rs` embeds `dist/**` into the client binary/WASM).
 - `packages/` — Shared TypeScript/JS workspace packages (`@spacekernel/sdk`, `@spacekernel/sdk-solid`, `@spacekernel/ui`, `@spacekernel/editor-core`, `@spacekernel/board`).
 - `apps/builtin/<slug>` — Built-in system micro-frontends (`workbench`, `files`, `text-editor`, `markdown`, `members`, `app-store`, `terminal`, `agent`, `chat`, `settings`), each declaring its runtime package ID via `package.json#name` and built via Vite (`@spacekernel/sdk/vite`).
-- `apps/gui` — Flutter Desktop/Mobile/Web Host shell, theme tokens (`--ui-*`), generic Host HTTP proxy (`io:http`), standalone app container, and trusted mount grant dialogs.
+- `apps/host` — Unified Tauri v2 + SolidJS Desktop/Mobile/Web PWA Host shell, theme tokens (`--ui-*`), generic Host HTTP proxy (`io:http`), standalone app stage, and trusted top-layer `<dialog>` host modals.
 
 ## 5. Creating or Packaging a Space Kernel App
 

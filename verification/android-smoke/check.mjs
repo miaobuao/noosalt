@@ -11,19 +11,23 @@ const brand = JSON.parse(
   fs.readFileSync(path.join(repoRoot, "brand.json"), "utf8"),
 );
 const PACKAGE_ID = brand.bundleId.android;
-const MAIN_ACTIVITY = `${PACKAGE_ID}/spacekernel.host.MainActivity`;
+const MAIN_ACTIVITY = `${PACKAGE_ID}/.MainActivity`;
 
 function resolveDefaultApkPath() {
-  const outDir = path.join(repoRoot, "apps/gui/build/app/outputs/flutter-apk");
-  for (const name of [
-    "app-x86_64-release.apk",
-    "app-arm64-v8a-release.apk",
-    "app-release.apk",
+  const outRoot = path.join(
+    repoRoot,
+    "apps/host/src-tauri/gen/android/app/build/outputs/apk",
+  );
+  for (const rel of [
+    "universal/release/app-universal-release.apk",
+    "x86_64/release/app-x86_64-release.apk",
+    "arm64/release/app-arm64-release.apk",
+    "universal/debug/app-universal-debug.apk",
   ]) {
-    const candidate = path.join(outDir, name);
+    const candidate = path.join(outRoot, rel);
     if (fs.existsSync(candidate)) return candidate;
   }
-  return path.join(outDir, "app-release.apk");
+  return path.join(outRoot, "universal/release/app-universal-release.apk");
 }
 
 function parseArgs(argv) {
@@ -56,7 +60,7 @@ function resolveAndroidSdkRoot() {
   if (process.env.ANDROID_HOME) candidates.push(process.env.ANDROID_HOME);
   if (process.env.ANDROID_SDK_ROOT) candidates.push(process.env.ANDROID_SDK_ROOT);
 
-  const localProps = path.join(repoRoot, "apps/gui/android/local.properties");
+  const localProps = path.join(repoRoot, "apps/host/src-tauri/gen/android/local.properties");
   if (fs.existsSync(localProps)) {
     const text = fs.readFileSync(localProps, "utf8");
     const match = text.match(/^\s*sdk\.dir\s*=\s*(.+)\s*$/m);
@@ -84,7 +88,7 @@ function resolveAndroidSdkRoot() {
     }
   }
   throw new Error(
-    "Unable to locate Android SDK (adb not found). Set ANDROID_HOME or configure apps/gui/android/local.properties.",
+    "Unable to locate Android SDK (adb not found). Set ANDROID_HOME or configure apps/host/src-tauri/gen/android/local.properties.",
   );
 }
 
@@ -225,9 +229,10 @@ function findFatalLogLines(logcatText) {
   for (const line of logcatText.split(/\r?\n/)) {
     if (
       fatalPatterns.some((re) => re.test(line)) &&
-      (line.includes("noosalt") ||
-        line.includes("gui_bridge") ||
-        line.includes("flutter") ||
+      (line.includes(PACKAGE_ID) ||
+        line.includes("space_host") ||
+        line.includes("tauri") ||
+        line.includes("WebView") ||
         line.includes("AndroidRuntime") ||
         line.includes("DEBUG") ||
         line.includes("libc"))
@@ -299,10 +304,10 @@ async function main() {
   const apkBytes = fs.readFileSync(opts.apkPath);
   const apkSha256 = crypto.createHash("sha256").update(apkBytes).digest("hex");
   const zipList = inspectApkZipEntries(opts.apkPath);
-  const hasX86Bridge = zipList.includes("lib/x86_64/libgui_bridge.so");
-  const hasArm64Bridge = zipList.includes("lib/arm64-v8a/libgui_bridge.so");
+  const hasX86Bridge = zipList.includes("lib/x86_64/libspace_host_lib.so");
+  const hasArm64Bridge = zipList.includes("lib/arm64-v8a/libspace_host_lib.so");
   if (zipList && !hasX86Bridge && !hasArm64Bridge) {
-    throw new Error("APK is missing libgui_bridge.so native libraries.");
+    throw new Error("APK is missing libspace_host_lib.so native libraries.");
   }
 
   const sdkRoot = resolveAndroidSdkRoot();
@@ -438,7 +443,7 @@ async function main() {
       `[android-smoke] Launched ${MAIN_ACTIVITY} (TotalTime=${launchTotalTimeMs ?? "?"}ms)`,
     );
 
-    // Wait for Flutter engine + Rust FRB + initial WebView/workbench frame to settle
+    // Wait for Tauri WebView + Rust host runtime + initial workbench frame to settle
     await sleep(6000);
 
     const pid1 = adb(adbBin, serial, ["shell", "pidof", PACKAGE_ID]).trim();

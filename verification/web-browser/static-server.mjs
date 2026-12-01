@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const repoRoot = path.resolve(__dirname, "../..");
-export const webRoot = path.join(repoRoot, "apps/gui/build/web");
+export const webRoot = path.join(repoRoot, "apps/host/dist");
 
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
@@ -20,6 +20,7 @@ const MIME_TYPES = {
   ".svg": "image/svg+xml",
   ".ttf": "font/ttf",
   ".wasm": "application/wasm",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
@@ -59,12 +60,21 @@ export function resolveChromiumExecutable(chromium) {
 
 export function assertWebBundleBuilt() {
   const indexHtml = path.join(webRoot, "index.html");
-  const wasmBridge = path.join(webRoot, "pkg/gui_bridge_bg.wasm");
-  const wasmShell = path.join(webRoot, "pkg/space_shell_wasm_bg.wasm");
-  if (!fs.existsSync(indexHtml) || !fs.existsSync(wasmBridge) || !fs.existsSync(wasmShell)) {
+  const versionJsonPath = path.join(webRoot, "version.json");
+  const headersPath = path.join(webRoot, "_headers");
+  if (!fs.existsSync(indexHtml) || !fs.existsSync(versionJsonPath) || !fs.existsSync(headersPath)) {
     throw new Error(
       `Missing Web build artifacts in ${webRoot}. Run 'mise run build-web' first.`,
     );
+  }
+  const manifest = JSON.parse(fs.readFileSync(versionJsonPath, "utf8"));
+  for (const key of ["workerScript", "hostWasmJs", "hostWasmBg", "shellWasmJs", "shellWasmBg"]) {
+    const rel = typeof manifest[key] === "string" ? manifest[key].replace(/^\/+/, "") : "";
+    if (!rel || !fs.existsSync(path.join(webRoot, rel))) {
+      throw new Error(
+        `Missing Web bundle artifact '${key}' (${rel || "<empty>"}) in ${webRoot}. Run 'mise run build-web' first.`,
+      );
+    }
   }
 }
 
@@ -121,7 +131,17 @@ export function startStaticServer() {
     }
     const rel = path.posix.normalize(urlPath === "/" ? "/index.html" : urlPath).replace(/^\/+/, "");
     let filePath = path.resolve(webRoot, rel);
+    const isStaticAssetPrefix =
+      urlPath.startsWith("/pkg/") ||
+      urlPath.startsWith("/sys-apps/") ||
+      urlPath.startsWith("/assets/") ||
+      urlPath.startsWith("/icons/");
     if (!filePath.startsWith(webRoot) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      if (isStaticAssetPrefix) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not Found");
+        return;
+      }
       filePath = path.join(webRoot, "index.html");
     }
     const ext = path.extname(filePath);

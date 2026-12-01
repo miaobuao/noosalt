@@ -858,7 +858,7 @@ pub struct OpenResolutionInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum CommittedOpenOutcome {
     ReusedExisting { pid: u64 },
     SpawnedNew(Box<LaunchedProcessInfo>),

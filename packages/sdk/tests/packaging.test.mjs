@@ -61,29 +61,24 @@ test("built-in app locales/en.ts and locales/zh.ts export matching top-level key
 });
 
 test("Web host _headers enforces opaque sandbox and frame-ancestors CSP invariants", () => {
-  const candidates = [
-    join(repoRoot, "apps/host/public/_headers"),
-    join(repoRoot, "apps/gui/web/_headers"),
-  ].filter((p) => existsSync(p));
-  assert.ok(candidates.length > 0, "expected Web host _headers file");
+  const headersPath = join(repoRoot, "apps/host/public/_headers");
+  assert.ok(existsSync(headersPath), "expected apps/host/public/_headers file");
 
-  for (const headersPath of candidates) {
-    const lines = readFileSync(headersPath, "utf8")
-      .split(/\r?\n/)
-      .filter((line) => !line.trim().startsWith("#"))
-      .join("\n");
-    assert.ok(lines.includes("frame-src 'none'"), `${headersPath}: must enforce frame-src 'none'`);
-    assert.ok(
-      !lines.includes("child-src 'none'"),
-      `${headersPath}: must NOT set child-src 'none' (breaks worker/sandbox)`,
-    );
-    assert.ok(
-      lines.includes("frame-ancestors 'none'"),
-      `${headersPath}: must enforce frame-ancestors 'none'`,
-    );
-    assert.ok(
-      lines.includes("X-Content-Type-Options: nosniff"),
-      `${headersPath}: must set X-Content-Type-Options: nosniff`,
-    );
-  }
+  const lines = readFileSync(headersPath, "utf8")
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("#"))
+    .join("\n");
+  assert.ok(lines.includes("frame-src 'none'"), `${headersPath}: must enforce frame-src 'none'`);
+  assert.ok(
+    !lines.includes("child-src 'none'"),
+    `${headersPath}: must NOT set child-src 'none' (breaks worker/sandbox)`,
+  );
+  assert.ok(
+    lines.includes("frame-ancestors 'none'"),
+    `${headersPath}: must enforce frame-ancestors 'none'`,
+  );
+  assert.ok(
+    lines.includes("X-Content-Type-Options: nosniff"),
+    `${headersPath}: must set X-Content-Type-Options: nosniff`,
+  );
 });

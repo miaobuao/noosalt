@@ -1,47 +1,86 @@
+import type { HostUiModalsDelegate, InviteAudience } from "../modals/modalTypes.ts";
 import {
+  type AccountsWorkspace,
   type ClientErrorCode,
+  type ClientLocale,
   type ClientPreferences,
+  type CommittedOpenInfo,
+  type DeviceInfo,
+  type GrantableRoleKind,
+  type HostAssetInfo,
   type HostBridge,
   HostClientError,
   type LaunchedProcessSummary,
   type NodeStatus,
+  type OpenResolutionInfo,
+  type OpenTargetInfo,
+  type PackageSummary,
+  type PermissionCommitInfo,
   type PermissionDecisionKind,
   type PermissionRequestOutcomeInfo,
   type PermissionTargetInput,
+  type PickedHandleInfo,
+  type ServiceProviderCandidateInfo,
+  type SpaceBindingInfo,
   type SpaceInfo,
   type StorageOverview,
+  type VfsMountInfo,
 } from "../transport/types.ts";
-
-export interface PermissionPromptRequest {
-  pid: number;
-  appName: string;
-  target: PermissionTargetInput;
-  reason: string | null;
-  approvalId: string;
-}
-
-export interface PermissionPromptResult {
-  decision: PermissionDecisionKind;
-}
+import type { WebAudioCaptureController } from "./webAudioCapture.ts";
+import { effectiveHttpPort, parseSafeHttpRequest, type WebHostHttpProxy } from "./webHttpProxy.ts";
+import type { WebShellService, WebShellVfsBridge } from "./webShellService.ts";
 
 export interface RpcHostContext {
   bridge: HostBridge;
   nodeId: number;
   rootDir: string;
+  getWorkbenchPid: () => number | null;
+  getWorkspace: () => AccountsWorkspace | null;
   getPreferences: () => ClientPreferences;
+  getEffectiveUiScale: () => number;
   updatePreferences: (next: ClientPreferences) => Promise<ClientPreferences>;
   getSpaces: () => SpaceInfo[];
   getNodeStatus: () => NodeStatus | null;
   getProcessSummary: (pid: number) => LaunchedProcessSummary | null;
+  buildSessionMetaForPid: (pid: number) => Record<string, unknown> | null;
   pushEventToPid: (pid: number, eventName: string, payload: Record<string, unknown>) => void;
-  requestPermissionPrompt: (req: PermissionPromptRequest) => Promise<PermissionPromptResult>;
-  openSecurityAction: (action: string, spaceHex?: string) => Promise<void>;
-  onProcessMountsUpdated?: (
+  broadcastSpacesChanged: () => Promise<void>;
+  broadcastPackagesChanged: () => void;
+  onProcessMountsUpdated: (
     pid: number,
-    mounts: LaunchedProcessSummary["mounts"],
+    mounts: VfsMountInfo[],
     capabilities: string[],
+    httpRevoked: boolean,
   ) => void;
+  onProcessesKilled: (pids: number[]) => Promise<void>;
+  onChildOpened: (args: {
+    callerPid: number;
+    committed: CommittedOpenInfo;
+  }) => Promise<void>;
+  onHostAssetUpdated?: (slot: string, asset: HostAssetInfo | null) => void;
+  onWorkerReady?: (pid: number) => void;
+  onWorkerCallEnded?: (pid: number) => void;
+  uiModals: HostUiModalsDelegate;
+  webShell: WebShellService;
+  webHttpProxy: WebHostHttpProxy;
+  webAudio: WebAudioCaptureController;
 }
+
+const SRV_CONTROL_METHODS = new Set([
+  "sys.connect",
+  "sys.disconnect",
+  "srv.connect",
+  "srv.disconnect",
+  "srv.ready",
+  "srv.unready",
+  "srv.listInstances",
+  "srv.callChunk",
+  "srv.callReply",
+  "srv.callError",
+  "srv.callCancel",
+  "srv.emit",
+  "srv.ack",
+]);
 
 function bytesToBase64(bytes: Uint8Array): string {
   let out = "";
@@ -61,16 +100,21 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-function extractBinaryBytes(params: Record<string, unknown>): Uint8Array {
-  for (const key of ["bytes", "data", "input", "payload"]) {
-    const val = params[key];
-    if (val instanceof Uint8Array) return val;
-    if (val instanceof ArrayBuffer) return new Uint8Array(val);
-    if (ArrayBuffer.isView(val)) {
-      return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-    }
+function coerceBytes(val: unknown): Uint8Array | null {
+  if (val instanceof Uint8Array) return val;
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  if (ArrayBuffer.isView(val)) {
+    return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
   }
-  if (typeof params.base64 === "string") {
+  return null;
+}
+
+function extractBinaryBytes(params: Record<string, unknown>, allowBase64 = true): Uint8Array {
+  for (const key of ["bytes", "data", "input", "payload"]) {
+    const coerced = coerceBytes(params[key]);
+    if (coerced) return coerced;
+  }
+  if (allowBase64 && typeof params.base64 === "string") {
     return base64ToBytes(params.base64);
   }
   if (typeof params.text === "string") {
@@ -82,12 +126,168 @@ function extractBinaryBytes(params: Record<string, unknown>): Uint8Array {
   return new Uint8Array(0);
 }
 
+function extractStreamingChunkBytes(params: Record<string, unknown>): Uint8Array {
+  if ("base64" in params && params.base64 !== undefined && params.base64 !== null) {
+    throw new HostClientError("InvalidInput", "base64 is not allowed for streaming chunk writes");
+  }
+  const raw = coerceBytes(params.data) ?? coerceBytes(params.bytes);
+  if (!raw) {
+    throw new HostClientError("InvalidInput", "binary data/bytes chunk is required");
+  }
+  return raw;
+}
+
+function extractOptionalBinaryAttachment(params: Record<string, unknown>): Uint8Array | null {
+  for (const key of ["bytes", "payload", "data", "input"]) {
+    const coerced = coerceBytes(params[key]);
+    if (coerced) {
+      delete params[key];
+      return coerced;
+    }
+  }
+  return null;
+}
+
 function requireString(params: Record<string, unknown>, key: string): string {
   const val = params[key];
   if (typeof val !== "string" || val.trim().length === 0) {
     throw new HostClientError("InvalidInput", `${key} is required`);
   }
   return val;
+}
+
+function optionalTrimmedString(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const t = val.trim();
+  return t.length > 0 ? t : null;
+}
+
+function vfsKindWire(raw: unknown): "File" | "Directory" | "AppendLog" {
+  const s = String(raw ?? "").toLowerCase();
+  if (s === "directory") return "Directory";
+  if (s === "appendlog" || s === "append_log") return "AppendLog";
+  return "File";
+}
+
+function encodeVfsWritePolicy(raw: unknown): unknown {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "managers_only" || trimmed === "author_only" || trimmed === "domain_editors") {
+    return trimmed;
+  }
+  if (trimmed.startsWith("group:")) {
+    const hex = trimmed.slice("group:".length).trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(hex)) {
+      const bytes: number[] = [];
+      for (let i = 0; i < 64; i += 2) {
+        bytes.push(Number.parseInt(hex.slice(i, i + 2), 16));
+      }
+      return { group: bytes };
+    }
+  }
+  throw new HostClientError("InvalidInput", `invalid writePolicy '${trimmed}'`);
+}
+
+function decodeVfsWritePolicy(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "object" && "group" in (raw as Record<string, unknown>)) {
+    const arr = (raw as { group: unknown }).group;
+    if (Array.isArray(arr) && arr.length === 32) {
+      return `group:${arr.map((b) => Number(b).toString(16).padStart(2, "0")).join("")}`;
+    }
+  }
+  return null;
+}
+
+function isPresent(v: unknown): boolean {
+  return v !== null && v !== undefined;
+}
+
+function normalizeVfsStat(raw: Record<string, unknown>): Record<string, unknown> {
+  return {
+    path: String(raw.path ?? "/"),
+    kind: vfsKindWire(raw.kind),
+    size: Number(raw.size ?? 0),
+    readonly: Boolean(raw.readonly),
+    ...(isPresent(raw.versionHex) ? { versionHex: raw.versionHex } : {}),
+    ...(isPresent(raw.resourceHex) ? { resourceHex: raw.resourceHex } : {}),
+    ...(isPresent(raw.entryHex) ? { entryHex: raw.entryHex } : {}),
+    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeVfsWritePolicy(raw.writePolicy) } : {}),
+    ...(isPresent(raw.creatorUserHex) ? { creatorUserHex: raw.creatorUserHex } : {}),
+  };
+}
+
+function normalizeVfsDirEntry(raw: Record<string, unknown>): Record<string, unknown> {
+  return {
+    name: String(raw.name ?? ""),
+    kind: vfsKindWire(raw.kind),
+    size: Number(raw.size ?? 0),
+    readonly: Boolean(raw.readonly),
+    ...(isPresent(raw.resourceHex) ? { resourceHex: raw.resourceHex } : {}),
+    ...(isPresent(raw.entryHex) ? { entryHex: raw.entryHex } : {}),
+    ...(isPresent(raw.writePolicy) ? { writePolicy: decodeVfsWritePolicy(raw.writePolicy) } : {}),
+    ...(isPresent(raw.creatorUserHex) ? { creatorUserHex: raw.creatorUserHex } : {}),
+  };
+}
+
+function normalizeLogEvent(raw: Record<string, unknown>): Record<string, unknown> {
+  const content = (raw.content && typeof raw.content === "object"
+    ? raw.content
+    : {}) as Record<string, unknown>;
+  const isRedacted = content.kind === "redacted" || Boolean(raw.redacted);
+  const activeHexes = Array.isArray(raw.activeRecordHexes)
+    ? raw.activeRecordHexes.map(String)
+    : [];
+  let body: Uint8Array | undefined;
+  if (!isRedacted) {
+    if (content.body instanceof Uint8Array) {
+      body = content.body;
+    } else if (Array.isArray(content.body)) {
+      body = new Uint8Array(content.body.map(Number));
+    } else if (raw.body instanceof Uint8Array) {
+      body = raw.body;
+    } else if (Array.isArray(raw.body)) {
+      body = new Uint8Array(raw.body.map(Number));
+    }
+  }
+  return {
+    subkeyOwnerHex: String(raw.subkeyOwnerHex ?? ""),
+    subkeyNonceHex: String(raw.subkeyNonceHex ?? ""),
+    subkeyIdHex: String(raw.subkeyIdHex ?? ""),
+    authorUserHex: String(raw.authorUserHex ?? ""),
+    storageEpoch: Number(raw.storageEpoch ?? 0),
+    latestCausalHeight: Number(raw.latestCausalHeight ?? 0),
+    latestRecordHex: String(raw.latestRecordHex ?? ""),
+    activeRecordHexes: activeHexes,
+    redacted: isRedacted,
+    ...(body !== undefined ? { body } : {}),
+    hasConflict: !isRedacted && activeHexes.length > 1,
+  };
+}
+
+export function mountsToWire(mounts: VfsMountInfo[]): Array<Record<string, unknown>> {
+  return mounts.map((m) => ({
+    mountPoint: m.mountPoint,
+    writable: !m.readonly,
+    readonly: m.readonly,
+    source: m.source,
+  }));
+}
+
+function localeToWire(locale: ClientLocale): "system" | "en_US" | "zh_CN" {
+  if (locale === "enUs") return "en_US";
+  if (locale === "zhCn") return "zh_CN";
+  return "system";
+}
+
+function localeFromWire(raw: unknown): ClientLocale | null {
+  if (raw === "system") return "system";
+  if (raw === "en_US" || raw === "enUs") return "enUs";
+  if (raw === "zh_CN" || raw === "zhCn") return "zhCn";
+  return null;
 }
 
 function parsePermissionTarget(raw: unknown): PermissionTargetInput {
@@ -114,50 +314,162 @@ function parsePermissionTarget(raw: unknown): PermissionTargetInput {
   throw new HostClientError("InvalidInput", `unsupported permission target kind '${kind}'`);
 }
 
+function parseDecisionKind(raw: unknown): PermissionDecisionKind {
+  const s = String(raw ?? "").trim();
+  if (s === "grant_persistent" || s === "grantPersistent" || s === "granted") {
+    return "grantPersistent";
+  }
+  if (s === "grant_session" || s === "grantSession") {
+    return "grantSession";
+  }
+  if (s === "prompt") return "prompt";
+  if (s === "deny" || s === "denied") return "deny";
+  throw new HostClientError("InvalidInput", `invalid permission decision '${s}'`);
+}
+
+function parseSpaceBinding(raw: unknown): SpaceBindingInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind === "all") return { kind: "all" };
+  if (rec.kind === "selected" && Array.isArray(rec.spaceHexes)) {
+    return { kind: "selected", spaceHexes: rec.spaceHexes.map(String) };
+  }
+  return null;
+}
+
 function parseSrvTargetInput(params: Record<string, unknown>): Record<string, unknown> {
-  const contract = typeof params.contract === "string" ? params.contract.trim() : "";
-  const serviceId = typeof params.serviceId === "string" ? params.serviceId.trim() : "";
-  const effectiveContract = contract || serviceId;
-  if (!effectiveContract) {
+  const hasExplicitTarget = Boolean(params.target && typeof params.target === "object");
+  const targetObj = hasExplicitTarget ? (params.target as Record<string, unknown>) : params;
+  const kind = String(targetObj.kind ?? "").trim().toLowerCase();
+  const contract =
+    optionalTrimmedString(targetObj.contract) ??
+    optionalTrimmedString(targetObj.serviceId) ??
+    (!hasExplicitTarget
+      ? (optionalTrimmedString(params.contract) ?? optionalTrimmedString(params.serviceId))
+      : null);
+  if (!contract) {
     throw new HostClientError("InvalidInput", "contract or serviceId is required");
   }
-  const instanceId = typeof params.instanceId === "string" ? params.instanceId.trim() : "";
-  if (instanceId) {
-    return {
-      kind: "instance",
-      contract: effectiveContract,
-      instanceId,
-    };
+  const instanceId = optionalTrimmedString(targetObj.instanceId);
+  if (kind === "instance" || instanceId) {
+    if (!instanceId) {
+      throw new HostClientError("InvalidInput", "instanceId is required for instance target");
+    }
+    return { kind: "instance", instanceId, contract };
   }
-  const providerAppId = typeof params.providerAppId === "string" ? params.providerAppId.trim() : "";
-  if (providerAppId) {
-    return {
-      kind: "provider",
-      contract: effectiveContract,
-      appId: providerAppId,
-      sourceSpaceHex:
-        typeof params.providerSourceSpaceHex === "string" && params.providerSourceSpaceHex.trim()
-          ? params.providerSourceSpaceHex.trim()
-          : null,
-      unitId:
-        typeof params.providerUnitId === "string" && params.providerUnitId.trim()
-          ? params.providerUnitId.trim()
-          : null,
-    };
-  }
+  const spaceHex = optionalTrimmedString(targetObj.spaceHex);
   return {
     kind: "contract",
-    contract: effectiveContract,
+    contract,
+    ...(spaceHex ? { spaceHex } : {}),
   };
 }
 
-export async function callKernelServiceJson(
+function parseSrvHandleAttachments(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const path = optionalTrimmedString(rec.path);
+    if (!path) continue;
+    out.push({
+      path,
+      writable: Boolean(rec.writable),
+      scope: rec.scope === "connection" ? "connection" : "call",
+    });
+  }
+  return out;
+}
+
+function parseInviteRole(raw: unknown): GrantableRoleKind {
+  const s = String(raw ?? "Editor").trim();
+  if (s === "Manager" || s === "Editor" || s === "Viewer") return s;
+  throw new HostClientError("InvalidInput", `invalid role '${s}'`);
+}
+
+function parseInviteAudience(raw: unknown): InviteAudience {
+  if (!raw || typeof raw !== "object") {
+    return { kind: "open", maxUses: null };
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.kind === "targeted") {
+    return { kind: "targeted", targetUserHex: requireString(rec, "targetUserHex") };
+  }
+  const maxUses =
+    typeof rec.maxUses === "number" && Number.isFinite(rec.maxUses) ? Math.round(rec.maxUses) : null;
+  return { kind: "open", maxUses };
+}
+
+function shortHex(hex: string): string {
+  const clean = hex.trim();
+  return clean.length <= 12 ? clean : `${clean.slice(0, 6)}…${clean.slice(-6)}`;
+}
+
+function requireCapability(proc: LaunchedProcessSummary | null, cap: string): void {
+  if (!proc || !proc.capabilities.includes(cap)) {
+    throw new HostClientError("PermissionDenied", `permission denied: ${cap} required`);
+  }
+}
+
+function requireAnyCapability(proc: LaunchedProcessSummary | null, caps: string[]): void {
+  if (!proc || !caps.some((c) => proc.capabilities.includes(c))) {
+    throw new HostClientError(
+      "PermissionDenied",
+      `permission denied: one of [${caps.join(", ")}] required`,
+    );
+  }
+}
+
+function resolveAppDisplayName(proc: LaunchedProcessSummary | null, pid: number): string {
+  if (!proc) return `Process ${pid}`;
+  return proc.name.en || Object.values(proc.name)[0] || proc.appId;
+}
+
+function parsePackageSummary(raw: Record<string, unknown>): PackageSummary {
+  const rawName = raw.name && typeof raw.name === "object" ? (raw.name as Record<string, string>) : {};
+  return {
+    appId: String(raw.appId ?? ""),
+    sourceSpaceHex: optionalTrimmedString(raw.sourceSpaceHex),
+    sourceSpaceName: optionalTrimmedString(raw.sourceSpaceName),
+    name: rawName,
+    iconDataUrl: optionalTrimmedString(raw.iconDataUrl),
+    requestedCapabilities: Array.isArray(raw.requestedCapabilities)
+      ? raw.requestedCapabilities.map(String)
+      : [],
+    grantedCapabilities: Array.isArray(raw.grantedCapabilities)
+      ? raw.grantedCapabilities.map(String)
+      : [],
+    installStatus: optionalTrimmedString(raw.installStatus) ?? undefined,
+    sourceHashHex: optionalTrimmedString(raw.sourceHashHex),
+    installedHashHex: optionalTrimmedString(raw.installedHashHex),
+    fileHandlers: Array.isArray(raw.fileHandlers) ? raw.fileHandlers : [],
+    services: Array.isArray(raw.services) ? raw.services : [],
+    units: Array.isArray(raw.units) ? raw.units : [],
+  };
+}
+
+export async function callKernelServiceRaw(
   ctx: RpcHostContext,
   pid: number,
   contract: string,
   method: string,
   params: Record<string, unknown> = {},
-): Promise<unknown> {
+  options?: {
+    binary?: Uint8Array | null;
+    hostApprovalId?: string | null;
+  },
+): Promise<{
+  resultJson: string;
+  binaryKey: string | null;
+  binary: Uint8Array | null;
+  pendingApproval: {
+    approvalId: string;
+    contract: string;
+    operation: string;
+    detailsJson: string;
+  } | null;
+}> {
   const connRes = await ctx.bridge.invoke<{ connectionId: string }>("srv_connect_target", {
     nodeId: ctx.nodeId,
     pid,
@@ -168,25 +480,30 @@ export async function callKernelServiceJson(
     const callRes = await ctx.bridge.invoke<{
       resultJson: string;
       binaryKey?: string | null;
-    }>("srv_call", {
-      nodeId: ctx.nodeId,
-      pid,
-      connectionId,
-      method,
-      paramsJson: JSON.stringify(params),
-    });
-    const decoded: unknown = callRes.result.resultJson.trim()
-      ? JSON.parse(callRes.result.resultJson)
-      : null;
-    if (callRes.result.binaryKey && callRes.binary) {
-      const obj =
-        decoded && typeof decoded === "object" && !Array.isArray(decoded)
-          ? { ...(decoded as Record<string, unknown>) }
-          : {};
-      obj[callRes.result.binaryKey] = callRes.binary;
-      return obj;
-    }
-    return decoded;
+      pendingApproval?: {
+        approvalId: string;
+        contract: string;
+        operation: string;
+        detailsJson: string;
+      } | null;
+    }>(
+      "srv_call",
+      {
+        nodeId: ctx.nodeId,
+        pid,
+        connectionId,
+        method,
+        paramsJson: JSON.stringify(params),
+        ...(options?.hostApprovalId ? { hostApprovalId: options.hostApprovalId } : {}),
+      },
+      options?.binary ?? null,
+    );
+    return {
+      resultJson: callRes.result.resultJson ?? "",
+      binaryKey: callRes.result.binaryKey ?? null,
+      binary: callRes.binary,
+      pendingApproval: callRes.result.pendingApproval ?? null,
+    };
   } finally {
     await ctx.bridge
       .invoke("srv_disconnect", {
@@ -198,22 +515,267 @@ export async function callKernelServiceJson(
   }
 }
 
+export async function callKernelServiceJson(
+  ctx: RpcHostContext,
+  pid: number,
+  contract: string,
+  method: string,
+  params: Record<string, unknown> = {},
+  options?: {
+    binary?: Uint8Array | null;
+    hostApprovalId?: string | null;
+  },
+): Promise<unknown> {
+  const res = await callKernelServiceRaw(ctx, pid, contract, method, params, options);
+  if (res.pendingApproval) {
+    throw new HostClientError("PermissionDenied", "host confirmation required");
+  }
+  const decoded: unknown = res.resultJson.trim() ? JSON.parse(res.resultJson) : null;
+  if (res.binaryKey && res.binary) {
+    const obj =
+      decoded && typeof decoded === "object" && !Array.isArray(decoded)
+        ? { ...(decoded as Record<string, unknown>) }
+        : {};
+    obj[res.binaryKey] = res.binary;
+    return obj;
+  }
+  return decoded;
+}
+
+function applyPermissionUpdates(ctx: RpcHostContext, updates: PermissionCommitInfo["updates"]): void {
+  const wbPid = ctx.getWorkbenchPid();
+  for (const upd of updates) {
+    const prev = ctx.getProcessSummary(upd.pid);
+    const prevHttpCaps = (prev?.capabilities ?? []).filter((c) => c.startsWith("io:http:"));
+    const nextHttpCaps = upd.capabilities.filter((c) => c.startsWith("io:http:"));
+    const httpRevoked = prevHttpCaps.some((c) => !nextHttpCaps.includes(c));
+    ctx.onProcessMountsUpdated(upd.pid, upd.mounts, upd.capabilities, httpRevoked);
+    const meta = ctx.buildSessionMetaForPid(upd.pid);
+    if (meta) {
+      ctx.pushEventToPid(upd.pid, "host-update", { meta });
+    }
+    if (wbPid !== null && upd.pid !== wbPid) {
+      ctx.pushEventToPid(wbPid, "wm-event", {
+        payload: {
+          kind: "mounts-updated",
+          pid: upd.pid,
+          mounts: mountsToWire(upd.mounts),
+          capabilities: upd.capabilities,
+        },
+      });
+    }
+  }
+}
+
+function buildWebShellVfsBridge(ctx: RpcHostContext, pid: number): WebShellVfsBridge {
+  const { bridge, nodeId } = ctx;
+  return {
+    async stat(path) {
+      const raw = (await bridge.invoke<Record<string, unknown>>("vfs_stat", { nodeId, pid, path }))
+        .result;
+      return normalizeVfsStat(raw);
+    },
+    async readdir(path) {
+      const list = (
+        await bridge.invoke<Array<Record<string, unknown>>>("vfs_readdir", { nodeId, pid, path })
+      ).result;
+      return list.map(normalizeVfsDirEntry);
+    },
+    async read(path) {
+      const res = await bridge.invoke("vfs_read", { nodeId, pid, path });
+      return res.binary ?? new Uint8Array(0);
+    },
+    async write(path, bytes) {
+      await bridge.invoke("vfs_write", { nodeId, pid, path }, bytes);
+    },
+    async writeWithPolicy(path, bytes, policy) {
+      await bridge.invoke(
+        "vfs_write_with_policy",
+        { nodeId, pid, path, writePolicy: encodeVfsWritePolicy(policy) },
+        bytes,
+      );
+    },
+    async mkdir(path) {
+      await bridge.invoke("vfs_mkdir", { nodeId, pid, path });
+    },
+    async mkdirWithPolicy(path, policy) {
+      await bridge.invoke("vfs_mkdir", {
+        nodeId,
+        pid,
+        path,
+        writePolicy: encodeVfsWritePolicy(policy),
+      });
+    },
+    async remove(path) {
+      await bridge.invoke("vfs_remove", { nodeId, pid, path });
+    },
+    async rename(from, to) {
+      await bridge.invoke("vfs_rename", { nodeId, pid, from, to });
+    },
+  };
+}
+
+function openTargetToWire(target: OpenTargetInfo): Record<string, unknown> {
+  return {
+    handleId: target.handleId,
+    path: target.path,
+    displayPath: target.displayPath,
+    name: target.name,
+    mime: target.mime,
+    action: target.action,
+    writable: target.writable,
+  };
+}
+
+function finishSaveAsTarget(
+  ctx: RpcHostContext,
+  callerPid: number,
+  target: OpenTargetInfo,
+): Record<string, unknown> {
+  const wire = openTargetToWire(target);
+  const wbPid = ctx.getWorkbenchPid();
+  if (wbPid !== null && callerPid !== wbPid) {
+    ctx.pushEventToPid(wbPid, "wm-event", {
+      payload: {
+        kind: "target-updated",
+        pid: callerPid,
+        target: wire,
+      },
+    });
+  }
+  return wire;
+}
+
+async function commitPackageApproval(args: {
+  ctx: RpcHostContext;
+  pid: number;
+  sourcePath: string;
+  sourceSpaceHex: string | null;
+  summary: PackageSummary;
+  isUpdate: boolean;
+  approvalId: string;
+}): Promise<Record<string, unknown>> {
+  const proc = args.ctx.getProcessSummary(args.pid);
+  const approval = await args.ctx.uiModals.showPackageApproval({
+    summary: args.summary,
+    isUpdate: args.isUpdate,
+    personalSpaceHex: proc?.personalSpaceHex ?? null,
+  });
+  if (!approval) {
+    return { status: "cancelled" };
+  }
+  const committed = (await callKernelServiceJson(
+    args.ctx,
+    args.pid,
+    "kernel.pkg.manage@1",
+    "installFromSource",
+    {
+      sourcePath: args.sourcePath,
+      ...(args.sourceSpaceHex ? { sourceSpaceHex: args.sourceSpaceHex } : {}),
+      approvedCapabilities: approval.capabilities,
+      spaceBindings: approval.spaceBindings,
+      installedAtMs: Date.now(),
+      ...(args.summary.sourceHashHex ? { expectedSourceHashHex: args.summary.sourceHashHex } : {}),
+    },
+    { hostApprovalId: args.approvalId },
+  )) as Record<string, unknown>;
+  args.ctx.broadcastPackagesChanged();
+  const killedPids = Array.isArray(committed.killedPids) ? committed.killedPids.map(Number) : [];
+  if (killedPids.length > 0) {
+    await args.ctx.onProcessesKilled(killedPids);
+  }
+  return {
+    status: "installed",
+    summary: committed.summary,
+    killedPids,
+  };
+}
+
+function resolveGovernableSpace(
+  ctx: RpcHostContext,
+  requestedSpaceHex: string | null,
+): SpaceInfo {
+  const spaces = ctx.getSpaces();
+  if (requestedSpaceHex) {
+    const found = spaces.find((s) => s.spaceHex.toLowerCase() === requestedSpaceHex.toLowerCase());
+    if (found) return found;
+  }
+  const firstNonPersonal = spaces.find((s) => !s.isPersonal) ?? spaces[0];
+  if (!firstNonPersonal) {
+    throw new HostClientError("NotFound", "target Space not found");
+  }
+  return firstNonPersonal;
+}
+
 export async function dispatchKernelRpc(
   ctx: RpcHostContext,
   pid: number,
   method: string,
   params: Record<string, unknown>,
+  connectionId?: string | null,
 ): Promise<unknown> {
   const { bridge, nodeId } = ctx;
+  const proc = ctx.getProcessSummary(pid);
+
+  // Connected /srv fast-path: any non-control method with connectionId invokes srv_call_with_handles.
+  if (connectionId && connectionId.trim().length > 0 && !SRV_CONTROL_METHODS.has(method)) {
+    const forwarded = { ...params };
+    const handles = parseSrvHandleAttachments(forwarded.__srvHandles);
+    delete forwarded.__srvHandles;
+    const binary = extractOptionalBinaryAttachment(forwarded);
+    const res = await bridge.invoke<{
+      resultJson: string;
+      binaryKey?: string | null;
+      pendingApproval?: unknown;
+    }>(
+      "srv_call_with_handles",
+      {
+        nodeId,
+        pid,
+        connectionId: connectionId.trim(),
+        method,
+        paramsJson: JSON.stringify(forwarded),
+        handles,
+      },
+      binary,
+    );
+    if (res.result.pendingApproval) {
+      throw new HostClientError("PermissionDenied", "native host confirmation required");
+    }
+    const decoded: unknown = res.result.resultJson.trim()
+      ? JSON.parse(res.result.resultJson)
+      : null;
+    if (res.result.binaryKey && res.binary) {
+      const obj =
+        decoded && typeof decoded === "object" && !Array.isArray(decoded)
+          ? { ...(decoded as Record<string, unknown>) }
+          : {};
+      obj[res.result.binaryKey] = res.binary;
+      return obj;
+    }
+    return decoded;
+  }
 
   // --- VFS ---
   if (method === "vfs.stat") {
-    return (await bridge.invoke("vfs_stat", { nodeId, pid, path: String(params.path ?? "/") }))
-      .result;
+    const raw = (
+      await bridge.invoke<Record<string, unknown>>("vfs_stat", {
+        nodeId,
+        pid,
+        path: String(params.path ?? "/"),
+      })
+    ).result;
+    return normalizeVfsStat(raw);
   }
   if (method === "vfs.readdir") {
-    return (await bridge.invoke("vfs_readdir", { nodeId, pid, path: String(params.path ?? "/") }))
-      .result;
+    const raw = (
+      await bridge.invoke<Array<Record<string, unknown>>>("vfs_readdir", {
+        nodeId,
+        pid,
+        path: String(params.path ?? "/"),
+      })
+    ).result;
+    return raw.map(normalizeVfsDirEntry);
   }
   if (method === "vfs.read") {
     const res = await bridge.invoke("vfs_read", {
@@ -230,10 +792,10 @@ export async function dispatchKernelRpc(
   if (method === "vfs.write") {
     const path = requireString(params, "path");
     const data = extractBinaryBytes(params);
-    if (typeof params.writePolicy === "string" && params.writePolicy.trim()) {
+    if (params.writePolicy !== undefined && params.writePolicy !== null) {
       await bridge.invoke(
         "vfs_write_with_policy",
-        { nodeId, pid, path, writePolicy: params.writePolicy.trim() },
+        { nodeId, pid, path, writePolicy: encodeVfsWritePolicy(params.writePolicy) },
         data,
       );
     } else {
@@ -299,7 +861,7 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "vfs.writeChunk") {
-    const data = extractBinaryBytes(params);
+    const data = extractStreamingChunkBytes(params);
     return (
       await bridge.invoke(
         "vfs_write_chunk",
@@ -366,7 +928,7 @@ export async function dispatchKernelRpc(
       nodeId,
       pid,
       path: requireString(params, "path"),
-      writePolicy: typeof params.writePolicy === "string" ? params.writePolicy : null,
+      writePolicy: encodeVfsWritePolicy(params.writePolicy),
     });
     return null;
   }
@@ -384,7 +946,8 @@ export async function dispatchKernelRpc(
     return null;
   }
   if (method === "vfs.mounts") {
-    return (await bridge.invoke("vfs_list_mounts", { nodeId, pid })).result;
+    const raw = (await bridge.invoke<VfsMountInfo[]>("vfs_list_mounts", { nodeId, pid })).result;
+    return mountsToWire(raw);
   }
   if (method === "vfs.history") {
     return (
@@ -402,33 +965,54 @@ export async function dispatchKernelRpc(
   }
   if (method === "vfs.appendLog") {
     const data = extractBinaryBytes(params);
-    return (
-      await bridge.invoke("vfs_append_log", { nodeId, pid, path: requireString(params, "path") }, data)
+    const raw = (
+      await bridge.invoke<Record<string, unknown>>(
+        "vfs_append_log",
+        { nodeId, pid, path: requireString(params, "path") },
+        data,
+      )
     ).result;
+    return normalizeLogEvent(raw);
   }
   if (method === "vfs.mutateLog") {
+    const opKind = String(params.kind ?? "Redact").toLowerCase();
+    const op =
+      opKind === "edit"
+        ? { kind: "edit", body: Array.from(extractBinaryBytes(params)) }
+        : { kind: "redact" };
     return (
       await bridge.invoke("vfs_mutate_log", {
         nodeId,
         pid,
         path: requireString(params, "path"),
-        targetEventId: requireString(params, "targetEventId"),
-        op: requireString(params, "kind"),
-        body: params.body !== undefined ? Array.from(extractBinaryBytes({ text: String(params.body) })) : null,
+        ownerHex: requireString(params, "ownerHex"),
+        nonceHex: requireString(params, "nonceHex"),
+        parentRecordHexes: Array.isArray(params.parentRecordHexes)
+          ? params.parentRecordHexes.map(String)
+          : [],
+        op,
       })
     ).result;
   }
   if (method === "vfs.readLog") {
-    return (
-      await bridge.invoke("vfs_read_log", {
+    const dirRaw = String(params.direction ?? "Forward").toLowerCase();
+    const page = (
+      await bridge.invoke<{
+        events: Array<Record<string, unknown>>;
+        nextCursor?: string | null;
+      }>("vfs_read_log", {
         nodeId,
         pid,
         path: requireString(params, "path"),
-        cursor: typeof params.cursor === "string" ? params.cursor : null,
+        cursor: optionalTrimmedString(params.cursor),
         limit: Number(params.limit ?? 50),
-        direction: params.direction === "backward" ? "backward" : "forward",
+        direction: dirRaw === "backward" ? "backward" : "forward",
       })
     ).result;
+    return {
+      events: (page.events ?? []).map(normalizeLogEvent),
+      ...(isPresent(page.nextCursor) ? { nextCursor: page.nextCursor } : {}),
+    };
   }
 
   // --- Service Bus ---
@@ -447,7 +1031,7 @@ export async function dispatchKernelRpc(
         nodeId,
         pid,
         target: parseSrvTargetInput(params),
-        versionRange: typeof params.versionRange === "string" ? params.versionRange : null,
+        versionRange: optionalTrimmedString(params.versionRange),
       })
     ).result;
   }
@@ -460,12 +1044,17 @@ export async function dispatchKernelRpc(
     return null;
   }
   if (method === "srv.ready") {
-    const contracts = Array.isArray(params.contracts) ? params.contracts.map(String) : [];
+    const contracts = Array.isArray(params.contracts)
+      ? params.contracts.map((c) => String(c).trim()).filter(Boolean)
+      : [];
     await bridge.invoke("srv_ready", { nodeId, pid, contracts });
+    ctx.onWorkerReady?.(pid);
     return null;
   }
   if (method === "srv.unready") {
-    const contracts = Array.isArray(params.contracts) ? params.contracts.map(String) : [];
+    const contracts = Array.isArray(params.contracts)
+      ? params.contracts.map((c) => String(c).trim()).filter(Boolean)
+      : [];
     await bridge.invoke("srv_unready", { nodeId, pid, contracts });
     return null;
   }
@@ -473,32 +1062,32 @@ export async function dispatchKernelRpc(
     const callConnId = requireString(params, "connectionId");
     const callMethod = requireString(params, "method");
     const callParams =
-      params.params && typeof params.params === "object" ? params.params : {};
+      params.params && typeof params.params === "object"
+        ? { ...(params.params as Record<string, unknown>) }
+        : {};
+    const outerCopy = { ...params };
+    delete outerCopy.params;
     const binary =
-      params.bytes instanceof Uint8Array
-        ? params.bytes
-        : params.data instanceof Uint8Array
-          ? params.data
-          : params.payload instanceof Uint8Array
-            ? params.payload
-            : null;
+      extractOptionalBinaryAttachment(outerCopy) ?? extractOptionalBinaryAttachment(callParams);
+    const handles = parseSrvHandleAttachments(params.handles);
     const res = await bridge.invoke<{
       resultJson: string;
       binaryKey?: string | null;
       pendingApproval?: unknown;
     }>(
-      "srv_call",
+      "srv_call_with_handles",
       {
         nodeId,
         pid,
         connectionId: callConnId,
         method: callMethod,
         paramsJson: JSON.stringify(callParams),
+        handles,
       },
       binary,
     );
     if (res.result.pendingApproval) {
-      throw new HostClientError("PermissionDenied", "host confirmation required");
+      throw new HostClientError("PermissionDenied", "native host confirmation required");
     }
     const decoded: unknown = res.result.resultJson.trim()
       ? JSON.parse(res.result.resultJson)
@@ -514,7 +1103,8 @@ export async function dispatchKernelRpc(
     return decoded;
   }
   if (method === "srv.callChunk") {
-    const binary = params.data instanceof Uint8Array ? params.data : null;
+    const copy = { ...params };
+    const binary = extractOptionalBinaryAttachment(copy);
     await bridge.invoke(
       "srv_send_frame",
       {
@@ -524,7 +1114,7 @@ export async function dispatchKernelRpc(
         frame: {
           kind: "callChunk",
           callId: requireString(params, "callId"),
-          dataJson: JSON.stringify(params.data ?? null),
+          dataJson: JSON.stringify(copy.data ?? null),
         },
       },
       binary,
@@ -532,7 +1122,9 @@ export async function dispatchKernelRpc(
     return null;
   }
   if (method === "srv.callReply") {
-    const binary = params.data instanceof Uint8Array ? params.data : null;
+    const copy = { ...params };
+    const binary = extractOptionalBinaryAttachment(copy);
+    const handles = parseSrvHandleAttachments(copy.handles);
     await bridge.invoke(
       "srv_send_frame",
       {
@@ -542,14 +1134,17 @@ export async function dispatchKernelRpc(
         frame: {
           kind: "callReply",
           callId: requireString(params, "callId"),
-          dataJson: JSON.stringify(params.data ?? null),
+          dataJson: JSON.stringify(copy.data ?? null),
+          handles,
         },
       },
       binary,
     );
+    ctx.onWorkerCallEnded?.(pid);
     return null;
   }
   if (method === "srv.callError") {
+    const rawCode = String(params.errorCode ?? params.code ?? "Internal");
     await bridge.invoke("srv_send_frame", {
       nodeId,
       pid,
@@ -557,10 +1152,11 @@ export async function dispatchKernelRpc(
       frame: {
         kind: "callError",
         callId: requireString(params, "callId"),
-        code: String(params.code ?? "Internal"),
-        message: String(params.message ?? "provider error"),
+        errorCode: rawCode,
+        message: optionalTrimmedString(params.message) ?? "service error",
       },
     });
+    ctx.onWorkerCallEnded?.(pid);
     return null;
   }
   if (method === "srv.callCancel") {
@@ -576,7 +1172,8 @@ export async function dispatchKernelRpc(
     return null;
   }
   if (method === "srv.emit") {
-    const binary = params.data instanceof Uint8Array ? params.data : null;
+    const copy = { ...params };
+    const binary = extractOptionalBinaryAttachment(copy);
     await bridge.invoke(
       "srv_send_frame",
       {
@@ -586,7 +1183,7 @@ export async function dispatchKernelRpc(
         frame: {
           kind: "emit",
           eventName: requireString(params, "event"),
-          dataJson: JSON.stringify(params.data ?? null),
+          dataJson: JSON.stringify(copy.data ?? null),
         },
       },
       binary,
@@ -600,18 +1197,24 @@ export async function dispatchKernelRpc(
       connectionId: requireString(params, "connectionId"),
       frame: {
         kind: "ack",
-        eventId: Number(params.eventId ?? 0),
+        frameCount: Math.max(0, Number(params.frameCount ?? 1)),
+        byteCount: Math.max(0, Number(params.byteCount ?? 0)),
       },
     });
     return null;
   }
 
-  // --- Spaces & Packages via kernel /srv ---
+  // --- Spaces, Packages & Bindings ---
   if (method === "spaces.list") {
     return callKernelServiceJson(ctx, pid, "kernel.spaces.read@1", "list", {});
   }
   if (method === "pkg.listInstalled") {
-    const spaceHex = typeof params.spaceHex === "string" ? params.spaceHex : undefined;
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.pkg.read@1",
+      "srv:connect:kernel.pkg.manage@1",
+      "srv:connect:kernel.wm@1",
+    ]);
+    const spaceHex = optionalTrimmedString(params.spaceHex);
     return callKernelServiceJson(
       ctx,
       pid,
@@ -621,19 +1224,290 @@ export async function dispatchKernelRpc(
     );
   }
   if (method === "pkg.inspectSource") {
-    return callKernelServiceJson(ctx, pid, "kernel.pkg.read@1", "inspectSource", params);
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.pkg.read@1",
+      "srv:connect:kernel.pkg.manage@1",
+    ]);
+    const sourcePath = String(params.sourcePath ?? "");
+    const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    return callKernelServiceJson(ctx, pid, "kernel.pkg.read@1", "inspectSource", {
+      sourcePath,
+      ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+    });
+  }
+  if (method === "pkg.installFromSource") {
+    requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const sourcePath = String(params.sourcePath ?? "");
+    const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    const prep = await callKernelServiceRaw(ctx, pid, "kernel.pkg.manage@1", "installFromSource", {
+      sourcePath,
+      ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+    });
+    if (!prep.pendingApproval) {
+      throw new HostClientError(
+        "PermissionDenied",
+        "kernel did not issue install approval challenge",
+      );
+    }
+    const details = JSON.parse(prep.pendingApproval.detailsJson || "{}") as Record<string, unknown>;
+    const summary = parsePackageSummary((details.summary as Record<string, unknown>) ?? {});
+    return commitPackageApproval({
+      ctx,
+      pid,
+      sourcePath,
+      sourceSpaceHex,
+      summary,
+      isUpdate: summary.installStatus === "updateAvailable" || summary.installStatus === "update_available",
+      approvalId: prep.pendingApproval.approvalId,
+    });
+  }
+  if (method === "pkg.updateIfNotExpanded") {
+    requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const sourcePath = String(params.sourcePath ?? "");
+    const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    const resp = await callKernelServiceRaw(
+      ctx,
+      pid,
+      "kernel.pkg.manage@1",
+      "updateIfNotExpanded",
+      {
+        sourcePath,
+        ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+        installedAtMs: Date.now(),
+      },
+    );
+    const body = JSON.parse(resp.resultJson || "{}") as Record<string, unknown>;
+    if (body.reapprovalRequired !== true) {
+      ctx.broadcastPackagesChanged();
+      const killedPids = Array.isArray(body.killedPids) ? body.killedPids.map(Number) : [];
+      if (killedPids.length > 0) await ctx.onProcessesKilled(killedPids);
+      return { status: "updated", summary: body.summary, killedPids };
+    }
+    if (!resp.pendingApproval) {
+      throw new HostClientError(
+        "PermissionDenied",
+        "kernel did not issue reapproval challenge",
+      );
+    }
+    const summary = parsePackageSummary((body.summary as Record<string, unknown>) ?? {});
+    return commitPackageApproval({
+      ctx,
+      pid,
+      sourcePath,
+      sourceSpaceHex,
+      summary,
+      isUpdate: true,
+      approvalId: resp.pendingApproval.approvalId,
+    });
+  }
+  if (method === "pkg.uninstall") {
+    requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const appId = requireString(params, "appId");
+    const sourceSpaceHex = optionalTrimmedString(params.sourceSpaceHex);
+    const body = (await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "uninstall", {
+      appId,
+      ...(sourceSpaceHex ? { sourceSpaceHex } : {}),
+    })) as Record<string, unknown>;
+    ctx.broadcastPackagesChanged();
+    const killedPids = Array.isArray(body.killedPids) ? body.killedPids.map(Number) : [];
+    if (killedPids.length > 0) await ctx.onProcessesKilled(killedPids);
+    return { removed: body.removed === true, killedPids };
   }
   if (method === "bindings.list") {
-    return callKernelServiceJson(ctx, pid, "kernel.bindings@1", "list", params);
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.pkg.read@1",
+      "srv:connect:kernel.pkg.manage@1",
+      "srv:connect:kernel.wm@1",
+    ]);
+    return callKernelServiceJson(ctx, pid, "kernel.pkg.read@1", "bindingsList", {});
+  }
+  if (method === "bindings.set") {
+    requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    const targetSourceSpaceHex = optionalTrimmedString(params.targetSourceSpaceHex);
+    const targetUnitId = optionalTrimmedString(params.targetUnitId);
+    await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "bindingsSet", {
+      scope: String(params.scope ?? ""),
+      matchKind: String(params.matchKind ?? ""),
+      key: String(params.key ?? ""),
+      targetPackageId: String(params.targetPackageId ?? ""),
+      ...(targetSourceSpaceHex ? { targetSourceSpaceHex } : {}),
+      ...(targetUnitId ? { targetUnitId } : {}),
+    });
+    ctx.broadcastPackagesChanged();
+    return null;
+  }
+  if (method === "bindings.clear") {
+    requireCapability(proc, "srv:connect:kernel.pkg.manage@1");
+    await callKernelServiceJson(ctx, pid, "kernel.pkg.manage@1", "bindingsClear", {
+      scope: String(params.scope ?? ""),
+      matchKind: String(params.matchKind ?? ""),
+      key: String(params.key ?? ""),
+    });
+    ctx.broadcastPackagesChanged();
+    return null;
+  }
+
+  // --- Members & Governance ---
+  if (method === "members.createInvite") {
+    requireCapability(proc, "srv:connect:kernel.domains.governance@1");
+    const requestedSpaceHex = optionalTrimmedString(params.spaceHex);
+    const space = resolveGovernableSpace(ctx, requestedSpaceHex);
+    const requestedRole = parseInviteRole(params.role ?? "Editor");
+    const audience = parseInviteAudience(params.audience);
+    const expiresAtUnixSecs =
+      typeof params.expiresAtUnixSecs === "number" && params.expiresAtUnixSecs > 0
+        ? Math.floor(params.expiresAtUnixSecs)
+        : null;
+    const prep = await callKernelServiceRaw(
+      ctx,
+      pid,
+      "kernel.domains.governance@1",
+      "createInvitation",
+      requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {},
+    );
+    if (!prep.pendingApproval) {
+      throw new HostClientError(
+        "PermissionDenied",
+        "kernel did not issue invitation approval challenge",
+      );
+    }
+    const approvalId = prep.pendingApproval.approvalId;
+    const result = await ctx.uiModals.showTrustedInvite({
+      spaceName: space.name,
+      requestedRole,
+      audience,
+      expiresAtUnixSecs,
+      onConfirm: async (role, aud, expAt) => {
+        const body = (await callKernelServiceJson(
+          ctx,
+          pid,
+          "kernel.domains.governance@1",
+          "createInvitation",
+          {
+            role,
+            audience:
+              aud.kind === "targeted"
+                ? { kind: "targeted", targetUserHex: aud.targetUserHex }
+                : { kind: "open", ...(isPresent(aud.maxUses) ? { maxUses: aud.maxUses } : {}) },
+            ...(isPresent(expAt) ? { expiresAtUnixSecs: expAt } : {}),
+            ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
+          },
+          { hostApprovalId: approvalId },
+        )) as Record<string, unknown>;
+        return {
+          invitationHex: String(body.invitationHex ?? ""),
+          domainHex: String(body.domainHex ?? ""),
+          bundleHex: String(body.bundleHex ?? ""),
+        };
+      },
+    });
+    if (!result) return { status: "cancelled" };
+    return {
+      status: "created",
+      invitationHex: result.invitationHex,
+      domainHex: result.domainHex,
+      role: result.role,
+      restricted: result.restricted,
+    };
+  }
+  if (method === "members.listGrants") {
+    requireCapability(proc, "srv:connect:kernel.domains.governance@1");
+    const spaceHex = optionalTrimmedString(params.spaceHex);
+    return callKernelServiceJson(
+      ctx,
+      pid,
+      "kernel.domains.governance@1",
+      "listGrants",
+      spaceHex ? { spaceHex } : {},
+    );
+  }
+  if (
+    method === "members.revokeGrant" ||
+    method === "members.setRole" ||
+    method === "members.removeMember" ||
+    method === "members.transferOwnership"
+  ) {
+    requireCapability(proc, "srv:connect:kernel.domains.governance@1");
+    const requestedSpaceHex = optionalTrimmedString(params.spaceHex);
+    const space = resolveGovernableSpace(ctx, requestedSpaceHex);
+    let kernelMethod = "";
+    let payload: Record<string, unknown> = {};
+    let confirmReq: Parameters<HostUiModalsDelegate["confirmGovernanceAction"]>[0];
+    let notifySpace = true;
+
+    if (method === "members.revokeGrant") {
+      const grantIdHex = requireString(params, "grantIdHex");
+      kernelMethod = "revokeGrant";
+      payload = { grantIdHex };
+      confirmReq = { kind: "revoke_grant", spaceName: space.name, grantIdHex };
+      notifySpace = false;
+    } else if (method === "members.setRole") {
+      const userHex = requireString(params, "userHex");
+      const role = parseInviteRole(params.role);
+      kernelMethod = "setRole";
+      payload = { userHex, role };
+      confirmReq = {
+        kind: "set_role",
+        spaceName: space.name,
+        memberLabel: shortHex(userHex),
+        role,
+      };
+    } else if (method === "members.removeMember") {
+      const userHex = requireString(params, "userHex");
+      kernelMethod = "removeMember";
+      payload = { userHex };
+      confirmReq = {
+        kind: "remove_member",
+        spaceName: space.name,
+        memberLabel: shortHex(userHex),
+      };
+    } else {
+      const newOwnerHex = requireString(params, "newOwnerHex");
+      kernelMethod = "transferOwnership";
+      payload = { newOwnerHex };
+      confirmReq = {
+        kind: "transfer_ownership",
+        spaceName: space.name,
+        memberLabel: shortHex(newOwnerHex),
+      };
+    }
+    const callParams = {
+      ...payload,
+      ...(requestedSpaceHex ? { spaceHex: requestedSpaceHex } : {}),
+    };
+    const prep = await callKernelServiceRaw(
+      ctx,
+      pid,
+      "kernel.domains.governance@1",
+      kernelMethod,
+      callParams,
+    );
+    if (!prep.pendingApproval) {
+      throw new HostClientError("PermissionDenied", "kernel did not issue approval challenge");
+    }
+    const confirmed = await ctx.uiModals.confirmGovernanceAction(confirmReq);
+    if (!confirmed) return { status: "cancelled" };
+    const committed = await callKernelServiceJson(
+      ctx,
+      pid,
+      "kernel.domains.governance@1",
+      kernelMethod,
+      callParams,
+      { hostApprovalId: prep.pendingApproval.approvalId },
+    );
+    if (notifySpace) {
+      await ctx.broadcastSpacesChanged();
+    }
+    return committed;
   }
 
   // --- Permissions ---
   if (method === "permissions.query") {
-    const target = parsePermissionTarget(params.target);
+    const target = parsePermissionTarget(params.target ?? params);
     return (await bridge.invoke("permissions_query", { nodeId, pid, target })).result;
   }
   if (method === "permissions.request") {
-    const target = parsePermissionTarget(params.target);
+    const target = parsePermissionTarget(params.target ?? params);
     const prep = (
       await bridge.invoke<PermissionRequestOutcomeInfo>("permissions_prepare_request", {
         nodeId,
@@ -648,40 +1522,65 @@ export async function dispatchKernelRpc(
         handle: prep.handle,
       };
     }
-    const proc = ctx.getProcessSummary(pid);
-    const appName =
-      proc?.name.en || Object.values(proc?.name ?? {})[0] || proc?.appId || `Process ${pid}`;
-    const promptResult = await ctx.requestPermissionPrompt({
+
+    let providers: ServiceProviderCandidateInfo[] | undefined;
+    let contract: string | undefined;
+    if (target.kind === "capability" && target.key.startsWith("srv:connect:")) {
+      const c = target.key.slice("srv:connect:".length);
+      if (c && !c.startsWith("kernel.")) {
+        contract = c;
+        try {
+          providers = (
+            await bridge.invoke<ServiceProviderCandidateInfo[]>("srv_list_contract_providers", {
+              nodeId,
+              pid,
+              contract: c,
+            })
+          ).result;
+        } catch {
+          providers = undefined;
+        }
+      }
+    }
+
+    const promptResult = await ctx.uiModals.requestPermissionPrompt({
       pid,
-      appName,
+      appName: resolveAppDisplayName(proc, pid),
       target,
-      reason: typeof params.reason === "string" ? params.reason : prep.reason,
+      reason: optionalTrimmedString(params.reason) ?? prep.reason,
       approvalId: prep.approvalId,
+      providers,
+      contract,
     });
+
+    if (
+      contract &&
+      promptResult.selectedProvider &&
+      (promptResult.decision === "grantSession" || promptResult.decision === "grantPersistent")
+    ) {
+      await bridge
+        .invoke("srv_set_contract_binding_by_host", {
+          nodeId,
+          pid,
+          scope: "global",
+          contract,
+          targetPackageId: promptResult.selectedProvider.appId,
+          targetSourceSpaceHex: promptResult.selectedProvider.sourceSpaceHex,
+          targetUnitId: promptResult.selectedProvider.unitId,
+        })
+        .catch(() => {});
+    }
+
     const committed = (
-      await bridge.invoke<{
-        state: string;
-        persistence: string | null;
-        handle: unknown;
-        updates: Array<{
-          pid: number;
-          mounts: LaunchedProcessSummary["mounts"];
-          capabilities: string[];
-        }>;
-      }>("permissions_commit_approval", {
+      await bridge.invoke<PermissionCommitInfo>("permissions_commit_approval", {
         nodeId,
         pid,
         approvalId: prep.approvalId,
         decision: promptResult.decision,
+        ...(promptResult.spaceBinding ? { spaceBinding: promptResult.spaceBinding } : {}),
       })
     ).result;
-    for (const upd of committed.updates) {
-      ctx.onProcessMountsUpdated?.(upd.pid, upd.mounts, upd.capabilities);
-      ctx.pushEventToPid(upd.pid, "mounts-updated", {
-        mounts: upd.mounts,
-        capabilities: upd.capabilities,
-      });
-    }
+    applyPermissionUpdates(ctx, committed.updates);
     return {
       state: committed.state,
       persistence: committed.persistence,
@@ -689,64 +1588,563 @@ export async function dispatchKernelRpc(
     };
   }
   if (method === "permissions.revoke") {
-    const target = parsePermissionTarget(params.target);
+    const target = parsePermissionTarget(params.target ?? params);
     const out = (
-      await bridge.invoke<{
-        updates: Array<{
-          pid: number;
-          mounts: LaunchedProcessSummary["mounts"];
-          capabilities: string[];
-        }>;
-      }>("permissions_revoke_self", { nodeId, pid, target })
+      await bridge.invoke<PermissionCommitInfo>("permissions_revoke_self", { nodeId, pid, target })
     ).result;
-    for (const upd of out.updates) {
-      ctx.onProcessMountsUpdated?.(upd.pid, upd.mounts, upd.capabilities);
-      ctx.pushEventToPid(upd.pid, "mounts-updated", {
-        mounts: upd.mounts,
-        capabilities: upd.capabilities,
-      });
-    }
-    return out;
+    applyPermissionUpdates(ctx, out.updates);
+    return {
+      state: out.state,
+      persistence: out.persistence,
+      handle: out.handle,
+    };
   }
   if (method === "permissions.listForActor") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.read@1");
     return (await bridge.invoke("permissions_list_for_actor", { nodeId })).result;
   }
+  if (method === "permissions.setByHost") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.write@1");
+    const packageRefKey = requireString(params, "packageRefKey");
+    const unitId = requireString(params, "unitId");
+    const target = parsePermissionTarget(params.target);
+    const decision = parseDecisionKind(params.decision);
+    const spaceBinding = parseSpaceBinding(params.spaceBinding);
+    const confirmed = await ctx.uiModals.confirmHostPermissionChange({
+      appName: packageRefKey,
+      target,
+      decision,
+      spaceBinding,
+    });
+    if (!confirmed) {
+      throw new HostClientError("Cancelled", "permission update cancelled by user");
+    }
+    const committed = (
+      await bridge.invoke<PermissionCommitInfo>("permissions_set_by_host", {
+        nodeId,
+        packageRefKey,
+        unitId,
+        target,
+        decision,
+        ...(spaceBinding ? { spaceBinding } : {}),
+      })
+    ).result;
+    applyPermissionUpdates(ctx, committed.updates);
+    return {
+      state: committed.state,
+      persistence: committed.persistence,
+      handle: committed.handle,
+    };
+  }
 
-  // --- Host services ---
+  // --- Portals: portal.pick, sys.open, sys.saveAs* ---
+  if (method === "portal.pick") {
+    requireCapability(proc, "srv:connect:kernel.portal.pick@1");
+    const rawKind = optionalTrimmedString(params.kind) ?? "file";
+    if (rawKind !== "file" && rawKind !== "directory") {
+      throw new HostClientError("InvalidInput", 'kind must be "file" or "directory"');
+    }
+    const writable = params.writable === true;
+    const persistent =
+      "persistent" in params ? params.persistent === true : rawKind === "directory";
+    const multiple = params.multiple === true;
+    const rawSource = optionalTrimmedString(params.source);
+    const source = rawSource === "space" || rawSource === "device" ? rawSource : null;
+    const initialSpaceHex = optionalTrimmedString(params.initialSpaceHex);
+
+    const picked = await ctx.uiModals.pickPortalHandles({
+      appName: resolveAppDisplayName(proc, pid),
+      kind: rawKind,
+      writable,
+      persistent,
+      multiple,
+      source,
+      initialSpaceHex,
+    });
+    if (!picked) return [];
+
+    const handles: PickedHandleInfo[] = [];
+    let latestMounts: VfsMountInfo[] | null = null;
+    if (picked.kind === "space") {
+      const granted = (
+        await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
+          "portal_grant_picked_space_handle",
+          {
+            nodeId,
+            pid,
+            spaceHex: picked.spaceHex,
+            subpath: picked.subpath,
+            kind: picked.resourceKind,
+            writable: picked.writable,
+            persistent: picked.persistent,
+          },
+        )
+      ).result;
+      handles.push(granted.handle);
+      latestMounts = granted.mounts;
+    } else {
+      for (const file of picked.files) {
+        const granted = (
+          await bridge.invoke<{ handle: PickedHandleInfo; mounts: VfsMountInfo[] }>(
+            "portal_grant_picked_host_file",
+            { nodeId, pid, fileName: file.name },
+            file.bytes,
+          )
+        ).result;
+        handles.push(granted.handle);
+        latestMounts = granted.mounts;
+      }
+    }
+
+    if (latestMounts && proc) {
+      ctx.onProcessMountsUpdated(pid, latestMounts, proc.capabilities, false);
+      const meta = ctx.buildSessionMetaForPid(pid);
+      if (meta) ctx.pushEventToPid(pid, "host-update", { meta });
+      const wbPid = ctx.getWorkbenchPid();
+      if (wbPid !== null && pid !== wbPid) {
+        ctx.pushEventToPid(wbPid, "wm-event", {
+          payload: {
+            kind: "mounts-updated",
+            pid,
+            mounts: mountsToWire(latestMounts),
+            capabilities: proc.capabilities,
+          },
+        });
+      }
+    }
+    return handles;
+  }
+
+  if (method === "sys.open") {
+    requireCapability(proc, "srv:connect:kernel.portal.open@1");
+    const wbPid = ctx.getWorkbenchPid();
+    if (wbPid === null) {
+      throw new HostClientError("Unavailable", "workbench is not active");
+    }
+    const path = String(params.path ?? "");
+    const action = params.action === "view" ? "view" : "edit";
+    const forceChooser = params.forceChooser === true;
+    const resolution = (
+      await bridge.invoke<OpenResolutionInfo>("sys_resolve_open", {
+        nodeId,
+        callerPid: pid,
+        path,
+        action,
+        forceChooser,
+      })
+    ).result;
+    if (resolution.decision.kind === "noHandler") {
+      return { status: "no_handler", mime: resolution.mime, targetName: resolution.fileName };
+    }
+    let targetAppId: string;
+    let targetSourceSpaceHex: string | null;
+    let saveBinding: Record<string, unknown> | null = null;
+    if (resolution.decision.kind === "autoLaunch") {
+      targetAppId = resolution.decision.appId;
+      targetSourceSpaceHex = resolution.decision.sourceSpaceHex;
+    } else {
+      const choice = await ctx.uiModals.showOpenWithChooser(resolution);
+      if (!choice) return { status: "cancelled" };
+      targetAppId = choice.appId;
+      targetSourceSpaceHex = choice.sourceSpaceHex;
+      saveBinding = choice.saveBinding ?? null;
+    }
+    const committed = (
+      await bridge.invoke<CommittedOpenInfo>("sys_commit_open", {
+        nodeId,
+        callerPid: pid,
+        desktopPid: wbPid,
+        path: resolution.path,
+        action: resolution.action,
+        targetAppId,
+        targetSourceSpaceHex,
+        ...(saveBinding ? { saveBinding } : {}),
+      })
+    ).result;
+
+    await ctx.onChildOpened({ callerPid: pid, committed });
+    return {
+      status: "opened",
+      mime: resolution.mime,
+      targetName: committed.target.name,
+    };
+  }
+
+  if (method === "sys.saveAs") {
+    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
+    const picked = await ctx.uiModals.showSaveAs({
+      suggestedName: optionalTrimmedString(params.suggestedName),
+    });
+    if (!picked) return null;
+    const data = extractBinaryBytes(params);
+    const target = (
+      await bridge.invoke<OpenTargetInfo>(
+        "sys_commit_save_as",
+        {
+          nodeId,
+          callerPid: pid,
+          dirSubpath: picked.dirSubpath,
+          fileName: picked.fileName,
+          targetSpaceHex: picked.spaceHex,
+        },
+        data,
+      )
+    ).result;
+    return finishSaveAsTarget(ctx, pid, target);
+  }
+  if (method === "sys.beginSaveAs") {
+    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
+    const picked = await ctx.uiModals.showSaveAs({
+      suggestedName: optionalTrimmedString(params.suggestedName),
+    });
+    if (!picked) return null;
+    return (
+      await bridge.invoke("sys_begin_save_as", {
+        nodeId,
+        callerPid: pid,
+        dirSubpath: picked.dirSubpath,
+        fileName: picked.fileName,
+        totalSize: typeof params.totalSize === "number" ? params.totalSize : null,
+        targetSpaceHex: picked.spaceHex,
+      })
+    ).result;
+  }
+  if (method === "sys.writeSaveAsChunk") {
+    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
+    const data = extractStreamingChunkBytes(params);
+    return (
+      await bridge.invoke(
+        "sys_write_save_as_chunk",
+        {
+          nodeId,
+          callerPid: pid,
+          sessionId: requireString(params, "sessionId"),
+          offset: Number(params.offset ?? 0),
+        },
+        data,
+      )
+    ).result;
+  }
+  if (method === "sys.commitSaveAsStream") {
+    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
+    const target = (
+      await bridge.invoke<OpenTargetInfo>("sys_commit_save_as_stream", {
+        nodeId,
+        callerPid: pid,
+        sessionId: requireString(params, "sessionId"),
+      })
+    ).result;
+    return finishSaveAsTarget(ctx, pid, target);
+  }
+  if (method === "sys.abortSaveAs") {
+    requireCapability(proc, "srv:connect:kernel.portal.save_as@1");
+    await bridge.invoke("sys_abort_save_as", {
+      nodeId,
+      callerPid: pid,
+      sessionId: requireString(params, "sessionId"),
+    });
+    return null;
+  }
+
+  // --- HTTP Egress Streaming ---
+  if (method === "http.streamStart") {
+    if (!proc || !proc.capabilities.some((c) => c.startsWith("io:http:"))) {
+      throw new HostClientError("PermissionDenied", "permission denied: io:http:* required");
+    }
+    const streamId = requireString(params, "streamId");
+    const rawHeaders =
+      params.headers && typeof params.headers === "object"
+        ? (params.headers as Record<string, string>)
+        : {};
+    const safeReq = parseSafeHttpRequest({
+      url: requireString(params, "url"),
+      method: typeof params.method === "string" ? params.method : "GET",
+      headers: rawHeaders,
+    });
+
+    const targetPolicy = async (url: URL, isRedirect: boolean) => {
+      const scheme = url.protocol === "http:" ? "http" : "https";
+      const port = effectiveHttpPort(url);
+      const decision = (
+        await bridge.invoke<
+          | { kind: "allowed"; isExplicitLoopback: boolean }
+          | { kind: "requiresApproval"; host: string; port: number; scheme: "http" | "https" }
+          | { kind: "denied"; reason: string }
+        >("proc_check_http_target", {
+          nodeId,
+          pid,
+          scheme,
+          host: url.hostname,
+          port,
+        })
+      ).result;
+
+      if (decision.kind === "allowed") {
+        return { allowed: true, allowExplicitLoopback: decision.isExplicitLoopback };
+      }
+      if (decision.kind === "denied") {
+        return { allowed: false, denyReason: decision.reason };
+      }
+      if (isRedirect) {
+        return { allowed: false, denyReason: "Redirect target requires interactive approval" };
+      }
+      const target: PermissionTargetInput = {
+        kind: "httpEndpoint",
+        scheme: decision.scheme,
+        host: decision.host,
+        port: decision.port,
+      };
+      const prep = (
+        await bridge.invoke<PermissionRequestOutcomeInfo>("permissions_prepare_request", {
+          nodeId,
+          pid,
+          target,
+        })
+      ).result;
+      if (prep.state === "granted") {
+        const recheck = (
+          await bridge.invoke<
+            | { kind: "allowed"; isExplicitLoopback: boolean }
+            | { kind: "denied"; reason: string }
+            | { kind: "requiresApproval" }
+          >("proc_check_http_target", { nodeId, pid, scheme, host: url.hostname, port })
+        ).result;
+        return recheck.kind === "allowed"
+          ? { allowed: true, allowExplicitLoopback: recheck.isExplicitLoopback }
+          : { allowed: false, denyReason: "HTTP target denied" };
+      }
+      if (prep.state !== "prompt" || !prep.approvalId) {
+        return { allowed: false, denyReason: "HTTP target denied by user" };
+      }
+      const promptRes = await ctx.uiModals.requestPermissionPrompt({
+        pid,
+        appName: resolveAppDisplayName(proc, pid),
+        target,
+        reason: prep.reason,
+        approvalId: prep.approvalId,
+      });
+      const committed = (
+        await bridge.invoke<PermissionCommitInfo>("permissions_commit_approval", {
+          nodeId,
+          pid,
+          approvalId: prep.approvalId,
+          decision: promptRes.decision,
+        })
+      ).result;
+      applyPermissionUpdates(ctx, committed.updates);
+      if (committed.state !== "granted") {
+        return { allowed: false, denyReason: "HTTP target denied by user" };
+      }
+      const after = (
+        await bridge.invoke<
+          | { kind: "allowed"; isExplicitLoopback: boolean }
+          | { kind: "denied"; reason: string }
+          | { kind: "requiresApproval" }
+        >("proc_check_http_target", { nodeId, pid, scheme, host: url.hostname, port })
+      ).result;
+      return after.kind === "allowed"
+        ? { allowed: true, allowExplicitLoopback: after.isExplicitLoopback }
+        : { allowed: false, denyReason: "HTTP target denied" };
+    };
+
+    ctx.webHttpProxy.startStream({
+      pid,
+      streamId,
+      request: safeReq,
+      body: params.body,
+      targetPolicy,
+      onMeta: (status, contentType) => {
+        ctx.pushEventToPid(pid, "http-stream", {
+          streamId,
+          kind: "meta",
+          status,
+          contentType,
+        });
+      },
+      onChunk: (chunk) => {
+        ctx.pushEventToPid(pid, "http-stream", {
+          streamId,
+          kind: "chunk",
+          bytes: chunk,
+        });
+      },
+      onDone: () => {
+        ctx.pushEventToPid(pid, "http-stream", {
+          streamId,
+          kind: "done",
+        });
+      },
+      onError: (errorCode, errorMessage) => {
+        ctx.pushEventToPid(pid, "http-stream", {
+          streamId,
+          kind: "error",
+          errorCode,
+          errorMessage,
+        });
+      },
+    });
+    return { started: true };
+  }
+  if (method === "http.streamAbort") {
+    const streamId = requireString(params, "streamId");
+    ctx.webHttpProxy.abortStream(pid, streamId);
+    return null;
+  }
+
+  // --- Media & Audio Capture ---
+  if (method === "media.startAudioCapture") {
+    requireCapability(proc, "io:media:microphone");
+    return ctx.webAudio.start(pid);
+  }
+  if (method === "media.stopAudioCapture") {
+    requireCapability(proc, "io:media:microphone");
+    return ctx.webAudio.stop(pid);
+  }
+  if (method === "media.cancelAudioCapture") {
+    requireCapability(proc, "io:media:microphone");
+    ctx.webAudio.cancel(pid);
+    return null;
+  }
+  if (method === "media.sanitizeRaster") {
+    const data = extractBinaryBytes(params);
+    const bounds =
+      params.bounds && typeof params.bounds === "object"
+        ? (params.bounds as Record<string, unknown>)
+        : undefined;
+    const raw = await callKernelServiceRaw(
+      ctx,
+      pid,
+      "kernel.media@1",
+      "sanitizeRaster",
+      bounds ? { bounds } : {},
+      { binary: data },
+    );
+    const meta = (raw.resultJson.trim() ? JSON.parse(raw.resultJson) : {}) as Record<
+      string,
+      unknown
+    >;
+    meta.bytes = raw.binary ?? new Uint8Array(0);
+    return meta;
+  }
+  if (method === "media.readSafeImage") {
+    const path = requireString(params, "path");
+    const bounds =
+      params.bounds && typeof params.bounds === "object"
+        ? (params.bounds as Record<string, unknown>)
+        : undefined;
+    const raw = await callKernelServiceRaw(ctx, pid, "kernel.media@1", "readSafeImage", {
+      path,
+      ...(bounds ? { bounds } : {}),
+    });
+    const meta = (raw.resultJson.trim() ? JSON.parse(raw.resultJson) : {}) as Record<
+      string,
+      unknown
+    >;
+    meta.bytes = raw.binary ?? new Uint8Array(0);
+    return meta;
+  }
+
+  // --- Host Services ---
   if (method === "host.getPreferences") {
-    return ctx.getPreferences();
+    requireCapability(proc, "srv:connect:kernel.host.prefs.read@1");
+    const prefs = ctx.getPreferences();
+    return {
+      themeMode: prefs.themeMode,
+      locale: localeToWire(prefs.locale),
+      uiScaleMode: prefs.uiScaleMode,
+      uiScalePct: prefs.uiScalePct,
+      surfacePrefs: prefs.surfacePrefs,
+      effectiveUiScale: ctx.getEffectiveUiScale(),
+      viewportWidth: Math.round(window.innerWidth || 1280),
+      viewportHeight: Math.round(window.innerHeight || 800),
+    };
   }
   if (method === "host.updatePreferences") {
+    requireCapability(proc, "srv:connect:kernel.host.prefs.write@1");
     const cur = ctx.getPreferences();
+    const nextSurfacePrefs: Record<string, string> = { ...cur.surfacePrefs };
+    if (params.surfacePrefs && typeof params.surfacePrefs === "object") {
+      for (const [k, v] of Object.entries(params.surfacePrefs as Record<string, unknown>)) {
+        if (v === null || v === undefined) {
+          delete nextSurfacePrefs[k];
+        } else {
+          nextSurfacePrefs[k] = String(v);
+        }
+      }
+    }
+    const nextLocale = localeFromWire(params.locale) ?? cur.locale;
     const next: ClientPreferences = {
       themeMode:
         params.themeMode === "light" || params.themeMode === "dark" || params.themeMode === "system"
           ? params.themeMode
           : cur.themeMode,
-      locale:
-        params.locale === "enUs" || params.locale === "zhCn" || params.locale === "system"
-          ? params.locale
-          : cur.locale,
+      locale: nextLocale,
       uiScaleMode:
         params.uiScaleMode === "auto" || params.uiScaleMode === "manual"
           ? params.uiScaleMode
           : cur.uiScaleMode,
       uiScalePct:
         typeof params.uiScalePct === "number" ? Math.round(params.uiScalePct) : cur.uiScalePct,
-      surfacePrefs:
-        params.surfacePrefs && typeof params.surfacePrefs === "object"
-          ? { ...cur.surfacePrefs, ...(params.surfacePrefs as Record<string, string>) }
-          : cur.surfacePrefs,
+      surfacePrefs: nextSurfacePrefs,
     };
-    return ctx.updatePreferences(next);
+    const saved = await ctx.updatePreferences(next);
+    return {
+      themeMode: saved.themeMode,
+      locale: localeToWire(saved.locale),
+      uiScaleMode: saved.uiScaleMode,
+      uiScalePct: saved.uiScalePct,
+      surfacePrefs: saved.surfacePrefs,
+    };
   }
   if (method === "host.getNodeStatus") {
-    return ctx.getNodeStatus();
+    requireCapability(proc, "srv:connect:kernel.host.node@1");
+    const status = ctx.getNodeStatus();
+    const ws = ctx.getWorkspace();
+    const activeAcct = ws?.accounts.find((a) => a.accountId === ws.activeAccountId) ?? null;
+    let devices: DeviceInfo[] = [];
+    let pendingPairingsCount = 0;
+    try {
+      devices = (await bridge.invoke<DeviceInfo[]>("list_devices", { nodeId })).result;
+    } catch {
+      devices = [];
+    }
+    try {
+      const pairings = (
+        await bridge.invoke<Array<{ state: { kind: string } }>>("list_pairings", { nodeId })
+      ).result;
+      pendingPairingsCount = pairings.filter((p) => p.state.kind === "verified").length;
+    } catch {
+      pendingPairingsCount = 0;
+    }
+    return {
+      accountLabel: activeAcct?.label ?? status?.defaultDisplayName ?? null,
+      userHex: status?.identity.kind === "unlocked" ? status.identity.userHex : null,
+      localAccountCount: ws?.accounts.length ?? 1,
+      online: true,
+      syncing: false,
+      dataDir: ctx.rootDir,
+      deviceHex: status?.identity.kind === "unlocked" ? status.identity.deviceHex : null,
+      endpointHex: status?.endpointHex ?? null,
+      addrs: status?.addrs ?? [],
+      devices: devices.map((d) => ({
+        deviceHex: d.deviceHex,
+        isLocal: d.isLocal,
+        status:
+          d.status === "managementHost"
+            ? "management_host"
+            : d.status === "retired"
+              ? "retired"
+              : "active",
+      })),
+      pendingPairingsCount,
+    };
   }
   if (method === "host.getStorageOverview") {
+    requireCapability(proc, "srv:connect:kernel.host.node@1");
     return (await bridge.invoke<StorageOverview>("storage_overview", { nodeId })).result;
   }
   if (method === "host.setStorageQuota") {
+    requireCapability(proc, "srv:connect:kernel.host.storage@1");
     return (
       await bridge.invoke<StorageOverview>("set_storage_quota", {
         nodeId,
@@ -755,53 +2153,256 @@ export async function dispatchKernelRpc(
     ).result;
   }
   if (method === "host.reclaimStorage") {
+    requireCapability(proc, "srv:connect:kernel.host.storage@1");
     return (await bridge.invoke("reclaim_storage", { nodeId })).result;
   }
   if (method === "host.getAssetMeta") {
-    return callKernelServiceJson(ctx, pid, "kernel.host.assets.read@1", "getMeta", params);
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.host.assets.read@1",
+      "srv:connect:kernel.host.assets.write@1",
+    ]);
+    const slot = requireString(params, "slot");
+    const body = (await callKernelServiceJson(ctx, pid, "kernel.host.assets.read@1", "getMeta", {
+      slot,
+    })) as { asset?: HostAssetInfo | null };
+    const asset = body?.asset ?? null;
+    ctx.onHostAssetUpdated?.(slot, asset);
+    return {
+      asset,
+      mediaUrl:
+        bridge.kind === "tauri" && asset
+          ? `/_spacekernel/host-asset/${encodeURIComponent(asset.slot)}/${asset.revision}`
+          : null,
+    };
   }
   if (method === "host.readAssetRange") {
-    return callKernelServiceJson(ctx, pid, "kernel.host.assets.read@1", "readRange", params);
+    requireAnyCapability(proc, [
+      "srv:connect:kernel.host.assets.read@1",
+      "srv:connect:kernel.host.assets.write@1",
+    ]);
+    const raw = await callKernelServiceRaw(ctx, pid, "kernel.host.assets.read@1", "readRange", {
+      slot: requireString(params, "slot"),
+      offset: Number(params.offset ?? 0),
+      len: Number(params.len ?? 1024 * 1024),
+    });
+    const body = (raw.resultJson.trim() ? JSON.parse(raw.resultJson) : {}) as Record<
+      string,
+      unknown
+    >;
+    return {
+      data: raw.binary ?? new Uint8Array(0),
+      totalSize: Number(body.totalSize ?? 0),
+      eof: Boolean(body.eof),
+    };
+  }
+  if (method === "host.setAssetBytes") {
+    requireCapability(proc, "srv:connect:kernel.host.assets.write@1");
+    const slot = requireString(params, "slot");
+    const fileName = requireString(params, "fileName");
+    const bytes = extractBinaryBytes(params);
+    const body = (await callKernelServiceJson(
+      ctx,
+      pid,
+      "kernel.host.assets.write@1",
+      "setBytes",
+      { slot, fileName },
+      { binary: bytes },
+    )) as { asset?: HostAssetInfo | null };
+    const asset = body?.asset ?? null;
+    if (asset) ctx.onHostAssetUpdated?.(slot, asset);
+    return {
+      asset,
+      mediaUrl:
+        bridge.kind === "tauri" && asset
+          ? `/_spacekernel/host-asset/${encodeURIComponent(asset.slot)}/${asset.revision}`
+          : null,
+    };
+  }
+  if (method === "host.commitAssetFromVfs") {
+    requireCapability(proc, "srv:connect:kernel.host.assets.write@1");
+    const slot = requireString(params, "slot");
+    const path = requireString(params, "path");
+    const body = (await callKernelServiceJson(
+      ctx,
+      pid,
+      "kernel.host.assets.write@1",
+      "commitFromVfs",
+      { slot, path },
+    )) as { asset?: HostAssetInfo | null };
+    const asset = body?.asset ?? null;
+    if (asset) ctx.onHostAssetUpdated?.(slot, asset);
+    return {
+      asset,
+      mediaUrl:
+        bridge.kind === "tauri" && asset
+          ? `/_spacekernel/host-asset/${encodeURIComponent(asset.slot)}/${asset.revision}`
+          : null,
+    };
+  }
+  if (method === "host.clearAsset") {
+    requireCapability(proc, "srv:connect:kernel.host.assets.write@1");
+    const slot = requireString(params, "slot");
+    await callKernelServiceJson(ctx, pid, "kernel.host.assets.write@1", "clear", { slot });
+    ctx.onHostAssetUpdated?.(slot, null);
+    return null;
   }
   if (method === "host.openSecurityAction") {
-    const action = requireString(params, "action");
-    const spaceHex = typeof params.spaceHex === "string" ? params.spaceHex : undefined;
-    await ctx.openSecurityAction(action, spaceHex);
+    const action = requireString(params, "action").trim();
+    const spaceActions = new Set(["create_space", "join_space", "remove_space"]);
+    const accountActions = new Set([
+      "accounts",
+      "devices_pairing",
+      "rename_account",
+      "remove_account",
+      "lock",
+    ]);
+    let secContract: string;
+    let reqCap: string;
+    if (spaceActions.has(action)) {
+      secContract = "kernel.portal.security.space@1";
+      reqCap = "srv:connect:kernel.portal.security.space@1";
+    } else if (accountActions.has(action)) {
+      secContract = "kernel.portal.security.account@1";
+      reqCap = "srv:connect:kernel.portal.security.account@1";
+    } else {
+      throw new HostClientError("InvalidInput", `unsupported security action: ${action}`);
+    }
+    requireCapability(proc, reqCap);
+    // Kernel portal security check authorizes the caller and issues a host approval prompt token.
+    await callKernelServiceRaw(ctx, pid, secContract, "check", { action });
+    const spaceHex = optionalTrimmedString(params.spaceHex)?.toLowerCase();
+    if (action === "remove_space" && !spaceHex) {
+      throw new HostClientError("InvalidInput", "spaceHex is required for remove_space");
+    }
+    await ctx.uiModals.openSecurityAction(action, spaceHex);
     return null;
   }
 
   // --- Process ---
   if (method === "proc.kill") {
-    const targetPid = Number(params.pid ?? pid);
-    return (await bridge.invoke("proc_kill", { nodeId, pid: targetPid })).result;
+    requireCapability(proc, "srv:connect:kernel.wm@1");
+    const targetPid = Number(params.pid ?? 0);
+    if (!targetPid || targetPid === ctx.getWorkbenchPid()) return [];
+    const killed = (await bridge.invoke<number[]>("proc_kill", { nodeId, pid: targetPid })).result;
+    if (killed.length > 0) await ctx.onProcessesKilled(killed);
+    return killed;
   }
 
-  // --- Media ---
-  if (method === "media.sanitizeRaster") {
-    const data = extractBinaryBytes(params);
-    return callKernelServiceJson(ctx, pid, "kernel.media@1", "sanitizeRaster", {
-      ...params,
-      bytesBase64: bytesToBase64(data),
-    });
-  }
-  if (method === "media.readSafeImage") {
-    return callKernelServiceJson(ctx, pid, "kernel.media@1", "readSafeImage", params);
-  }
-
-  // --- Shell (Native) ---
+  // --- Shell (Web lazy space_shell_wasm OR Native kernel shell) ---
   if (method === "shell.exec") {
+    requireCapability(proc, "io:shell");
+    const command = optionalTrimmedString(params.command) ?? optionalTrimmedString(params.script);
+    if (!command) throw new HostClientError("InvalidInput", "command is required");
+    const cwd = optionalTrimmedString(params.cwd) ?? undefined;
+    const readOnly = params.readOnly === true;
+    const allowedRoots = Array.isArray(params.allowedRoots)
+      ? params.allowedRoots.map(String)
+      : undefined;
+    if (bridge.kind === "web") {
+      return ctx.webShell.exec(pid, buildWebShellVfsBridge(ctx, pid), {
+        cwd,
+        command,
+        readOnly,
+        allowedRoots,
+      });
+    }
     return (
       await bridge.invoke("shell_exec", {
         nodeId,
         pid,
-        script: requireString(params, "script"),
-        cwd: typeof params.cwd === "string" ? params.cwd : null,
-        timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : null,
+        cwd: cwd ?? null,
+        command,
+        readOnly,
+        allowedRoots: allowedRoots ?? null,
       })
     ).result;
   }
+  if (method === "shell.ptyOpen") {
+    requireCapability(proc, "io:shell");
+    const initialCwd = optionalTrimmedString(params.initialCwd) ?? undefined;
+    const rows = Math.max(1, Number(params.rows ?? 24));
+    const cols = Math.max(1, Number(params.cols ?? 80));
+    if (bridge.kind === "web") {
+      return ctx.webShell.ptyOpen(pid, buildWebShellVfsBridge(ctx, pid), {
+        initialCwd,
+        rows,
+        cols,
+      });
+    }
+    const raw = (
+      await bridge.invoke<{
+        ptyId: number;
+        status: { kind: string; exitCode?: number };
+        output: number[];
+      }>("shell_pty_open", { nodeId, pid, initialCwd: initialCwd ?? null, rows, cols })
+    ).result;
+    return {
+      ptyId: raw.ptyId,
+      status: raw.status.kind === "exited" ? "Exited" : "Idle",
+      ...(raw.status.exitCode !== undefined ? { exitCode: raw.status.exitCode } : {}),
+      output: new Uint8Array(raw.output ?? []),
+    };
+  }
+  if (method === "shell.ptyWrite") {
+    requireCapability(proc, "io:shell");
+    const ptyId = Number(params.ptyId);
+    const input = extractBinaryBytes(params);
+    if (bridge.kind === "web") {
+      return ctx.webShell.ptyWrite(pid, ptyId, input);
+    }
+    const raw = (
+      await bridge.invoke<{
+        status: { kind: string; exitCode?: number };
+        output: number[];
+      }>("shell_pty_write", { nodeId, pid, ptyId }, input)
+    ).result;
+    return {
+      status: raw.status.kind === "exited" ? "Exited" : "Idle",
+      ...(raw.status.exitCode !== undefined ? { exitCode: raw.status.exitCode } : {}),
+      output: new Uint8Array(raw.output ?? []),
+    };
+  }
+  if (method === "shell.ptyResize") {
+    requireCapability(proc, "io:shell");
+    const ptyId = Number(params.ptyId);
+    const rows = Math.max(1, Number(params.rows ?? 24));
+    const cols = Math.max(1, Number(params.cols ?? 80));
+    if (bridge.kind === "web") {
+      ctx.webShell.ptyResize(pid, ptyId, rows, cols);
+      return null;
+    }
+    await bridge.invoke("shell_pty_resize", { nodeId, pid, ptyId, rows, cols });
+    return null;
+  }
+  if (method === "shell.ptyTranscript") {
+    requireCapability(proc, "io:shell");
+    const ptyId = Number(params.ptyId);
+    if (bridge.kind === "web") {
+      return ctx.webShell.ptyTranscript(pid, ptyId);
+    }
+    return (await bridge.invoke("shell_pty_transcript", { nodeId, pid, ptyId })).result;
+  }
+  if (method === "shell.ptyClose") {
+    requireCapability(proc, "io:shell");
+    const ptyId = Number(params.ptyId);
+    if (bridge.kind === "web") {
+      ctx.webShell.ptyClose(pid, ptyId);
+      return null;
+    }
+    await bridge.invoke("shell_pty_close", { nodeId, pid, ptyId });
+    return null;
+  }
+  if (method === "shell.reset") {
+    requireCapability(proc, "io:shell");
+    if (bridge.kind === "web") {
+      ctx.webShell.invalidatePid(pid);
+      return null;
+    }
+    await bridge.invoke("shell_reset", { nodeId, pid });
+    return null;
+  }
 
-  throw new HostClientError("Unsupported", `unsupported RPC method '${method}'`);
+  throw new HostClientError("NotFound", `unsupported host RPC '${method}'`);
 }
 
 export function normalizeRpcError(err: unknown): { code: ClientErrorCode; message: string } {

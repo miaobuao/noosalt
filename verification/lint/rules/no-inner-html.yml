@@ -4,6 +4,7 @@ severity: error
 message: Avoid direct innerHTML assignment in TypeScript; use DOM APIs like replaceChildren() or textContent.
 files:
   - apps/builtin/*/src/**
+  - apps/host/src/**
   - packages/**
 rule:
   pattern: $EL.innerHTML = $VAL
@@ -14,6 +15,7 @@ severity: error
 message: Avoid innerHTML / dangerouslySetInnerHTML in SolidJS/TSX; use structured JSX or textContent.
 files:
   - apps/builtin/*/src/**
+  - apps/host/src/**
   - packages/**
 rule:
   any:
