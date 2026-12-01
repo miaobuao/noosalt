@@ -1,0 +1,551 @@
+name: Platform Builds
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'brand.json'
+      - 'mise.toml'
+      - 'crates/**'
+      - '!crates/space-shell-wasm/**'
+      - 'apps/gui/**'
+      - '!apps/gui/web/**'
+      - '!apps/gui/test/**'
+      - '!apps/gui/ios/**'
+      - '.github/workflows/build-platforms.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'brand.json'
+      - 'mise.toml'
+      - 'crates/**'
+      - '!crates/space-shell-wasm/**'
+      - 'apps/gui/**'
+      - '!apps/gui/web/**'
+      - '!apps/gui/test/**'
+      - '!apps/gui/ios/**'
+      - '.github/workflows/build-platforms.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-platforms-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Detect Impacted Platforms & Prepare Assets
+    runs-on: ubuntu-24.04
+    outputs:
+      run_linux: ${{ steps.changes.outputs.linux }}
+      run_macos: ${{ steps.changes.outputs.macos }}
+      run_windows: ${{ steps.changes.outputs.windows }}
+      run_android: ${{ steps.changes.outputs.android }}
+      android_full_abis: ${{ steps.changes.outputs.android_full_abis }}
+      rust_version: ${{ steps.tools.outputs.rust }}
+      node_version: ${{ steps.tools.outputs.node }}
+      pnpm_version: ${{ steps.tools.outputs.pnpm }}
+      flutter_version: ${{ steps.tools.outputs.flutter }}
+      java_major: ${{ steps.tools.outputs.java_major }}
+      resvg_version: ${{ steps.tools.outputs.resvg }}
+      cargo_ndk_version: ${{ steps.tools.outputs.cargo_ndk }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect impacted native platforms
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import subprocess
+          import sys
+
+          event_name = os.environ["EVENT_NAME"]
+          if event_name == "workflow_dispatch":
+              result = {
+                  "linux": True,
+                  "macos": True,
+                  "windows": True,
+                  "android": True,
+                  "android_full_abis": True,
+              }
+          else:
+              if event_name == "pull_request":
+                  base_sha = os.environ.get("PR_BASE_SHA", "").strip()
+                  head_sha = os.environ.get("PR_HEAD_SHA", "").strip() or os.environ["HEAD_SHA"].strip()
+                  diff_args = ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"]
+              else:
+                  base_sha = os.environ.get("PUSH_BEFORE", "").strip()
+                  head_sha = os.environ["HEAD_SHA"].strip()
+                  diff_args = ["git", "diff", "--name-only", base_sha, head_sha]
+
+              files = None
+              if base_sha and base_sha != "0" * 40:
+                  has_base = subprocess.run(
+                      ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  ).returncode == 0
+                  has_head = subprocess.run(
+                      ["git", "cat-file", "-e", f"{head_sha}^{{commit}}"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  ).returncode == 0
+                  if has_base and has_head:
+                      out = subprocess.check_output(diff_args, text=True)
+                      files = [line.strip() for line in out.splitlines() if line.strip()]
+
+              if files is None:
+                  result = {
+                      "linux": True,
+                      "macos": True,
+                      "windows": True,
+                      "android": True,
+                      "android_full_abis": False,
+                  }
+              else:
+                  platforms = {"linux": False, "macos": False, "windows": False, "android": False}
+                  for path in files:
+                      if (
+                          path.startswith("apps/gui/web/")
+                          or path.startswith("apps/gui/test/")
+                          or path.startswith("apps/gui/ios/")
+                          or path.startswith("crates/space-shell-wasm/")
+                      ):
+                          continue
+                      if path.startswith("apps/gui/linux/"):
+                          platforms["linux"] = True
+                      elif path.startswith("apps/gui/macos/"):
+                          platforms["macos"] = True
+                      elif path.startswith("apps/gui/windows/"):
+                          platforms["windows"] = True
+                      elif path.startswith("apps/gui/android/"):
+                          platforms["android"] = True
+                      elif (
+                          path in (
+                              "Cargo.toml",
+                              "Cargo.lock",
+                              "brand.json",
+                              "mise.toml",
+                              ".github/workflows/build-platforms.yml",
+                          )
+                          or path.startswith("crates/")
+                          or path.startswith("apps/gui/")
+                      ):
+                          for key in platforms:
+                              platforms[key] = True
+                          break
+                  result = {**platforms, "android_full_abis": False}
+
+          result["any_platform"] = any(result[k] for k in ("linux", "macos", "windows", "android"))
+          print(f"Platform selection ({event_name}): {result}", file=sys.stderr)
+          for key, value in result.items():
+              print(f"{key}={'true' if value else 'false'}")
+          PY
+
+      - name: Parse pinned toolchain versions from mise.toml
+        if: steps.changes.outputs.any_platform == 'true'
+        id: tools
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import tomllib
+
+          with open("mise.toml", "rb") as f:
+              tools = tomllib.load(f)["tools"]
+
+          java_raw = str(tools["java"])
+          java_match = re.search(r"(\d+)", java_raw)
+          if not java_match:
+              raise SystemExit(f"Could not extract Java major version from {java_raw!r}")
+
+          mapping = {
+              "rust": tools["rust"],
+              "node": tools["node"],
+              "pnpm": tools["pnpm"],
+              "flutter": tools["flutter"],
+              "java_major": java_match.group(1),
+              "resvg": tools["cargo:resvg"],
+              "cargo_ndk": tools["cargo:cargo-ndk"],
+          }
+          for key, value in mapping.items():
+              print(f"{key}={value}")
+          PY
+
+      - name: Setup pnpm
+        if: steps.changes.outputs.any_platform == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.tools.outputs.pnpm }}
+
+      - name: Setup Node.js
+        if: steps.changes.outputs.any_platform == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          cache: pnpm
+
+      - name: Setup Rust
+        if: steps.changes.outputs.any_platform == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tools.outputs.rust }}
+
+      - name: Install cargo-binstall
+        if: steps.changes.outputs.any_platform == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install resvg
+        if: steps.changes.outputs.any_platform == 'true'
+        shell: bash
+        run: cargo binstall --no-confirm --locked "resvg@${{ steps.tools.outputs.resvg }}"
+
+      - name: Build embedded system apps
+        if: steps.changes.outputs.any_platform == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --trust-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Generate platform brand icons
+        if: steps.changes.outputs.any_platform == 'true'
+        shell: bash
+        run: node apps/gui/tool/generate_icons.mjs
+
+      - name: Archive prepared assets for platform builds
+        if: steps.changes.outputs.any_platform == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf prepared-assets.tar \
+            crates/sys-apps/dist \
+            apps/gui/.dart_tool/brand_icons.stamp \
+            apps/gui/android/app/src/main/res/mipmap-mdpi \
+            apps/gui/android/app/src/main/res/mipmap-hdpi \
+            apps/gui/android/app/src/main/res/mipmap-xhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxhdpi \
+            apps/gui/android/app/src/main/res/mipmap-xxxhdpi \
+            apps/gui/ios/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/ios/Runner/Assets.xcassets/LaunchImage.imageset \
+            apps/gui/macos/Runner/Assets.xcassets/AppIcon.appiconset \
+            apps/gui/linux/runner/resources/app_icon.png \
+            apps/gui/windows/runner/resources/app_icon.ico \
+            apps/gui/web/favicon.png \
+            apps/gui/web/favicon.svg \
+            apps/gui/web/icons
+
+      - name: Upload prepared assets
+        if: steps.changes.outputs.any_platform == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-prepared-assets
+          path: prepared-assets.tar
+          retention-days: 1
+
+  build-linux:
+    name: Compile Linux Desktop (x86_64)
+    needs: prepare
+    if: needs.prepare.outputs.run_linux == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libwebkit2gtk-4.1-dev
+          pkg-config --exists webkit2gtk-4.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: platform-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Linux release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build linux --release
+
+  build-macos:
+    name: Compile macOS Desktop (Universal)
+    needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
+    runs-on: macos-15
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-universal
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: platform-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build macOS release app
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build macos --release
+
+  build-windows:
+    name: Compile Windows Desktop (x86_64)
+    needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
+    runs-on: windows-2022
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+    steps:
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA\Pub", "C:\hostedtoolcache" -ErrorAction SilentlyContinue
+
+      - name: Preserve LF line endings for icon stamp parity
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-x86_64
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: platform-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Windows release bundle
+        shell: bash
+        working-directory: apps/gui
+        run: flutter build windows --release
+
+  build-android:
+    name: Compile Android (APK)
+    needs: prepare
+    if: needs.prepare.outputs.run_android == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_ANDROID_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_ANDROID_RELEASE_LTO: "false"
+      CARGO_PROFILE_ANDROID_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - name: Free runner disk space (keep Android SDK)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.prepare.outputs.java_major }}
+
+      - name: Setup Rust (Android ABIs)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: ${{ needs.prepare.outputs.android_full_abis == 'true' && 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android' || 'aarch64-linux-android' }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-android
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: cargo binstall --no-confirm --locked "cargo-ndk@${{ needs.prepare.outputs.cargo_ndk_version }}"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ needs.prepare.outputs.flutter_version }}
+          channel: stable
+          cache: true
+
+      - name: Ensure matching Android NDK and tune CI Gradle heap
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          FLUTTER_HOME="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
+          NDK_VER="$(grep -m1 'val ndkVersion' "$FLUTTER_HOME/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt" | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "Detected Flutter ndkVersion=${NDK_VER}"
+          if [ ! -d "${SDK}/ndk/${NDK_VER}" ]; then
+            (yes || true) | "${SDK}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VER}"
+          fi
+          echo "ANDROID_NDK_HOME=${SDK}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+
+          mkdir -p "$HOME/.gradle"
+          cat <<'EOF' >> "$HOME/.gradle/gradle.properties"
+          org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError
+          org.gradle.daemon=false
+          EOF
+
+      - name: Fetch Flutter dependencies
+        shell: bash
+        working-directory: apps/gui
+        run: flutter pub get
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: platform-prepared-assets
+
+      - name: Extract prepared assets
+        shell: bash
+        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+
+      - name: Build Android release APK (debug-signed)
+        shell: bash
+        working-directory: apps/gui
+        env:
+          ANDROID_FULL_ABIS: ${{ needs.prepare.outputs.android_full_abis }}
+        run: |
+          if [ "$ANDROID_FULL_ABIS" = "true" ]; then
+            flutter build apk --release --split-per-abi
+          else
+            flutter build apk --release --split-per-abi --target-platform android-arm64
+          fi
