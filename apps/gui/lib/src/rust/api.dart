@@ -444,36 +444,6 @@ Future<void> sysAbortSaveAs({
   sessionId: sessionId,
 );
 
-Future<void> bindingsSetPrivilegedContract({
-  required BigInt nodeId,
-  required String spaceHex,
-  required BindingScopeDto scope,
-  required String contract,
-  required String targetPackageId,
-  String? targetSourceSpaceHex,
-  String? targetUnitId,
-}) => GuiBridgeLib.instance.api.crateApiBindingsSetPrivilegedContract(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-  scope: scope,
-  contract: contract,
-  targetPackageId: targetPackageId,
-  targetSourceSpaceHex: targetSourceSpaceHex,
-  targetUnitId: targetUnitId,
-);
-
-Future<void> bindingsClearPrivilegedContract({
-  required BigInt nodeId,
-  required String spaceHex,
-  required BindingScopeDto scope,
-  required String contract,
-}) => GuiBridgeLib.instance.api.crateApiBindingsClearPrivilegedContract(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-  scope: scope,
-  contract: contract,
-);
-
 Future<VfsStatDto> vfsStat({
   required BigInt nodeId,
   required BigInt pid,
@@ -1148,22 +1118,6 @@ Future<String?> procReportSurfaceCrashed({
   required BigInt nodeId,
   required BigInt pid,
 }) => GuiBridgeLib.instance.api.crateApiProcReportSurfaceCrashed(
-  nodeId: nodeId,
-  pid: pid,
-);
-
-Future<List<SpaceSummaryDto>> procListSpacesForPid({
-  required BigInt nodeId,
-  required BigInt pid,
-}) => GuiBridgeLib.instance.api.crateApiProcListSpacesForPid(
-  nodeId: nodeId,
-  pid: pid,
-);
-
-Future<List<PackageSummaryDto>> procListInstalled({
-  required BigInt nodeId,
-  required BigInt pid,
-}) => GuiBridgeLib.instance.api.crateApiProcListInstalled(
   nodeId: nodeId,
   pid: pid,
 );

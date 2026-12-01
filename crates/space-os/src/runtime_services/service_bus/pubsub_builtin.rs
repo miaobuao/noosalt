@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, EphemeralChannel, EphemeralClass, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricFacade, WritePolicy,
+    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -141,7 +141,7 @@ struct TopicEventWire<'a> {
 }
 
 async fn validate_authorized_domain(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     proc_ref: &AppProcess,
     target: Option<DomainHex>,
     require_writable: bool,
@@ -178,7 +178,7 @@ async fn validate_authorized_domain(
 }
 
 pub(super) async fn handle_pubsub_call(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &Arc<ProcessManager>,
     service_bus: &Arc<ServiceBusState>,
     conn: &ServiceConnectionRecord,

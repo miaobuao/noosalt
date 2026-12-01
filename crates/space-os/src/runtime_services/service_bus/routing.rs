@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::{FabricDataPlane, SpaceId};
 use tokio::sync::oneshot;
 
 use super::state::{collect_userland_teardown, stamp_caller_identity};
@@ -272,7 +272,7 @@ impl ServiceBusState {
 
     fn insert_userland_connection(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pm: &ProcessManager,
         caller_proc: &AppProcess,
         provider_proc: &AppProcess,
@@ -345,7 +345,7 @@ impl ServiceBusState {
     )]
     pub(crate) async fn connect_target(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pm: &Arc<ProcessManager>,
         pid: u64,
         target: ServiceTargetInput,
@@ -571,7 +571,7 @@ impl ServiceBusState {
 
     fn connect_builtin(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pm: &Arc<ProcessManager>,
         pid: u64,
         service_id: String,

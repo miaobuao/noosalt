@@ -863,6 +863,22 @@ extension HostRpcDispatcherSharedHelpers on HostRpcDispatcher {
     'writable': t.writable,
   };
 
+  Future<ServiceCallResponseDto> callKernelService(
+    BigInt pid,
+    String contract,
+    String method,
+    Map<String, Object?> params, {
+    Uint8List? binaryPayload,
+    String? hostApprovalId,
+  }) => _callKernelSrv(
+    pid,
+    contract,
+    method,
+    params,
+    binaryPayload: binaryPayload,
+    hostApprovalId: hostApprovalId,
+  );
+
   Future<ServiceCallResponseDto> _callKernelSrv(
     BigInt pid,
     String contract,

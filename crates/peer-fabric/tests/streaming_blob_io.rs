@@ -23,7 +23,7 @@ use node_substrate::{
     HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, LocalNode, NodeError,
     PageCursor, RawStorePort, UserControlOp, UserControlRecordV1, UserIdentity, split_fastcdc,
 };
-use peer_fabric::{DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps};
+use peer_fabric::{DomainGenesisSpec, FabricDataPlane, FabricNode, PeerCaps};
 
 #[derive(Clone)]
 struct CountingRawStore {

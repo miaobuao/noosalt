@@ -14,7 +14,7 @@ use node_substrate::{
 
 use super::{DropEnvelopeV1, derive_domain_drop_bucket};
 use crate::engine::FabricNode;
-use crate::facade::{AppendRecordRequest, DomainGenesisSpec, FabricEvent, FabricFacade};
+use crate::facade::{AppendRecordRequest, DomainGenesisSpec, FabricDataPlane, FabricEvent};
 use crate::wire::PeerCaps;
 
 /// Regression test for `drop_recv_gate` reentrant self-deadlock on live `seq > expected_seq`

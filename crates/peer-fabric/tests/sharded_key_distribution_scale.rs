@@ -52,8 +52,8 @@ use node_substrate::{
     seal_grant_phase_access_envelope, seal_sharded_key_distribution,
 };
 use peer_fabric::{
-    DomainGenesisSpec, FabricError, FabricFacade, FabricNode, PEER_LINK_ALPN, PeerCaps,
-    PeerLinkReq, PeerLinkResp, ProtocolFlags, StorageClass,
+    DomainGenesisSpec, FabricCeremonies, FabricDataPlane, FabricError, FabricNode, PEER_LINK_ALPN,
+    PeerCaps, PeerLinkReq, PeerLinkResp, ProtocolFlags, StorageClass,
 };
 
 struct CountingByteStream {

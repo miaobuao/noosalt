@@ -10,8 +10,8 @@ use node_substrate::{
     UserIdentity,
 };
 use peer_fabric::{
-    AccessDomainId, DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, SpaceId,
-    StorageClass,
+    AccessDomainId, DomainGenesisSpec, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags,
+    SpaceId, StorageClass,
 };
 use space_os::runtime_services::media::{SafeImageBounds, sanitize_raster};
 use space_os::runtime_services::member_profiles::{
@@ -27,7 +27,7 @@ struct NodeHarness {
     user: UserIdentity,
     endpoint: EndpointId,
     local: Arc<LocalNode>,
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     fabric_concrete: Arc<FabricNode>,
     os: Arc<SpaceOs>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -76,7 +76,7 @@ async fn boot_node(
     .await
     .expect("boot fabric");
     let tasks = fabric_concrete.spawn_handlers();
-    let fabric: Arc<dyn FabricFacade> = Arc::clone(&fabric_concrete) as Arc<dyn FabricFacade>;
+    let fabric: Arc<dyn FabricDataPlane> = Arc::clone(&fabric_concrete) as Arc<dyn FabricDataPlane>;
     let os = SpaceOs::new(Arc::clone(&fabric));
 
     let personal = SpaceId::personal(user.user_id());

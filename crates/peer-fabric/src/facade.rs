@@ -1,4 +1,9 @@
-//! L3 -> L4 sole contract: `FabricFacade` (6 orthogonal primitive groups).
+//! Replication fabric contracts split into three orthogonal traits:
+//! - [`FabricDataPlane`]: stable domain/object/blob/pubsub/KV data-plane operations.
+//! - [`FabricCeremonies`]: identity lifecycle, device pairing, recovery, and invitation ceremonies.
+//! - [`FabricStorageAdmin`]: storage accounting, quota policy, reclamation, and store recovery.
+//!
+//! [`FabricFacade`] composes all three as a blanket supertrait for full-node hosts.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -315,60 +320,15 @@ pub enum FabricEvent {
     LocalRetired,
 }
 
-/// Sole L3 -> L4 contract (6 orthogonal primitive groups: Identity, Domain, Object, Blob, PubSub, Replica).
-pub trait FabricFacade: Send + Sync {
-    // ── 1. Identity & Device Ceremonies ──
+/// Stable replication data-plane contract: domains, objects, blobs, pubsub, and local KV/sync.
+pub trait FabricDataPlane: Send + Sync {
+    // ── Identity & Runtime Context ──
     fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>>;
-    fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>>;
     fn wall_clock_ms(&self) -> u64;
     fn fill_random(&self, dst: &mut [u8]);
-    fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
-    fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
-    fn initialize_identity(
-        &self,
-        user: UserIdentity,
-        device_seed: [u8; 32],
-    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
-    fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>>;
-    fn request_management_handover(
-        &self,
-    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
-    fn retire_device(
-        &self,
-        device: DeviceId,
-    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
-    fn create_pairing_offer(&self) -> FabricFuture<'_, Result<PairingBundleV1, FabricError>>;
-    fn join_pairing(
-        &self,
-        bundle: PairingBundleV1,
-    ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>>;
-    fn enrollee_pairing_status(
-        &self,
-    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>>;
-    fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>>;
-    fn list_pairings(&self) -> FabricFuture<'_, Result<Vec<ApproverPairingSnapshot>, FabricError>>;
-    fn approve_pairing(
-        &self,
-        ceremony: PairingCeremonyId,
-    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
-    fn reject_pairing(
-        &self,
-        ceremony: PairingCeremonyId,
-    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
-    fn dismiss_pairing(
-        &self,
-        ceremony: PairingCeremonyId,
-    ) -> FabricFuture<'_, Result<(), FabricError>>;
-    fn create_recovery_assist_bundle(
-        &self,
-    ) -> FabricFuture<'_, Result<RecoveryAssistBundleV1, FabricError>>;
-    fn recover_identity_from_peer(
-        &self,
-        user: UserIdentity,
-        assist: RecoveryAssistBundleV1,
-    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn store_id(&self) -> [u8; 32];
 
-    // ── 2. Domain & Join Grants ──
+    // ── Domains ──
     fn create_domain(
         &self,
         spec: DomainGenesisSpec,
@@ -427,35 +387,6 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
         op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>>;
-    fn create_invitation(
-        &self,
-        domain: AccessDomainId,
-        space: Option<SpaceId>,
-        role: GrantableRole,
-        audience: GrantAudience,
-        expires_at_unix_secs: Option<NonZeroU64>,
-        hint_space_name: Option<String>,
-    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>>;
-    fn claim_invitation(
-        &self,
-        bundle: InvitationBundleV1,
-    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>>;
-    fn list_pending_invitations(
-        &self,
-    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>>;
-    fn cancel_pending_invitation(
-        &self,
-        invitation_id: InvitationId,
-    ) -> FabricFuture<'_, Result<(), FabricError>>;
-    fn list_domain_grants(
-        &self,
-        domain: AccessDomainId,
-    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>>;
-    fn revoke_domain_grant(
-        &self,
-        domain: AccessDomainId,
-        grant_id: InvitationId,
-    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>>;
     fn invite_child_members(
         &self,
         parent_domain: AccessDomainId,
@@ -463,7 +394,7 @@ pub trait FabricFacade: Send + Sync {
         members: Vec<UserId>,
     ) -> FabricFuture<'_, Result<(), FabricError>>;
 
-    // ── 3. Object ──
+    // ── Objects ──
     fn create_object(
         &self,
         domain: AccessDomainId,
@@ -516,7 +447,7 @@ pub trait FabricFacade: Send + Sync {
         })
     }
 
-    // ── 4. Blob ──
+    // ── Blobs ──
     fn begin_blob_write(
         &self,
         domain: AccessDomainId,
@@ -542,15 +473,14 @@ pub trait FabricFacade: Send + Sync {
         len: u64,
     ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>>;
 
-    // ── 5. PubSub ──
+    // ── PubSub ──
     fn watch(&self) -> broadcast::Receiver<FabricEvent>;
     fn publish_ephemeral(
         &self,
         req: EphemeralPublishRequest,
     ) -> FabricFuture<'_, Result<(), FabricError>>;
 
-    // ── 6. Replica ──
-    fn store_id(&self) -> [u8; 32];
+    // ── Local KV & Sync Control ──
     fn local_kv_get<'a>(
         &'a self,
         key: &'a [u8],
@@ -570,6 +500,89 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
     ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>>;
     fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+}
+
+/// Interactive identity, device pairing, recovery, and join-grant ceremony contract.
+pub trait FabricCeremonies: Send + Sync {
+    fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>>;
+    fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn initialize_identity(
+        &self,
+        user: UserIdentity,
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>>;
+    fn request_management_handover(
+        &self,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
+    fn retire_device(
+        &self,
+        device: DeviceId,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
+    fn create_pairing_offer(&self) -> FabricFuture<'_, Result<PairingBundleV1, FabricError>>;
+    fn join_pairing(
+        &self,
+        bundle: PairingBundleV1,
+    ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>>;
+    fn enrollee_pairing_status(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>>;
+    fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn list_pairings(&self) -> FabricFuture<'_, Result<Vec<ApproverPairingSnapshot>, FabricError>>;
+    fn approve_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
+    fn reject_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
+    fn dismiss_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn create_recovery_assist_bundle(
+        &self,
+    ) -> FabricFuture<'_, Result<RecoveryAssistBundleV1, FabricError>>;
+    fn recover_identity_from_peer(
+        &self,
+        user: UserIdentity,
+        assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn create_invitation(
+        &self,
+        domain: AccessDomainId,
+        space: Option<SpaceId>,
+        role: GrantableRole,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<NonZeroU64>,
+        hint_space_name: Option<String>,
+    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>>;
+    fn claim_invitation(
+        &self,
+        bundle: InvitationBundleV1,
+    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>>;
+    fn list_pending_invitations(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>>;
+    fn cancel_pending_invitation(
+        &self,
+        invitation_id: InvitationId,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>>;
+    fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>>;
+}
+
+/// Local storage accounting, quota policy, reclamation, and store recovery contract.
+pub trait FabricStorageAdmin: Send + Sync {
     fn storage_accounting(&self) -> FabricFuture<'_, Result<NodeStorageAccounting, FabricError>>;
     fn set_physical_quota_bytes(
         &self,
@@ -578,3 +591,8 @@ pub trait FabricFacade: Send + Sync {
     fn reclaim_storage(&self) -> FabricFuture<'_, Result<StorageReclaimReport, FabricError>>;
     fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>>;
 }
+
+/// Composite full-node contract implemented automatically for any node providing all three slices.
+pub trait FabricFacade: FabricDataPlane + FabricCeremonies + FabricStorageAdmin {}
+
+impl<T: FabricDataPlane + FabricCeremonies + FabricStorageAdmin> FabricFacade for T {}

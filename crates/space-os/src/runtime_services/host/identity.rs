@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use peer_fabric::{
     CLIENT_IDENTITY_PROFILE, DeviceId, DeviceRef, DomainGenesisSpec, EncryptedRecoveryCard,
-    EnrolleePairingPhase, FabricFacade, ObjectId, OperationId, PairingBundleV1, PairingCeremonyId,
-    RecoveryAssistBundleV1, RecoveryCard, SpaceId, UserId, WireValue,
+    EnrolleePairingPhase, FabricDataPlane, ObjectId, OperationId, PairingBundleV1,
+    PairingCeremonyId, RecoveryAssistBundleV1, RecoveryCard, SpaceId, UserId, WireValue,
 };
 use zeroize::Zeroizing;
 
@@ -335,7 +335,7 @@ pub fn export_recovery_card_file(
 }
 
 pub(super) async fn ensure_root_space_initialized(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     space: SpaceId,
     name: &str,
     owner: UserId,
@@ -394,10 +394,16 @@ pub async fn initialize_node_identity_from_prepared(
             .await
             .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
         let personal = SpaceId::personal(subject.user);
-        let _ = ensure_root_space_initialized(&fabric, personal, "Personal", subject.user).await?;
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let _ =
+            ensure_root_space_initialized(&data_plane, personal, "Personal", subject.user).await?;
         if let Some(ref name) = initial_display_name {
-            member_profiles::initialize_default_display_name(&fabric, Some(name), now_epoch_ms())
-                .await?;
+            member_profiles::initialize_default_display_name(
+                &data_plane,
+                Some(name),
+                now_epoch_ms(),
+            )
+            .await?;
         }
         record_bound_identity(node_id, subject).await?;
         mark_recorded_subject(node_id, subject)?;
@@ -459,7 +465,8 @@ pub async fn recover_node_identity(
             .recover_identity_from_peer(recovery_card.user_identity(), assist)
             .await
             .map_err(|e| ClientError::from_fabric("recover identity", &e))?;
-        let existing_profile_name = member_profiles::read_default_display_name(&fabric)
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let existing_profile_name = member_profiles::read_default_display_name(&data_plane)
             .await
             .ok()
             .flatten();
@@ -468,7 +475,7 @@ pub async fn recover_node_identity(
         {
             drop(
                 member_profiles::initialize_default_display_name(
-                    &fabric,
+                    &data_plane,
                     Some(name),
                     now_epoch_ms(),
                 )

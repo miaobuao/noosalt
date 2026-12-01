@@ -18,7 +18,7 @@ use crate::engine::{
     FabricError, FabricNode, MAX_CONTROL_SYNC_PAGES, PURPOSE_SYNC_PHASE_SECRET_AAD,
     PURPOSE_SYNC_PHASE_SECRET_INFO,
 };
-use crate::facade::{FabricEvent, FabricFacade};
+use crate::facade::{FabricDataPlane, FabricEvent};
 use crate::wire::{
     MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope, PeerLinkReq, PeerLinkResp,
     SyncControlsResponsePayload, VerifiedFabricPeerLink,

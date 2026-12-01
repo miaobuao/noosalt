@@ -30,7 +30,7 @@ use node_substrate::{
     UserIdentity, WireValue, WritePolicy, reconcile_step,
 };
 use peer_fabric::{
-    AreaOfInterest, FabricFacade, FabricNode, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
+    AreaOfInterest, FabricDataPlane, FabricNode, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
     ProtocolFlags, StorageClass,
 };
 

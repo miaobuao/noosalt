@@ -1,3 +1,4 @@
+export '../../bridge/package_summary_model.dart';
 export 'modals/app_package_modals.dart'
     show
         CapabilityGrantResult,

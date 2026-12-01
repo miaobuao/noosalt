@@ -1,11 +1,11 @@
-//! Encrypted device-local VFS backend (`/local` and `/var`) stored via L3 `FabricFacade`
+//! Encrypted device-local VFS backend (`/local` and `/var`) stored via [`FabricDataPlane`]
 //! local AEAD-sealed KV (`NS_SEALED_LOCAL_KV`). Strictly isolated from `runtime_services`.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use peer_fabric::{AccessDomainId, FabricFacade, UserId};
+use peer_fabric::{AccessDomainId, FabricDataPlane, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use space_vfs::{
@@ -94,13 +94,13 @@ impl LocalFsPartition {
 /// Encrypted device-local VFS backend backing `/local` (package registry, local bindings)
 /// and per-`(Actor, PackageRef, UnitId)` `/var` partitions across Native and Web.
 pub struct LocalFsBackend {
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     key_prefix: String,
     write_guard: Mutex<()>,
 }
 
 impl LocalFsBackend {
-    fn from_partition(fabric: Arc<dyn FabricFacade>, partition: LocalFsPartition) -> Self {
+    fn from_partition(fabric: Arc<dyn FabricDataPlane>, partition: LocalFsPartition) -> Self {
         Self {
             fabric,
             key_prefix: partition.key_prefix(),
@@ -108,16 +108,16 @@ impl LocalFsBackend {
         }
     }
 
-    pub fn new(fabric: Arc<dyn FabricFacade>, key_prefix: impl Into<String>) -> Self {
+    pub fn new(fabric: Arc<dyn FabricDataPlane>, key_prefix: impl Into<String>) -> Self {
         Self::from_partition(fabric, LocalFsPartition::Custom(key_prefix.into()))
     }
 
-    pub fn for_user_local(fabric: Arc<dyn FabricFacade>) -> Self {
+    pub fn for_user_local(fabric: Arc<dyn FabricDataPlane>) -> Self {
         Self::from_partition(fabric, LocalFsPartition::UserLocal)
     }
 
     pub fn for_unit_var(
-        fabric: Arc<dyn FabricFacade>,
+        fabric: Arc<dyn FabricDataPlane>,
         actor: UserId,
         source_domain: Option<AccessDomainId>,
         package_id: impl AsRef<str>,

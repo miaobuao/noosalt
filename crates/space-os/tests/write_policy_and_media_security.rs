@@ -13,7 +13,7 @@ use node_substrate::{
 };
 use peer_fabric::{
     AccessDomainId, AppendRecordRequest, BaseWritePolicy, BoundedCanonicalSet,
-    DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy, DomainControlOp, FabricFacade, FabricNode,
+    DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy, DomainControlOp, FabricDataPlane, FabricNode,
     GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
     PeerCaps, ProtocolFlags, RecordPayloadV1, RetentionRef, SpaceId, StorageClass, SubkeyClaimV1,
     TipsPageLimit, TipsQuery, TypeId, WireValue, WritePolicy,
@@ -48,7 +48,7 @@ struct Harness {
     endpoint: EndpointId,
     local: Arc<LocalNode>,
     fabric: Arc<FabricNode>,
-    facade: Arc<dyn FabricFacade>,
+    facade: Arc<dyn FabricDataPlane>,
     os: Arc<SpaceOs>,
     pm: Arc<ProcessManager>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -150,7 +150,7 @@ async fn boot_harness(
     .await
     .expect("boot fabric");
     let tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let os = SpaceOs::new(Arc::clone(&facade));
     let sys = make_desktop_sys_tree().await;
     let pm = Arc::new(ProcessManager::with_sys_tree(Arc::clone(&facade), sys));

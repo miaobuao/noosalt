@@ -75,8 +75,8 @@ fn sign_rotating_control(
 }
 use peer_fabric::{
     AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, FabricNode, GossipFrameV1,
-    ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
+    EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane, FabricEvent,
+    FabricNode, GossipFrameV1, ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
 };
 
 async fn boot_uninitialized_node(

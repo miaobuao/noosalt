@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class ActiveOpenPreferenceDto {
   final BindingScopeDto scope;
@@ -86,34 +86,6 @@ class CommittedOpenDto {
           launched == other.launched &&
           pid == other.pid &&
           target == other.target;
-}
-
-class FileHandlerDto {
-  final String id;
-  final List<String> actions;
-  final List<String> mimeTypes;
-  final List<String> extensions;
-
-  const FileHandlerDto({
-    required this.id,
-    required this.actions,
-    required this.mimeTypes,
-    required this.extensions,
-  });
-
-  @override
-  int get hashCode =>
-      id.hashCode ^ actions.hashCode ^ mimeTypes.hashCode ^ extensions.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is FileHandlerDto &&
-          runtimeType == other.runtimeType &&
-          id == other.id &&
-          actions == other.actions &&
-          mimeTypes == other.mimeTypes &&
-          extensions == other.extensions;
 }
 
 enum HandleResourceKindDto { file, directory }
@@ -419,111 +391,6 @@ class OpenTargetDto {
           writable == other.writable;
 }
 
-enum PackageInstallStatusDto { notInstalled, installed, updateAvailable }
-
-class PackageSummaryDto {
-  final String appId;
-  final String? sourceSpaceHex;
-  final Map<String, String> name;
-  final String version;
-  final String entry;
-  final String? iconDataUrl;
-  final Map<String, String>? description;
-  final bool uiKit;
-  final LaunchTypeDto launchType;
-  final String sourcePath;
-  final PackageInstallStatusDto installStatus;
-  final String? installedHashHex;
-  final String? sourceHashHex;
-  final String? permissionSetHashHex;
-  final List<String> httpHosts;
-  final List<String> requestedCapabilities;
-  final List<String> approvedCapabilities;
-  final Map<String, Map<String, String>> capabilityReasons;
-  final List<FileHandlerDto> fileHandlers;
-  final List<ServiceSpecDto> services;
-  final List<String> provides;
-  final List<UnitSummaryDto> units;
-
-  const PackageSummaryDto({
-    required this.appId,
-    this.sourceSpaceHex,
-    required this.name,
-    required this.version,
-    required this.entry,
-    this.iconDataUrl,
-    this.description,
-    required this.uiKit,
-    required this.launchType,
-    required this.sourcePath,
-    required this.installStatus,
-    this.installedHashHex,
-    this.sourceHashHex,
-    this.permissionSetHashHex,
-    required this.httpHosts,
-    required this.requestedCapabilities,
-    required this.approvedCapabilities,
-    required this.capabilityReasons,
-    required this.fileHandlers,
-    required this.services,
-    required this.provides,
-    required this.units,
-  });
-
-  @override
-  int get hashCode =>
-      appId.hashCode ^
-      sourceSpaceHex.hashCode ^
-      name.hashCode ^
-      version.hashCode ^
-      entry.hashCode ^
-      iconDataUrl.hashCode ^
-      description.hashCode ^
-      uiKit.hashCode ^
-      launchType.hashCode ^
-      sourcePath.hashCode ^
-      installStatus.hashCode ^
-      installedHashHex.hashCode ^
-      sourceHashHex.hashCode ^
-      permissionSetHashHex.hashCode ^
-      httpHosts.hashCode ^
-      requestedCapabilities.hashCode ^
-      approvedCapabilities.hashCode ^
-      capabilityReasons.hashCode ^
-      fileHandlers.hashCode ^
-      services.hashCode ^
-      provides.hashCode ^
-      units.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PackageSummaryDto &&
-          runtimeType == other.runtimeType &&
-          appId == other.appId &&
-          sourceSpaceHex == other.sourceSpaceHex &&
-          name == other.name &&
-          version == other.version &&
-          entry == other.entry &&
-          iconDataUrl == other.iconDataUrl &&
-          description == other.description &&
-          uiKit == other.uiKit &&
-          launchType == other.launchType &&
-          sourcePath == other.sourcePath &&
-          installStatus == other.installStatus &&
-          installedHashHex == other.installedHashHex &&
-          sourceHashHex == other.sourceHashHex &&
-          permissionSetHashHex == other.permissionSetHashHex &&
-          httpHosts == other.httpHosts &&
-          requestedCapabilities == other.requestedCapabilities &&
-          approvedCapabilities == other.approvedCapabilities &&
-          capabilityReasons == other.capabilityReasons &&
-          fileHandlers == other.fileHandlers &&
-          services == other.services &&
-          provides == other.provides &&
-          units == other.units;
-}
-
 class PackageTargetDto {
   final String appId;
   final String? sourceSpaceHex;
@@ -788,30 +655,6 @@ class SaveBindingSpecDto {
           matchKind == other.matchKind;
 }
 
-class ServiceSpecDto {
-  final String id;
-  final String entry;
-  final List<String> triggers;
-
-  const ServiceSpecDto({
-    required this.id,
-    required this.entry,
-    required this.triggers,
-  });
-
-  @override
-  int get hashCode => id.hashCode ^ entry.hashCode ^ triggers.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ServiceSpecDto &&
-          runtimeType == other.runtimeType &&
-          id == other.id &&
-          entry == other.entry &&
-          triggers == other.triggers;
-}
-
 class SpaceBindingDto {
   final SpaceBindingKindDto kind;
   final List<String> spaceHexes;
@@ -944,45 +787,4 @@ class SubjectPermissionsDto {
 
 enum TargetKindDto { sessionGraphical, sessionRescue }
 
-enum UnitActivationDto { manual, onDemand }
-
 enum UnitKindDto { surface, service, oneshot }
-
-class UnitSummaryDto {
-  final String id;
-  final UnitKindDto kind;
-  final UnitActivationDto activation;
-  final LaunchTypeDto launchType;
-  final bool exported;
-  final List<String> provides;
-
-  const UnitSummaryDto({
-    required this.id,
-    required this.kind,
-    required this.activation,
-    required this.launchType,
-    required this.exported,
-    required this.provides,
-  });
-
-  @override
-  int get hashCode =>
-      id.hashCode ^
-      kind.hashCode ^
-      activation.hashCode ^
-      launchType.hashCode ^
-      exported.hashCode ^
-      provides.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is UnitSummaryDto &&
-          runtimeType == other.runtimeType &&
-          id == other.id &&
-          kind == other.kind &&
-          activation == other.activation &&
-          launchType == other.launchType &&
-          exported == other.exported &&
-          provides == other.provides;
-}

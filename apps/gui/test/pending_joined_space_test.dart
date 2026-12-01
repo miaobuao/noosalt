@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -312,11 +313,63 @@ class _FakeClientGateway implements ClientGateway {
     required BigInt workbenchPid,
   }) async => '{"wm_seq":0,"instances":[]}';
 
+  final Map<String, String> _srvByConn = <String, String>{};
+  int _srvSeq = 1;
+
   @override
-  Future<List<SpaceSummaryDto>> procListSpacesForPid({
+  Future<ServiceConnectionInfoDto> srvConnect({
     required BigInt nodeId,
     required BigInt pid,
-  }) async => List<SpaceSummaryDto>.of(currentSpaces);
+    required String serviceId,
+    String? versionRange,
+  }) async {
+    final connId = 'pending_srv_${_srvSeq++}';
+    _srvByConn[connId] = serviceId;
+    return ServiceConnectionInfoDto(
+      connectionId: connId,
+      serviceId: serviceId,
+      endpointKind: ServiceEndpointKindDto.kernel,
+    );
+  }
+
+  @override
+  Future<ServiceCallResponseDto> srvCall({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String connectionId,
+    required String method,
+    required String paramsJson,
+    Uint8List? binaryPayload,
+    List<ServiceHandleAttachmentDto>? handles,
+    String? hostApprovalId,
+  }) async {
+    final serviceId = _srvByConn[connectionId] ?? '';
+    if (serviceId == 'kernel.spaces.read@1' && method == 'list') {
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode([
+          for (final s in currentSpaces)
+            <String, Object?>{
+              'spaceHex': s.spaceHex,
+              'domainHex': s.domainHex,
+              'rootResourceHex': s.rootResourceHex,
+              'name': s.name,
+              'ownerHex': s.ownerHex,
+              'role': switch (s.role) {
+                MemberRoleDto.owner => 'Owner',
+                MemberRoleDto.manager => 'Manager',
+                MemberRoleDto.editor => 'Editor',
+                MemberRoleDto.viewer || null => 'Viewer',
+              },
+              'canWrite': s.role != null && s.role != MemberRoleDto.viewer,
+              'isPersonal': s.isPersonal,
+              'cryptoReady': s.cryptoReady,
+              'memberCount': s.memberCount.toInt(),
+            },
+        ]),
+      );
+    }
+    return const ServiceCallResponseDto(resultJson: 'null');
+  }
 
   @override
   Future<List<BigInt>> procKill({

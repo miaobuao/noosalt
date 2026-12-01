@@ -397,11 +397,49 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
 
   @override
   Future<List<HostSpaceSummary>> listSpacesForPid({required int pid}) async {
-    final list = await controller.gateway.procListSpacesForPid(
-      nodeId: nodeId,
-      pid: BigInt.from(pid),
+    final resp = await _rpcDispatcher.callKernelService(
+      BigInt.from(pid),
+      'kernel.spaces.read@1',
+      'list',
+      const <String, Object?>{},
     );
-    return _mapSpaces(list);
+    final decoded = jsonDecode(resp.resultJson);
+    if (decoded is! List) return const <HostSpaceSummary>[];
+    final progressByDomain =
+        controller.sessionForNode(nodeId)?.domainSyncProgress ??
+        const <String, DomainSyncProgressDto>{};
+    final out = <HostSpaceSummary>[];
+    for (final raw in decoded) {
+      if (raw is! Map) continue;
+      final spaceHex = raw['spaceHex']?.toString() ?? '';
+      final domainHex = raw['domainHex']?.toString() ?? spaceHex;
+      final cryptoReady = raw['cryptoReady'] == true;
+      final progress = progressByDomain[domainHex];
+      final syncState = switch (progress?.phase) {
+        DomainSyncPhaseDto.connecting ||
+        DomainSyncPhaseDto.syncingMetadata ||
+        DomainSyncPhaseDto.syncingBodies => 'syncing',
+        DomainSyncPhaseDto.waitingPeer ||
+        DomainSyncPhaseDto.waitingHost => 'offline',
+        DomainSyncPhaseDto.idle || null => cryptoReady ? 'synced' : 'syncing',
+      };
+      final roleStr = raw['role']?.toString() ?? 'Viewer';
+      final canWrite = raw['canWrite'] is bool
+          ? raw['canWrite'] == true
+          : (roleStr == 'Owner' || roleStr == 'Manager' || roleStr == 'Editor');
+      out.add(
+        HostSpaceSummary(
+          spaceHex: spaceHex,
+          name: raw['name']?.toString() ?? spaceHex,
+          role: roleStr,
+          canWrite: canWrite,
+          isPersonal: raw['isPersonal'] == true,
+          memberCount: (raw['memberCount'] as num?)?.toInt() ?? 0,
+          syncState: syncState,
+        ),
+      );
+    }
+    return out;
   }
 
   @override
@@ -409,65 +447,17 @@ class HostGatewayImpl implements TrustedHostGateway, HostProcessTransportDelegat
     required int workbenchPid,
     required String domainHex,
   }) async {
-    final list = await controller.gateway.procListInstalled(
-      nodeId: nodeId,
-      pid: BigInt.from(workbenchPid),
+    final resp = await _rpcDispatcher.callKernelService(
+      BigInt.from(workbenchPid),
+      'kernel.pkg.read@1',
+      'listInstalled',
+      const <String, Object?>{},
     );
+    final decoded = jsonDecode(resp.resultJson);
+    if (decoded is! List) return const <Map<String, Object?>>[];
     return [
-      for (final p in list)
-        <String, Object?>{
-          'appId': p.appId,
-          'sourceSpaceHex': p.sourceSpaceHex,
-          'name': p.name,
-          'version': p.version,
-          'entry': p.entry,
-          'iconDataUrl': p.iconDataUrl,
-          'description': p.description,
-          'uiKit': p.uiKit,
-          'launchType': switch (p.launchType) {
-            LaunchTypeDto.singleton => 'singleton',
-            LaunchTypeDto.specified => 'specified',
-            LaunchTypeDto.multiton => 'multiton',
-          },
-          'sourcePath': p.sourcePath,
-          'installStatus': switch (p.installStatus) {
-            PackageInstallStatusDto.notInstalled => 'NotInstalled',
-            PackageInstallStatusDto.installed => 'Installed',
-            PackageInstallStatusDto.updateAvailable => 'UpdateAvailable',
-          },
-          'installedHashHex': p.installedHashHex,
-          'sourceHashHex': p.sourceHashHex,
-          'permissionSetHashHex': p.permissionSetHashHex,
-          'httpHosts': p.httpHosts,
-          'requestedCapabilities': p.requestedCapabilities,
-          'approvedCapabilities': p.approvedCapabilities,
-          'capabilityReasons': p.capabilityReasons,
-          'fileHandlers': const <Object?>[],
-          'services': const <Object?>[],
-          'provides': p.provides,
-          'units': [
-            for (final u in p.units)
-              <String, Object?>{
-                'id': u.id,
-                'kind': switch (u.kind) {
-                  UnitKindDto.surface => 'Surface',
-                  UnitKindDto.service => 'Service',
-                  UnitKindDto.oneshot => 'Oneshot',
-                },
-                'activation': switch (u.activation) {
-                  UnitActivationDto.manual => 'Manual',
-                  UnitActivationDto.onDemand => 'OnDemand',
-                },
-                'launchType': switch (u.launchType) {
-                  LaunchTypeDto.singleton => 'singleton',
-                  LaunchTypeDto.specified => 'specified',
-                  LaunchTypeDto.multiton => 'multiton',
-                },
-                'exported': u.exported,
-                'provides': u.provides,
-              },
-          ],
-        },
+      for (final item in decoded)
+        if (item is Map) Map<String, Object?>.from(item),
     ];
   }
 

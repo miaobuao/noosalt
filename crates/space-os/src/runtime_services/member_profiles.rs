@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
-use peer_fabric::{AccessDomainId, FabricFacade, SpaceId, UserId};
+use peer_fabric::{AccessDomainId, FabricDataPlane, SpaceId, UserId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsBackend, VfsError, VfsLogEvent, VfsLogReadDirection, VfsNodeKind, VfsPath};
 
@@ -227,7 +227,7 @@ pub fn normalize_member_name(raw: Option<&str>) -> Result<Option<String>, Client
 }
 
 async fn domain_root_backend(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<SpaceVfsBackend>, ClientError> {
     let Some(info) = fabric
@@ -244,7 +244,7 @@ async fn domain_root_backend(
 }
 
 async fn local_user_and_personal_domain(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
 ) -> Result<(UserId, String, AccessDomainId), ClientError> {
     let local_user = fabric
         .local_user()
@@ -327,7 +327,7 @@ pub fn reduce_profile_events(
 }
 
 pub async fn read_space_member_profiles(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<BTreeMap<String, ResolvedSpaceMemberProfile>, ClientError> {
     let Some(backend) = domain_root_backend(fabric, domain).await? else {
@@ -363,7 +363,7 @@ pub async fn read_space_member_profiles(
 }
 
 async fn read_default_profile_entry(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
 ) -> Result<(String, AccessDomainId, Option<ResolvedSpaceMemberProfile>), ClientError> {
     let (_, self_hex, personal_domain) = local_user_and_personal_domain(fabric).await?;
     let mut profiles = read_space_member_profiles(fabric, personal_domain).await?;
@@ -375,7 +375,7 @@ async fn read_default_profile_entry(
 }
 
 async fn read_verified_member_avatar_in_domain(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     author_hex: &str,
     expected_digest: ContentDigest,
@@ -425,7 +425,7 @@ async fn read_verified_member_avatar_in_domain(
 /// Host-only helper returning the unlocked local account's verified Personal Space avatar bytes.
 /// Used exclusively by the trusted UI shell (`IdentityAvatar`) when the session is unlocked.
 pub async fn read_verified_self_avatar(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
 ) -> Result<Option<SafeRasterImage>, ClientError> {
     let (self_hex, personal_domain, default_prof) = read_default_profile_entry(fabric).await?;
     let Some(avatar_meta) = default_prof.and_then(|p| p.entry.avatar) else {
@@ -437,7 +437,7 @@ pub async fn read_verified_self_avatar(
 
 /// Reads the default display name stored in Personal Space `/etc/members/profiles`.
 pub async fn read_default_display_name(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
 ) -> Result<Option<String>, ClientError> {
     let (_, _, resolved) = read_default_profile_entry(fabric).await?;
     Ok(resolved.and_then(|r| r.entry.display_name))
@@ -446,7 +446,7 @@ pub async fn read_default_display_name(
 /// Writes the initial default display name into Personal Space `/etc/members/profiles` during
 /// onboarding or recovery.
 pub async fn initialize_default_display_name(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     display_name: Option<&str>,
     now_ms: u64,
 ) -> Result<(), ClientError> {

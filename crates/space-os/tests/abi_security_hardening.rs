@@ -15,9 +15,9 @@ use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
-    AccessDomainId, BlobCompressionPolicy, BoundedCanonicalSet, FabricFacade, FabricNode,
-    GrantableRole, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1, SpaceId,
-    StorageClass, TipsPageLimit, WireValue,
+    AccessDomainId, BlobCompressionPolicy, BoundedCanonicalSet, FabricCeremonies, FabricDataPlane,
+    FabricNode, GrantableRole, InlinePayload, ObjectId, PeerCaps, ProtocolFlags, RecordPayloadV1,
+    SpaceId, StorageClass, TipsPageLimit, WireValue,
 };
 use space_os::projectors::{DirEntryName, DirOpV1, NodeFlags, NodeKind};
 use space_os::runtime_services::error::ClientErrorCode;
@@ -45,7 +45,7 @@ struct Harness {
     endpoint: EndpointId,
     local: Arc<LocalNode>,
     fabric: Arc<FabricNode>,
-    facade: Arc<dyn FabricFacade>,
+    facade: Arc<dyn FabricDataPlane>,
     os: Arc<SpaceOs>,
     pm: Arc<ProcessManager>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -159,7 +159,7 @@ async fn boot_harness(
     .await
     .expect("boot fabric");
     let tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let os = SpaceOs::new(Arc::clone(&facade));
     let sys = make_desktop_sys_tree().await;
     let pm = Arc::new(ProcessManager::with_sys_tree(Arc::clone(&facade), sys));
@@ -2045,7 +2045,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
 
     // Share bob_ro_space with Alice via real invitation claim + sync.
     let (_, invite_bundle) = bob
-        .facade
+        .fabric
         .create_invitation(
             bob_ro_space.default_domain(),
             Some(bob_ro_space),
@@ -2057,7 +2057,7 @@ async fn cross_space_mounts_mutual_exclusion_open_isolation_and_personal_invite_
         .await
         .expect("bob create viewer invite");
     alice
-        .facade
+        .fabric
         .claim_invitation(invite_bundle)
         .await
         .expect("alice claim viewer invite");
@@ -2816,7 +2816,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     let node_only = node_only_opt.expect("nodeonly launched");
     assert_eq!(
         get_host_asset_meta(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             node_only.pid,
             SLOT_WORKBENCH_BACKDROP
@@ -2828,7 +2828,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         set_host_asset_bytes(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             node_only.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -2890,7 +2890,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     // 2. Capability isolation checks.
     assert_eq!(
         commit_host_asset_from_vfs_path(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             untrusted.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -2903,7 +2903,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         commit_host_asset_from_vfs_path(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             gallery.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -2916,7 +2916,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         set_host_asset_bytes(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             untrusted.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -2930,7 +2930,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         get_host_asset_meta(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             untrusted.pid,
             SLOT_WORKBENCH_BACKDROP
@@ -2942,7 +2942,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         clear_host_asset(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             gallery.pid,
             SLOT_WORKBENCH_BACKDROP
@@ -2961,7 +2961,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .expect("transfer txt handle");
     assert_eq!(
         commit_host_asset_from_vfs_path(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             settings_app.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -2983,7 +2983,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
         .await
         .expect("transfer mp4 handle");
     let info = commit_host_asset_from_vfs_path(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         settings_app.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3001,7 +3001,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
 
     // Workbench (`sys:host(asset_read)`) reads a cross-chunk slice right across the 2 MiB boundary.
     let boundary_chunk = read_host_asset_range(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         workbench.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3016,7 +3016,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
 
     // Tail read hits exact EOF.
     let tail = read_host_asset_range(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         settings_app.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3031,7 +3031,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     // 5. Settings replaces backdrop with a PNG image -> revision increments & old data replaced.
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
     let info2 = set_host_asset_bytes(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         settings_app.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3044,7 +3044,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     assert_eq!(info2.kind, HostAssetMediaKind::Image);
     assert_eq!(info2.mime, "image/png");
     let png_read = read_host_asset_range(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         workbench.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3058,7 +3058,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
 
     // 6. Clear removes metadata and chunks cleanly.
     clear_host_asset(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         settings_app.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -3067,7 +3067,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     .expect("clear host asset");
     assert!(
         get_host_asset_meta(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             workbench.pid,
             SLOT_WORKBENCH_BACKDROP
@@ -3078,7 +3078,7 @@ async fn wallpaper_portal_enforces_capabilities_and_streams_multichunk_media() {
     );
     assert_eq!(
         read_host_asset_range(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             workbench.pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -4308,7 +4308,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     // Seed initial active asset (revision 1).
     let initial_bytes = b"\x89PNG\r\n\x1a\nINITIAL_ACTIVE_BACKDROP";
     let initial_meta = set_host_asset_bytes(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         writer_pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -4332,7 +4332,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     // 1. Reader lacking kernel.host.assets.write@1 MUST be denied commit_host_asset_from_vfs_path.
     assert_eq!(
         commit_host_asset_from_vfs_path(
-            &alice.facade,
+            alice.facade.as_ref(),
             &alice.pm,
             ro_pid,
             SLOT_WORKBENCH_BACKDROP,
@@ -4366,7 +4366,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
 
     // 3. Writer commits from the transferred /open/<handle> cleanly -> revision 2.
     let committed = commit_host_asset_from_vfs_path(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         writer_pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -4376,7 +4376,7 @@ async fn host_assets_vfs_commit_via_srv_handle_enforces_write_cap_and_readonly_a
     .expect("commit via transferred handle");
     assert_eq!(committed.revision, 2);
     let updated_bytes = read_host_asset_range(
-        &alice.facade,
+        alice.facade.as_ref(),
         &alice.pm,
         workbench.pid,
         SLOT_WORKBENCH_BACKDROP,
@@ -5697,7 +5697,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
 
     // Invite Bob as Editor to the shared Space and wait for sync.
     let (_, invite_bundle) = alice
-        .facade
+        .fabric
         .create_invitation(
             shared_space.default_domain(),
             Some(shared_space),
@@ -5708,7 +5708,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         )
         .await
         .expect("alice create invite");
-    bob.facade
+    bob.fabric
         .claim_invitation(invite_bundle)
         .await
         .expect("bob claim invite");
@@ -5760,7 +5760,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         .await
         .expect("tag child domain");
     let (_, child_invite) = alice
-        .facade
+        .fabric
         .create_invitation(
             child_domain,
             None,
@@ -5771,7 +5771,7 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
         )
         .await
         .expect("alice create child invite");
-    bob.facade
+    bob.fabric
         .claim_invitation(child_invite)
         .await
         .expect("bob claim child invite");

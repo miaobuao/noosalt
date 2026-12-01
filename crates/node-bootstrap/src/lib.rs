@@ -21,7 +21,8 @@ use node_substrate::{
     hal::{EnvPort, HalError, HalFuture, KeyPort, KvNamespace, RawNetPort, RawStorePort},
 };
 use peer_fabric::{
-    FABRIC_ALPNS, FabricFacade, FabricFuture, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
+    FABRIC_ALPNS, FabricDataPlane, FabricFacade, FabricFuture, FabricNode, PeerCaps, ProtocolFlags,
+    StorageClass,
 };
 use space_os::{
     SpaceOs,
@@ -128,7 +129,7 @@ async fn boot_core(
         .await
         .map_err(|e| ClientError::from_fabric("boot fabric", &e))?;
     let bg_tasks = fabric.spawn_background_tasks();
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
     Ok(BootstrappedNode {
         local,
         fabric,

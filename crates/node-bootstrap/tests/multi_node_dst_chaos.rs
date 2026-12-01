@@ -24,7 +24,7 @@ use node_substrate::{
 };
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropTtlMs, EphemeralChannel,
-    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent,
     FabricNode, PeerCaps, ProtocolFlags, StorageClass, derive_domain_drop_bucket,
 };
 use space_os::SpaceOs;
@@ -76,7 +76,7 @@ async fn boot_dst_sim_node(
     // Only spawn synchronous request/response stream accept loop; mesh event delivery is driven
     // 100% explicitly by `pump_mesh_events_deterministically` under the seeded PRNG!
     let stream_task = AbortOnDropHandle::new(spawn(Arc::clone(&fabric).run_stream_accept_loop()));
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
     (local, fabric, os, stream_task)
 }
 

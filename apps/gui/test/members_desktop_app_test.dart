@@ -372,6 +372,30 @@ class _RecordingClientGateway implements ClientGateway {
     if (serviceId == 'kernel.pkg.read@1' && method == 'listInstalled') {
       return const ServiceCallResponseDto(resultJson: '[]');
     }
+    if (serviceId == 'kernel.spaces.read@1' && method == 'list') {
+      return ServiceCallResponseDto(
+        resultJson: jsonEncode([
+          <String, Object?>{
+            'spaceHex': _space.spaceHex,
+            'domainHex': _space.domainHex,
+            'rootResourceHex': _space.rootResourceHex,
+            'name': _space.name,
+            'ownerHex': _space.ownerHex,
+            'role': switch (_space.role) {
+              MemberRoleDto.owner => 'Owner',
+              MemberRoleDto.manager => 'Manager',
+              MemberRoleDto.editor => 'Editor',
+              MemberRoleDto.viewer || null => 'Viewer',
+            },
+            'canWrite':
+                _space.role != null && _space.role != MemberRoleDto.viewer,
+            'isPersonal': _space.isPersonal,
+            'cryptoReady': _space.cryptoReady,
+            'memberCount': _space.memberCount.toInt(),
+          },
+        ]),
+      );
+    }
     if (serviceId == 'kernel.domains.governance@1') {
       if (method == 'listGrants') {
         return ServiceCallResponseDto(resultJson: jsonEncode(grants));
@@ -529,12 +553,6 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt workbenchPid,
   }) async => '{"wm_seq":0,"instances":[]}';
-
-  @override
-  Future<List<SpaceSummaryDto>> procListSpacesForPid({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async => [_space];
 
   LaunchedProcessDto makeChildProc(BigInt desktopPid, String appId) {
     final pid = _nextPid;

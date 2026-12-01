@@ -42,8 +42,9 @@ pub use facade::{
     AppendRecordRequest, ApproverPairingSnapshot, ApproverPairingStateSnapshot, AreaOfInterest,
     DomainGenesisSpec, DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot,
     EnrolleePairingPhase, EnrolleePairingSnapshot, EphemeralMessage, EphemeralPublishRequest,
-    FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus, InvitationClaimPhase,
-    NodeIdentityStatus, ObjectRecordPage, OpenedRecord, PendingInvitationSnapshot, ProgressCounter,
+    FabricCeremonies, FabricDataPlane, FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus,
+    FabricStorageAdmin, InvitationClaimPhase, NodeIdentityStatus, ObjectRecordPage, OpenedRecord,
+    PendingInvitationSnapshot, ProgressCounter,
 };
 pub use obligations::SyncObligationEntry;
 pub use wire::{
