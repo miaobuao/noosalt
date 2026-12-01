@@ -15,24 +15,30 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use node_substrate::hal::{
-    EnvPort, HalError, KeyPort, KeyRange, KvNamespace, KvWriteOp, RawNetPort, RawStorePort,
-    encode_storage_version,
+    BlobChunkId, EnvPort, HalError, KeyPort, KeyRange, KvNamespace, KvWriteOp, RawNetPort,
+    RawStorePort, encode_storage_version,
 };
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
-    AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BoundedCanonicalSet,
-    CachePolicy, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, FabricKvOp, InlinePayload,
-    LocalNode, MemoryReplica, NodeError, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce,
-    PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, SignedRecordV1,
-    StorageEpoch, TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
+    BlobRef, BoundedCanonicalSet, CachePolicy, DagPolicy, DeviceIdentity, DomainControlId,
+    DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology,
+    EndpointId, FabricKvOp, InlinePayload, LocalNode, ManifestBranchNodeV1, MemoryReplica,
+    NodeError, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, ObjectRecordPageLimit,
+    ObjectRecordQuery, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RetentionRef, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
+    seal_manifest_branch,
 };
+use replica_kernel::SealedChunk;
 
 const NS_META: KvNamespace = KvNamespace::Kernel(0);
 const NS_PHASE_SECRETS: KvNamespace = KvNamespace::Kernel(3);
 const NS_OBJECTS: KvNamespace = KvNamespace::Kernel(4);
 const NS_RECORDS: KvNamespace = KvNamespace::Kernel(5);
+const NS_SEALED_LOCAL_KV: KvNamespace = KvNamespace::Kernel(13);
+const NS_OBJECT_TIPS: KvNamespace = KvNamespace::Kernel(16);
+const NS_OBJECT_ACTIVE_REFS: KvNamespace = KvNamespace::Kernel(17);
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
@@ -562,6 +568,62 @@ fn storage_version_gate_enforces_v1_and_rejects_future_or_unversioned_stores() {
     .err()
     .expect("unversioned non-empty store must fail closed");
     assert!(matches!(err2, NodeError::Hal(HalError::Corrupt(_))));
+
+    // 3. Non-empty store with ONLY a row in NS_SEALED_LOCAL_KV missing version -> Corrupt.
+    let unversioned_local_kv = InMemoryRawStore::default();
+    block_on(unversioned_local_kv.commit_batch(vec![KvWriteOp::Put {
+        ns: NS_SEALED_LOCAL_KV,
+        key: b"orphan".to_vec(),
+        value: Bytes::from_static(b"data"),
+    }]))
+    .expect("write local kv");
+    block_on(unversioned_local_kv.flush_durable()).expect("flush");
+    let err3 = block_on(LocalNode::open_store(
+        hub.register_endpoint(ep) as Arc<dyn RawNetPort>,
+        Arc::new(unversioned_local_kv) as Arc<dyn RawStorePort>,
+        Arc::clone(&key) as Arc<dyn KeyPort>,
+        Arc::clone(&env) as Arc<dyn EnvPort>,
+    ))
+    .err()
+    .expect("unversioned store with local kv must fail closed");
+    assert!(matches!(err3, NodeError::Hal(HalError::Corrupt(_))));
+
+    // 4. Non-empty store with ONLY a blob chunk and missing version -> Corrupt.
+    let unversioned_blob_only = InMemoryRawStore::default();
+    block_on(unversioned_blob_only.put_blob_chunk(
+        BlobChunkId::from_bytes([0x5A; 32]),
+        Bytes::from_static(b"blob-data"),
+    ))
+    .expect("put blob");
+    block_on(unversioned_blob_only.flush_durable()).expect("flush");
+    let err4 = block_on(LocalNode::open_store(
+        hub.register_endpoint(ep) as Arc<dyn RawNetPort>,
+        Arc::new(unversioned_blob_only) as Arc<dyn RawStorePort>,
+        Arc::clone(&key) as Arc<dyn KeyPort>,
+        Arc::clone(&env) as Arc<dyn EnvPort>,
+    ))
+    .err()
+    .expect("unversioned store with blob chunks must fail closed");
+    assert!(matches!(err4, NodeError::Hal(HalError::Corrupt(_))));
+
+    // 5. Versioned v1 store missing `store_id_v1` -> Corrupt (must never silently rotate store_id).
+    let missing_store_id = InMemoryRawStore::default();
+    block_on(missing_store_id.commit_batch(vec![KvWriteOp::Put {
+        ns: NS_META,
+        key: b"kernel_store_version".to_vec(),
+        value: Bytes::copy_from_slice(&encode_storage_version(NonZeroU64::new(1).expect("v1"))),
+    }]))
+    .expect("write v1 without store_id");
+    block_on(missing_store_id.flush_durable()).expect("flush");
+    let err5 = block_on(LocalNode::open_store(
+        hub.register_endpoint(ep) as Arc<dyn RawNetPort>,
+        Arc::new(missing_store_id) as Arc<dyn RawStorePort>,
+        Arc::clone(&key) as Arc<dyn KeyPort>,
+        Arc::clone(&env) as Arc<dyn EnvPort>,
+    ))
+    .err()
+    .expect("versioned store missing store_id_v1 must fail closed");
+    assert!(matches!(err5, NodeError::Hal(HalError::Corrupt(_))));
 }
 
 #[test]
@@ -701,4 +763,393 @@ fn user_control_preemption_deletes_stale_tail_rows_so_cold_reboot_never_bricks()
             .is_device_active(stolen_dev.device_ref())
             .expect("active check")
     );
+}
+
+#[test]
+fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting() {
+    let f = setup_fixture(0xB3);
+
+    // 1. SubkeyAuthorOnly object with 120 concurrent subkey tips (tests sharded NS_OBJECT_TIPS,
+    //    NS_OBJECT_ACTIVE_REFS, and NS_RECORD_HEIGHT_INDEX pagination & tamper detection).
+    let dir_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.dir@1").expect("tid"),
+        write_policy: WritePolicy::SubkeyAuthorOnly {
+            base: BaseWritePolicy::DomainEditors,
+        },
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: f.user.user_id(),
+        creation_nonce: [0xD1; 32],
+        initial_content_root: None,
+    };
+    let dir_oid = dir_spec.derive_object_id(f.dom_id);
+    let dir_gen = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: dir_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(1),
+            dir_spec,
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("dir gen pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([1; 24]),
+        &f.device,
+    )
+    .expect("dir gen");
+    let gen_rid = dir_gen.record_id();
+    block_on(
+        f.node
+            .admit_record_with_fabric_ops(dir_gen, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("admit dir gen");
+
+    let mut expected_tips = BTreeSet::new();
+    for i in 0u32..120 {
+        let mut sk_nonce = [0u8; 32];
+        sk_nonce[0..4].copy_from_slice(&i.to_be_bytes());
+        let claim = SubkeyClaimV1 {
+            owner_user: f.user.user_id(),
+            nonce: sk_nonce,
+        };
+        let mut child_oid_raw = [0x40; 32];
+        child_oid_raw[0..4].copy_from_slice(&i.to_be_bytes());
+        let child_ref = RetentionRef::Object {
+            domain: f.dom_id,
+            object: ObjectId::from_bytes(child_oid_raw),
+        };
+        let mut r_nonce = [2u8; 24];
+        r_nonce[0..4].copy_from_slice(&i.to_be_bytes());
+        let rec = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: f.dom_id,
+                object: dir_oid,
+                author: f.device.device_ref(),
+                policy_phase: f.phase0,
+                parents: BoundedCanonicalSet::singleton(gen_rid).expect("p"),
+            },
+            &RecordPlaintextV1::append(
+                StorageEpoch(1),
+                Some(claim),
+                RecordPayloadV1::Inline(
+                    InlinePayload::from_slice(format!("entry-{i}").as_bytes()).expect("in"),
+                ),
+                BoundedCanonicalSet::singleton(child_ref).expect("ref"),
+            )
+            .expect("entry pt"),
+            &f.secret0,
+            ObjectNonce::from_bytes(r_nonce),
+            &f.device,
+        )
+        .expect("entry rec");
+        expected_tips.insert(rec.record_id());
+        block_on(
+            f.node
+                .admit_record_with_fabric_ops(rec, AdmissionOrigin::Local, Vec::new()),
+        )
+        .expect("admit entry");
+    }
+
+    // Paginate `read_tips` across page size 17 and compare against `expected_tips`.
+    let mut paged_tips = BTreeSet::new();
+    let mut tip_cursor = None;
+    loop {
+        let page = block_on(f.node.read_tips(TipsQuery {
+            domain: f.dom_id,
+            object: dir_oid,
+            cursor: tip_cursor,
+            limit: TipsPageLimit::new(17).expect("17"),
+        }))
+        .expect("read_tips page");
+        for item in page.items() {
+            assert!(paged_tips.insert(item.record_id));
+            assert_eq!(item.causal_height, 1);
+        }
+        match page.next_cursor() {
+            Some(c) => tip_cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_tips, expected_tips);
+
+    // Paginate `query_object_records_async` across page size 19 and verify exact height order.
+    let all_recs = block_on(f.node.object_records_async(f.dom_id, dir_oid)).expect("all recs");
+    assert_eq!(all_recs.len(), 121);
+    let mut paged_recs = Vec::new();
+    let mut rec_cursor = None;
+    loop {
+        let page = block_on(f.node.query_object_records_async(ObjectRecordQuery {
+            domain: f.dom_id,
+            object: dir_oid,
+            cursor: rec_cursor,
+            limit: ObjectRecordPageLimit::new(19).expect("19"),
+        }))
+        .expect("query_object_records_async page");
+        paged_recs.extend(page.items().iter().cloned());
+        match page.next_cursor() {
+            Some(c) => rec_cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged_recs, all_recs);
+
+    // 2. Out-of-order Merkle B-tree manifest indexing: admit record BEFORE branch chunk arrives,
+    //    then deliver branch chunk via `put_raw_blob_chunk` -> `domain_owns_blob_chunk_async`
+    //    reports O(1) true for leaf data chunk and false for random probe, then false after supersession!
+    let index_key = DomainIndexKey::derive_from_phase_secret(f.dom_id, &f.secret0);
+    let SealedChunk::Fresh {
+        object: leaf_obj,
+        descriptor: leaf_desc,
+    } = seal_chunk(
+        &index_key,
+        f.phase0,
+        b"leaf-chunk-payload-bytes",
+        BlobCompressionPolicy::Off,
+        |_| None,
+        [0x51; 32],
+        ObjectNonce::from_bytes([0x52; 24]),
+    )
+    .expect("seal leaf")
+    else {
+        panic!("expected fresh chunk");
+    };
+    let leaf_raw = Bytes::from(leaf_obj.to_canonical_bytes());
+    let (branch_obj, root_ref) = seal_manifest_branch(
+        f.dom_id,
+        &ManifestBranchNodeV1::Leaf(vec![leaf_desc.clone()]),
+        [0x53; 32],
+        ObjectNonce::from_bytes([0x54; 24]),
+    )
+    .expect("seal branch");
+    let branch_raw = Bytes::from(branch_obj.to_canonical_bytes());
+    let tree_blob = BlobRef::from_tree(f.dom_id, root_ref.clone()).expect("tree blob");
+
+    let file_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.file@1").expect("tid"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: f.user.user_id(),
+        creation_nonce: [0xF1; 32],
+        initial_content_root: None,
+    };
+    let file_oid = file_spec.derive_object_id(f.dom_id);
+    let file_gen = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: file_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(
+            StorageEpoch(1),
+            file_spec,
+            None,
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("file gen pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x61; 24]),
+        &f.device,
+    )
+    .expect("file gen");
+    let file_gen_rid = file_gen.record_id();
+    let file_v1 = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: file_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::singleton(file_gen_rid).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch(1),
+            None,
+            RecordPayloadV1::External(tree_blob.clone()),
+            BoundedCanonicalSet::singleton(RetentionRef::Blob(tree_blob)).expect("ret"),
+        )
+        .expect("file v1 pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x62; 24]),
+        &f.device,
+    )
+    .expect("file v1");
+    let file_v1_rid = file_v1.record_id();
+    block_on(
+        f.node
+            .admit_record_with_fabric_ops(file_gen, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("admit file gen");
+    block_on(
+        f.node
+            .admit_record_with_fabric_ops(file_v1, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("admit file v1");
+
+    // Root chunk is already owned via NS_BLOB_REFCOUNTS; branch arrives later via put_raw_blob_chunk.
+    assert!(
+        block_on(
+            f.node
+                .domain_owns_blob_chunk_async(f.dom_id, root_ref.chunk_id())
+        )
+        .expect("owns root")
+    );
+    block_on(
+        f.node
+            .put_raw_blob_chunk(root_ref.chunk_id(), branch_raw.clone()),
+    )
+    .expect("put branch");
+    block_on(
+        f.node
+            .put_raw_blob_chunk(leaf_desc.chunk_id(), leaf_raw.clone()),
+    )
+    .expect("put leaf");
+    assert!(
+        block_on(
+            f.node
+                .domain_owns_blob_chunk_async(f.dom_id, leaf_desc.chunk_id())
+        )
+        .expect("owns leaf via NS_TREE_BLOB_OWNERS")
+    );
+    assert!(
+        !block_on(
+            f.node
+                .domain_owns_blob_chunk_async(f.dom_id, BlobChunkId::from_bytes([0x9E; 32]))
+        )
+        .expect("random chunk not owned")
+    );
+
+    // Physical byte counter must match exact stored bytes across cold reboot!
+    let expected_phys = (branch_raw.len() + leaf_raw.len()) as u64;
+    assert_eq!(
+        f.node.storage_stats().expect("stats").physical_bytes,
+        expected_phys
+    );
+    let reboot_store = f.store.crash_and_recover();
+    let rebooted = block_on(LocalNode::boot_from_store(
+        f.device.clone(),
+        f.net_hub.register_endpoint(f.endpoint) as Arc<dyn RawNetPort>,
+        Arc::new(reboot_store) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&f.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("reboot");
+    assert_eq!(
+        rebooted
+            .storage_stats()
+            .expect("reboot stats")
+            .physical_bytes,
+        expected_phys
+    );
+
+    // Superseding file_v1 with an inline append must decrement NS_TREE_BLOB_OWNERS cleanly.
+    let file_v2 = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: file_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::singleton(file_v1_rid).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            StorageEpoch(1),
+            None,
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"replaced").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("file v2 pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x63; 24]),
+        &f.device,
+    )
+    .expect("file v2");
+    block_on(rebooted.admit_record_with_fabric_ops(file_v2, AdmissionOrigin::Local, Vec::new()))
+        .expect("admit file v2");
+    assert!(
+        !block_on(rebooted.domain_owns_blob_chunk_async(f.dom_id, leaf_desc.chunk_id()))
+            .expect("superseded leaf no longer owned")
+    );
+
+    // 3. Tampering a NS_OBJECT_TIPS MAC or NS_OBJECT_ACTIVE_REFS row MUST fail closed!
+    let mut dir_prefix = Vec::with_capacity(64);
+    dir_prefix.extend_from_slice(f.dom_id.as_bytes());
+    dir_prefix.extend_from_slice(dir_oid.as_bytes());
+
+    let store_tip_tamper = f.store.crash_and_recover();
+    let tip_rows = block_on(store_tip_tamper.scan_range(
+        NS_OBJECT_TIPS,
+        KeyRange {
+            prefix: dir_prefix.clone(),
+        },
+        None,
+        NonZeroU32::new(1).expect("nz"),
+    ))
+    .expect("scan tips");
+    let (tip_k, mut tip_v) = tip_rows.entries()[0].clone();
+    let mut corrupt_tip = tip_v.to_vec();
+    corrupt_tip[0] ^= 0xFF;
+    tip_v = Bytes::from(corrupt_tip);
+    block_on(store_tip_tamper.commit_batch(vec![KvWriteOp::Put {
+        ns: NS_OBJECT_TIPS,
+        key: tip_k,
+        value: tip_v,
+    }]))
+    .expect("tamper tip");
+    block_on(store_tip_tamper.flush_durable()).expect("flush");
+    let tampered_node = block_on(LocalNode::boot_from_store(
+        f.device.clone(),
+        f.net_hub
+            .register_endpoint(EndpointId::from_bytes([0xB4; 32])) as Arc<dyn RawNetPort>,
+        Arc::new(store_tip_tamper) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&f.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("boot tampered tip node");
+    let tip_err = block_on(tampered_node.read_tips(TipsQuery {
+        domain: f.dom_id,
+        object: dir_oid,
+        cursor: None,
+        limit: TipsPageLimit::DEFAULT,
+    }))
+    .expect_err("tampered tip MAC must fail closed");
+    assert!(matches!(tip_err, NodeError::Hal(HalError::Corrupt(_))));
+
+    let store_ref_tamper = f.store.crash_and_recover();
+    let ref_rows = block_on(store_ref_tamper.scan_range(
+        NS_OBJECT_ACTIVE_REFS,
+        KeyRange { prefix: dir_prefix },
+        None,
+        NonZeroU32::new(1).expect("nz"),
+    ))
+    .expect("scan refs");
+    let (ref_k, ref_v) = ref_rows.entries()[0].clone();
+    let mut corrupt_ref = ref_v.to_vec();
+    let last = corrupt_ref.len() - 1;
+    corrupt_ref[last] ^= 0xFF;
+    block_on(store_ref_tamper.commit_batch(vec![KvWriteOp::Put {
+        ns: NS_OBJECT_ACTIVE_REFS,
+        key: ref_k,
+        value: Bytes::from(corrupt_ref),
+    }]))
+    .expect("tamper ref");
+    block_on(store_ref_tamper.flush_durable()).expect("flush");
+    let tampered_ref_node = block_on(LocalNode::boot_from_store(
+        f.device.clone(),
+        f.net_hub
+            .register_endpoint(EndpointId::from_bytes([0xB5; 32])) as Arc<dyn RawNetPort>,
+        Arc::new(store_ref_tamper) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&f.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("boot tampered ref node");
+    let ref_err = block_on(tampered_ref_node.load_object_head_async(f.dom_id, dir_oid))
+        .expect_err("tampered active_refs AEAD row must fail closed");
+    assert!(matches!(ref_err, NodeError::Hal(HalError::Corrupt(_))));
 }

@@ -18,7 +18,10 @@ use replica_kernel::{
 use crate::gc::{LeaseId, ObjectLease};
 use crate::hal::{HalError, KvWriteOp};
 use crate::lifecycle::{LocalNode, NodeError, NodeLifecycle};
-use crate::store_schema::{META_KEY_PHYSICAL_QUOTA_BYTES, NS_META, encode_u64_meta};
+use crate::store_schema::{
+    META_KEY_PHYSICAL_BLOB_BYTES, META_KEY_PHYSICAL_QUOTA_BYTES, NS_META,
+    NS_PENDING_MANIFEST_INDEX, encode_u64_meta, pending_manifest_key, unseal_pending_manifest_row,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BlobWriteSessionId(pub u64);
@@ -183,22 +186,17 @@ pub(crate) const fn check_quota_limit(current: u64, additional: u64, quota: Opti
     }
 }
 
-/// Encapsulates physical chunk size tracking, quota limits, and aggregate `BlobStorageStats`.
+/// Encapsulates O(1) physical byte tracking, quota limits, and aggregate `BlobStorageStats`
+/// without holding an unbounded per-chunk map in memory.
 #[derive(Default)]
 pub(crate) struct ChunkQuotaLedger {
-    chunk_physical_sizes: BTreeMap<BlobChunkId, u64>,
     physical_quota_bytes: Option<u64>,
     stats: BlobStorageStats,
 }
 
 impl ChunkQuotaLedger {
-    pub(crate) fn from_existing(chunk_physical_sizes: BTreeMap<BlobChunkId, u64>) -> Self {
-        let physical_bytes = chunk_physical_sizes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+    pub(crate) fn from_total_bytes(physical_bytes: u64) -> Self {
         Self {
-            chunk_physical_sizes,
             physical_quota_bytes: None,
             stats: BlobStorageStats {
                 logical_bytes: 0,
@@ -209,18 +207,6 @@ impl ChunkQuotaLedger {
 
     pub(crate) fn physical_quota_bytes(&self) -> Option<u64> {
         self.physical_quota_bytes
-    }
-
-    pub(crate) fn chunk_size(&self, id: &BlobChunkId) -> Option<u64> {
-        self.chunk_physical_sizes.get(id).copied()
-    }
-
-    pub(crate) fn iter_chunk_sizes(&self) -> impl Iterator<Item = (&BlobChunkId, &u64)> {
-        self.chunk_physical_sizes.iter()
-    }
-
-    pub(crate) fn contains(&self, id: &BlobChunkId) -> bool {
-        self.chunk_physical_sizes.contains_key(id)
     }
 
     pub(crate) fn check_current_quota(&self) -> Result<(), NodeError> {
@@ -241,17 +227,13 @@ impl ChunkQuotaLedger {
         Ok(())
     }
 
-    pub(crate) fn record_chunk(&mut self, id: BlobChunkId, physical_len: u64) {
-        let prev = self.chunk_physical_sizes.insert(id, physical_len);
+    pub(crate) fn apply_chunk_size_change(&mut self, prev_len: Option<u64>, next_len: Option<u64>) {
         self.stats.physical_bytes =
-            update_physical_bytes(self.stats.physical_bytes, prev, Some(physical_len));
+            update_physical_bytes(self.stats.physical_bytes, prev_len, next_len);
     }
 
-    pub(crate) fn remove_chunk(&mut self, id: &BlobChunkId) {
-        if let Some(sz) = self.chunk_physical_sizes.remove(id) {
-            self.stats.physical_bytes =
-                update_physical_bytes(self.stats.physical_bytes, Some(sz), None);
-        }
+    pub(crate) fn set_physical_bytes(&mut self, physical_bytes: u64) {
+        self.stats.physical_bytes = physical_bytes;
     }
 
     pub(crate) fn add_logical_bytes(&mut self, logical: u64) {
@@ -598,6 +580,11 @@ impl LocalNode {
             .map(|(desc, _)| desc.chunk_id())
             .collect();
         written_ids.extend(batch_branch_writes.iter().map(|(cid, _)| *cid));
+        let existing_sizes = if !written_ids.is_empty() {
+            self.store.blob_chunk_sizes(&written_ids).await?
+        } else {
+            BTreeMap::new()
+        };
         if !written_ids.is_empty() {
             let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = batch_new_writes
                 .iter()
@@ -620,13 +607,18 @@ impl LocalNode {
                                 .map(|d| d.chunk_id())
                                 .chain(batch_branch_writes.iter().map(|(cid, _)| *cid)),
                         );
+                        let mut seen_written: BTreeMap<BlobChunkId, u64> = existing_sizes;
                         let mut newly_recorded: Vec<ChunkDescriptor> = Vec::new();
                         for (desc, raw) in batch_new_writes {
-                            guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
+                            let new_len = raw.len() as u64;
+                            let prev = seen_written.insert(desc.chunk_id(), new_len);
+                            guard.quota.apply_chunk_size_change(prev, Some(new_len));
                             newly_recorded.push(desc);
                         }
                         for (cid, raw) in batch_branch_writes {
-                            guard.quota.record_chunk(cid, raw.len() as u64);
+                            let new_len = raw.len() as u64;
+                            let prev = seen_written.insert(cid, new_len);
+                            guard.quota.apply_chunk_size_change(prev, Some(new_len));
                         }
                         if let Ok(unlocked_mut) = guard.unlocked_mut()
                             && let Some(active) = unlocked_mut.blob_sessions.get_mut(&session)
@@ -793,6 +785,16 @@ impl LocalNode {
         };
 
         self.check_commit_healthy()?;
+        let mut final_ids: Vec<BlobChunkId> = final_new_writes
+            .iter()
+            .map(|(desc, _)| desc.chunk_id())
+            .collect();
+        final_ids.extend(final_branch_writes.iter().map(|(cid, _)| *cid));
+        let mut seen_written = if !final_ids.is_empty() {
+            self.store.blob_chunk_sizes(&final_ids).await?
+        } else {
+            BTreeMap::new()
+        };
         if !final_new_writes.is_empty() || !final_branch_writes.is_empty() {
             let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = final_new_writes
                 .iter()
@@ -801,7 +803,28 @@ impl LocalNode {
             chunk_batch.extend(final_branch_writes.iter().cloned());
             self.put_blob_chunks_guarded(chunk_batch).await?;
         }
-        self.flush_durable_guarded().await?;
+
+        let next_physical_bytes = {
+            let guard = self.lock_inner()?;
+            let mut total = guard.quota.stats().physical_bytes;
+            for (desc, raw) in &final_new_writes {
+                let new_len = raw.len() as u64;
+                let prev = seen_written.insert(desc.chunk_id(), new_len);
+                total = update_physical_bytes(total, prev, Some(new_len));
+            }
+            for (cid, raw) in &final_branch_writes {
+                let new_len = raw.len() as u64;
+                let prev = seen_written.insert(*cid, new_len);
+                total = update_physical_bytes(total, prev, Some(new_len));
+            }
+            total
+        };
+        self.persist_batch_durable(vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
+            value: encode_u64_meta(next_physical_bytes),
+        }])
+        .await?;
 
         let total_added_logical = active
             .pending_added_logical
@@ -821,12 +844,7 @@ impl LocalNode {
                 return Err(NodeError::Locked);
             }
             guard.quota.add_logical_bytes(total_added_logical);
-            for (desc, raw) in &final_new_writes {
-                guard.quota.record_chunk(desc.chunk_id(), raw.len() as u64);
-            }
-            for (cid, raw) in &final_branch_writes {
-                guard.quota.record_chunk(*cid, raw.len() as u64);
-            }
+            guard.quota.set_physical_bytes(next_physical_bytes);
             let unlocked = guard.unlocked_mut()?;
             for desc in active.staged_new_chunks {
                 unlocked.dedup_index.insert(
@@ -989,20 +1007,73 @@ impl LocalNode {
         if obj.id() != id {
             return Err(KernelError::Core(CoreError::AeadDecryptFailed).into());
         }
+        let dom = obj.header().domain_id();
         let added_physical = bytes.len() as u64;
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
-        {
+        let already_present = !self.store.has_blob_chunks(&[id]).await?.is_empty();
+        let (next_physical_bytes, store_id, master_key_opt) = {
             let guard = self.lock_inner()?;
-            if guard.quota.contains(&id) {
-                return Ok(());
+            let mk = guard.unlocked().ok().map(|u| u.master_key.clone());
+            if already_present {
+                (guard.quota.stats().physical_bytes, guard.store_id, mk)
+            } else {
+                guard.quota.check_additional_bytes(added_physical)?;
+                let next = update_physical_bytes(
+                    guard.quota.stats().physical_bytes,
+                    None,
+                    Some(added_physical),
+                );
+                (next, guard.store_id, mk)
             }
-            guard.quota.check_additional_bytes(added_physical)?;
+        };
+
+        if !already_present {
+            self.put_blob_chunk_guarded(id, bytes).await?;
         }
-        self.put_blob_chunk_guarded(id, bytes).await?;
-        self.flush_durable_guarded().await?;
-        let mut guard = self.lock_inner()?;
-        guard.quota.record_chunk(id, added_physical);
+
+        let mut kv_ops = Vec::new();
+        if !already_present {
+            kv_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
+                value: encode_u64_meta(next_physical_bytes),
+            });
+        }
+        if let Some(master_key) = master_key_opt.as_ref() {
+            let pkey = pending_manifest_key(dom, id);
+            if let Some(sealed_ref) = self.store.get(NS_PENDING_MANIFEST_INDEX, &pkey).await? {
+                let branch_ref =
+                    unseal_pending_manifest_row(master_key, &store_id, dom, id, &sealed_ref)?;
+                kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_PENDING_MANIFEST_INDEX,
+                    key: pkey,
+                });
+                let mut tree_deltas = BTreeMap::new();
+                self.plan_tree_manifest_index_delta(
+                    dom,
+                    &[branch_ref],
+                    1,
+                    &store_id,
+                    master_key,
+                    &mut tree_deltas,
+                    &mut kv_ops,
+                )
+                .await?;
+                self.append_tree_blob_owner_kv_ops(&tree_deltas, &mut kv_ops)
+                    .await?;
+            }
+        }
+        if !kv_ops.is_empty() {
+            self.persist_batch_durable(kv_ops).await?;
+        } else if !already_present {
+            self.flush_durable_guarded().await?;
+        }
+
+        if !already_present {
+            let mut guard = self.lock_inner()?;
+            guard.quota.set_physical_bytes(next_physical_bytes);
+        }
         Ok(())
     }
 

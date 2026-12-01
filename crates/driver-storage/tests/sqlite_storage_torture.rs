@@ -561,7 +561,11 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
         for id in &ids {
             let h = hex::encode(id.as_bytes());
             assert!(
-                !dir.join("blobs").join(&h[0..2]).join(&h[2..4]).join(&h).exists(),
+                !dir.join("blobs")
+                    .join(&h[0..2])
+                    .join(&h[2..4])
+                    .join(&h)
+                    .exists(),
                 "deleted blob file must be unlinked from filesystem immediately"
             );
         }

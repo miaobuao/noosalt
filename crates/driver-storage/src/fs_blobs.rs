@@ -12,7 +12,7 @@
 //!   `BlobChunkId` byte order for O(limit) paginated scanning (`list_page`).
 //! - Sweeps crash-orphaned `*.tmp.*` files on `open()`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
@@ -252,7 +252,9 @@ impl FsBlobStore {
                 Ok(fd) => fd,
                 Err(rustix::io::Errno::NOENT) => return Ok(None),
                 Err(rustix::io::Errno::LOOP) => {
-                    return Err(HalError::Corrupt("refusing symlink at blob chunk path".into()));
+                    return Err(HalError::Corrupt(
+                        "refusing symlink at blob chunk path".into(),
+                    ));
                 }
                 Err(e) => {
                     return Err(map_fs_io_err(
@@ -299,13 +301,23 @@ impl FsBlobStore {
         }
     }
 
-    pub(crate) fn has_chunks(&self, ids: &[BlobChunkId]) -> Result<BTreeSet<BlobChunkId>, HalError> {
-        let mut present = BTreeSet::new();
+    pub(crate) fn has_chunks(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> Result<BTreeSet<BlobChunkId>, HalError> {
+        Ok(self.chunk_sizes(ids)?.into_keys().collect())
+    }
+
+    pub(crate) fn chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> Result<BTreeMap<BlobChunkId, u64>, HalError> {
+        let mut present = BTreeMap::new();
         for &id in ids {
             let (_, _, path, _) = self.shard_paths(id);
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    present.insert(id);
+                    present.insert(id, meta.len());
                 }
                 Ok(_) => {
                     return Err(HalError::Corrupt(
@@ -351,7 +363,9 @@ impl FsBlobStore {
         let cursor_bb = cursor_hex.as_deref().map(|h| &h[2..4]);
 
         let mut l1_names = Vec::new();
-        for entry in std::fs::read_dir(&self.root).map_err(|e| map_fs_io_err("read blobs dir", e))? {
+        for entry in
+            std::fs::read_dir(&self.root).map_err(|e| map_fs_io_err("read blobs dir", e))?
+        {
             let entry = entry.map_err(|e| map_fs_io_err("read blobs entry", e))?;
             let fname = entry.file_name();
             let Some(name) = fname.to_str() else {

@@ -42,13 +42,12 @@ pub use blob::{
 pub use causal::{
     AcceptOutcome, AcceptPlan, AdmissionContextView, AdmissionOrigin, BaseWritePolicy, DagPolicy,
     InlinePayload, LocalWorkEntry, LocalWorkReason, LogParentCap, MAX_INLINE_RECORD_BYTES,
-    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_OBJECT_GENESIS_IDS, MAX_OBJECT_HEAD_ACTIVE_SCOPES,
-    MAX_OBJECT_HEAD_TIPS, MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap, ObjectEvictionDelta,
-    ObjectFlags, ObjectGenesisV1, ObjectHeadStateV1, RecordAcceptDelta, RecordAdmissionState,
-    RecordBodyV1, RecordContextV1, RecordMetaV1, RecordPayloadV1, RecordPlaintextV1, RefScope,
-    RetentionRef, SignedRecordV1, SubkeyClaimV1, WritePolicy, can_user_edit_object,
-    check_base_write_policy, evaluate_base_write_policy, plan_object_eviction,
-    validate_external_payload_retention, validate_genesis_retention_refs,
+    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, MergeableParentCap,
+    ObjectEvictionDelta, ObjectFlags, ObjectGenesisV1, ObjectHeadCoreV1, ObjectHeadStateV1,
+    RecordAcceptDelta, RecordAdmissionState, RecordBodyV1, RecordContextV1, RecordMetaV1,
+    RecordPayloadV1, RecordPlaintextV1, RefScope, RetentionRef, SignedRecordV1, SubkeyClaimV1,
+    WritePolicy, can_user_edit_object, check_base_write_policy, evaluate_base_write_policy,
+    plan_object_eviction, validate_external_payload_retention, validate_genesis_retention_refs,
     validate_no_compression_flag, validate_phase_secret, verify_and_plan_accept,
 };
 pub use ceremony::{

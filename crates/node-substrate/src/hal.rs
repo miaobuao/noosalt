@@ -2,7 +2,7 @@
 //! Peripheral drivers (`driver-iroh`, `driver-storage`, `driver-keyhost`) may ONLY import
 //! `node_substrate::hal::*` and know nothing about `Identity`, `AccessDomain`, or `CausalObject`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -333,6 +333,23 @@ pub trait RawStorePort: Send + Sync {
         &self,
         ids: &[BlobChunkId],
     ) -> HalFuture<'_, Result<BTreeSet<BlobChunkId>, HalError>>;
+    /// Returns physical byte lengths for the subset of `ids` currently present in storage
+    /// without reading blob payloads where supported.
+    fn blob_chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeMap<BlobChunkId, u64>, HalError>> {
+        let ids_owned = ids.to_vec();
+        Box::pin(async move {
+            let mut out = BTreeMap::new();
+            for id in ids_owned {
+                if let Some(raw) = self.get_blob_chunk(id).await? {
+                    out.insert(id, raw.len() as u64);
+                }
+            }
+            Ok(out)
+        })
+    }
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>>;
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>>;
     /// Lists stored blob chunk IDs together with their physical byte lengths without reading payloads.

@@ -11,7 +11,7 @@
 //! - If OPFS is unavailable or lacks a write API (e.g. restricted browsing mode), `try_open`
 //!   returns `Ok(None)` so `WasmIdbRawStore` falls back cleanly to IndexedDB `blob_chunks`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
@@ -72,9 +72,7 @@ fn encode_opfs_namespace(namespace: &str) -> Result<String, HalError> {
 }
 
 fn is_two_hex_lower(s: &str) -> bool {
-    s.len() == 2
-        && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 2 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_chunk_filename(name: &str, aa: &str, bb: &str) -> Result<BlobChunkId, HalError> {
@@ -184,7 +182,12 @@ async fn get_dir_handle(
     create: bool,
 ) -> Result<Option<JsValue>, HalError> {
     let opts = create_opt(create)?;
-    match call_promise_method(parent, "getDirectoryHandle", &[JsValue::from_str(name), opts]).await
+    match call_promise_method(
+        parent,
+        "getDirectoryHandle",
+        &[JsValue::from_str(name), opts],
+    )
+    .await
     {
         Ok(dir) => Ok(Some(dir)),
         Err(err) if !create && is_not_found(&err) => Ok(None),
@@ -220,8 +223,12 @@ async fn remove_entry_best_effort(parent: &JsValue, name: &str, recursive: bool)
         clippy::let_underscore_must_use,
         reason = "best-effort cleanup of OPFS entry ignores missing or blocked paths"
     )]
-    let _ = call_promise_method(parent, "removeEntry", &[JsValue::from_str(name), opts.into()])
-        .await;
+    let _ = call_promise_method(
+        parent,
+        "removeEntry",
+        &[JsValue::from_str(name), opts.into()],
+    )
+    .await;
 }
 
 async fn list_dir_entries(dir: &JsValue) -> Result<Vec<(String, JsValue)>, HalError> {
@@ -301,8 +308,7 @@ async fn write_file_handle(
                     ));
                 }
             }
-            call_sync_method(&sah, "flush", &[])
-                .map_err(|e| map_opfs_err("OPFS sync flush", e))?;
+            call_sync_method(&sah, "flush", &[]).map_err(|e| map_opfs_err("OPFS sync flush", e))?;
             Ok(())
         })();
         #[expect(
@@ -456,6 +462,34 @@ impl OpfsBlobStore {
             }
         }
         Ok(present)
+    }
+
+    pub(crate) async fn chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> Result<BTreeMap<BlobChunkId, u64>, HalError> {
+        let mut out = BTreeMap::new();
+        for &id in ids {
+            let hex_id = hex::encode(id.as_bytes());
+            let aa = &hex_id[0..2];
+            let bb = &hex_id[2..4];
+            let Some(l1) = get_dir_handle(&self.ns_dir, aa, false).await? else {
+                continue;
+            };
+            let Some(l2) = get_dir_handle(&l1, bb, false).await? else {
+                continue;
+            };
+            let Some(fh) = get_file_handle(&l2, &hex_id, false).await? else {
+                continue;
+            };
+            let file = call_promise_method(&fh, "getFile", &[])
+                .await
+                .map_err(|e| map_opfs_err("OPFS stat getFile", e))?;
+            let size_val = Reflect::get(&file, &JsValue::from_str("size"))
+                .map_err(|e| map_opfs_err("OPFS file.size", e))?;
+            out.insert(id, js_size_to_u64(&size_val)?);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn delete_chunks(&self, ids: &[BlobChunkId]) -> Result<(), HalError> {

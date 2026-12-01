@@ -7,26 +7,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use replica_kernel::{
     AcceptOutcome, AcceptPlan, AccessDomainId, AdmissionContextView, AdmissionOrigin, BlobChunkId,
-    BoundedCanonicalSet, ControlApplyDelta, DomainControlId, DomainControlOp,
+    BoundedCanonicalSet, CipherObjectV1, ControlApplyDelta, DomainControlId, DomainControlOp,
     DomainControlRecordV1, DomainState, JoinGrantSpec, KernelError, LocalWorkEntry,
-    MAX_MERGEABLE_PARENTS, ObjectHeadStateV1, ObjectId, PhaseSecret, RecordAdmissionState,
-    RecordId, RecordMetaV1, RefScope, Role, SignedRecordV1, UserControlOp, UserControlRecordV1,
-    UserId, WireValue, certified_replay_prefix_ids, plan_object_eviction, validate_phase_secret,
+    MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadCoreV1, ObjectId,
+    PhaseSecret, RecordAdmissionState, RecordId, RecordMetaV1, RefScope, RetentionRef, Role,
+    SignedRecordV1, UserControlOp, UserControlRecordV1, UserId, WireValue,
+    certified_replay_prefix_ids, open_manifest_branch, plan_object_eviction, validate_phase_secret,
     verify_and_plan_accept,
 };
 use tokio::sync::oneshot;
 
 use crate::hal::{HalError, KvWriteOp};
-use crate::lifecycle::{LocalNode, NodeError};
+use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
-    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_LOCAL_WORKS, NS_OBJECTS,
-    NS_PENDING_DEPS, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORDS,
-    NS_REJECTED_RECORDS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key,
-    decode_u64_meta, domain_control_key, encode_local_work, encode_u64_meta, object_head_key,
-    parse_phase_record_key, phase_record_key, phase_record_prefix, phase_secret_key,
-    record_index_key, record_object_prefix, record_row_key, seal_object_head_row,
-    seal_phase_secret_row, user_control_key,
+    MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_LOCAL_WORKS,
+    NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS,
+    NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_HEIGHT_INDEX,
+    NS_RECORD_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_TREE_BLOB_OWNERS, NS_USERS,
+    StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key, compute_object_genesis_mac,
+    compute_object_tip_mac, decode_u64_meta, domain_control_key, encode_local_work,
+    encode_u64_meta, object_active_ref_key, object_head_key, parse_phase_record_key,
+    pending_manifest_key, phase_record_key, phase_record_prefix, phase_secret_key,
+    record_height_index_key, record_index_key, record_object_prefix, record_row_key,
+    seal_active_refs_row, seal_object_head_row, seal_pending_manifest_row, seal_phase_secret_row,
+    tree_blob_owner_key, unseal_active_refs_row, user_control_key,
 };
 
 pub(crate) struct QueuedAdmitItem {
@@ -207,7 +212,7 @@ impl LocalNode {
         // `domain_id` and any `ManagedChild` domains invalidated by parent refresh.
         let mut evicted_cache_heads: BTreeMap<
             (AccessDomainId, ObjectId),
-            Option<ObjectHeadStateV1>,
+            Option<CachedObjectHead>,
         > = BTreeMap::new();
         let mut evicted_record_keys: Vec<(AccessDomainId, ObjectId, RecordId)> = Vec::new();
         let mut cascade_rejected_pending: BTreeSet<RecordId> = BTreeSet::new();
@@ -311,7 +316,7 @@ impl LocalNode {
         store_id: &[u8; 32],
         master_key: &[u8; 32],
         kv_ops: &mut Vec<KvWriteOp>,
-        evicted_cache_heads: &mut BTreeMap<ObjectId, Option<ObjectHeadStateV1>>,
+        evicted_cache_heads: &mut BTreeMap<ObjectId, Option<CachedObjectHead>>,
         evicted_record_keys: &mut Vec<(ObjectId, RecordId)>,
         cascade_rejected_pending: &mut BTreeSet<RecordId>,
     ) -> Result<(), NodeError> {
@@ -337,6 +342,8 @@ impl LocalNode {
 
         // 2. For each affected object, load verified head + records and invoke pure `plan_object_eviction`.
         let mut blob_deltas: BTreeMap<BlobChunkId, i64> = BTreeMap::new();
+        let mut tree_roots_by_chunk: BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef> =
+            BTreeMap::new();
         let mut all_evicted_rids: BTreeSet<RecordId> = BTreeSet::new();
 
         for obj_id in affected_objects {
@@ -374,6 +381,11 @@ impl LocalNode {
                 continue;
             };
 
+            for root in head.live_manifest_roots() {
+                tree_roots_by_chunk
+                    .entry((domain_id, root.chunk_id()))
+                    .or_insert(root);
+            }
             for (&cid, &d) in &evict.blob_refcount_deltas {
                 let entry = blob_deltas.entry(cid).or_insert(0);
                 *entry = entry.saturating_add(d);
@@ -395,6 +407,10 @@ impl LocalNode {
                         ns: NS_PHASE_RECORDS,
                         key: phase_record_key(domain_id, meta.policy_phase, obj_id, rid),
                     });
+                    kv_ops.push(KvWriteOp::Delete {
+                        ns: NS_RECORD_HEIGHT_INDEX,
+                        key: record_height_index_key(domain_id, obj_id, meta.causal_height, rid),
+                    });
                 }
                 kv_ops.push(KvWriteOp::Put {
                     ns: NS_REJECTED_RECORDS,
@@ -405,21 +421,116 @@ impl LocalNode {
 
             match evict.updated_head {
                 Some(new_head) => {
+                    for root in new_head.live_manifest_roots() {
+                        tree_roots_by_chunk
+                            .entry((domain_id, root.chunk_id()))
+                            .or_insert(root);
+                    }
+                    let new_core = new_head.core();
                     let mut nonce = [0u8; 24];
                     self.env.fill_random(&mut nonce);
-                    let sealed = seal_object_head_row(master_key, store_id, nonce, &new_head)?;
+                    let sealed = seal_object_head_row(master_key, store_id, nonce, &new_core)?;
                     kv_ops.push(KvWriteOp::Put {
                         ns: NS_OBJECTS,
                         key: object_head_key(domain_id, obj_id),
                         value: sealed,
                     });
-                    evicted_cache_heads.insert(obj_id, Some(new_head));
+                    // Diff NS_OBJECT_GENESIS
+                    for &old_g in &head.genesis_record_ids {
+                        if !new_head.genesis_record_ids.contains(&old_g) {
+                            kv_ops.push(KvWriteOp::Delete {
+                                ns: NS_OBJECT_GENESIS,
+                                key: record_row_key(domain_id, obj_id, old_g),
+                            });
+                        }
+                    }
+                    for &new_g in &new_head.genesis_record_ids {
+                        if !head.genesis_record_ids.contains(&new_g) {
+                            kv_ops.push(KvWriteOp::Put {
+                                ns: NS_OBJECT_GENESIS,
+                                key: record_row_key(domain_id, obj_id, new_g),
+                                value: compute_object_genesis_mac(
+                                    master_key, store_id, domain_id, obj_id, new_g,
+                                ),
+                            });
+                        }
+                    }
+                    // Diff NS_OBJECT_TIPS
+                    for &old_t in &head.tips {
+                        if !new_head.tips.contains(&old_t) {
+                            kv_ops.push(KvWriteOp::Delete {
+                                ns: NS_OBJECT_TIPS,
+                                key: record_row_key(domain_id, obj_id, old_t),
+                            });
+                        }
+                    }
+                    for &new_t in &new_head.tips {
+                        if !head.tips.contains(&new_t) {
+                            kv_ops.push(KvWriteOp::Put {
+                                ns: NS_OBJECT_TIPS,
+                                key: record_row_key(domain_id, obj_id, new_t),
+                                value: compute_object_tip_mac(
+                                    master_key, store_id, domain_id, obj_id, new_t,
+                                ),
+                            });
+                        }
+                    }
+                    // Diff NS_OBJECT_ACTIVE_REFS
+                    for &(scope, rid) in head.active_refs.keys() {
+                        if !new_head.active_refs.contains_key(&(scope, rid)) {
+                            kv_ops.push(KvWriteOp::Delete {
+                                ns: NS_OBJECT_ACTIVE_REFS,
+                                key: object_active_ref_key(domain_id, obj_id, scope, rid),
+                            });
+                        }
+                    }
+                    for (&(scope, rid), refs) in &new_head.active_refs {
+                        if head.active_refs.get(&(scope, rid)) != Some(refs) {
+                            let mut r_nonce = [0u8; 24];
+                            self.env.fill_random(&mut r_nonce);
+                            let sealed_refs = seal_active_refs_row(
+                                master_key, store_id, domain_id, obj_id, scope, rid, r_nonce, refs,
+                            )?;
+                            kv_ops.push(KvWriteOp::Put {
+                                ns: NS_OBJECT_ACTIVE_REFS,
+                                key: object_active_ref_key(domain_id, obj_id, scope, rid),
+                                value: sealed_refs,
+                            });
+                        }
+                    }
+                    let small_tips = (new_head.tips.len() <= MAX_CACHED_TIPS_PER_OBJECT)
+                        .then_some(new_head.tips);
+                    evicted_cache_heads.insert(
+                        obj_id,
+                        Some(CachedObjectHead {
+                            core: new_core,
+                            small_tips,
+                        }),
+                    );
                 }
                 None => {
                     kv_ops.push(KvWriteOp::Delete {
                         ns: NS_OBJECTS,
                         key: object_head_key(domain_id, obj_id),
                     });
+                    for &old_g in &head.genesis_record_ids {
+                        kv_ops.push(KvWriteOp::Delete {
+                            ns: NS_OBJECT_GENESIS,
+                            key: record_row_key(domain_id, obj_id, old_g),
+                        });
+                    }
+                    for &old_t in &head.tips {
+                        kv_ops.push(KvWriteOp::Delete {
+                            ns: NS_OBJECT_TIPS,
+                            key: record_row_key(domain_id, obj_id, old_t),
+                        });
+                    }
+                    for &(scope, rid) in head.active_refs.keys() {
+                        kv_ops.push(KvWriteOp::Delete {
+                            ns: NS_OBJECT_ACTIVE_REFS,
+                            key: object_active_ref_key(domain_id, obj_id, scope, rid),
+                        });
+                    }
                     evicted_cache_heads.insert(obj_id, None);
                 }
             }
@@ -464,14 +575,21 @@ impl LocalNode {
             });
         }
 
-        // 4. Materialize `NS_BLOB_REFCOUNTS` updates for all non-zero eviction deltas.
+        // 4. Materialize `NS_BLOB_REFCOUNTS` + Merkle tree ownership index updates for all non-zero eviction deltas.
         blob_deltas.retain(|_, v| *v != 0);
         if !blob_deltas.is_empty() {
             let mut map = BTreeMap::new();
             for (cid, d) in blob_deltas {
                 map.insert((domain_id, cid), d);
             }
-            self.append_blob_refcount_kv_ops(&map, kv_ops).await?;
+            self.append_blob_refcount_and_tree_kv_ops(
+                &map,
+                &tree_roots_by_chunk,
+                store_id,
+                master_key,
+                kv_ops,
+            )
+            .await?;
         }
 
         Ok(())
@@ -965,12 +1083,12 @@ impl LocalNode {
         let object_id = record.context.object;
         let record_id = record.record_id();
 
-        // 1. Resolve current object head (overlay -> LRU -> NS_OBJECTS).
-        let current_head: Option<ObjectHeadStateV1> =
-            if let Some(h) = overlay.heads.get(&(domain_id, object_id)) {
-                Some(h.clone())
+        // 1. Resolve current fixed-size object core (overlay -> LRU -> NS_OBJECTS).
+        let current_core: Option<ObjectHeadCoreV1> =
+            if let Some(c) = overlay.cores.get(&(domain_id, object_id)) {
+                Some(c.clone())
             } else {
-                self.load_object_head_cached(domain_id, object_id).await?
+                self.load_object_core_cached(domain_id, object_id).await?
             };
 
         // 2. Resolve existing state of `record_id` + every parent in `record.context.parents` via
@@ -1073,6 +1191,55 @@ impl LocalNode {
             }
         }
 
+        // 2b. Load ONLY candidate superseded `active_refs` rows (at most parents.len() + 1)
+        //     from overlay or via ONE batched `multi_get` on `NS_OBJECT_ACTIVE_REFS`.
+        let mut parent_active_refs: BTreeMap<(RefScope, RecordId), Vec<RetentionRef>> =
+            BTreeMap::new();
+        let mut active_ref_candidates: Vec<(RefScope, RecordId)> = Vec::new();
+        let mut seen_candidates: BTreeSet<(RefScope, RecordId)> = BTreeSet::new();
+        for &p in record.context.parents.iter() {
+            if let Some(p_meta) = parent_metas.get(&p)
+                && seen_candidates.insert((p_meta.scope, p))
+            {
+                active_ref_candidates.push((p_meta.scope, p));
+            }
+        }
+        if let Some(core) = &current_core
+            && let Some(gid) = core.genesis_active_ref_id
+            && seen_candidates.insert((RefScope::Object, gid))
+        {
+            active_ref_candidates.push((RefScope::Object, gid));
+        }
+
+        let mut refs_to_fetch: Vec<(RefScope, RecordId)> = Vec::new();
+        for (scope, rid) in active_ref_candidates {
+            if let Some(ov_opt) = overlay.active_refs.get(&(domain_id, object_id, scope, rid)) {
+                if let Some(refs) = ov_opt {
+                    parent_active_refs.insert((scope, rid), refs.clone());
+                }
+            } else {
+                refs_to_fetch.push((scope, rid));
+            }
+        }
+        if !refs_to_fetch.is_empty() {
+            let ref_keys: Vec<Vec<u8>> = refs_to_fetch
+                .iter()
+                .map(|&(scope, rid)| object_active_ref_key(domain_id, object_id, scope, rid))
+                .collect();
+            let fetched = self
+                .store
+                .multi_get(NS_OBJECT_ACTIVE_REFS, &ref_keys)
+                .await?;
+            for ((scope, rid), raw_opt) in refs_to_fetch.into_iter().zip(fetched) {
+                if let Some(raw) = raw_opt {
+                    let refs = unseal_active_refs_row(
+                        master_key, store_id, domain_id, object_id, scope, rid, &raw,
+                    )?;
+                    parent_active_refs.insert((scope, rid), refs);
+                }
+            }
+        }
+
         // 3. Run pure synchronous single-step verifier under a brief hot-state lock.
         let plan = {
             let guard = self.lock_inner()?;
@@ -1088,10 +1255,11 @@ impl LocalNode {
                 parent_domain,
                 author_user,
                 phase_secret,
-                object_head: current_head.as_ref(),
+                object_core: current_core.as_ref(),
                 existing_record_state,
                 parent_states: &parent_states,
                 parent_metas: &parent_metas,
+                parent_active_refs: &parent_active_refs,
             };
             verify_and_plan_accept(&view, record, origin)
         };
@@ -1265,6 +1433,48 @@ impl LocalNode {
                     key: record_index_key(domain_id, rid),
                     value: Bytes::copy_from_slice(object_id.as_bytes()),
                 });
+                overlay.kv_ops.push(KvWriteOp::Put {
+                    ns: NS_RECORD_HEIGHT_INDEX,
+                    key: record_height_index_key(
+                        domain_id,
+                        object_id,
+                        delta.meta.causal_height,
+                        rid,
+                    ),
+                    value: Bytes::new(),
+                });
+
+                if let Some(gid) = delta.genesis_added {
+                    overlay.genesis_added.insert((domain_id, object_id, gid));
+                }
+                for old_tip in delta.tips_removed {
+                    overlay.tips.insert((domain_id, object_id, old_tip), false);
+                }
+                for new_tip in delta.tips_added {
+                    overlay.tips.insert((domain_id, object_id, new_tip), true);
+                }
+                for (rem_scope, rem_rid) in delta.active_refs_removed {
+                    overlay
+                        .active_refs
+                        .insert((domain_id, object_id, rem_scope, rem_rid), None);
+                }
+                if let Some(((add_scope, add_rid), refs)) = delta.active_refs_added {
+                    overlay
+                        .active_refs
+                        .insert((domain_id, object_id, add_scope, add_rid), Some(refs));
+                }
+                for root in delta.added_tree_roots {
+                    overlay
+                        .tree_roots_by_chunk
+                        .entry((domain_id, root.chunk_id()))
+                        .or_insert(root);
+                }
+                for root in delta.removed_tree_roots {
+                    overlay
+                        .tree_roots_by_chunk
+                        .entry((domain_id, root.chunk_id()))
+                        .or_insert(root);
+                }
 
                 for (&cid, &d) in &delta.blob_refcount_deltas {
                     let entry = overlay.blob_deltas.entry((domain_id, cid)).or_insert(0);
@@ -1272,8 +1482,8 @@ impl LocalNode {
                 }
 
                 overlay
-                    .heads
-                    .insert((domain_id, object_id), delta.updated_head);
+                    .cores
+                    .insert((domain_id, object_id), delta.updated_core);
                 overlay
                     .record_metas
                     .insert((domain_id, object_id, rid), delta.meta);
@@ -1298,11 +1508,11 @@ impl LocalNode {
             .kv_ops
             .extend(extra_fabric_ops.into_iter().map(FabricKvOp::into_kv_op));
 
-        // Coalesce each modified `ObjectHeadStateV1` into ONE AEAD-sealed `NS_OBJECTS` row write.
-        for (&(dom, obj), head) in &overlay.heads {
+        // Coalesce each modified fixed-size `ObjectHeadCoreV1` into ONE AEAD-sealed `NS_OBJECTS` write.
+        for (&(dom, obj), core) in &overlay.cores {
             let mut nonce = [0u8; 24];
             self.env.fill_random(&mut nonce);
-            let sealed = seal_object_head_row(master_key, store_id, nonce, head)?;
+            let sealed = seal_object_head_row(master_key, store_id, nonce, core)?;
             overlay.kv_ops.push(KvWriteOp::Put {
                 ns: NS_OBJECTS,
                 key: object_head_key(dom, obj),
@@ -1310,11 +1520,69 @@ impl LocalNode {
             });
         }
 
-        // Materialize exact non-zero `NS_BLOB_REFCOUNTS` updates in ONE batched `multi_get`.
+        // Materialize fine-grained `NS_OBJECT_GENESIS`, `NS_OBJECT_TIPS`, and `NS_OBJECT_ACTIVE_REFS` writes.
+        for (dom, obj, gid) in overlay.genesis_added {
+            overlay.kv_ops.push(KvWriteOp::Put {
+                ns: NS_OBJECT_GENESIS,
+                key: record_row_key(dom, obj, gid),
+                value: compute_object_genesis_mac(master_key, store_id, dom, obj, gid),
+            });
+        }
+        let mut tips_by_obj: BTreeMap<(AccessDomainId, ObjectId), Vec<(RecordId, bool)>> =
+            BTreeMap::new();
+        for ((dom, obj, rid), present) in overlay.tips {
+            tips_by_obj
+                .entry((dom, obj))
+                .or_default()
+                .push((rid, present));
+            if present {
+                overlay.kv_ops.push(KvWriteOp::Put {
+                    ns: NS_OBJECT_TIPS,
+                    key: record_row_key(dom, obj, rid),
+                    value: compute_object_tip_mac(master_key, store_id, dom, obj, rid),
+                });
+            } else {
+                overlay.kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_OBJECT_TIPS,
+                    key: record_row_key(dom, obj, rid),
+                });
+            }
+        }
+        for ((dom, obj, scope, rid), refs_opt) in overlay.active_refs {
+            let key = object_active_ref_key(dom, obj, scope, rid);
+            match refs_opt {
+                Some(refs) => {
+                    let mut nonce = [0u8; 24];
+                    self.env.fill_random(&mut nonce);
+                    let sealed = seal_active_refs_row(
+                        master_key, store_id, dom, obj, scope, rid, nonce, &refs,
+                    )?;
+                    overlay.kv_ops.push(KvWriteOp::Put {
+                        ns: NS_OBJECT_ACTIVE_REFS,
+                        key,
+                        value: sealed,
+                    });
+                }
+                None => {
+                    overlay.kv_ops.push(KvWriteOp::Delete {
+                        ns: NS_OBJECT_ACTIVE_REFS,
+                        key,
+                    });
+                }
+            }
+        }
+
+        // Materialize exact non-zero `NS_BLOB_REFCOUNTS` + Merkle tree ownership updates.
         overlay.blob_deltas.retain(|_, v| *v != 0);
         if !overlay.blob_deltas.is_empty() {
-            self.append_blob_refcount_kv_ops(&overlay.blob_deltas, &mut overlay.kv_ops)
-                .await?;
+            self.append_blob_refcount_and_tree_kv_ops(
+                &overlay.blob_deltas,
+                &overlay.tree_roots_by_chunk,
+                store_id,
+                master_key,
+                &mut overlay.kv_ops,
+            )
+            .await?;
         }
 
         if !overlay.kv_ops.is_empty() {
@@ -1339,8 +1607,39 @@ impl LocalNode {
                 }
             }
             if let Ok(unlocked) = guard.unlocked_mut() {
-                for (key, head) in overlay.heads {
-                    unlocked.object_cache.insert(key, head);
+                for (key, core) in overlay.cores {
+                    let prev_tips = unlocked
+                        .object_cache
+                        .get(&key)
+                        .and_then(|c| c.small_tips.clone());
+                    let next_small_tips = match prev_tips {
+                        Some(mut tips) => {
+                            if let Some(changes) = tips_by_obj.get(&key) {
+                                for &(rid, present) in changes {
+                                    if present {
+                                        tips.insert(rid);
+                                    } else {
+                                        tips.remove(&rid);
+                                    }
+                                }
+                            }
+                            (tips.len() <= MAX_CACHED_TIPS_PER_OBJECT).then_some(tips)
+                        }
+                        None => {
+                            if core.admitted_count == core.genesis_count {
+                                Some(BTreeSet::from([core.canonical_genesis_id]))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    unlocked.object_cache.insert(
+                        key,
+                        CachedObjectHead {
+                            core,
+                            small_tips: next_small_tips,
+                        },
+                    );
                 }
                 for (key, meta) in overlay.record_metas {
                     unlocked.record_meta_cache.insert(key, meta);
@@ -1353,9 +1652,12 @@ impl LocalNode {
         Ok(())
     }
 
-    async fn append_blob_refcount_kv_ops(
+    async fn append_blob_refcount_and_tree_kv_ops(
         &self,
         deltas: &BTreeMap<(AccessDomainId, BlobChunkId), i64>,
+        tree_roots_by_chunk: &BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef>,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
         kv_ops: &mut Vec<KvWriteOp>,
     ) -> Result<(), NodeError> {
         let keys: Vec<Vec<u8>> = deltas
@@ -1364,7 +1666,12 @@ impl LocalNode {
             .collect();
         let existing_vals = self.store.multi_get(NS_BLOB_REFCOUNTS, &keys).await?;
 
-        for (((&(_dom, _cid), &delta), key), existing_opt) in
+        let mut newly_active_trees: BTreeMap<AccessDomainId, Vec<ManifestBranchRef>> =
+            BTreeMap::new();
+        let mut newly_inactive_trees: BTreeMap<AccessDomainId, Vec<ManifestBranchRef>> =
+            BTreeMap::new();
+
+        for (((&(dom, cid), &delta), key), existing_opt) in
             deltas.iter().zip(keys).zip(existing_vals)
         {
             let cur: u64 = match existing_opt {
@@ -1382,9 +1689,176 @@ impl LocalNode {
                     key,
                     value: encode_u64_meta(next),
                 });
+                if cur == 0
+                    && let Some(root_ref) = tree_roots_by_chunk.get(&(dom, cid))
+                {
+                    newly_active_trees
+                        .entry(dom)
+                        .or_default()
+                        .push(root_ref.clone());
+                }
             } else if cur > 0 {
                 kv_ops.push(KvWriteOp::Delete {
                     ns: NS_BLOB_REFCOUNTS,
+                    key,
+                });
+                if let Some(root_ref) = tree_roots_by_chunk.get(&(dom, cid)) {
+                    newly_inactive_trees
+                        .entry(dom)
+                        .or_default()
+                        .push(root_ref.clone());
+                }
+            }
+        }
+
+        let mut tree_deltas: BTreeMap<(AccessDomainId, BlobChunkId), i64> = BTreeMap::new();
+        for (dom, roots) in newly_active_trees {
+            self.plan_tree_manifest_index_delta(
+                dom,
+                &roots,
+                1,
+                store_id,
+                master_key,
+                &mut tree_deltas,
+                kv_ops,
+            )
+            .await?;
+        }
+        for (dom, roots) in newly_inactive_trees {
+            self.plan_tree_manifest_index_delta(
+                dom,
+                &roots,
+                -1,
+                store_id,
+                master_key,
+                &mut tree_deltas,
+                kv_ops,
+            )
+            .await?;
+        }
+        self.append_tree_blob_owner_kv_ops(&tree_deltas, kv_ops)
+            .await?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tree manifest indexer batches ownership refcount deltas and pending manifest pointers"
+    )]
+    pub(crate) async fn plan_tree_manifest_index_delta(
+        &self,
+        domain: AccessDomainId,
+        roots: &[ManifestBranchRef],
+        sign: i64,
+        store_id: &[u8; 32],
+        master_key: &[u8; 32],
+        tree_deltas: &mut BTreeMap<(AccessDomainId, BlobChunkId), i64>,
+        kv_ops: &mut Vec<KvWriteOp>,
+    ) -> Result<(), NodeError> {
+        let mut stack: Vec<ManifestBranchRef> = roots.to_vec();
+        let mut visited: BTreeSet<BlobChunkId> = BTreeSet::new();
+        while let Some(branch_ref) = stack.pop() {
+            let cid = branch_ref.chunk_id();
+            if !visited.insert(cid) {
+                continue;
+            }
+            if sign < 0 {
+                let pkey = pending_manifest_key(domain, cid);
+                if self
+                    .store
+                    .get(NS_PENDING_MANIFEST_INDEX, &pkey)
+                    .await?
+                    .is_some()
+                {
+                    kv_ops.push(KvWriteOp::Delete {
+                        ns: NS_PENDING_MANIFEST_INDEX,
+                        key: pkey,
+                    });
+                    continue;
+                }
+            }
+            let Some(raw) = self.store.get_blob_chunk(cid).await? else {
+                if sign > 0 {
+                    let mut nonce = [0u8; 24];
+                    self.env.fill_random(&mut nonce);
+                    let sealed = seal_pending_manifest_row(
+                        master_key,
+                        store_id,
+                        domain,
+                        nonce,
+                        &branch_ref,
+                    )?;
+                    kv_ops.push(KvWriteOp::Put {
+                        ns: NS_PENDING_MANIFEST_INDEX,
+                        key: pending_manifest_key(domain, cid),
+                        value: sealed,
+                    });
+                }
+                continue;
+            };
+            let Ok(obj) = CipherObjectV1::from_canonical_bytes(&raw) else {
+                continue;
+            };
+            let Ok(node) = open_manifest_branch(domain, &branch_ref, &obj) else {
+                continue;
+            };
+            match node {
+                ManifestBranchNodeV1::Leaf(chunks) => {
+                    for desc in chunks {
+                        let entry = tree_deltas.entry((domain, desc.chunk_id())).or_insert(0);
+                        *entry = entry.saturating_add(sign);
+                    }
+                }
+                ManifestBranchNodeV1::Internal(children) => {
+                    for child in children {
+                        let entry = tree_deltas.entry((domain, child.chunk_id())).or_insert(0);
+                        *entry = entry.saturating_add(sign);
+                        if !visited.contains(&child.chunk_id()) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn append_tree_blob_owner_kv_ops(
+        &self,
+        deltas: &BTreeMap<(AccessDomainId, BlobChunkId), i64>,
+        kv_ops: &mut Vec<KvWriteOp>,
+    ) -> Result<(), NodeError> {
+        let non_zero: Vec<((AccessDomainId, BlobChunkId), i64)> = deltas
+            .iter()
+            .filter_map(|(&k, &d)| (d != 0).then_some((k, d)))
+            .collect();
+        if non_zero.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<Vec<u8>> = non_zero
+            .iter()
+            .map(|&((dom, cid), _)| tree_blob_owner_key(dom, cid))
+            .collect();
+        let existing_vals = self.store.multi_get(NS_TREE_BLOB_OWNERS, &keys).await?;
+        for (((_, delta), key), existing_opt) in non_zero.into_iter().zip(keys).zip(existing_vals) {
+            let cur: u64 = match existing_opt {
+                Some(raw) => decode_u64_meta(&raw)?,
+                None => 0,
+            };
+            let next = if delta >= 0 {
+                cur.saturating_add(delta.unsigned_abs())
+            } else {
+                cur.saturating_sub(delta.unsigned_abs())
+            };
+            if next > 0 {
+                kv_ops.push(KvWriteOp::Put {
+                    ns: NS_TREE_BLOB_OWNERS,
+                    key,
+                    value: encode_u64_meta(next),
+                });
+            } else if cur > 0 {
+                kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_TREE_BLOB_OWNERS,
                     key,
                 });
             }
@@ -1395,7 +1869,12 @@ impl LocalNode {
 
 #[derive(Default)]
 struct BatchOverlay {
-    heads: BTreeMap<(AccessDomainId, ObjectId), ObjectHeadStateV1>,
+    cores: BTreeMap<(AccessDomainId, ObjectId), ObjectHeadCoreV1>,
+    genesis_added: BTreeSet<(AccessDomainId, ObjectId, RecordId)>,
+    tips: BTreeMap<(AccessDomainId, ObjectId, RecordId), bool>,
+    active_refs:
+        BTreeMap<(AccessDomainId, ObjectId, RefScope, RecordId), Option<Vec<RetentionRef>>>,
+    tree_roots_by_chunk: BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef>,
     record_metas: BTreeMap<(AccessDomainId, ObjectId, RecordId), RecordMetaV1>,
     record_states: BTreeMap<RecordId, (RecordAdmissionState, Option<RefScope>)>,
     blob_deltas: BTreeMap<(AccessDomainId, BlobChunkId), i64>,

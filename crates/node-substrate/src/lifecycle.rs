@@ -11,9 +11,10 @@ use replica_kernel::{
     AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, DeviceId, DeviceIdentity,
     DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
     Ed25519Signature, EndpointId, HandshakeAuth, HandshakeHello, KernelError, LocalWorkEntry,
-    ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
-    RecordId, RecordMetaV1, UserControlOp, UserControlRecordV1, UserControlState, UserId,
-    UserIdentity, VerifiedPeerLink, WireValue, validate_phase_secret,
+    ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope, RetentionRef,
+    UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity, VerifiedPeerLink,
+    WireValue, validate_phase_secret,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -27,14 +28,18 @@ use crate::hal::{
     storage_gate_error_to_hal,
 };
 use crate::store_schema::{
-    BoundedLruCache, CachePolicy, META_KEY_BOOT_EPOCH, META_KEY_KERNEL_STORE_VERSION,
-    META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
-    NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECTS, NS_PENDING_DEPS,
-    NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_USERS,
-    StoredPendingDepV1, StoredRecordRowV1, decode_local_work, decode_u64_meta, domain_control_key,
-    encode_retention_pin, encode_u64_meta, object_head_key, phase_secret_key, record_row_key,
-    seal_device_identity, seal_phase_secret_row, unseal_device_identity, unseal_object_head_row,
-    unseal_phase_secret_row, user_control_key,
+    ALL_KERNEL_NAMESPACES, BoundedLruCache, CachePolicy, META_KEY_BOOT_EPOCH,
+    META_KEY_KERNEL_STORE_VERSION, META_KEY_PHYSICAL_BLOB_BYTES, META_KEY_PHYSICAL_QUOTA_BYTES,
+    META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_KEY_SHARDS,
+    NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS,
+    NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS,
+    NS_RECORD_HEIGHT_INDEX, NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_TREE_BLOB_OWNERS,
+    NS_USERS, StoredPendingDepV1, StoredRecordRowV1, decode_local_work, decode_u64_meta,
+    domain_control_key, encode_retention_pin, encode_u64_meta, object_head_key,
+    parse_object_active_ref_key, phase_secret_key, record_object_prefix, record_row_key,
+    seal_device_identity, seal_phase_secret_row, unseal_active_refs_row, unseal_device_identity,
+    unseal_object_head_row, unseal_phase_secret_row, user_control_key, verify_object_genesis_mac,
+    verify_object_tip_mac,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +80,16 @@ impl std::error::Error for NodeError {}
 pub(crate) type KeyShardRangeIndex =
     BTreeMap<(AccessDomainId, DomainControlId), Vec<(UserId, UserId, u32)>>;
 
+/// Maximum tips cached inline in `UnlockedNodeState::object_cache` per hot object;
+/// objects with more tips stream directly from paginated `NS_OBJECT_TIPS` on disk.
+pub(crate) const MAX_CACHED_TIPS_PER_OBJECT: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedObjectHead {
+    pub(crate) core: ObjectHeadCoreV1,
+    pub(crate) small_tips: Option<BTreeSet<RecordId>>,
+}
+
 /// Active unlocked session state: holds keys, local device identity, active streaming sessions,
 /// dedup index, and bounded LRU read caches. Dropping this struct on `lock()` automatically
 /// zeroizes `master_key` and clears all ephemeral session material.
@@ -86,7 +101,7 @@ pub(crate) struct UnlockedNodeState {
     pub(crate) dedup_index:
         BTreeMap<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
     pub(crate) key_shard_ranges: KeyShardRangeIndex,
-    pub(crate) object_cache: BoundedLruCache<(AccessDomainId, ObjectId), ObjectHeadStateV1>,
+    pub(crate) object_cache: BoundedLruCache<(AccessDomainId, ObjectId), CachedObjectHead>,
     pub(crate) record_meta_cache:
         BoundedLruCache<(AccessDomainId, ObjectId, RecordId), RecordMetaV1>,
 }
@@ -260,7 +275,7 @@ impl LocalNode {
         let is_kernel_store_empty = if stored_kernel_ver.is_none() {
             let one = NonZeroU32::MIN;
             let mut empty = true;
-            for ns in [NS_META, NS_USERS, NS_DOMAINS, NS_OBJECTS] {
+            for &ns in ALL_KERNEL_NAMESPACES {
                 if !store
                     .scan_range(ns, KeyRange { prefix: Vec::new() }, None, one)
                     .await?
@@ -270,6 +285,9 @@ impl LocalNode {
                     empty = false;
                     break;
                 }
+            }
+            if empty && store.has_any_blob_chunks().await? {
+                empty = false;
             }
             empty
         } else {
@@ -309,6 +327,11 @@ impl LocalNode {
                 (arr, false)
             }
             None => {
+                if !is_kernel_store_empty {
+                    return Err(NodeError::Hal(HalError::Corrupt(
+                        "missing META_KEY_STORE_ID on non-empty kernel store".into(),
+                    )));
+                }
                 let mut arr = [0u8; 32];
                 env.fill_random(&mut arr);
                 (arr, true)
@@ -364,17 +387,35 @@ impl LocalNode {
                 gc.restore_retention_pin(pin);
             }
         }
+        // 4. O(1) cold-boot physical blob accounting from persisted `META_KEY_PHYSICAL_BLOB_BYTES`
+        //    (falls back to a one-time paginated metadata scan only if the counter is absent).
+        let (total_physical_blob_bytes, stamp_physical_counter) =
+            match store.get(NS_META, META_KEY_PHYSICAL_BLOB_BYTES).await? {
+                Some(bytes) => (decode_u64_meta(&bytes)?, false),
+                None => {
+                    let bytes = if store.has_any_blob_chunks().await? {
+                        Self::sum_all_blob_chunk_bytes(&store).await?
+                    } else {
+                        0
+                    };
+                    (bytes, true)
+                }
+            };
+        if stamp_physical_counter {
+            boot_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
+                value: encode_u64_meta(total_physical_blob_bytes),
+            });
+        }
         store.commit_batch(boot_ops).await?;
         store.flush_durable().await?;
 
-        // 4. Reconstruct physical chunk accounting & persisted quota (metadata-only scan, zero payload reads).
-        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> =
-            store.list_blob_chunk_sizes().await?.into_iter().collect();
         let persisted_quota = match store.get(NS_META, META_KEY_PHYSICAL_QUOTA_BYTES).await? {
             Some(bytes) => Some(decode_u64_meta(&bytes)?),
             None => None,
         };
-        let mut quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
+        let mut quota = ChunkQuotaLedger::from_total_bytes(total_physical_blob_bytes);
         quota.set_quota(persisted_quota);
 
         let cache_policy = CachePolicy::default();
@@ -661,12 +702,15 @@ impl LocalNode {
             }
         }
 
-        let chunk_physical_sizes: BTreeMap<BlobChunkId, u64> = self
-            .store
-            .list_blob_chunk_sizes()
-            .await?
-            .into_iter()
-            .collect();
+        let total_physical_blob_bytes = Self::sum_all_blob_chunk_bytes(&self.store).await?;
+        self.store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_PHYSICAL_BLOB_BYTES.to_vec(),
+                value: encode_u64_meta(total_physical_blob_bytes),
+            }])
+            .await?;
+        self.store.flush_durable().await?;
         let effective_quota = match self
             .store
             .get(NS_META, META_KEY_PHYSICAL_QUOTA_BYTES)
@@ -675,7 +719,7 @@ impl LocalNode {
             Some(bytes) => Some(decode_u64_meta(&bytes)?),
             None => prev_quota_limit,
         };
-        let mut rebuilt_quota = ChunkQuotaLedger::from_existing(chunk_physical_sizes);
+        let mut rebuilt_quota = ChunkQuotaLedger::from_total_bytes(total_physical_blob_bytes);
         rebuilt_quota.set_quota(effective_quota);
 
         {
@@ -775,17 +819,39 @@ impl LocalNode {
         Ok(out)
     }
 
-    pub(crate) async fn load_object_head_cached(
+    pub(crate) async fn sum_all_blob_chunk_bytes(
+        store: &Arc<dyn RawStorePort>,
+    ) -> Result<u64, NodeError> {
+        let mut total = 0u64;
+        let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(1023);
+        loop {
+            let (entries, next) = store
+                .list_blob_chunks_page(cursor, page_limit)
+                .await?
+                .into_parts();
+            for (_, sz) in entries {
+                total = total.saturating_add(sz);
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn load_object_core_cached(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> Result<Option<ObjectHeadStateV1>, NodeError> {
+    ) -> Result<Option<ObjectHeadCoreV1>, NodeError> {
         let (store_id, master_key) = {
             let mut guard = self.lock_inner()?;
             let store_id = guard.store_id;
             let unlocked = guard.unlocked_mut()?;
             if let Some(hit) = unlocked.object_cache.get(&(domain, object)) {
-                return Ok(Some(hit.clone()));
+                return Ok(Some(hit.core.clone()));
             }
             (store_id, unlocked.master_key.clone())
         };
@@ -796,9 +862,214 @@ impl LocalNode {
         let head = unseal_object_head_row(&master_key, &store_id, domain, object, &raw)?;
         let mut guard = self.lock_inner()?;
         if let Ok(unlocked) = guard.unlocked_mut() {
-            unlocked.object_cache.insert((domain, object), head.clone());
+            unlocked.object_cache.insert(
+                (domain, object),
+                CachedObjectHead {
+                    core: head.clone(),
+                    small_tips: None,
+                },
+            );
         }
         Ok(Some(head))
+    }
+
+    pub(crate) async fn load_object_active_refs_verified(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<BTreeMap<(RefScope, RecordId), Vec<RetentionRef>>, NodeError> {
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        let prefix = record_object_prefix(domain, object);
+        let mut out = BTreeMap::new();
+        let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(255);
+        loop {
+            let (entries, next) = self
+                .store
+                .scan_range(
+                    NS_OBJECT_ACTIVE_REFS,
+                    KeyRange {
+                        prefix: prefix.clone(),
+                    },
+                    cursor,
+                    page_limit,
+                )
+                .await?
+                .into_parts();
+            for (k, raw) in entries {
+                let (d, o, scope, rid) = parse_object_active_ref_key(&k)?;
+                if d != domain || o != object {
+                    return Err(NodeError::Hal(HalError::Corrupt(
+                        "corrupt object active refs prefix binding".into(),
+                    )));
+                }
+                let refs = unseal_active_refs_row(
+                    &master_key,
+                    &store_id,
+                    domain,
+                    object,
+                    scope,
+                    rid,
+                    &raw,
+                )?;
+                out.insert((scope, rid), refs);
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Streams live blob chunks, manifest roots, and same-domain object references for `(domain, object)`
+    /// directly from paginated `NS_OBJECT_ACTIVE_REFS` rows (zero monolithic head decode).
+    pub(crate) async fn load_object_live_refs_for_gc(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<
+        Option<(
+            BTreeSet<BlobChunkId>,
+            Vec<ManifestBranchRef>,
+            BTreeSet<ObjectId>,
+        )>,
+        NodeError,
+    > {
+        if self
+            .load_object_core_cached(domain, object)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        let prefix = record_object_prefix(domain, object);
+        let mut chunks = BTreeSet::new();
+        let mut roots = Vec::new();
+        let mut objects = BTreeSet::new();
+        let mut cursor = None;
+        let page_limit = NonZeroU32::MIN.saturating_add(255);
+        loop {
+            let (entries, next) = self
+                .store
+                .scan_range(
+                    NS_OBJECT_ACTIVE_REFS,
+                    KeyRange {
+                        prefix: prefix.clone(),
+                    },
+                    cursor,
+                    page_limit,
+                )
+                .await?
+                .into_parts();
+            for (k, raw) in entries {
+                let (d, o, scope, rid) = parse_object_active_ref_key(&k)?;
+                if d != domain || o != object {
+                    return Err(NodeError::Hal(HalError::Corrupt(
+                        "corrupt object active refs prefix binding".into(),
+                    )));
+                }
+                let refs = unseal_active_refs_row(
+                    &master_key,
+                    &store_id,
+                    domain,
+                    object,
+                    scope,
+                    rid,
+                    &raw,
+                )?;
+                for r in refs {
+                    match r {
+                        RetentionRef::Blob(blob) => {
+                            chunks.extend(blob.chunk_ids());
+                            if let Some(root) = blob.tree_root() {
+                                roots.push(root.clone());
+                            }
+                        }
+                        RetentionRef::Object {
+                            domain: ref_dom,
+                            object: ref_obj,
+                        } if ref_dom == domain => {
+                            objects.insert(ref_obj);
+                        }
+                        RetentionRef::Object { .. } => {}
+                    }
+                }
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(Some((chunks, roots, objects)))
+    }
+
+    pub(crate) async fn load_object_head_cached(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Option<ObjectHeadStateV1>, NodeError> {
+        let Some(core) = self.load_object_core_cached(domain, object).await? else {
+            return Ok(None);
+        };
+        let (store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let unlocked = guard.unlocked()?;
+            (guard.store_id, unlocked.master_key.clone())
+        };
+        let prefix = record_object_prefix(domain, object);
+
+        let mut genesis_record_ids = BTreeSet::new();
+        for (k, raw) in
+            Self::scan_prefix_all(&self.store, NS_OBJECT_GENESIS, prefix.clone()).await?
+        {
+            if k.len() != 96 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt object genesis key length".into(),
+                )));
+            }
+            let mut rid_bytes = [0u8; 32];
+            rid_bytes.copy_from_slice(&k[64..96]);
+            let rid = RecordId::from_bytes(rid_bytes);
+            verify_object_genesis_mac(&master_key, &store_id, domain, object, rid, &raw)?;
+            genesis_record_ids.insert(rid);
+        }
+
+        let mut tips = BTreeSet::new();
+        for (k, raw) in Self::scan_prefix_all(&self.store, NS_OBJECT_TIPS, prefix).await? {
+            if k.len() != 96 {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt object tip key length".into(),
+                )));
+            }
+            let mut rid_bytes = [0u8; 32];
+            rid_bytes.copy_from_slice(&k[64..96]);
+            let rid = RecordId::from_bytes(rid_bytes);
+            verify_object_tip_mac(&master_key, &store_id, domain, object, rid, &raw)?;
+            tips.insert(rid);
+        }
+
+        let active_refs = self
+            .load_object_active_refs_verified(domain, object)
+            .await?;
+        Ok(Some(ObjectHeadStateV1 {
+            domain: core.domain,
+            object: core.object,
+            genesis: core.genesis,
+            genesis_record_ids,
+            tips,
+            active_refs,
+            admitted_count: core.admitted_count,
+        }))
     }
 
     pub(crate) async fn load_record_row_verified(
@@ -1299,9 +1570,15 @@ impl LocalNode {
             NS_DOMAINS,
             NS_PHASE_SECRETS,
             NS_OBJECTS,
+            NS_OBJECT_GENESIS,
+            NS_OBJECT_TIPS,
+            NS_OBJECT_ACTIVE_REFS,
             NS_RECORDS,
+            NS_RECORD_HEIGHT_INDEX,
             NS_PHASE_RECORDS,
             NS_BLOB_REFCOUNTS,
+            NS_TREE_BLOB_OWNERS,
+            NS_PENDING_MANIFEST_INDEX,
             NS_KEY_SHARDS,
         ] {
             for (k, _) in Self::scan_prefix_all(&self.store, ns, prefix.clone()).await? {

@@ -681,6 +681,26 @@ impl RawStorePort for InMemoryRawStore {
         })
     }
 
+    fn blob_chunk_sizes(
+        &self,
+        ids: &[BlobChunkId],
+    ) -> HalFuture<'_, Result<BTreeMap<BlobChunkId, u64>, HalError>> {
+        let ids = ids.to_vec();
+        Box::pin(async move {
+            let st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            let mut out = BTreeMap::new();
+            for id in ids {
+                if let Some(raw) = st.live.blobs.get(&id) {
+                    out.insert(id, raw.len() as u64);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
         let ids = ids.to_vec();
         Box::pin(async move {
