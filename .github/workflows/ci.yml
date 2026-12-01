@@ -210,8 +210,7 @@ jobs:
           cargo fetch --locked
           cargo deny --offline --locked check bans licenses sources
           ast-grep scan
-          node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
-          node verification/static-lint/check.mjs
+          node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs
 
       - name: Run Rust clippy, workspace tests, and fuzz target compile check
         shell: bash

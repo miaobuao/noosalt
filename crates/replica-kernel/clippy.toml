@@ -1,0 +1,22 @@
+disallowed-methods = [
+  { path = "std::mem::forget", reason = "Bypasses Drop/ZeroizeOnDrop and cleanup invariants." },
+  { path = "std::time::SystemTime::now", reason = "Pure deterministic crate must never read wall clocks." },
+  { path = "std::time::Instant::now", reason = "Pure deterministic crate must never read monotonic clocks." },
+  { path = "std::env::var", reason = "Pure deterministic crate must never read ambient environment." },
+  { path = "std::env::var_os", reason = "Pure deterministic crate must never read ambient environment." },
+  { path = "std::fs::read", reason = "Pure deterministic crate must perform zero filesystem IO." },
+  { path = "std::fs::write", reason = "Pure deterministic crate must perform zero filesystem IO." },
+]
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order." },
+  { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order." },
+  { path = "std::time::SystemTime", reason = "Pure deterministic crate must never depend on wall clocks." },
+  { path = "std::time::Instant", reason = "Pure deterministic crate must never depend on clocks." },
+  { path = "std::fs::File", reason = "Pure deterministic crate must perform zero filesystem IO." },
+  { path = "std::net::TcpStream", reason = "Pure deterministic crate must perform zero network IO." },
+  { path = "std::net::UdpSocket", reason = "Pure deterministic crate must perform zero network IO." },
+  { path = "std::process::Command", reason = "Pure deterministic crate must never spawn processes." },
+]
+disallowed-macros = [
+  { path = "std::dbg", reason = "Debug macro must not remain in repository code." },
+]
