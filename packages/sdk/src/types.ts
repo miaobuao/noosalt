@@ -1491,6 +1491,13 @@ export interface SpawnProcessOptions extends CallOptions {
 
 export interface ShellExecOptions extends CallOptions {
   readOnly?: boolean;
+  /**
+   * Optional list of VFS subtree roots visible to this shell invocation.
+   * When provided, the kernel forks a strictly scoped child namespace containing
+   * only mounts at or sliced beneath these roots; sibling paths outside these
+   * roots do not exist in the shell namespace.
+   */
+  allowedRoots?: string[];
 }
 
 export type SaveAsContent =

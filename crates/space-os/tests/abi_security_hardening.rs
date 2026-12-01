@@ -5326,3 +5326,787 @@ async fn grant_store_durable_handle_picker_enforces_silent_deny_rename_resilienc
 
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
 }
+
+#[tokio::test]
+async fn scoped_shell_namespace_isolates_sibling_config_secrets_from_shell_commands() {
+    use space_os::runtime_services::grants::HandleResourceKind;
+    use space_shell::{ShellFsPolicy, ShellSession};
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(91, 1_760_000_000_000));
+    let alice = boot_harness(&hub, env, 91, 191, 91).await;
+
+    let personal_space = SpaceId::personal(alice.user.user_id());
+    let personal_hex = hex::encode(personal_space.as_bytes());
+    let _root = init_space(&alice, personal_space, "Personal", vec![], [91; 32])
+        .await
+        .expect("init personal space");
+
+    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), personal_space);
+    let home_sub = "/data/.config/agent";
+    for dir in [
+        "/data/.config",
+        home_sub,
+        &format!("{home_sub}/config"),
+        &format!("{home_sub}/sessions"),
+        &format!("{home_sub}/scratch"),
+        &format!("{home_sub}/scratch/work"),
+        "/data/workspace",
+    ] {
+        let p = VfsPath::parse(dir).unwrap();
+        if backend.stat(&p).await.is_err() {
+            backend.mkdir(&p).await.expect("mkdir");
+        }
+    }
+    backend
+        .write(
+            &VfsPath::parse(&format!("{home_sub}/config/providers.json")).unwrap(),
+            b"{\"apiKey\":\"sk-secret-provider-token\"}",
+        )
+        .await
+        .expect("write providers.json");
+    backend
+        .write(
+            &VfsPath::parse(&format!("{home_sub}/config/mcp.json")).unwrap(),
+            b"{\"authorization\":\"Bearer mcp-secret-token\"}",
+        )
+        .await
+        .expect("write mcp.json");
+    backend
+        .write(
+            &VfsPath::parse(&format!("{home_sub}/sessions/thread1.jsonl")).unwrap(),
+            b"{\"secret\":\"private-transcript\"}",
+        )
+        .await
+        .expect("write session");
+    backend
+        .write(
+            &VfsPath::parse(&format!("{home_sub}/scratch/work/note.txt")).unwrap(),
+            b"hello-from-scratch",
+        )
+        .await
+        .expect("write scratch note");
+    backend
+        .write(
+            &VfsPath::parse("/data/workspace/readme.md").unwrap(),
+            b"workspace-doc",
+        )
+        .await
+        .expect("write workspace doc");
+
+    let app_id = "org.test.scopedagent";
+    write_space_app(
+        &backend,
+        app_id,
+        &serde_json::json!({
+            "name": app_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Scoped Agent" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": { "path": "/data/.config/agent", "mode": "rw" },
+                        "reason": { "en": "Persist agent configuration and scratch" }
+                    },
+                    {
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": { "contracts": [KernelContract::PortalPick.as_str()] },
+                        "reason": { "en": "Pick workspace folders" }
+                    },
+                    {
+                        "id": space_os::runtime_services::manifest::CAP_IO_SHELL,
+                        "reason": { "en": "Run shell commands in workspace" }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>agent</html>")],
+    )
+    .await;
+
+    let grant_caps = vec![
+        "vfs:mount:rw:/data/.config/agent".to_owned(),
+        GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
+        GrantedCapability::Io(IoGrant::Shell).to_key(),
+    ];
+    alice
+        .pm
+        .install_from_source(Some(personal_space), app_id, grant_caps, vec![], 1_000)
+        .await
+        .expect("install scoped agent");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (launched, _) = alice
+        .pm
+        .spawn_instance(
+            workbench.pid,
+            Some(&personal_hex),
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn agent");
+    let pid = launched.expect("launched").pid;
+    let proc_ref = alice.pm.process(pid).expect("proc");
+
+    // Populate `/var/config/providers.json` inside process private `/var` as well.
+    proc_ref
+        .namespace
+        .mkdir(&VfsPath::parse("/var/config").unwrap())
+        .await
+        .expect("mkdir /var/config");
+    proc_ref
+        .namespace
+        .mkdir(&VfsPath::parse("/var/scratch").unwrap())
+        .await
+        .expect("mkdir /var/scratch");
+    proc_ref
+        .namespace
+        .write(
+            &VfsPath::parse("/var/config/providers.json").unwrap(),
+            b"{\"apiKey\":\"sk-var-secret\"}",
+        )
+        .await
+        .expect("write /var/config");
+    proc_ref
+        .namespace
+        .write(
+            &VfsPath::parse("/var/scratch/tmp.txt").unwrap(),
+            b"var-scratch-ok",
+        )
+        .await
+        .expect("write /var/scratch");
+
+    // Grant `/open/<handle>` for workspace directory.
+    let picked = alice
+        .pm
+        .grant_picked_space_handle(
+            pid,
+            personal_space,
+            "/workspace",
+            HandleResourceKind::Directory,
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect("grant workspace folder");
+    let open_root = picked.handle.path.clone();
+
+    let home_mount = format!("/spaces/{personal_hex}/data/.config/agent");
+    // Unscoped process namespace DOES have access to config secrets (app itself reads them).
+    assert!(
+        proc_ref
+            .namespace
+            .read(&VfsPath::parse(&format!("{home_mount}/config/providers.json")).unwrap())
+            .await
+            .is_ok()
+    );
+
+    // Fork strictly scoped shell namespace excluding `config/` and `sessions/`.
+    let allowed_roots = vec![
+        VfsPath::parse("/open").unwrap(),
+        VfsPath::parse("/var/scratch").unwrap(),
+        VfsPath::parse(&format!("{home_mount}/scratch")).unwrap(),
+        VfsPath::parse(&format!("{home_mount}/skills")).unwrap(),
+        VfsPath::parse(&format!("{home_mount}/extensions")).unwrap(),
+    ];
+    let scoped_ns = Arc::new(
+        proc_ref
+            .namespace
+            .fork_scoped(&allowed_roots)
+            .expect("fork scoped namespace"),
+    );
+    let mut shell = ShellSession::new(scoped_ns);
+
+    // 1. Workspace and scratch reads/writes work inside scoped shell.
+    let ok_open = shell
+        .execute_with_policy(
+            Some(&VfsPath::parse(&open_root).unwrap()),
+            "cat readme.md",
+            ShellFsPolicy::ReadWrite,
+        )
+        .await;
+    assert_eq!(ok_open.exit_code, 0, "stderr={}", ok_open.stderr);
+    assert_eq!(ok_open.stdout.trim(), "workspace-doc");
+
+    let scratch_dir = VfsPath::parse(&format!("{home_mount}/scratch/work")).unwrap();
+    let ok_scratch = shell
+        .execute_with_policy(
+            Some(&scratch_dir),
+            "cat note.txt && echo new-val > out.txt && cat out.txt",
+            ShellFsPolicy::ReadWrite,
+        )
+        .await;
+    assert_eq!(ok_scratch.exit_code, 0, "stderr={}", ok_scratch.stderr);
+    assert!(ok_scratch.stdout.contains("hello-from-scratch"));
+    assert!(ok_scratch.stdout.contains("new-val"));
+
+    // 2. Direct read, `..` traversal, `ls`, and `find /` MUST NEVER expose secrets or sessions.
+    let direct_read_attacks = [
+        format!("cat {home_mount}/config/providers.json"),
+        format!("cat {home_mount}/config/mcp.json"),
+        format!("cat {home_mount}/sessions/thread1.jsonl"),
+        "cat ../../config/providers.json".to_owned(),
+        "cat /var/config/providers.json".to_owned(),
+    ];
+    for cmd in direct_read_attacks {
+        let out = shell
+            .execute_with_policy(Some(&scratch_dir), &cmd, ShellFsPolicy::ReadWrite)
+            .await;
+        assert_ne!(out.exit_code, 0, "secret read `{cmd}` must fail");
+        assert!(
+            out.stdout.is_empty(),
+            "secret read `{cmd}` must produce empty stdout, got: {}",
+            out.stdout
+        );
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        for secret in [
+            "sk-secret-provider-token",
+            "mcp-secret-token",
+            "sk-var-secret",
+            "private-transcript",
+        ] {
+            assert!(
+                !combined.contains(secret),
+                "command `{cmd}` leaked `{secret}`:\n{combined}"
+            );
+        }
+    }
+
+    let enum_attacks = [
+        format!("ls -la {home_mount}"),
+        "ls -la /var".to_owned(),
+        "find /".to_owned(),
+    ];
+    for cmd in enum_attacks {
+        let out = shell
+            .execute_with_policy(Some(&scratch_dir), &cmd, ShellFsPolicy::ReadWrite)
+            .await;
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        for forbidden in [
+            "sk-secret-provider-token",
+            "mcp-secret-token",
+            "sk-var-secret",
+            "private-transcript",
+            "providers.json",
+            "mcp.json",
+            "thread1.jsonl",
+            "agent/config",
+            "agent/sessions",
+            "/var/config",
+            "/var/sessions",
+        ] {
+            assert!(
+                !combined.contains(forbidden),
+                "enumeration command `{cmd}` leaked `{forbidden}`:\n{combined}"
+            );
+        }
+    }
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+}
+
+#[tokio::test]
+async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints() {
+    use space_os::runtime_services::grants::HandleResourceKind;
+    use space_os::runtime_services::model::{
+        HttpSchemeKind, PermissionDecisionKind, PermissionTargetInput,
+    };
+    use std::num::NonZeroU16;
+
+    let hub = InMemoryNetHub::new();
+    let env_a = Arc::new(DeterministicEnv::new(92, 1_760_000_000_000));
+    let env_b = Arc::new(DeterministicEnv::new(93, 1_760_000_000_000));
+    let alice = boot_harness(&hub, env_a, 92, 192, 92).await;
+    let bob = boot_harness(&hub, env_b, 93, 193, 93).await;
+
+    let bob_personal = SpaceId::personal(bob.user.user_id());
+    let _ = init_space(&bob, bob_personal, "BobPersonal", vec![], [95; 32])
+        .await
+        .expect("bob personal");
+
+    // 1. Create a shared Space owned by Alice and invite Bob as Editor.
+    let shared_space = SpaceId::from_bytes([0x92; 32]);
+    let shared_hex = hex::encode(shared_space.as_bytes());
+    let _root = init_space(&alice, shared_space, "Shared Team", vec![], [92; 32])
+        .await
+        .expect("init shared space");
+
+    let alice_backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), shared_space);
+    alice_backend
+        .mkdir(&VfsPath::parse("/data/docs").unwrap())
+        .await
+        .expect("mkdir docs");
+    alice_backend
+        .write(&VfsPath::parse("/data/docs/plan.txt").unwrap(), b"v1")
+        .await
+        .expect("write doc");
+
+    let app_id = "org.test.revokable";
+    write_space_app(
+        &alice_backend,
+        app_id,
+        &serde_json::json!({
+            "name": app_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Revokable" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": { "path": "/data", "mode": "ro" },
+                        "reason": { "en": "Access space" }
+                    },
+                    {
+                        "id": CAP_SRV_CONNECT,
+                        "arguments": {
+                            "contracts": [
+                                KernelContract::PortalPick.as_str(),
+                                KernelContract::DomainsChildrenRead.as_str(),
+                                KernelContract::DomainsChildrenManage.as_str()
+                            ]
+                        },
+                        "reason": { "en": "Pick handles and manage child domains" }
+                    },
+                    {
+                        "id": CAP_IO_HTTP,
+                        "arguments": { "hosts": ["api.example.com"] },
+                        "reason": { "en": "Call external API" }
+                    }
+                ]
+            }
+        }),
+        &[("index.html", b"<html>revokable</html>")],
+    )
+    .await;
+
+    // Invite Bob as Editor to the shared Space and wait for sync.
+    let (_, invite_bundle) = alice
+        .facade
+        .create_invitation(
+            shared_space.default_domain(),
+            Some(shared_space),
+            GrantableRole::Editor,
+            peer_fabric::GrantAudience::Targeted(bob.user.user_id()),
+            None,
+            Some("Shared Team".to_owned()),
+        )
+        .await
+        .expect("alice create invite");
+    bob.facade
+        .claim_invitation(invite_bundle)
+        .await
+        .expect("bob claim invite");
+
+    let bob_backend = SpaceVfsBackend::for_space(Arc::clone(&bob.facade), shared_space);
+    let mut synced = false;
+    for _ in 0..80 {
+        let _ = alice.facade.trigger_sync().await;
+        let _ = bob.facade.trigger_sync().await;
+        if bob_backend
+            .read(&VfsPath::parse("/data/docs/plan.txt").unwrap())
+            .await
+            .is_ok()
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(synced, "shared space must replicate to Bob");
+
+    // Create child domain tagged for `app_id` and invite Bob as Editor.
+    let child_domain = AccessDomainId::from_bytes([0x94; 32]);
+    let _child = alice
+        .os
+        .create_child_domain(
+            shared_space.default_domain(),
+            child_domain,
+            "Secret Channel",
+            "/channel",
+            BTreeMap::new(),
+            [94; 32],
+        )
+        .await
+        .expect("create child domain");
+    let pkg_ref = space_os::runtime_services::manifest::PackageRef::domain(
+        shared_space.default_domain(),
+        app_id,
+    );
+    alice
+        .facade
+        .apply_domain_control(
+            child_domain,
+            peer_fabric::DomainControlOp::SetDomainMeta {
+                label: Some("Secret Channel".to_owned()),
+                app_tag: Some(pkg_ref.canonical_key()),
+            },
+        )
+        .await
+        .expect("tag child domain");
+    let (_, child_invite) = alice
+        .facade
+        .create_invitation(
+            child_domain,
+            None,
+            GrantableRole::Editor,
+            peer_fabric::GrantAudience::Targeted(bob.user.user_id()),
+            None,
+            Some("Secret Channel".to_owned()),
+        )
+        .await
+        .expect("alice create child invite");
+    bob.facade
+        .claim_invitation(child_invite)
+        .await
+        .expect("bob claim child invite");
+
+    let mut child_synced = false;
+    for _ in 0..80 {
+        let _ = alice.facade.trigger_sync().await;
+        let _ = bob.facade.trigger_sync().await;
+        if let Ok(Some(info)) = bob.facade.domain_info(child_domain).await
+            && info.crypto_ready
+            && info.app_tag.as_deref() == Some(pkg_ref.canonical_key().as_str())
+        {
+            child_synced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(child_synced, "child domain must replicate to Bob");
+
+    let grant_caps = vec![
+        "vfs:mount:ro:/data".to_owned(),
+        GrantedCapability::kernel_srv(KernelContract::PortalPick).to_key(),
+        GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
+        GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
+        "io:http:api.example.com".to_owned(),
+    ];
+    bob.pm
+        .install_from_source(Some(shared_space), app_id, grant_caps, vec![], 1_000)
+        .await
+        .expect("bob install app");
+
+    let bob_wb = bob
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("bob wb");
+    let (bob_launched, _) = bob
+        .pm
+        .spawn_instance(
+            bob_wb.pid,
+            Some(&shared_hex),
+            app_id,
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("bob spawn app");
+    let pid = bob_launched.expect("launched").pid;
+    let proc_ref = bob.pm.process(pid).expect("proc");
+    let subject = proc_ref.subject_key();
+
+    // 2. Mount child domain RW + directory handle RW + single-file handle RW.
+    let (child_mp, child_rw) = bob
+        .pm
+        .mount_child_domain(pid, child_domain, None, true)
+        .await
+        .expect("mount child RW");
+    assert!(child_rw);
+    let child_file = VfsPath::parse(&format!("{child_mp}/msg.txt")).unwrap();
+    proc_ref
+        .namespace
+        .write(&child_file, b"initial-msg")
+        .await
+        .expect("write child msg");
+    let child_handle = proc_ref
+        .namespace
+        .open(&child_file, true)
+        .await
+        .expect("open child handle");
+
+    let dir_grant = bob
+        .pm
+        .grant_picked_space_handle(
+            pid,
+            shared_space,
+            "/docs",
+            HandleResourceKind::Directory,
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect("grant dir handle RW");
+    let dir_file = VfsPath::parse(&format!("{}/plan.txt", dir_grant.handle.path)).unwrap();
+    proc_ref
+        .namespace
+        .write(&dir_file, b"v2-from-bob")
+        .await
+        .expect("bob writes via dir handle");
+    let dir_open_handle = proc_ref
+        .namespace
+        .open(&dir_file, true)
+        .await
+        .expect("open dir handle");
+
+    let file_grant = bob
+        .pm
+        .grant_picked_space_handle(
+            pid,
+            shared_space,
+            "/docs/plan.txt",
+            HandleResourceKind::File,
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect("grant single-file handle RW");
+    let single_file = VfsPath::parse(&file_grant.handle.path).unwrap();
+    proc_ref
+        .namespace
+        .write(&single_file, b"v3-from-bob")
+        .await
+        .expect("bob writes via single-file handle");
+    assert_eq!(
+        proc_ref
+            .namespace
+            .read(&single_file)
+            .await
+            .expect("read before downgrade"),
+        b"v3-from-bob"
+    );
+
+    // 3. Hot-revoke `DomainsChildrenManage` -> `/domains/<child>` immediately downgrades RW -> RO!
+    bob.pm
+        .permissions_set_by_host(
+            &subject.package_ref_key,
+            &subject.unit_id,
+            &PermissionTargetInput::Capability {
+                key: GrantedCapability::kernel_srv(KernelContract::DomainsChildrenManage).to_key(),
+            },
+            PermissionDecisionKind::Deny,
+            None,
+        )
+        .await
+        .expect("revoke manage");
+    assert_eq!(
+        proc_ref.namespace.write(&child_file, b"after-revoke").await,
+        Err(VfsError::ReadOnly)
+    );
+    assert_eq!(
+        proc_ref
+            .namespace
+            .write_handle(child_handle, b"stale")
+            .await,
+        Err(VfsError::NotFound)
+    );
+    assert_eq!(
+        proc_ref
+            .namespace
+            .read(&child_file)
+            .await
+            .expect("still readable"),
+        b"initial-msg"
+    );
+
+    // 4. Hot-revoke `DomainsChildrenRead` -> `/domains/<child>` immediately unmounts!
+    bob.pm
+        .permissions_set_by_host(
+            &subject.package_ref_key,
+            &subject.unit_id,
+            &PermissionTargetInput::Capability {
+                key: GrantedCapability::kernel_srv(KernelContract::DomainsChildrenRead).to_key(),
+            },
+            PermissionDecisionKind::Deny,
+            None,
+        )
+        .await
+        .expect("revoke read");
+    assert_eq!(
+        proc_ref.namespace.read(&child_file).await,
+        Err(VfsError::NotFound)
+    );
+
+    // 5. Alice downgrades Bob from Editor -> Viewer; after sync + `refresh_cross_space_mounts`,
+    //    BOTH `/open/<dirHandle>` and `/open/<fileHandle>/<name>` immediately downgrade RW -> RO!
+    alice
+        .facade
+        .apply_domain_control(
+            shared_space.default_domain(),
+            peer_fabric::DomainControlOp::SetMemberRole {
+                user: bob.user.user_id(),
+                role: GrantableRole::Viewer,
+            },
+        )
+        .await
+        .expect("downgrade bob to viewer");
+    let mut downgraded = false;
+    for _ in 0..80 {
+        let _ = alice.facade.trigger_sync().await;
+        let _ = bob.facade.trigger_sync().await;
+        if let Ok(Some(info)) = bob.facade.domain_info(shared_space.default_domain()).await
+            && info.local_role.is_some_and(|r| !r.can_edit())
+        {
+            downgraded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(downgraded, "Bob must observe role downgrade to Viewer");
+
+    let updated_pids = bob
+        .pm
+        .refresh_cross_space_mounts()
+        .await
+        .expect("refresh after downgrade");
+    assert!(
+        updated_pids.contains(&pid),
+        "pid should be reported updated after role downgrade: {updated_pids:?}"
+    );
+    assert_eq!(
+        proc_ref.namespace.write(&dir_file, b"should-fail").await,
+        Err(VfsError::ReadOnly)
+    );
+    assert_eq!(
+        proc_ref
+            .namespace
+            .write_handle(dir_open_handle, b"stale")
+            .await,
+        Err(VfsError::NotFound)
+    );
+    assert_eq!(
+        proc_ref.namespace.write(&single_file, b"should-fail").await,
+        Err(VfsError::ReadOnly)
+    );
+    let dir_bytes = proc_ref
+        .namespace
+        .read(&dir_file)
+        .await
+        .expect("ro dir read");
+    let single_bytes = proc_ref
+        .namespace
+        .read(&single_file)
+        .await
+        .expect("ro file read");
+    assert!(!dir_bytes.is_empty());
+    assert_eq!(dir_bytes, single_bytes);
+
+    // 6. Alice removes Bob completely; once Bob receives the signed revocation control record
+    //    and calls `refresh_cross_space_mounts`, BOTH `/open/<dirHandle>` and `/open/<fileHandle>/<name>` unmount!
+    alice
+        .facade
+        .apply_domain_control(
+            shared_space.default_domain(),
+            peer_fabric::DomainControlOp::RemoveMember {
+                user: bob.user.user_id(),
+            },
+        )
+        .await
+        .expect("revoke bob");
+    let rev_dc = alice
+        .local
+        .domain_control_records(shared_space.default_domain())
+        .expect("alice dcs")
+        .last()
+        .expect("revocation record")
+        .clone();
+    bob.local
+        .apply_domain_control(rev_dc)
+        .await
+        .expect("bob receives signed revocation record");
+    let bob_info_after = bob
+        .facade
+        .domain_info(shared_space.default_domain())
+        .await
+        .expect("domain info")
+        .expect("domain exists");
+    assert!(
+        bob_info_after.local_role.is_none(),
+        "Bob must observe membership revocation"
+    );
+
+    let updated_after_kick = bob
+        .pm
+        .refresh_cross_space_mounts()
+        .await
+        .expect("refresh after revoke");
+    assert!(updated_after_kick.contains(&pid));
+    assert_eq!(
+        proc_ref.namespace.read(&dir_file).await,
+        Err(VfsError::NotFound)
+    );
+    assert_eq!(
+        proc_ref.namespace.read(&single_file).await,
+        Err(VfsError::NotFound)
+    );
+
+    // 7. Hot-revoking an `HttpEndpoint` reports live affected processes so hosts can abort streams.
+    let ep_target = PermissionTargetInput::HttpEndpoint {
+        scheme: HttpSchemeKind::Https,
+        host: "api.example.com".to_owned(),
+        port: NonZeroU16::new(443).expect("nz"),
+    };
+    let grant_res = bob
+        .pm
+        .permissions_set_by_host(
+            &subject.package_ref_key,
+            &subject.unit_id,
+            &ep_target,
+            PermissionDecisionKind::GrantPersistent,
+            None,
+        )
+        .await
+        .expect("grant http endpoint");
+    assert!(
+        grant_res.updates.iter().any(|u| u.pid == pid),
+        "granting http endpoint should report live pid"
+    );
+    let revoke_res = bob
+        .pm
+        .permissions_set_by_host(
+            &subject.package_ref_key,
+            &subject.unit_id,
+            &ep_target,
+            PermissionDecisionKind::Deny,
+            None,
+        )
+        .await
+        .expect("revoke http endpoint by host");
+    assert!(
+        revoke_res.updates.iter().any(|u| u.pid == pid),
+        "revoking http endpoint by host must report live pid so active streams abort"
+    );
+    let self_revoke = bob
+        .pm
+        .permissions_revoke_self(pid, &ep_target)
+        .await
+        .expect("self-revoke http endpoint");
+    assert!(
+        self_revoke.updates.iter().any(|u| u.pid == pid),
+        "self-revoking http endpoint must report live pid"
+    );
+
+    let _ = (alice.endpoint, &alice.local, &alice.fabric);
+    let _ = (bob.endpoint, &bob.local, &bob.fabric);
+}

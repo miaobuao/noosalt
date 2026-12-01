@@ -221,6 +221,290 @@ impl ProcessManager {
             }
         }
 
+        // Reconcile mounted child domains (`/domains/*`) against live capability & membership.
+        if self.reconcile_process_child_domain_mounts(proc_ref).await? {
+            changed = true;
+        }
+        // Reconcile mounted Space handles (`/open/*`) against live domain access & role.
+        if self.reconcile_process_open_handle_mounts(proc_ref).await? {
+            changed = true;
+        }
+
+        Ok(changed)
+    }
+
+    async fn reconcile_process_child_domain_mounts(
+        &self,
+        proc_ref: &AppProcess,
+    ) -> Result<bool, VfsError> {
+        if proc_ref.namespace.is_invalidated() {
+            return Ok(false);
+        }
+        let existing_domains: Vec<(String, AccessDomainId, bool, Arc<SpaceVfsBackend>)> = {
+            let sm = proc_ref
+                .space_mounts
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.iter()
+                .filter(|m| m.mount_point.starts_with("/domains/"))
+                .map(|m| {
+                    (
+                        m.mount_point.clone(),
+                        m.backend.domain(),
+                        m.writable,
+                        Arc::clone(&m.backend),
+                    )
+                })
+                .collect()
+        };
+        if existing_domains.is_empty() {
+            return Ok(false);
+        }
+        let has_read = proc_ref.has_kernel_contract(KernelContract::DomainsChildrenRead);
+        let has_manage = proc_ref.has_kernel_contract(KernelContract::DomainsChildrenManage);
+        let expected_tag = proc_ref.package_ref.canonical_key();
+        let mut changed = false;
+
+        for (mp_str, child_domain, cur_writable, child_backend) in existing_domains {
+            let mp = VfsPath::parse(&mp_str)?;
+            let mut allow_read = false;
+            let mut allow_write = false;
+
+            if has_read
+                && let Some(info) = self
+                    .fabric
+                    .domain_info(child_domain)
+                    .await
+                    .map_err(map_fabric_err)?
+            {
+                let allowed_parent = info.parent_domain.is_some_and(|parent| {
+                    parent == proc_ref.personal_space.default_domain()
+                        || proc_ref.has_domain_mount(parent, false)
+                        || proc_ref.has_kernel_contract(KernelContract::DomainsAllRead)
+                });
+                if allowed_parent
+                    && info.app_tag.as_deref() == Some(expected_tag.as_str())
+                    && info.crypto_ready
+                    && info.local_role.is_some()
+                {
+                    allow_read = true;
+                    allow_write = has_manage
+                        && !info.parent_access_blocked
+                        && info.local_role.is_some_and(|r| r.can_edit());
+                }
+            }
+
+            if !allow_read {
+                match proc_ref.namespace.unbind(&mp) {
+                    Ok(_) => {
+                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
+                            sm.retain(|m| m.mount_point != mp_str);
+                        }
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            } else if cur_writable && !allow_write {
+                let child_hex = hex::encode(child_domain.as_bytes());
+                let ro_backend: Arc<dyn VfsBackend> =
+                    Arc::new(ReadOnlyBackend::new(child_backend as Arc<dyn VfsBackend>));
+                match proc_ref
+                    .namespace
+                    .bind(mp, ro_backend, false, format!("domain:{child_hex}"))
+                {
+                    Ok(()) => {
+                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
+                            for m in sm.iter_mut() {
+                                if m.mount_point == mp_str {
+                                    m.writable = false;
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    async fn reconcile_process_open_handle_mounts(
+        &self,
+        proc_ref: &AppProcess,
+    ) -> Result<bool, VfsError> {
+        if proc_ref.namespace.is_invalidated() {
+            return Ok(false);
+        }
+        let mut changed = false;
+
+        // 1. Directory handles mounted at `/open/<handle_id>`.
+        let dir_handles: Vec<(String, String, AccessDomainId, bool, Arc<SpaceVfsBackend>)> = {
+            let sm = proc_ref
+                .space_mounts
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.iter()
+                .filter_map(|m| {
+                    let handle_id = m.mount_point.strip_prefix("/open/")?;
+                    if handle_id.contains('/') || handle_id.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        m.mount_point.clone(),
+                        handle_id.to_owned(),
+                        m.backend.domain(),
+                        m.writable,
+                        Arc::clone(&m.backend),
+                    ))
+                })
+                .collect()
+        };
+
+        for (mp_str, handle_id, domain, cur_writable, dir_backend) in dir_handles {
+            let info = self
+                .fabric
+                .domain_info(domain)
+                .await
+                .map_err(map_fabric_err)?;
+            let Some(info) = info else {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            };
+            if !info.crypto_ready
+                || info.domain_roots.is_empty()
+                || info.local_role.is_none()
+                || info.parent_access_blocked
+            {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            }
+            let can_write = info.local_role.is_some_and(|r| r.can_edit());
+            if cur_writable && !can_write {
+                let mp = VfsPath::parse(&mp_str)?;
+                let ro_backend: Arc<dyn VfsBackend> =
+                    Arc::new(ReadOnlyBackend::new(dir_backend as Arc<dyn VfsBackend>));
+                match proc_ref
+                    .namespace
+                    .bind(mp, ro_backend, false, format!("handle:{handle_id}"))
+                {
+                    Ok(()) => {
+                        if let Ok(mut sm) = proc_ref.space_mounts.write() {
+                            for m in sm.iter_mut() {
+                                if m.mount_point == mp_str {
+                                    m.writable = false;
+                                }
+                            }
+                        }
+                        if let Ok(mut dh) = proc_ref.durable_handles.write()
+                            && let Some(g) = dh.get_mut(&handle_id)
+                        {
+                            g.mode = VfsMountMode::Ro;
+                        }
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // 2. Single-file handles mounted at `/open/<handle_id>/<name>`.
+        let file_handles: Vec<(
+            String,
+            String,
+            AccessDomainId,
+            bool,
+            Arc<SpaceResourceBackend>,
+        )> = {
+            let oh = proc_ref
+                .open_handles
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            oh.iter()
+                .filter_map(|h| {
+                    let BoundOpenSource::Space { resource, .. } = &h.source else {
+                        return None;
+                    };
+                    Some((
+                        h.target_info.handle_id.clone(),
+                        h.target_info.name.clone(),
+                        resource.domain(),
+                        h.target_info.writable,
+                        Arc::clone(resource),
+                    ))
+                })
+                .collect()
+        };
+
+        for (handle_id, file_name, domain, cur_writable, resource) in file_handles {
+            let info = self
+                .fabric
+                .domain_info(domain)
+                .await
+                .map_err(map_fabric_err)?;
+            let Some(info) = info else {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            };
+            if !info.crypto_ready
+                || info.domain_roots.is_empty()
+                || info.local_role.is_none()
+                || info.parent_access_blocked
+            {
+                let _ = Self::unmount_handle_on_process(proc_ref, &handle_id)?;
+                changed = true;
+                continue;
+            }
+            let can_write = info.local_role.is_some_and(|r| r.can_edit());
+            if cur_writable && !can_write {
+                let mount_root = VfsPath::parse(&format!("/open/{handle_id}"))?;
+                let seg = VfsSegment::parse(&file_name)?;
+                let ro_res = Arc::new(SpaceResourceBackend::new(
+                    Arc::clone(&self.fabric),
+                    domain,
+                    resource.object(),
+                    seg,
+                    false,
+                ));
+                match proc_ref.namespace.bind(
+                    mount_root,
+                    Arc::clone(&ro_res) as Arc<dyn VfsBackend>,
+                    false,
+                    format!("handle:{handle_id}"),
+                ) {
+                    Ok(()) => {
+                        if let Ok(mut oh) = proc_ref.open_handles.write() {
+                            for h in oh.iter_mut() {
+                                if h.target_info.handle_id == handle_id {
+                                    h.target_info.writable = false;
+                                    h.target_info.action = OpenAction::View;
+                                    if let BoundOpenSource::Space { resource: r, .. } =
+                                        &mut h.source
+                                    {
+                                        *r = Arc::clone(&ro_res);
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(mut dh) = proc_ref.durable_handles.write()
+                            && let Some(g) = dh.get_mut(&handle_id)
+                        {
+                            g.mode = VfsMountMode::Ro;
+                        }
+                        changed = true;
+                    }
+                    Err(VfsError::SessionInvalidated) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
         Ok(changed)
     }
 

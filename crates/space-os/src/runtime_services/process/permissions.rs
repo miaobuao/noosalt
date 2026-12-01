@@ -477,6 +477,17 @@ impl ProcessManager {
                                     .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
                                     .await?;
                             }
+                            GrantedCapability::Srv(
+                                crate::runtime_services::manifest::SrvGrant::Kernel(
+                                    KernelContract::DomainsChildrenRead
+                                    | KernelContract::DomainsChildrenManage
+                                    | KernelContract::DomainsAllRead,
+                                ),
+                            ) => {
+                                let _ = self
+                                    .reconcile_process_space_mounts(&proc_ref, &ready_spaces)
+                                    .await?;
+                            }
                             _ => {}
                         }
                     }
@@ -640,9 +651,23 @@ impl ProcessManager {
             GrantTarget::HttpEndpoint(ep) => {
                 let state = self
                     .grants
-                    .set_http_endpoint_grant(&subject, ep, HostGrantDecision::Prompt, Some(pid))
+                    .set_http_endpoint_grant(
+                        &subject,
+                        ep.clone(),
+                        HostGrantDecision::Prompt,
+                        Some(pid),
+                    )
                     .await?;
-                Ok(permission_commit_info_from(state, None, Vec::new()))
+                let updates = self
+                    .apply_hot_grant_to_live_processes(
+                        &subject,
+                        &GrantTarget::HttpEndpoint(ep),
+                        state,
+                        None,
+                        None,
+                    )
+                    .await?;
+                Ok(permission_commit_info_from(state, None, updates))
             }
             GrantTarget::Capability(cap) => {
                 let state = self
@@ -940,9 +965,18 @@ impl ProcessManager {
             GrantTarget::HttpEndpoint(ep) => {
                 let state = self
                     .grants
-                    .set_http_endpoint_grant(&subject, ep, host_dec, None)
+                    .set_http_endpoint_grant(&subject, ep.clone(), host_dec, None)
                     .await?;
-                Ok(permission_commit_info_from(state, None, Vec::new()))
+                let updates = self
+                    .apply_hot_grant_to_live_processes(
+                        &subject,
+                        &GrantTarget::HttpEndpoint(ep),
+                        state,
+                        None,
+                        None,
+                    )
+                    .await?;
+                Ok(permission_commit_info_from(state, None, updates))
             }
             GrantTarget::Handle(handle_id) => {
                 let Some((grant, state)) = self

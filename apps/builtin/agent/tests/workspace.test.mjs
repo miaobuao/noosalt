@@ -20,6 +20,10 @@ import {
 import { SCRATCH_WORKSPACE_ID } from "../src/domain/types.ts";
 import { TOKENS } from "../src/kernel/tokens.ts";
 import { normalizeReadablePath, normalizeWritablePath } from "../src/plugins/tools/workspace/pathPolicy.ts";
+import {
+  buildAgentShellAllowedRoots,
+  createBashTool,
+} from "../src/plugins/tools/workspace/shell/bashTool.ts";
 
 const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
 setActiveAgentHomeRoot(TEST_HOME_ROOT);
@@ -397,4 +401,46 @@ test("agent kernel: automatic scratch workspace, multi-folder resolution, relati
   } finally {
     await kernel.dispose();
   }
+});
+
+test("createBashTool always scopes shell.exec allowedRoots away from config secrets and sessions", async () => {
+  const rootsWithHome = buildAgentShellAllowedRoots(TEST_HOME_ROOT);
+  assert.ok(rootsWithHome.includes("/open"));
+  assert.ok(rootsWithHome.includes("/var/scratch"));
+  assert.ok(rootsWithHome.includes(`${TEST_HOME_ROOT}/scratch`));
+  assert.ok(rootsWithHome.includes(`${TEST_HOME_ROOT}/skills`));
+  assert.ok(rootsWithHome.includes(`${TEST_HOME_ROOT}/extensions`));
+  for (const forbidden of [
+    "/",
+    "/var",
+    "/var/config",
+    "/var/sessions",
+    TEST_HOME_ROOT,
+    `${TEST_HOME_ROOT}/config`,
+    `${TEST_HOME_ROOT}/sessions`,
+  ]) {
+    assert.ok(
+      !rootsWithHome.includes(forbidden),
+      `allowedRoots must never include ${forbidden}`,
+    );
+  }
+
+  let captured = null;
+  const tool = createBashTool(
+    {
+      async exec(cwd, command, opts) {
+        captured = { cwd, command, opts };
+        return { stdout: "ok", stderr: "", exitCode: 0, cwd: cwd ?? "/open" };
+      },
+    },
+    {
+      defaultCwd: `${TEST_HOME_ROOT}/scratch/2026-12-01-test`,
+      homeRoot: TEST_HOME_ROOT,
+      readOnly: false,
+    },
+  );
+  const res = await tool.execute("call-1", { command: "ls" });
+  assert.equal(res.isError, false);
+  assert.ok(Array.isArray(captured?.opts?.allowedRoots));
+  assert.deepEqual(captured.opts.allowedRoots, rootsWithHome);
 });

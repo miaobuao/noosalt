@@ -310,6 +310,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
     String command, {
     String? cwd,
     bool readOnly = false,
+    List<String>? allowedRoots,
     BigInt? nodeId,
   }) =>
       gateway.shellExec(
@@ -318,6 +319,7 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         cwd: cwd,
         command: command,
         readOnly: readOnly,
+        allowedRoots: allowedRoots,
       );
 
   Future<ShellPtyOpenDto> shellPtyOpen(

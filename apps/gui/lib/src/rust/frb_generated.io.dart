@@ -544,6 +544,9 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<String>? dco_decode_opt_list_String(dynamic raw);
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
 
   @protected
@@ -1479,6 +1482,9 @@ abstract class GuiBridgeLibApiImplPlatform
   VfsWritePolicyDto? sse_decode_opt_box_autoadd_vfs_write_policy_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<String>? sse_decode_opt_list_String(SseDeserializer deserializer);
 
   @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -2661,6 +2667,9 @@ abstract class GuiBridgeLibApiImplPlatform
     VfsWritePolicyDto? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_opt_list_String(List<String>? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_list_prim_u_8_strict(

@@ -1,30 +1,169 @@
 part of 'host_rpc_dispatcher.dart';
 
 extension _HostRpcDispatcherIoAndPortals on HostRpcDispatcher {
-  WebShellVfsBridge _webShellVfsBridge(BigInt pid) {
+  String _normalizeScopedVfsPath(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith('/')) {
+      throw const ClientErrorDto(
+        code: ClientErrorCodeDto.invalidInput,
+        message: 'path must be absolute',
+      );
+    }
+    final out = <String>[];
+    for (final seg in trimmed.split('/')) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') {
+        if (out.isNotEmpty) out.removeLast();
+        continue;
+      }
+      out.add(seg);
+    }
+    return out.isEmpty ? '/' : '/${out.join('/')}';
+  }
+
+  bool _isWithinAllowedRoot(String path, String root) =>
+      path == root || path.startsWith('$root/');
+
+  bool _isAncestorOfAllowedRoot(String path, String root) =>
+      path == '/' || root.startsWith('$path/');
+
+  WebShellVfsBridge _webShellVfsBridge(
+    BigInt pid, {
+    List<String>? allowedRoots,
+  }) {
+    if (allowedRoots == null) {
+      return WebShellVfsBridge(
+        stat: (path) => controller.vfsStat(pid, path, nodeId: nodeId),
+        readdir: (path) => controller.vfsReaddir(pid, path, nodeId: nodeId),
+        read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
+        write: (path, data) =>
+            controller.vfsWrite(pid, path, data, nodeId: nodeId),
+        mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
+        mkdirWithPolicy: (path, policy) => controller.vfsMkdir(
+          pid,
+          path,
+          writePolicy: policy,
+          nodeId: nodeId,
+        ),
+        writeWithPolicy: (path, data, policy) => controller.vfsWriteWithPolicy(
+          pid,
+          path,
+          data,
+          policy,
+          nodeId: nodeId,
+        ),
+        remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
+        rename: (from, to) =>
+            controller.vfsRename(pid, from, to, nodeId: nodeId),
+      );
+    }
+    final normalizedRoots = allowedRoots
+        .map(_normalizeScopedVfsPath)
+        .toSet()
+        .toList()
+      ..sort();
+    for (final r in normalizedRoots) {
+      if (r == '/') {
+        throw const ClientErrorDto(
+          code: ClientErrorCodeDto.invalidInput,
+          message: "shell allowed_roots cannot contain '/'",
+        );
+      }
+    }
+    String requireWithin(String raw) {
+      final clean = _normalizeScopedVfsPath(raw);
+      if (normalizedRoots.any((r) => _isWithinAllowedRoot(clean, r))) {
+        return clean;
+      }
+      throw const ClientErrorDto(
+        code: ClientErrorCodeDto.notFound,
+        message: 'path not found in scoped shell namespace',
+      );
+    }
+
     return WebShellVfsBridge(
-      stat: (path) => controller.vfsStat(pid, path, nodeId: nodeId),
-      readdir: (path) => controller.vfsReaddir(pid, path, nodeId: nodeId),
-      read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
-      write: (path, data) =>
-          controller.vfsWrite(pid, path, data, nodeId: nodeId),
-      mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
+      stat: (path) async {
+        final clean = _normalizeScopedVfsPath(path);
+        if (normalizedRoots.any((r) => _isWithinAllowedRoot(clean, r))) {
+          return controller.vfsStat(pid, clean, nodeId: nodeId);
+        }
+        if (normalizedRoots.any((r) => _isAncestorOfAllowedRoot(clean, r))) {
+          return VfsStatDto(
+            path: clean,
+            kind: VfsNodeKindDto.directory,
+            size: BigInt.zero,
+            readonly: true,
+          );
+        }
+        throw const ClientErrorDto(
+          code: ClientErrorCodeDto.notFound,
+          message: 'path not found in scoped shell namespace',
+        );
+      },
+      readdir: (path) async {
+        final clean = _normalizeScopedVfsPath(path);
+        if (normalizedRoots.any((r) => _isWithinAllowedRoot(clean, r))) {
+          return controller.vfsReaddir(pid, clean, nodeId: nodeId);
+        }
+        final prefix = clean == '/' ? '/' : '$clean/';
+        final childNames = <String>{};
+        for (final r in normalizedRoots) {
+          if (r.startsWith(prefix)) {
+            final rest = r.substring(prefix.length);
+            if (rest.isNotEmpty) {
+              childNames.add(rest.split('/').first);
+            }
+          }
+        }
+        if (childNames.isEmpty && clean != '/') {
+          throw const ClientErrorDto(
+            code: ClientErrorCodeDto.notFound,
+            message: 'path not found in scoped shell namespace',
+          );
+        }
+        final sorted = childNames.toList()..sort();
+        return sorted
+            .map(
+              (name) => VfsDirEntryDto(
+                name: name,
+                kind: VfsNodeKindDto.directory,
+                size: BigInt.zero,
+                readonly: true,
+              ),
+            )
+            .toList();
+      },
+      read: (path) =>
+          controller.vfsRead(pid, requireWithin(path), nodeId: nodeId),
+      write: (path, data) => controller.vfsWrite(
+        pid,
+        requireWithin(path),
+        data,
+        nodeId: nodeId,
+      ),
+      mkdir: (path) =>
+          controller.vfsMkdir(pid, requireWithin(path), nodeId: nodeId),
       mkdirWithPolicy: (path, policy) => controller.vfsMkdir(
         pid,
-        path,
+        requireWithin(path),
         writePolicy: policy,
         nodeId: nodeId,
       ),
       writeWithPolicy: (path, data, policy) => controller.vfsWriteWithPolicy(
         pid,
-        path,
+        requireWithin(path),
         data,
         policy,
         nodeId: nodeId,
       ),
-      remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
-      rename: (from, to) =>
-          controller.vfsRename(pid, from, to, nodeId: nodeId),
+      remove: (path) =>
+          controller.vfsRemove(pid, requireWithin(path), nodeId: nodeId),
+      rename: (from, to) => controller.vfsRename(
+        pid,
+        requireWithin(from),
+        requireWithin(to),
+        nodeId: nodeId,
+      ),
     );
   }
 
@@ -385,7 +524,39 @@ extension _HostRpcDispatcherIoAndPortals on HostRpcDispatcher {
       case 'shell.exec':
         _requireCapability(targetApp, capShellExec);
         final readOnly = params['readOnly'] == true;
+        final rawAllowedRoots = params['allowedRoots'];
+        List<String>? allowedRoots;
+        if (rawAllowedRoots != null) {
+          if (rawAllowedRoots is! List) {
+            throw ArgumentError('allowedRoots must be a list of strings');
+          }
+          allowedRoots = rawAllowedRoots
+              .map((entry) => entry?.toString() ?? '')
+              .toList(growable: false);
+        }
         if (useWebShell) {
+          if (allowedRoots != null) {
+            final ephemeralPid = BigInt.from(
+              -DateTime.now().microsecondsSinceEpoch.abs() - 1,
+            );
+            try {
+              final res = await _webShell.exec(
+                ephemeralPid,
+                _webShellVfsBridge(pid, allowedRoots: allowedRoots),
+                cwd: params['cwd']?.toString(),
+                command: params['command']?.toString() ?? '',
+                readOnly: readOnly,
+              );
+              return <String, Object?>{
+                'stdout': res.stdout,
+                'stderr': res.stderr,
+                'exitCode': res.exitCode,
+                'cwd': res.cwd,
+              };
+            } finally {
+              _webShell.invalidatePid(ephemeralPid);
+            }
+          }
           final res = await _webShell.exec(
             pid,
             _webShellVfsBridge(pid),
@@ -405,6 +576,7 @@ extension _HostRpcDispatcherIoAndPortals on HostRpcDispatcher {
           params['command']?.toString() ?? '',
           cwd: params['cwd']?.toString(),
           readOnly: readOnly,
+          allowedRoots: allowedRoots,
           nodeId: nodeId,
         );
         return <String, Object?>{
