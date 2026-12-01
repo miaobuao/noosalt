@@ -567,6 +567,28 @@
   min-height: 0;
 }
 
+/* Shared theme-adaptive Mermaid SVG canvas (pele CSS variables -> semantic --ui-* tokens) */
+.ns-mermaid-canvas {
+  --pele-bg: transparent;
+  --pele-fg: var(--ui-ink);
+  --pele-muted: var(--ui-muted);
+  --pele-line: var(--ui-outline);
+  --pele-surface: var(--ui-surface-container);
+  --pele-surface-alt: var(--ui-surface-high);
+  --pele-border: var(--ui-outline-variant);
+  --pele-accent: var(--ui-primary);
+  --pele-font: var(--ui-font-sans);
+  --pele-font-mono: var(--ui-font-mono);
+  --pele-radius: var(--ui-radius-xs);
+}
+
+.ns-mermaid-canvas > svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ns-anim-scrim,
   .ns-anim-scrim[data-closed],

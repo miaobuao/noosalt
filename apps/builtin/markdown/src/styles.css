@@ -294,6 +294,34 @@
   background: color-mix(in srgb, var(--ui-primary) 4%, transparent);
 }
 
+.cm-md-mermaid-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface-low);
+  padding: 14px 16px;
+  cursor: pointer;
+}
+
+.cm-md-mermaid-wrap:hover {
+  border-color: color-mix(in srgb, var(--ui-primary) 42%, var(--ui-border));
+}
+
+.cm-md-mermaid-canvas {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.cm-md-mermaid-fallback {
+  margin: 0;
+  font-family: var(--ui-font-mono);
+  font-size: 0.85em;
+  line-height: 1.55;
+  color: var(--ui-muted);
+  white-space: pre-wrap;
+}
+
 @media (max-width: 560px) {
   #editor .cm-foldGutter {
     display: none !important;

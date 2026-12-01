@@ -7,12 +7,15 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./mermaid": "./src/mermaid.ts",
+    "./mermaid/solid": "./src/MermaidDiagram.tsx",
     "./tailwind.css": "./src/tailwind.css"
   },
   "dependencies": {
     "@kobalte/core": "^0.13.14",
     "@spacekernel/sdk": "workspace:*",
     "lucide-solid": "1.78.0",
+    "pele": "1.13.0",
     "solid-js": "1.9.20"
   }
 }

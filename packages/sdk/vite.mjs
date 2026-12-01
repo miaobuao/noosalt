@@ -33,6 +33,8 @@ function defaultWorkspaceAliases() {
     "@spacekernel/editor-core": path.join(packagesDir, "editor-core/src/index.ts"),
     "@spacekernel/sdk": path.join(packagesDir, "sdk/src/index.ts"),
     "@spacekernel/sdk-solid": path.join(packagesDir, "sdk-solid/src/index.ts"),
+    "@spacekernel/ui/mermaid/solid": path.join(packagesDir, "ui/src/MermaidDiagram.tsx"),
+    "@spacekernel/ui/mermaid": path.join(packagesDir, "ui/src/mermaid.ts"),
     "@spacekernel/ui/tailwind.css": path.join(packagesDir, "ui/src/tailwind.css"),
     "@spacekernel/ui": path.join(packagesDir, "ui/src/index.ts"),
   };

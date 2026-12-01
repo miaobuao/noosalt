@@ -809,6 +809,8 @@ export function ConversationFeed(props: ConversationFeedProps) {
             isDark={props.isDark()}
             copyLabel={props.t().copyCode}
             copiedLabel={props.t().copied}
+            viewDiagramLabel={props.t().viewDiagram}
+            viewCodeLabel={props.t().viewCode}
             highlightQuery={jumpQuery()}
           />
         </Show>
@@ -1002,6 +1004,8 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 isDark={props.isDark()}
                 copyLabel={props.t().copyCode}
                 copiedLabel={props.t().copied}
+                viewDiagramLabel={props.t().viewDiagram}
+                viewCodeLabel={props.t().viewCode}
               />
             </div>
           </NsCollapsibleContent>
@@ -1034,6 +1038,8 @@ export function ConversationFeed(props: ConversationFeedProps) {
                 isDark={props.isDark()}
                 copyLabel={props.t().copyCode}
                 copiedLabel={props.t().copied}
+                viewDiagramLabel={props.t().viewDiagram}
+                viewCodeLabel={props.t().viewCode}
                 highlightQuery={
                   highlightedJump()?.entryUuid === b.item.id
                     ? highlightedJump()?.query

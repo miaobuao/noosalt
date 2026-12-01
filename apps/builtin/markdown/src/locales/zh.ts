@@ -90,6 +90,7 @@ export const markdownZh: MarkdownDict = {
   largeFileMode: "大文档快速模式",
   largeFileTooltip: "文档超过 1 MB，已自动暂停实时渲染装饰以保证流畅编辑。",
   clickToEditTable: "点击编辑 Markdown 表格源码",
+  clickToEditDiagram: "点击编辑 Mermaid 图表源码",
 
   // Preferences
   prefsFontSize: "字体大小",

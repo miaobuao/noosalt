@@ -11,6 +11,8 @@ import {
 } from "solid-js";
 import { Lexer, marked, type Token, type Tokens } from "marked";
 import { CheckIcon, CopyIcon } from "@spacekernel/ui";
+import { isMermaidLanguage } from "@spacekernel/ui/mermaid";
+import { MermaidDiagram } from "@spacekernel/ui/mermaid/solid";
 import { findSearchHighlightRanges } from "../plugins/core/threadStorePlugin";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { highlightCodeToLines } from "./codeHighlight";
@@ -149,11 +151,14 @@ function CodeBlock(props: {
   isDark?: boolean;
   copyLabel: string;
   copiedLabel: string;
+  viewDiagramLabel?: string;
+  viewCodeLabel?: string;
 }) {
+  const isMermaid = () => isMermaidLanguage(props.lang);
   const [copied, setCopied] = createSignal(false);
 
   const highlightedLines = createMemo(() =>
-    highlightCodeToLines(props.code, props.lang),
+    isMermaid() ? null : highlightCodeToLines(props.code, props.lang),
   );
 
   const onCopy = async () => {
@@ -164,10 +169,24 @@ function CodeBlock(props: {
   };
 
   return (
-    <div
-      class="overflow-hidden rounded-[9px] border border-ag-rim-strong/80 bg-ag-code"
-      data-lang={props.lang || "text"}
+    <Show
+      when={!isMermaid()}
+      fallback={
+        <MermaidDiagram
+          code={props.code}
+          copyLabel={props.copyLabel}
+          copiedLabel={props.copiedLabel}
+          viewDiagramLabel={props.viewDiagramLabel ?? props.copyLabel}
+          viewCodeLabel={props.viewCodeLabel ?? props.copyLabel}
+          onCopy={copyTextToClipboard}
+          class="overflow-hidden rounded-[9px] border border-ag-rim-strong/80 bg-ag-code"
+        />
+      }
     >
+      <div
+        class="overflow-hidden rounded-[9px] border border-ag-rim-strong/80 bg-ag-code"
+        data-lang={props.lang || "text"}
+      >
       <div class="flex min-h-7 items-center justify-between border-b border-ag-rim/80 bg-transparent px-2.5 text-[0.6875rem] leading-[1.2] text-ui-muted">
         <span class="font-mono leading-none font-medium opacity-78">
           {props.lang || "text"}
@@ -222,7 +241,8 @@ function CodeBlock(props: {
           )}
         </Show>
       </pre>
-    </div>
+      </div>
+    </Show>
   );
 }
 
@@ -232,6 +252,8 @@ function renderBlockList(
     isDark?: boolean;
     copyLabel: string;
     copiedLabel: string;
+    viewDiagramLabel?: string;
+    viewCodeLabel?: string;
     highlightQuery?: string;
   },
 ): JSX.Element {
@@ -243,6 +265,8 @@ function renderBlockList(
           isDark={opts.isDark}
           copyLabel={opts.copyLabel}
           copiedLabel={opts.copiedLabel}
+          viewDiagramLabel={opts.viewDiagramLabel}
+          viewCodeLabel={opts.viewCodeLabel}
           highlightQuery={opts.highlightQuery}
         />
       )}
@@ -256,6 +280,8 @@ function renderListItemContent(
     isDark?: boolean;
     copyLabel: string;
     copiedLabel: string;
+    viewDiagramLabel?: string;
+    viewCodeLabel?: string;
     highlightQuery?: string;
   },
 ): JSX.Element {
@@ -303,6 +329,8 @@ function MarkdownBlockItem(props: {
   isDark?: boolean;
   copyLabel: string;
   copiedLabel: string;
+  viewDiagramLabel?: string;
+  viewCodeLabel?: string;
   highlightQuery?: string;
 }) {
   const stableToken = createMemo(props.token, undefined, {
@@ -341,6 +369,8 @@ function MarkdownBlockItem(props: {
           isDark={props.isDark}
           copyLabel={props.copyLabel}
           copiedLabel={props.copiedLabel}
+          viewDiagramLabel={props.viewDiagramLabel}
+          viewCodeLabel={props.viewCodeLabel}
         />
       </Match>
       <Match when={kind() === "table"}>
@@ -382,6 +412,8 @@ function MarkdownBlockItem(props: {
             isDark: props.isDark,
             copyLabel: props.copyLabel,
             copiedLabel: props.copiedLabel,
+            viewDiagramLabel: props.viewDiagramLabel,
+            viewCodeLabel: props.viewCodeLabel,
             highlightQuery: props.highlightQuery,
           });
           return listTok().ordered ? (
@@ -408,6 +440,8 @@ function MarkdownBlockItem(props: {
             isDark: props.isDark,
             copyLabel: props.copyLabel,
             copiedLabel: props.copiedLabel,
+            viewDiagramLabel: props.viewDiagramLabel,
+            viewCodeLabel: props.viewCodeLabel,
             highlightQuery: props.highlightQuery,
           })}
         </blockquote>
@@ -432,6 +466,8 @@ export function MarkdownView(props: {
   isDark?: boolean;
   copyLabel: string;
   copiedLabel: string;
+  viewDiagramLabel?: string;
+  viewCodeLabel?: string;
   highlightQuery?: string;
 }) {
   const tokens = createMemo(() =>
@@ -449,6 +485,8 @@ export function MarkdownView(props: {
             isDark={props.isDark}
             copyLabel={props.copyLabel}
             copiedLabel={props.copiedLabel}
+            viewDiagramLabel={props.viewDiagramLabel}
+            viewCodeLabel={props.viewCodeLabel}
             highlightQuery={props.highlightQuery}
           />
         )}

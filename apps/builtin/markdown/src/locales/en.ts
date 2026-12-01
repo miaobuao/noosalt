@@ -91,6 +91,7 @@ export const markdownEn = {
   largeFileTooltip:
     "Large document (>1 MB): Live Preview decorations paused for smooth editing.",
   clickToEditTable: "Click to edit Markdown table",
+  clickToEditDiagram: "Click to edit Mermaid diagram",
 
   // Preferences
   prefsFontSize: "Font Size",

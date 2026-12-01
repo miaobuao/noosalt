@@ -26,7 +26,9 @@
       "@spacekernel/media-viewer/solid": ["./packages/media-viewer/src/solid/index.ts"],
       "@spacekernel/sdk": ["./packages/sdk/src/index.ts"],
       "@spacekernel/sdk-solid": ["./packages/sdk-solid/src/index.ts"],
-      "@spacekernel/ui": ["./packages/ui/src/index.ts"]
+      "@spacekernel/ui": ["./packages/ui/src/index.ts"],
+      "@spacekernel/ui/mermaid": ["./packages/ui/src/mermaid.ts"],
+      "@spacekernel/ui/mermaid/solid": ["./packages/ui/src/MermaidDiagram.tsx"]
     }
   }
 }
