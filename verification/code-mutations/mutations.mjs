@@ -2221,4 +2221,23 @@ export const CODE_SECURITY_MUTATIONS = [
       'runtime_services::service_bus::tests::userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headless_surface_launch',
     ],
   },
+  {
+    id: 'bundled-upgrade-narrowed-cap-retention-bypass',
+    layer: 'space-os',
+    invariant: 'load_registry_seeded MUST intersect existing approved grants with incoming manifest capabilities so bundled upgrades neither silently escalate nor drop locally narrowed grants',
+    file: 'crates/space-os/src/runtime_services/package.rs',
+    before: `            let granted_cap_set =
+                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
+            if validate_capability_invariants(&granted_cap_set).is_ok() {`,
+    after: `            let granted_cap_set = incoming_declared_set;
+            if validate_capability_invariants(&granted_cap_set).is_ok() {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::package::tests::bundled_upgrade_preserves_narrowed_grants_without_escalation_or_loss',
+    ],
+  },
 ];

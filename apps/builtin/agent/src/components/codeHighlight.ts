@@ -1,14 +1,10 @@
 /**
- * High-performance synchronous code syntax highlighter & Mermaid diagram renderer
- * for `sys.agent`.
+ * High-performance synchronous code syntax highlighter for `sys.agent`.
  *
  * - Syntax highlighting: Shiki v4 (`@shikijs/core` + `@shikijs/engine-javascript`)
  *   with VS Code TextMate grammars, pure JS RegExp engine (zero WASM, zero async
  *   streaming flicker), dual Light/Dark themes (`github-light` + `github-dark`),
  *   and structured token arrays (zero `innerHTML`).
- * - Mermaid diagrams: `beautiful-mermaid` synchronous pure-SVG renderer with
- *   zero DOM dependencies, sanitized into `data:image/svg+xml` (100% compliant
- *   with strict `img-src data: blob:` CSP).
  */
 import { createHighlighterCoreSync } from "@shikijs/core";
 import { createJavaScriptRegexEngine } from "@shikijs/engine-javascript";
@@ -30,7 +26,6 @@ import langSql from "@shikijs/langs/sql";
 import langTsx from "@shikijs/langs/tsx";
 import langTypeScript from "@shikijs/langs/typescript";
 import langYaml from "@shikijs/langs/yaml";
-import { renderMermaidSVG } from "beautiful-mermaid";
 
 export interface HighlightToken {
   content: string;
@@ -139,71 +134,6 @@ export function highlightCodeToLines(
         };
       }),
     );
-  } catch {
-    return null;
-  }
-}
-
-export function isMermaidLang(rawLang: string): boolean {
-  const clean = rawLang.trim().toLowerCase();
-  return clean === "mermaid" || clean === "mmd";
-}
-
-function encodeMermaidSvgToDataUrl(rawSvg: string): string | null {
-  const trimmed = rawSvg.trim();
-  if (!trimmed || !/^<svg[\s>]/i.test(trimmed)) return null;
-  if (
-    /<(?:script|foreignObject|iframe|object|embed)\b/i.test(trimmed) ||
-    /\bon[a-z]+\s*=/i.test(trimmed) ||
-    /javascript\s*:/i.test(trimmed)
-  ) {
-    return null;
-  }
-  const withXmlns = /\bxmlns=/.test(trimmed)
-    ? trimmed
-    : trimmed.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(withXmlns)}`;
-}
-
-/**
- * Synchronously renders a Mermaid diagram to a CSP-safe `data:image/svg+xml` URI
- * themed for Space Kernel Light or Dark mode. Returns `null` if the diagram syntax is
- * incomplete (e.g., mid-stream) or unsupported.
- */
-export function renderMermaidToDataUrl(
-  source: string,
-  isDark: boolean,
-): string | null {
-  const clean = source.trim();
-  if (!clean) return null;
-  try {
-    const svg = renderMermaidSVG(
-      clean,
-      isDark
-        ? {
-            bg: "#0d0e14",
-            fg: "#e5e7f0",
-            surface: "#1b1d28",
-            border: "#34394d",
-            line: "#7c85a6",
-            muted: "#9aa2bd",
-            accent: "#818cf8",
-            transparent: true,
-            padding: 20,
-          }
-        : {
-            bg: "#f3f4f8",
-            fg: "#181a24",
-            surface: "#ffffff",
-            border: "#cfd5e6",
-            line: "#64748b",
-            muted: "#64748b",
-            accent: "#3145d2",
-            transparent: true,
-            padding: 20,
-          },
-    );
-    return encodeMermaidSvgToDataUrl(svg);
   } catch {
     return null;
   }

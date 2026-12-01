@@ -1717,6 +1717,89 @@ export function checkFrontendTestParity({ packageJsonText, frontendTestFiles }) 
   return errors;
 }
 
+const ALLOWED_FRONTEND_LICENSES = new Set([
+  '0BSD',
+  'Apache-2.0',
+  'BSD-2-Clause',
+  'BSD-3-Clause',
+  'BSL-1.0',
+  'BlueOak-1.0.0',
+  'CC-BY-4.0',
+  'CC0-1.0',
+  'ISC',
+  'MIT',
+  'MIT-0',
+  'MPL-2.0',
+  'Python-2.0',
+  'Unlicense',
+  'Zlib',
+]);
+
+function isAllowedFrontendSpdx(expr) {
+  if (typeof expr !== 'string') return false;
+  const trimmed = expr.trim().replace(/^\((.*)\)$/, '$1').trim();
+  if (!trimmed) return false;
+  // Disjunctive SPDX expression (`A OR B`): compliant if any alternative is allowed.
+  const orBranches = trimmed.split(/\s+OR\s+/i);
+  return orBranches.some((branch) => {
+    const cleanBranch = branch.trim().replace(/^\((.*)\)$/, '$1').trim();
+    const andTerms = cleanBranch.split(/\s+AND\s+/i).map((t) => t.trim().replace(/^\((.*)\)$/, '$1').trim());
+    return andTerms.length > 0 && andTerms.every((term) => ALLOWED_FRONTEND_LICENSES.has(term));
+  });
+}
+
+export function checkFrontendLicenseCompliance({ installedPackageLicenses }) {
+  const errors = [];
+  const reported = new Set();
+  for (const { pkg, license } of installedPackageLicenses) {
+    if (!isAllowedFrontendSpdx(license)) {
+      const key = `${pkg}::${license}`;
+      if (!reported.has(key)) {
+        reported.add(key);
+        errors.push(
+          `frontend dependency '${pkg}' has disallowed license ${JSON.stringify(license)} (third-party deps must use permissive/dual-license-safe SPDX licenses matching deny.toml policy)`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
+function collectInstalledFrontendLicenses(repoRoot) {
+  const pnpmRoot = join(repoRoot, 'node_modules/.pnpm');
+  if (!existsSync(pnpmRoot)) return [];
+  const collected = [];
+  for (const entry of readdirSync(pnpmRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const nmDir = join(pnpmRoot, entry.name, 'node_modules');
+    if (!existsSync(nmDir)) continue;
+    for (const pkgEntry of readdirSync(nmDir, { withFileTypes: true })) {
+      if (!pkgEntry.isDirectory()) continue;
+      const pkgDirs = pkgEntry.name.startsWith('@')
+        ? readdirSync(join(nmDir, pkgEntry.name), { withFileTypes: true })
+            .filter((sub) => sub.isDirectory())
+            .map((sub) => join(nmDir, pkgEntry.name, sub.name))
+        : [join(nmDir, pkgEntry.name)];
+      for (const dir of pkgDirs) {
+        const pkgJsonPath = join(dir, 'package.json');
+        if (!existsSync(pkgJsonPath)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+          if (typeof parsed?.name !== 'string') continue;
+          const version = typeof parsed.version === 'string' ? parsed.version : 'unknown';
+          const license = typeof parsed.license === 'string'
+            ? parsed.license
+            : (typeof parsed.license?.type === 'string' ? parsed.license.type : '');
+          collected.push({ pkg: `${parsed.name}@${version}`, license });
+        } catch {
+          // Ignore unreadable non-package metadata.
+        }
+      }
+    }
+  }
+  return collected;
+}
+
 export function runAllStaticLintChecks(repoRoot = root) {
   const metadataJson = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps'], {
     cwd: repoRoot,
@@ -1875,6 +1958,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
       (p) => p.includes('/tests/') && p.endsWith('.test.mjs'),
     ),
   ].map((full) => relative(repoRoot, full).replaceAll('\\', '/'));
+  const installedPackageLicenses = collectInstalledFrontendLicenses(repoRoot);
 
   const allErrors = [
     ...legacyManifestErrors,
@@ -1887,6 +1971,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkKaniAuthenticityAndParity(rustFiles, miseTomlText),
     ...checkWasmTestParity(rustFiles, rustIntegrationTestFiles, miseTomlText, ciYmlText),
     ...checkFrontendTestParity({ packageJsonText, frontendTestFiles }),
+    ...checkFrontendLicenseCompliance({ installedPackageLicenses }),
     ...checkAuthzNoWildcardAllow(rustFiles),
     ...checkConstantTimeSecretCompareInCeremonies(rustFiles),
     ...checkNodeBootstrapThinness(rustFiles),

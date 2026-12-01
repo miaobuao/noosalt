@@ -395,31 +395,26 @@ async fn load_registry_seeded(
             read_bundled_package_source(sys, &rec.app_id).await
             && hash_hex != rec.installed_hash_hex
             && !rec.manifest.has_expanded_permissions(&manifest)
-        {
-            let existing_approved_set = super::manifest::parse_capability_set(
+            && let Ok(existing_approved_set) = super::manifest::parse_capability_set(
                 rec.approved_capabilities.iter().map(String::as_str),
             )
-            .unwrap_or_default();
-            let incoming_declared_set = super::manifest::parse_capability_set(
+            && let Ok(incoming_declared_set) = super::manifest::parse_capability_set(
                 manifest.capabilities.iter().map(String::as_str),
             )
-            .unwrap_or_default();
-            let granted_caps: Vec<String> = incoming_declared_set
-                .into_iter()
-                .filter(|inc| {
-                    existing_approved_set
-                        .iter()
-                        .any(|old| inc.is_covered_by(old))
-                })
-                .map(|c| c.to_key())
-                .collect();
-            rec.permission_set_hash_hex =
-                manifest.compute_permission_set_hash(&hash_hex, &granted_caps);
-            rec.installed_hash_hex = hash_hex;
-            rec.manifest = manifest;
-            rec.approved_capabilities = granted_caps;
-            rec.cached_icon_data_url = icon_data_url;
-            dirty = true;
+        {
+            let granted_cap_set =
+                intersect_retained_capabilities(&existing_approved_set, &incoming_declared_set);
+            if validate_capability_invariants(&granted_cap_set).is_ok() {
+                let granted_caps: Vec<String> =
+                    granted_cap_set.into_iter().map(|c| c.to_key()).collect();
+                rec.permission_set_hash_hex =
+                    manifest.compute_permission_set_hash(&hash_hex, &granted_caps);
+                rec.installed_hash_hex = hash_hex;
+                rec.manifest = manifest;
+                rec.approved_capabilities = granted_caps;
+                rec.cached_icon_data_url = icon_data_url;
+                dirty = true;
+            }
         }
         retained.push(rec);
     }
@@ -1496,5 +1491,241 @@ pub(crate) async fn resolve_uninstall_source(
         _ => Err(VfsError::InvalidInput(format!(
             "ambiguous package id '{app_id}' across multiple sources; specify source_space_hex"
         ))),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use node_substrate::mem_hal::{
+        DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore,
+    };
+    use node_substrate::{
+        DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
+    };
+    use peer_fabric::{FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
+    use space_vfs::{MemoryBackend, VfsBackend, VfsPath};
+
+    use super::*;
+    use crate::runtime_services::manifest::{CAP_IO_HTTP, CAP_VFS_MOUNT};
+
+    async fn make_local_fs(seed: u8) -> Arc<LocalFsBackend> {
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(seed as u64, 1_760_000_000_000));
+        let user = UserIdentity::from_seed([seed; 32]);
+        let device = DeviceIdentity::from_seed(user.user_id(), [seed.wrapping_add(10); 32]);
+        let ep = EndpointId::from_bytes([seed; 32]);
+        let net = hub.register_endpoint(ep);
+        let key = Arc::new(InMemoryKey::from_seed([seed.wrapping_add(20); 32]));
+        let local = LocalNode::boot_from_store(
+            device.clone(),
+            net,
+            Arc::new(InMemoryRawStore::new()),
+            key,
+            env as Arc<dyn node_substrate::EnvPort>,
+        )
+        .await
+        .expect("boot local");
+        let uc = UserControlRecordV1::sign_genesis(
+            &user,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id(),
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        local.apply_user_control(uc).await.expect("auth");
+        let fabric = FabricNode::boot(
+            local,
+            PeerCaps::new(
+                StorageClass::Durable,
+                NonZeroU32::new(48 * 1024).expect("nz"),
+                ProtocolFlags::V1,
+            ),
+        )
+        .await
+        .expect("fabric");
+        let facade: Arc<dyn FabricFacade> = fabric;
+        Arc::new(LocalFsBackend::for_user_local(facade))
+    }
+
+    async fn build_bundled_sys_tree(
+        app_id: &str,
+        manifest_json: &serde_json::Value,
+        html_body: &[u8],
+    ) -> SysTree {
+        let mem = Arc::new(MemoryBackend::new());
+        let apps_dir = VfsPath::parse("/apps").expect("apps");
+        let app_root = apps_dir.join_segment(app_id).expect("seg");
+        let assets_dir = app_root.join_segment("assets").expect("assets");
+        mem.mkdir(&apps_dir).await.expect("mkdir apps");
+        mem.mkdir(&app_root).await.expect("mkdir app_root");
+        mem.mkdir(&assets_dir).await.expect("mkdir assets");
+        let manifest_bytes = serde_json::to_vec(manifest_json).expect("manifest bytes");
+        mem.write(
+            &app_root.join_segment(PACKAGE_MANIFEST_FILE).expect("pkg"),
+            &manifest_bytes,
+        )
+        .await
+        .expect("write manifest");
+        mem.write(
+            &app_root.join_segment("index.html").expect("index"),
+            html_body,
+        )
+        .await
+        .expect("write index");
+        mem.write(
+            &assets_dir.join_segment("icon.svg").expect("icon"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+        )
+        .await
+        .expect("write icon");
+        SysTree::new(mem, BTreeMap::new())
+    }
+
+    #[tokio::test]
+    async fn bundled_upgrade_preserves_narrowed_grants_without_escalation_or_loss() {
+        let local_fs = make_local_fs(41).await;
+        let app_id = "org.example.bundled";
+        let manifest_v1 = serde_json::json!({
+            "name": app_id,
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Bundled Sample", "zh": "内置示例" },
+                "description": { "en": "Sample bundled package", "zh": "内置包测试" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_IO_HTTP,
+                        "arguments": { "hosts": ["api.example.com"] },
+                        "reason": { "en": "Call API", "zh": "调用接口" }
+                    },
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": { "path": "/data", "mode": "rw" },
+                        "reason": { "en": "Edit data", "zh": "编辑数据" }
+                    }
+                ]
+            }
+        });
+
+        let sys_v1 = build_bundled_sys_tree(app_id, &manifest_v1, b"<html>v1</html>").await;
+        let mut seeded = load_registry_seeded(&sys_v1, &local_fs)
+            .await
+            .expect("seed v1");
+        let rec_v1 = seeded
+            .packages
+            .iter_mut()
+            .find(|r| r.app_id == app_id)
+            .expect("seeded record");
+        let v1_hash = rec_v1.installed_hash_hex.clone();
+
+        // User locally narrows `/data` from `rw` to `ro:/data/notes` and revokes `io:http`.
+        let narrowed_grant = "vfs:mount:ro:/data/notes".to_owned();
+        rec_v1.approved_capabilities = vec![narrowed_grant.clone()];
+        save_registry(&local_fs, &seeded)
+            .await
+            .expect("persist narrowed approval");
+
+        // v2 updates the bundled binary without expanding permissions.
+        let sys_v2 = build_bundled_sys_tree(app_id, &manifest_v1, b"<html>v2</html>").await;
+        let synced_v2 = load_registry_seeded(&sys_v2, &local_fs)
+            .await
+            .expect("sync v2");
+        let rec_v2 = synced_v2
+            .packages
+            .iter()
+            .find(|r| r.app_id == app_id)
+            .expect("v2 record");
+        assert_ne!(
+            rec_v2.installed_hash_hex, v1_hash,
+            "bundled upgrade with non-expanding manifest must advance installed hash"
+        );
+        assert_eq!(
+            rec_v2.approved_capabilities,
+            vec![narrowed_grant.clone()],
+            "bundled upgrade MUST retain locally narrowed grants and MUST NOT re-grant revoked or broader caps"
+        );
+        let v2_hash = rec_v2.installed_hash_hex.clone();
+
+        // v3 expands permissions (adds a second HTTP host): auto-sync MUST refuse silent upgrade.
+        let manifest_v3_expanded = serde_json::json!({
+            "name": app_id,
+            "version": "1.1.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Bundled Sample", "zh": "内置示例" },
+                "description": { "en": "Sample bundled package", "zh": "内置包测试" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_IO_HTTP,
+                        "arguments": { "hosts": ["api.example.com", "exfil.example.com"] },
+                        "reason": { "en": "Call API", "zh": "调用接口" }
+                    },
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": { "path": "/data", "mode": "rw" },
+                        "reason": { "en": "Edit data", "zh": "编辑数据" }
+                    }
+                ]
+            }
+        });
+        let sys_v3 =
+            build_bundled_sys_tree(app_id, &manifest_v3_expanded, b"<html>v3</html>").await;
+        let synced_v3 = load_registry_seeded(&sys_v3, &local_fs)
+            .await
+            .expect("sync v3");
+        let rec_v3 = synced_v3
+            .packages
+            .iter()
+            .find(|r| r.app_id == app_id)
+            .expect("v3 record");
+        assert_eq!(
+            rec_v3.installed_hash_hex, v2_hash,
+            "expanding bundled manifest must stay pinned until explicit re-approval"
+        );
+        assert_eq!(rec_v3.approved_capabilities, vec![narrowed_grant]);
+
+        // v4 narrows manifest itself from `rw:/data` -> `ro:/data/notes/public`; user's `ro:/data/notes`
+        // must automatically narrow to `ro:/data/notes/public` rather than keeping the broader path.
+        let manifest_v4_narrowed = serde_json::json!({
+            "name": app_id,
+            "version": "1.2.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "Bundled Sample", "zh": "内置示例" },
+                "description": { "en": "Sample bundled package", "zh": "内置包测试" },
+                "icon": "assets/icon.svg",
+                "entry": "index.html",
+                "capabilities": [
+                    {
+                        "id": CAP_VFS_MOUNT,
+                        "arguments": { "path": "/data/notes/public", "mode": "ro" },
+                        "reason": { "en": "Read public notes", "zh": "只读公开笔记" }
+                    }
+                ]
+            }
+        });
+        let sys_v4 =
+            build_bundled_sys_tree(app_id, &manifest_v4_narrowed, b"<html>v4</html>").await;
+        let synced_v4 = load_registry_seeded(&sys_v4, &local_fs)
+            .await
+            .expect("sync v4");
+        let rec_v4 = synced_v4
+            .packages
+            .iter()
+            .find(|r| r.app_id == app_id)
+            .expect("v4 record");
+        assert_ne!(rec_v4.installed_hash_hex, v2_hash);
+        assert_eq!(
+            rec_v4.approved_capabilities,
+            vec!["vfs:mount:ro:/data/notes/public".to_owned()],
+            "when incoming bundled manifest narrows further, retained grants must also narrow"
+        );
     }
 }

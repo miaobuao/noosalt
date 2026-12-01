@@ -34,7 +34,7 @@ import {
 
 const TEST_HOME_ROOT = agentHomeRootForSpace("0".repeat(64));
 setActiveAgentHomeRoot(TEST_HOME_ROOT);
-import { highlightCodeToLines, renderMermaidToDataUrl } from "../src/components/codeHighlight.ts";
+import { highlightCodeToLines } from "../src/components/codeHighlight.ts";
 import {
   applyMappedAttachmentInsertion,
   buildProseMirrorDocFromPlainText,
@@ -2417,7 +2417,6 @@ test("agentConfigStore + queryClient + modelCatalog + skillsPlugin + attachments
   qc.unsubscribe();
 
   assert.ok(highlightCodeToLines("const a = 1;", "ts").length === 1);
-  assert.notEqual(renderMermaidToDataUrl("graph LR\nA-->B", false), renderMermaidToDataUrl("graph LR\nA-->B", true));
 
   assert.equal(sanitizeAttachmentFilename("../../x (1).png"), "x-1-.png");
   assert.equal(inferMimeType("a.PNG"), "image/png");
