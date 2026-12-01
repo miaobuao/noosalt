@@ -979,7 +979,7 @@ impl FabricNode {
         let grant_include_history =
             on_chain_grant.spec().include_history && req.invitation.grant.include_history;
         // Admit member via DomainControlOp::AdmitByGrant!
-        use crate::facade::FabricFacade;
+        use crate::facade::FabricDataPlane;
         let admitted_head = self
             .apply_domain_control(
                 domain,
@@ -1526,7 +1526,7 @@ impl FabricNode {
             audience,
             expires_at_unix_secs: expires_at_unix_secs.map(NonZeroU64::get),
         };
-        use crate::facade::FabricFacade;
+        use crate::facade::FabricDataPlane;
         let _ = self
             .apply_domain_control(
                 domain,
@@ -1980,7 +1980,7 @@ mod ceremony_security_tests {
     };
 
     use crate::engine::FabricNode;
-    use crate::facade::{DomainGenesisSpec, FabricFacade};
+    use crate::facade::{DomainGenesisSpec, FabricDataPlane};
     use crate::wire::{PeerCaps, ProtocolFlags, StorageClass};
 
     #[tokio::test]

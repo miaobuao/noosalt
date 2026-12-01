@@ -1,20 +1,16 @@
 use std::num::NonZeroU16;
-use std::sync::Arc;
 
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::{FabricDataPlane, SpaceId};
 
-#[cfg(not(target_arch = "wasm32"))]
-use super::get_node_shell_state;
 use super::mappers::{
-    map_binding_scope, map_launched_process, map_open_action, map_open_target, map_package_summary,
-    map_target_kind, unmap_binding_match_kind, unmap_binding_scope, unmap_handle_resource_kind,
-    unmap_http_scheme, unmap_launch_origin, unmap_open_action,
+    map_binding_scope, map_launched_process, map_open_action, map_open_target, map_target_kind,
+    unmap_binding_match_kind, unmap_binding_scope, unmap_handle_resource_kind, unmap_http_scheme,
+    unmap_launch_origin, unmap_open_action,
 };
-use super::spaces::list_spaces;
 use super::{get_node_service_bus, get_node_streaming, get_node_vfs, parse_id_hex, run_on_runtime};
 use crate::runtime_services::accounts::now_epoch_ms;
-use crate::runtime_services::bindings::BindingMatchKind;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
+use crate::runtime_services::kernel_services::cleanup_killed_pids;
 use crate::runtime_services::manifest::{GrantedCapability, KernelContract};
 use crate::runtime_services::model::*;
 use crate::runtime_services::open::{MatchTier, OpenDecision as CoreOpenDecision};
@@ -82,18 +78,7 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> 
         let killed = pm
             .kill_process(pid)
             .map_err(|e| ClientError::from_vfs("kill process", &e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !killed.is_empty()
-            && let Ok(shell_state) = get_node_shell_state(node_id)
-        {
-            shell_state.remove_pids(&killed).await;
-        }
-        if !killed.is_empty() {
-            if let Ok(service_bus) = get_node_service_bus(node_id) {
-                service_bus.remove_pids_with_pm(&killed, &pm);
-            }
-            streaming.abort_for_pids(&fabric, &killed).await;
-        }
+        cleanup_killed_pids(node_id, fabric.as_ref(), &streaming, &killed).await;
         Ok(killed)
     })
     .await
@@ -101,7 +86,7 @@ pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> 
 
 async fn sync_hot_permission_revocations(
     node_id: u64,
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     streaming: &StreamingSessionRegistry,
     pids: &[u64],
@@ -173,7 +158,7 @@ pub async fn portal_grant_picked_space_handle(
             )
             .await
             .map_err(|e| ClientError::from_vfs("grant picked space handle", &e))?;
-        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &[pid]).await;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &[pid]).await;
         Ok(outcome)
     })
     .await
@@ -236,7 +221,7 @@ pub async fn permissions_commit_approval(
             .await
             .map_err(|e| ClientError::from_vfs("permissions commit approval", &e))?;
         let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
-        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &pids).await;
         Ok(outcome)
     })
     .await
@@ -254,7 +239,7 @@ pub async fn permissions_revoke_self(
             .await
             .map_err(|e| ClientError::from_vfs("permissions revoke self", &e))?;
         let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
-        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &pids).await;
         Ok(outcome)
     })
     .await
@@ -293,7 +278,7 @@ pub async fn permissions_set_by_host(
             .await
             .map_err(|e| ClientError::from_vfs("permissions set by host", &e))?;
         let pids: Vec<u64> = outcome.updates.iter().map(|u| u.pid).collect();
-        sync_hot_permission_revocations(node_id, &fabric, &pm, &streaming, &pids).await;
+        sync_hot_permission_revocations(node_id, fabric.as_ref(), &pm, &streaming, &pids).await;
         Ok(outcome)
     })
     .await
@@ -445,7 +430,7 @@ pub async fn sys_begin_save_as(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         streaming.ensure_pid_quota(caller_pid)?;
         let target = pm
@@ -457,7 +442,7 @@ pub async fn sys_begin_save_as(
             )
             .await
             .map_err(|e| ClientError::from_vfs("begin save as", &e))?;
-        let session_id = streaming.mint_id(&fabric, "saveas");
+        let session_id = streaming.mint_id(fabric.as_ref(), "saveas");
         let rollback_sid = target.stream.session_id();
         if let Err(err) = streaming.insert_save_as(
             session_id.clone(),
@@ -502,7 +487,7 @@ pub async fn sys_write_save_as_chunk(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         let caller = pm
             .process(caller_pid)
@@ -561,7 +546,7 @@ pub async fn sys_commit_save_as_stream(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         let entry = streaming.get_save_as(node_id, caller_pid, &session_id)?;
         let session = {
@@ -608,65 +593,6 @@ pub async fn sys_abort_save_as(
             .abort()
             .await
             .map_err(|e| ClientError::from_vfs("abort save as", &e))
-    })
-    .await
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
-)]
-pub async fn bindings_set_privileged_contract(
-    node_id: u64,
-    space_hex: String,
-    scope: BindingScopeKind,
-    contract: String,
-    target_package_id: String,
-    target_source_space_hex: Option<String>,
-    target_unit_id: Option<String>,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
-        pm.set_privileged_contract_binding(
-            space,
-            unmap_binding_scope(scope),
-            &contract,
-            &target_package_id,
-            target_source_space_hex,
-            target_unit_id,
-        )
-        .await
-        .map_err(|e| ClientError::from_vfs("set privileged contract binding", &e))
-    })
-    .await
-}
-
-pub async fn bindings_clear_privileged_contract(
-    node_id: u64,
-    space_hex: String,
-    scope: BindingScopeKind,
-    contract: String,
-) -> Result<(), ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let space = parse_id_hex(&space_hex, "space", SpaceId::from_hex)?;
-        if !crate::runtime_services::bindings::is_local_only_binding(
-            BindingMatchKind::Contract,
-            &contract,
-        ) {
-            return Err(ClientError::invalid_input(
-                "contract is not a privileged local-only surface contract",
-            ));
-        }
-        pm.clear_binding(
-            space,
-            unmap_binding_scope(scope),
-            BindingMatchKind::Contract,
-            &contract,
-        )
-        .await
-        .map_err(|e| ClientError::from_vfs("clear privileged contract binding", &e))
     })
     .await
 }
@@ -806,35 +732,6 @@ pub async fn proc_report_surface_crashed(
             )),
             None => Ok(None),
         }
-    })
-    .await
-}
-
-pub async fn proc_list_spaces_for_pid(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<SpaceInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let _ = pm
-            .ensure_spaces_read(pid)
-            .map_err(|e| ClientError::from_vfs("spaces.list", &e))?;
-        list_spaces(node_id).await
-    })
-    .await
-}
-
-pub async fn proc_list_installed(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryInfo>, ClientError> {
-    run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let list = pm
-            .list_installed_packages_for_pid(pid)
-            .await
-            .map_err(|e| ClientError::from_vfs("list installed packages", &e))?;
-        Ok(list.into_iter().map(map_package_summary).collect())
     })
     .await
 }

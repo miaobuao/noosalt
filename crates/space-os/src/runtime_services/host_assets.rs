@@ -7,9 +7,9 @@
 //! bytes, and O(1) byte-range reads for HTTP 206 playback.
 
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use peer_fabric::FabricFacade;
+use peer_fabric::FabricDataPlane;
 use serde::{Deserialize, Serialize};
 use space_vfs::{VfsError, VfsNodeKind, VfsPath};
 use tokio::sync::Mutex;
@@ -145,7 +145,7 @@ fn classify_asset_media(
 }
 
 async fn load_meta(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     slot: &HostAssetSlot,
 ) -> Result<Option<StoredHostAssetMeta>, ClientError> {
     let raw = fabric
@@ -166,7 +166,7 @@ async fn load_meta(
 }
 
 async fn delete_revision_chunks(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     slot: &HostAssetSlot,
     revision: u64,
     chunk_count: u32,
@@ -220,7 +220,7 @@ fn ensure_can_write_asset(pm: &ProcessManager, pid: u64) -> Result<(), ClientErr
 /// mounts passed over userland `/srv`) into encrypted device-local 2 MiB chunks for `slot`.
 /// Strictly gated by `kernel.host.assets.write@1` with constant-memory streaming ingest.
 pub async fn commit_host_asset_from_vfs_path(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,
@@ -358,7 +358,7 @@ pub async fn commit_host_asset_from_vfs_path(
 
 /// Stores raw host asset bytes directly for `slot` (used by Settings importing a local file).
 pub async fn set_host_asset_bytes(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,
@@ -434,7 +434,7 @@ pub async fn set_host_asset_bytes(
 
 /// Clears the active device-local host asset for `slot` and deletes all stored chunks.
 pub async fn clear_host_asset(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,
@@ -455,7 +455,7 @@ pub async fn clear_host_asset(
 
 /// Returns metadata for the active device-local host asset in `slot`, if any.
 pub async fn get_host_asset_meta(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,
@@ -468,7 +468,7 @@ pub async fn get_host_asset_meta(
 /// Reads an arbitrary byte range from the active device-local host asset in `slot`, fetching
 /// only the overlapping 2 MiB chunk(s) for constant-memory HTTP 206 streaming.
 pub async fn read_host_asset_range(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &ProcessManager,
     caller_pid: u64,
     raw_slot: &str,

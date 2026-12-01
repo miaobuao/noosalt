@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use peer_fabric::FabricFacade;
+use peer_fabric::FabricDataPlane;
 use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
@@ -16,7 +16,8 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::host::{
-    get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime,
+    get_node_service_bus, get_node_streaming, get_node_vfs, get_node_with_icon_cache,
+    run_on_runtime,
 };
 use crate::runtime_services::kernel_services::{self, ok_typed};
 use crate::runtime_services::manifest::KernelContract;
@@ -40,7 +41,7 @@ impl ServiceBusState {
     )]
     pub(crate) async fn start_userland_call(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pm: &Arc<ProcessManager>,
         pid: u64,
         connection_id: &str,
@@ -607,7 +608,7 @@ pub async fn srv_connect_target(
         let service_bus = get_node_service_bus(node_id)?;
         service_bus
             .connect_target(
-                &fabric,
+                fabric.as_ref(),
                 &pm,
                 pid,
                 target,
@@ -730,7 +731,7 @@ pub async fn srv_call_with_handles(
                 let params = parse_params_object(&params_json)?;
                 service_bus
                     .start_userland_call(
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         pid,
                         &connection_id,
@@ -745,7 +746,7 @@ pub async fn srv_call_with_handles(
             ServiceEndpoint::Kernel(kind) => match kind {
                 ServiceKind::Domains => {
                     handle_domains_call(
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         &service_bus,
                         &streaming,
@@ -768,7 +769,7 @@ pub async fn srv_call_with_handles(
                 }
                 ServiceKind::Pubsub => {
                     handle_pubsub_call(
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         &service_bus,
                         &conn,
@@ -781,7 +782,7 @@ pub async fn srv_call_with_handles(
                 ServiceKind::Pkg => {
                     kernel_services::handle_pkg_call(
                         node_id,
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         &streaming,
                         &conn,
@@ -792,8 +793,12 @@ pub async fn srv_call_with_handles(
                     .await
                 }
                 ServiceKind::Spaces => {
+                    let (_, icon_cache) = get_node_with_icon_cache(node_id)?;
+                    let data_plane: Arc<dyn FabricDataPlane> =
+                        Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
                     kernel_services::handle_spaces_read_call(
-                        &fabric,
+                        &data_plane,
+                        &icon_cache,
                         &pm,
                         &conn,
                         &method,
@@ -803,7 +808,7 @@ pub async fn srv_call_with_handles(
                 }
                 ServiceKind::HostAssets => {
                     kernel_services::handle_host_assets_call(
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         &conn,
                         &method,
@@ -825,7 +830,7 @@ pub async fn srv_call_with_handles(
                 ServiceKind::Wm => {
                     kernel_services::handle_wm_call(
                         node_id,
-                        &fabric,
+                        fabric.as_ref(),
                         &pm,
                         &streaming,
                         &conn,

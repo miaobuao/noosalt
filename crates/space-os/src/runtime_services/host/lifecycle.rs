@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use peer_fabric::{DeviceRef, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId};
+use peer_fabric::{
+    DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId,
+};
 
 use super::mappers::map_sync_phase;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,7 +61,10 @@ pub(crate) async fn open_node_with_binding(
         guard.insert(
             id,
             NodeEntry {
-                vfs_apps: Arc::new(ProcessManager::with_sys_tree(Arc::clone(&fabric), sys)),
+                vfs_apps: Arc::new(ProcessManager::with_sys_tree(
+                    Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
+                    sys,
+                )),
                 service_bus: Arc::new(ServiceBusState::new()),
                 streaming: Arc::new(StreamingSessionRegistry::new()),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -102,7 +107,7 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         entry.service_bus.clear();
         #[cfg(not(target_arch = "wasm32"))]
         entry.shell_state.try_clear();
-        entry.streaming.abort_all(&entry.fabric).await;
+        entry.streaming.abort_all(entry.fabric.as_ref()).await;
         let shutdown_fn = entry.shutdown.lock().ok().and_then(|mut s| s.take());
         if let Some(f) = shutdown_fn {
             f().await;
@@ -135,7 +140,9 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             }
         };
         let default_display_name = if matches!(identity, NodeIdentityState::Unlocked { .. }) {
-            member_profiles::read_default_display_name(&fabric)
+            let data_plane: Arc<dyn FabricDataPlane> =
+                Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+            member_profiles::read_default_display_name(&data_plane)
                 .await
                 .ok()
                 .flatten()
@@ -300,7 +307,7 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
             && let Ok(proc_ref) = pm.process(pid)
         {
             st.abort_stale_vfs_writes_for_pid(
-                fabric,
+                fabric.as_ref(),
                 pid,
                 proc_ref.namespace.mount_revocation_epoch(),
             )

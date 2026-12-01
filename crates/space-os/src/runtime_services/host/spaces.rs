@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, FabricFacade, InvitationBundleV1, InvitationClaimPhase, InvitationId, Role,
+    AccessDomainId, FabricDataPlane, InvitationBundleV1, InvitationClaimPhase, InvitationId, Role,
     SpaceId, UserId,
 };
 use space_vfs::{VfsError, VfsPath};
@@ -24,7 +24,7 @@ use crate::runtime_services::space_meta::{
 use crate::vfs::SpaceVfsBackend;
 
 pub(in crate::runtime_services) async fn build_space_info(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     icon_cache: &Arc<SpaceIconCache>,
     local_user: Option<UserId>,
     info: peer_fabric::DomainInfoSnapshot,
@@ -77,17 +77,18 @@ pub(in crate::runtime_services) async fn build_space_info(
 pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
     run_on_runtime(async move {
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let local_user = fabric.local_user().await.ok();
-        let domains = fabric
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let local_user = data_plane.local_user().await.ok();
+        let domains = data_plane
             .list_domains()
             .await
             .map_err(|e| ClientError::from_fabric("list spaces", &e))?;
         let mut out = Vec::new();
         for domain in domains {
-            if let Ok(Some(info)) = fabric.domain_info(domain).await
+            if let Ok(Some(info)) = data_plane.domain_info(domain).await
                 && info.parent_domain.is_none()
             {
-                out.push(build_space_info(&fabric, &icon_cache, local_user, info).await);
+                out.push(build_space_info(&data_plane, &icon_cache, local_user, info).await);
             }
         }
         out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
@@ -104,19 +105,20 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
         }
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
         let (_, pm) = get_node_vfs(node_id)?;
-        let owner = fabric
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let owner = data_plane
             .local_user()
             .await
             .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
         let space = SpaceId::from_bytes(rand_32()?);
-        let _ = ensure_root_space_initialized(&fabric, space, trimmed, owner).await?;
+        let _ = ensure_root_space_initialized(&data_plane, space, trimmed, owner).await?;
         refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
-        let info = fabric
+        let info = data_plane
             .domain_info(space.default_domain())
             .await
             .map_err(|e| ClientError::from_fabric("create space info", &e))?
             .ok_or_else(|| ClientError::internal("created space missing"))?;
-        Ok(build_space_info(&fabric, &icon_cache, Some(owner), info).await)
+        Ok(build_space_info(&data_plane, &icon_cache, Some(owner), info).await)
     })
     .await
 }
@@ -147,7 +149,7 @@ pub async fn remove_space(node_id: u64, space_hex: String) -> Result<(), ClientE
 }
 
 async fn require_space_icon_maintainer(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     space_hex: &str,
 ) -> Result<(SpaceId, peer_fabric::DomainInfoSnapshot), ClientError> {
     let space = parse_id_hex(space_hex, "space", SpaceId::from_hex)?;
@@ -173,13 +175,14 @@ pub async fn set_space_icon(
 ) -> Result<SpaceInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let local_user = fabric.local_user().await.ok();
-        let (space, info) = require_space_icon_maintainer(&fabric, &space_hex).await?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let local_user = data_plane.local_user().await.ok();
+        let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space);
         let _ = set_space_icon_vfs(space, &backend, &icon_cache, &file_name, &bytes)
             .await
             .map_err(|e| ClientError::from_vfs("set space icon", &e))?;
-        Ok(build_space_info(&fabric, &icon_cache, local_user, info).await)
+        Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
     })
     .await
 }
@@ -187,13 +190,14 @@ pub async fn set_space_icon(
 pub async fn clear_space_icon(node_id: u64, space_hex: String) -> Result<SpaceInfo, ClientError> {
     run_on_runtime(async move {
         let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
-        let local_user = fabric.local_user().await.ok();
-        let (space, info) = require_space_icon_maintainer(&fabric, &space_hex).await?;
-        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let local_user = data_plane.local_user().await.ok();
+        let (space, info) = require_space_icon_maintainer(data_plane.as_ref(), &space_hex).await?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space);
         clear_space_icon_vfs(space, &backend, &icon_cache)
             .await
             .map_err(|e| ClientError::from_vfs("clear space icon", &e))?;
-        Ok(build_space_info(&fabric, &icon_cache, local_user, info).await)
+        Ok(build_space_info(&data_plane, &icon_cache, local_user, info).await)
     })
     .await
 }
@@ -284,7 +288,8 @@ pub async fn get_self_avatar_bytes(
         if !status.is_unlocked() {
             return Ok(None);
         }
-        let img = member_profiles::read_verified_self_avatar(&fabric).await?;
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let img = member_profiles::read_verified_self_avatar(&data_plane).await?;
         Ok(img.map(map_safe_raster))
     })
     .await

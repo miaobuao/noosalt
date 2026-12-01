@@ -13,8 +13,8 @@ use node_substrate::{
     UserIdentity,
 };
 use peer_fabric::{
-    DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricEvent,
-    FabricFacade, FabricNode, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
+    DropCandidate, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy, DropTtlMs, FabricDataPlane,
+    FabricEvent, FabricNode, ObjectScope, OfflineDeliveryState, PeerCaps, ProtocolFlags,
     StorageClass, UserDropPayloadV1, WireValue, derive_domain_drop_bucket, derive_user_drop_bucket,
     select_drop_custodians,
 };
@@ -87,7 +87,7 @@ async fn boot_drop_node(
     .await
     .expect("boot fabric");
     let tasks = fabric.spawn_handlers();
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
 
     DropTestNode {
         user,
@@ -132,7 +132,7 @@ async fn reboot_drop_node(
     .await
     .expect("reboot fabric");
     let tasks = fabric.spawn_handlers();
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
     DropTestNode {
         user: old.user.clone(),
         device: old.device.clone(),
@@ -2743,7 +2743,8 @@ async fn drop_maintenance_tick_discovers_private_child_custodian_and_delivers_of
 
     // Carol runs a single maintenance tick -> auto-subscribes to discovered Custodian & receives private file!
     carol.fabric.run_drop_maintenance_tick().await;
-    let carol_facade: Arc<dyn FabricFacade> = Arc::clone(&carol.fabric) as Arc<dyn FabricFacade>;
+    let carol_facade: Arc<dyn FabricDataPlane> =
+        Arc::clone(&carol.fabric) as Arc<dyn FabricDataPlane>;
     let mut delivered = false;
     for _ in 0..40 {
         let backend =

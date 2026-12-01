@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use peer_fabric::{BlobWriteSessionId, FabricFacade};
+use peer_fabric::{BlobWriteSessionId, FabricDataPlane};
 
 use super::error::{ClientError, ClientErrorCode};
 use super::process::{ProcessStreamingWriteTarget, SaveAsStreamTarget};
@@ -70,7 +70,7 @@ impl StreamingSessionRegistry {
         }
     }
 
-    pub fn mint_id(&self, fabric: &Arc<dyn FabricFacade>, prefix: &str) -> String {
+    pub fn mint_id(&self, fabric: &dyn FabricDataPlane, prefix: &str) -> String {
         let mut raw = [0u8; 8];
         fabric.fill_random(&mut raw);
         let suffix = hex::encode(raw);
@@ -262,7 +262,7 @@ impl StreamingSessionRegistry {
         Ok(removed.state)
     }
 
-    async fn abort_sessions(fabric: &Arc<dyn FabricFacade>, sessions: Vec<BlobWriteSessionId>) {
+    async fn abort_sessions(fabric: &dyn FabricDataPlane, sessions: Vec<BlobWriteSessionId>) {
         for sid in sessions {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -272,7 +272,7 @@ impl StreamingSessionRegistry {
         }
     }
 
-    pub async fn abort_for_pids(&self, fabric: &Arc<dyn FabricFacade>, pids: &[u64]) {
+    pub async fn abort_for_pids(&self, fabric: &dyn FabricDataPlane, pids: &[u64]) {
         if pids.is_empty() {
             return;
         }
@@ -322,7 +322,7 @@ impl StreamingSessionRegistry {
 
     pub async fn abort_stale_vfs_writes_for_pid(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pid: u64,
         current_epoch: u64,
     ) {
@@ -356,7 +356,7 @@ impl StreamingSessionRegistry {
         Self::abort_sessions(fabric, session_ids).await;
     }
 
-    pub async fn abort_all(&self, fabric: &Arc<dyn FabricFacade>) {
+    pub async fn abort_all(&self, fabric: &dyn FabricDataPlane) {
         let (vfs_entries, save_entries) = {
             let Ok(mut guard) = self.maps.lock() else {
                 return;
@@ -389,7 +389,7 @@ impl StreamingSessionRegistry {
 
     pub async fn sweep_expired(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         now_ms: u64,
         timeout_ms: u64,
     ) -> usize {

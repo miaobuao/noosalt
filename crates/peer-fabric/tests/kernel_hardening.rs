@@ -68,7 +68,8 @@ fn sign_rotating_control(
     )
 }
 use peer_fabric::{
-    DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
+    DomainGenesisSpec, FabricCeremonies, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags,
+    StorageClass,
 };
 
 async fn boot_pair(

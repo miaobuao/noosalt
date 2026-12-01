@@ -22,7 +22,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use base64::Engine as _;
 #[cfg(not(target_arch = "wasm32"))]
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::{FabricDataPlane, SpaceId};
 use serde::Serialize;
 #[cfg(not(target_arch = "wasm32"))]
 use sha2::{Digest, Sha256};
@@ -367,7 +367,7 @@ async fn export_append_log(
 /// and recovery/identity secrets are strictly excluded.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn export_space_to_directory(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     space: SpaceId,
     dest_dir: &Path,
 ) -> Result<SpaceExportManifest, ClientError> {
@@ -565,7 +565,7 @@ pub async fn export_space_content(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let fabric = get_node(node_id)?;
+            let fabric: Arc<dyn FabricDataPlane> = get_node(node_id)?;
             let raw = hex::decode(space_hex.trim()).map_err(|_| {
                 ClientError::invalid_input("space_hex must be 32 bytes (64 hex chars)")
             })?;
@@ -637,7 +637,7 @@ mod tests {
         )
         .await
         .expect("boot fabric");
-        let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+        let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
         let os = SpaceOs::new(Arc::clone(&facade));
         let space = SpaceId::from_bytes([0x75; 32]);
         os.create_space(

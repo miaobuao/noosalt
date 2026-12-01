@@ -31,7 +31,7 @@ use node_substrate::{
 };
 use peer_fabric::{
     DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, PEER_LINK_ALPN,
+    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent, PEER_LINK_ALPN,
     StorageClass, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
 };
 use space_vfs::VfsPath;

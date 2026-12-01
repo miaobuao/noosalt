@@ -27,8 +27,9 @@ use node_substrate::{
 };
 use peer_fabric::{
     DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel,
-    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricFacade, FabricNode, PeerCaps,
-    ProtocolFlags, StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane,
+    FabricNode, PeerCaps, ProtocolFlags, StorageClass, UserDropPayloadV1,
+    derive_domain_drop_bucket,
 };
 
 async fn boot_node(

@@ -1,5 +1,5 @@
-//! Implementation of `FabricFacade` for `FabricNode`:
-//! Identity & Device Ceremonies, Domain & DAG Control Plane, Object & Blob IO, PubSub, and Replica.
+//! Implementation of [`FabricDataPlane`], [`FabricCeremonies`], and [`FabricStorageAdmin`] for
+//! [`FabricNode`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -28,16 +28,13 @@ use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::{
     AppendRecordRequest, ApproverPairingSnapshot, AreaOfInterest, DomainGenesisSpec,
     DomainInfoSnapshot, DomainSyncPhase, DomainSyncProgressSnapshot, EnrolleePairingSnapshot,
-    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, FabricNodeStatus,
-    NodeIdentityStatus, ObjectRecordPage, OpenedRecord, PendingInvitationSnapshot, ProgressCounter,
+    EphemeralPublishRequest, FabricCeremonies, FabricDataPlane, FabricEvent, FabricFuture,
+    FabricNodeStatus, FabricStorageAdmin, NodeIdentityStatus, ObjectRecordPage, OpenedRecord,
+    PendingInvitationSnapshot, ProgressCounter,
 };
 use crate::wire::{DropTtlMs, EphemeralTarget, GossipFrameV1};
 
-impl FabricFacade for FabricNode {
-    fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>> {
-        Box::pin(async move { Ok(self.node.local_device()?.user_id()) })
-    }
-
+impl FabricCeremonies for FabricNode {
     fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>> {
         Box::pin(async move {
             let net = self.node.raw_net();
@@ -54,14 +51,6 @@ impl FabricFacade for FabricNode {
                 addrs: net.local_addrs(),
             })
         })
-    }
-
-    fn wall_clock_ms(&self) -> u64 {
-        self.node.env().wall_clock_ms()
-    }
-
-    fn fill_random(&self, dst: &mut [u8]) {
-        self.node.env().fill_random(dst);
     }
 
     fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
@@ -358,6 +347,111 @@ impl FabricFacade for FabricNode {
         assist: RecoveryAssistBundleV1,
     ) -> FabricFuture<'_, Result<DeviceRef, FabricError>> {
         Box::pin(async move { self.recover_identity_from_peer_impl(&user, assist).await })
+    }
+
+    fn create_invitation(
+        &self,
+        domain: AccessDomainId,
+        space: Option<SpaceId>,
+        role: GrantableRole,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<NonZeroU64>,
+        hint_space_name: Option<String>,
+    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>> {
+        Box::pin(async move {
+            self.create_invitation_impl(
+                domain,
+                space,
+                role,
+                audience,
+                expires_at_unix_secs,
+                hint_space_name,
+            )
+            .await
+        })
+    }
+
+    fn claim_invitation(
+        &self,
+        bundle: InvitationBundleV1,
+    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>> {
+        Box::pin(async move { self.claim_invitation_impl(bundle).await })
+    }
+
+    fn list_pending_invitations(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>> {
+        Box::pin(async move {
+            let guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            Ok(guard
+                .pending_invitations
+                .values()
+                .map(PendingInvitationEntry::snapshot)
+                .collect())
+        })
+    }
+
+    fn cancel_pending_invitation(
+        &self,
+        invitation_id: InvitationId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .ceremonies
+                .lock()
+                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
+            guard.pending_invitations.remove(&invitation_id);
+            Ok(())
+        })
+    }
+
+    fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>> {
+        Box::pin(async move {
+            let dom = self
+                .node
+                .domain_state(domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            Ok(dom.join_grants().values().cloned().collect())
+        })
+    }
+
+    fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.ceremonies.lock() {
+                guard.issued_invitation_secrets.remove(&grant_id);
+            }
+            self.persist_issued_invitation_secrets().await?;
+            self.apply_domain_control(domain, DomainControlOp::RevokeJoinGrant { grant_id })
+                .await
+        })
+    }
+}
+
+impl FabricDataPlane for FabricNode {
+    fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>> {
+        Box::pin(async move { Ok(self.node.local_device()?.user_id()) })
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        self.node.env().wall_clock_ms()
+    }
+
+    fn fill_random(&self, dst: &mut [u8]) {
+        self.node.env().fill_random(dst);
+    }
+
+    fn store_id(&self) -> [u8; 32] {
+        self.node.store_id_bytes()
     }
 
     fn create_domain(
@@ -1008,93 +1102,6 @@ impl FabricFacade for FabricNode {
         })
     }
 
-    fn create_invitation(
-        &self,
-        domain: AccessDomainId,
-        space: Option<SpaceId>,
-        role: GrantableRole,
-        audience: GrantAudience,
-        expires_at_unix_secs: Option<NonZeroU64>,
-        hint_space_name: Option<String>,
-    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>> {
-        Box::pin(async move {
-            self.create_invitation_impl(
-                domain,
-                space,
-                role,
-                audience,
-                expires_at_unix_secs,
-                hint_space_name,
-            )
-            .await
-        })
-    }
-
-    fn claim_invitation(
-        &self,
-        bundle: InvitationBundleV1,
-    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>> {
-        Box::pin(async move { self.claim_invitation_impl(bundle).await })
-    }
-
-    fn list_pending_invitations(
-        &self,
-    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>> {
-        Box::pin(async move {
-            let guard = self
-                .ceremonies
-                .lock()
-                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-            Ok(guard
-                .pending_invitations
-                .values()
-                .map(PendingInvitationEntry::snapshot)
-                .collect())
-        })
-    }
-
-    fn cancel_pending_invitation(
-        &self,
-        invitation_id: InvitationId,
-    ) -> FabricFuture<'_, Result<(), FabricError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .ceremonies
-                .lock()
-                .map_err(|_| FabricError::Transport("ceremony lock poisoned".into()))?;
-            guard.pending_invitations.remove(&invitation_id);
-            Ok(())
-        })
-    }
-
-    fn list_domain_grants(
-        &self,
-        domain: AccessDomainId,
-    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>> {
-        Box::pin(async move {
-            let dom = self
-                .node
-                .domain_state(domain)?
-                .ok_or(KernelError::UnknownDomain)?;
-            Ok(dom.join_grants().values().cloned().collect())
-        })
-    }
-
-    fn revoke_domain_grant(
-        &self,
-        domain: AccessDomainId,
-        grant_id: InvitationId,
-    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
-        Box::pin(async move {
-            if let Ok(mut guard) = self.ceremonies.lock() {
-                guard.issued_invitation_secrets.remove(&grant_id);
-            }
-            self.persist_issued_invitation_secrets().await?;
-            self.apply_domain_control(domain, DomainControlOp::RevokeJoinGrant { grant_id })
-                .await
-        })
-    }
-
     fn invite_child_members(
         &self,
         parent_domain: AccessDomainId,
@@ -1362,10 +1369,6 @@ impl FabricFacade for FabricNode {
         })
     }
 
-    fn store_id(&self) -> [u8; 32] {
-        self.node.store_id_bytes()
-    }
-
     fn local_kv_get<'a>(
         &'a self,
         key: &'a [u8],
@@ -1465,7 +1468,9 @@ impl FabricFacade for FabricNode {
             Ok(())
         })
     }
+}
 
+impl FabricStorageAdmin for FabricNode {
     fn storage_accounting(&self) -> FabricFuture<'_, Result<NodeStorageAccounting, FabricError>> {
         Box::pin(async move { Ok(self.node.inspect_storage_accounting(32_768).await?) })
     }

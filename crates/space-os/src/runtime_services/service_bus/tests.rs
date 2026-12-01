@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use peer_fabric::{
-    EphemeralMessage, EphemeralPayload, EphemeralTarget, FabricEvent, FabricFacade, GrantableRole,
+    EphemeralMessage, EphemeralPayload, EphemeralTarget, FabricDataPlane, FabricEvent,
+    GrantableRole,
 };
 use serde_json::{Map, Value};
 
@@ -81,7 +82,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     .await
     .expect("boot fabric");
     let _tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
 
     let space = SpaceId::from_bytes([0x55; 32]);
     let os = crate::SpaceOs::new(Arc::clone(&facade));
@@ -280,7 +281,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     let bus = Arc::new(ServiceBusState::new());
     let watch_conn = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             watch_proc.pid,
             space,
             "org.example.watchonly".to_owned(),
@@ -289,7 +290,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
         .expect("watch conn");
     let eph_conn = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             eph_proc.pid,
             space,
             "org.example.ephemeral".to_owned(),
@@ -300,7 +301,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     // 1. Watch-only PID calling `subscribe` MUST be rejected with PermissionDenied!
     let sub_json = serde_json::json!({ "channel": "collab", "domainHex": space_hex }).to_string();
     let err = handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &watch_conn,
@@ -313,9 +314,17 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     assert_eq!(err.code, ClientErrorCode::PermissionDenied);
 
     // 2. Ephemeral PID subscribes domain-wide (no `path`).
-    handle_pubsub_call(&facade, &pm, &bus, &eph_conn, "subscribe", &sub_json, None)
-        .await
-        .expect("domain-wide subscribe");
+    handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &eph_conn,
+        "subscribe",
+        &sub_json,
+        None,
+    )
+    .await
+    .expect("domain-wide subscribe");
 
     let author = DeviceRef {
         user: user.user_id(),
@@ -367,7 +376,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
     // 3. Now subscribe with an explicit readable path `/spaces/<hex>/data/docs/note.md` -> receives EditDelta!
     let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
     handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &eph_conn,
@@ -438,7 +447,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     .await
     .expect("boot fabric");
     let _tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
 
     let space = SpaceId::from_bytes([0x66; 32]);
     let os = crate::SpaceOs::new(Arc::clone(&facade));
@@ -617,7 +626,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     let bus = Arc::new(ServiceBusState::new());
     let conn = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             proc_launched.pid,
             space,
             app_id.to_owned(),
@@ -627,7 +636,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
 
     // 1. Unbound EditDelta publish (no `path`) MUST be rejected!
     let err = handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &conn,
@@ -643,7 +652,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     // 2. Object-bound EditDelta publish on writable /spaces/<hex>/data/docs/note.md succeeds.
     let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
     handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &conn,
@@ -658,7 +667,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     // 3. Subscribe to `/spaces/<hex>/data/docs/note.md`, revoke UNRELATED mount `/data/extra` (bumps revocation epoch),
     //    call `prune_for_pid`, and verify `/data/docs/note.md` subscription survives with refreshed epoch!
     handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &conn,
@@ -784,7 +793,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     let watch_launched = watch_launched.expect("watchnomount launched");
     let watch_conn = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             watch_launched.pid,
             space,
             app_watch_id.to_owned(),
@@ -793,7 +802,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
         .expect("watch_conn");
 
     let watch_err = handle_pubsub_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &watch_conn,
@@ -805,9 +814,10 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     .expect_err("watch(includeParent: true) without parent space mount must fail");
     assert_eq!(watch_err.code, ClientErrorCode::PermissionDenied);
 
-    let default_watch = handle_pubsub_call(&facade, &pm, &bus, &watch_conn, "watch", "{}", None)
-        .await
-        .expect("default watch without includeParent succeeds with includeParent=false");
+    let default_watch =
+        handle_pubsub_call(facade.as_ref(), &pm, &bus, &watch_conn, "watch", "{}", None)
+            .await
+            .expect("default watch without includeParent succeeds with includeParent=false");
     let parsed_resp: Value = serde_json::from_str(&default_watch.result_json).expect("json");
     assert_eq!(parsed_resp["includeParent"], Value::Bool(false));
 
@@ -878,7 +888,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     .await
     .expect("boot fabric");
     let _tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let os = SpaceOs::new(Arc::clone(&facade));
     let space = SpaceId::from_bytes([0xD5; 32]);
     let bob = peer_fabric::UserId::from_bytes([0xBB; 32]);
@@ -1115,7 +1125,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     assert!(pm.ensure_domains_any(manage_only.pid).is_ok());
     let conn_mo = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             manage_only.pid,
             space,
             "org.example.manageonly".to_owned(),
@@ -1125,7 +1135,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
 
     assert_eq!(
         handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1140,7 +1150,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     );
     assert_eq!(
         handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1164,7 +1174,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     .to_string();
     assert_eq!(
         handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1188,7 +1198,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
 
     // createChild(mount: false) succeeds for manage-only process!
     let nomount_resp = handle_domains_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &streaming,
@@ -1205,7 +1215,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     // 2. Alpha creates a child domain; Beta MUST NOT see or mutate it on ANY domains@1 method!
     let conn_alpha = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             alpha.pid,
             space,
             "org.example.appalpha".to_owned(),
@@ -1214,7 +1224,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
         .expect("conn_alpha");
     let conn_beta = bus
         .insert(
-            &facade,
+            facade.as_ref(),
             beta.pid,
             space,
             "org.example.appbeta".to_owned(),
@@ -1225,7 +1235,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     // Spoofed/unknown `appTag` input must be rejected at deserialization (`deny_unknown_fields`).
     assert_eq!(
         handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1240,7 +1250,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     );
 
     let alpha_resp = handle_domains_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         &bus,
         &streaming,
@@ -1260,7 +1270,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     // Alpha sees exactly its 1 child; Beta sees 0 on both listChildren and syncDomains!
     let alpha_list: Value = serde_json::from_str(
         &handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1278,7 +1288,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     for read_method in ["listChildren", "syncDomains"] {
         let beta_res: Value = serde_json::from_str(
             &handle_domains_call(
-                &facade,
+                facade.as_ref(),
                 &pm,
                 &bus,
                 &streaming,
@@ -1320,7 +1330,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     ];
     for (method, payload_json) in beta_attempts {
         let err = handle_domains_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             &bus,
             &streaming,
@@ -1389,7 +1399,7 @@ async fn install_test_space_package(
 }
 
 async fn setup_userland_bus_fixture() -> (
-    Arc<dyn FabricFacade>,
+    Arc<dyn FabricDataPlane>,
     Arc<ProcessManager>,
     Arc<ServiceBusState>,
     SpaceId,
@@ -1433,7 +1443,7 @@ async fn setup_userland_bus_fixture() -> (
     .await
     .expect("boot fabric");
     let _tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
 
     let os = crate::SpaceOs::new(Arc::clone(&facade));
     let personal = SpaceId::personal(user.user_id());
@@ -1700,7 +1710,7 @@ async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_i
     );
     assert_eq!(
         bus.connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             denied_pid,
             ServiceTargetInput::Contract {
@@ -1726,7 +1736,7 @@ async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_i
 
     assert_eq!(
         bus.connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             wild_pid,
             ServiceTargetInput::Contract {
@@ -1763,7 +1773,7 @@ async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_i
     let mut ev_rx = bus.subscribe_local_events();
     let conn = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             wild_pid,
             ServiceTargetInput::Contract {
@@ -1794,7 +1804,7 @@ async fn userland_srv_enforces_permission_states_and_stamps_unforgeable_caller_i
     let forged_map = parse_params_object(&forged_params_str).expect("map");
     let call_resp = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             wild_pid,
             &conn.connection_id,
@@ -1932,7 +1942,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     let mut ev_rx = bus.subscribe_local_events();
     let conn = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             caller_pid,
             ServiceTargetInput::Contract {
@@ -1949,7 +1959,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     // 1. Call with Call-scoped handle requesting `writable: true` from RO caller -> MUST attenuate to RO!
     let call_resp = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             caller_pid,
             &conn.connection_id,
@@ -2058,7 +2068,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     // 2. CallCancel MUST also immediately unmount Call-scoped handle & notify provider!
     let c2_resp = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             caller_pid,
             &conn.connection_id,
@@ -2161,7 +2171,7 @@ async fn userland_srv_streaming_cancel_backpressure_and_call_handle_auto_unmount
     //    receiver-owned outbound handle STILL remains readable by caller!
     let c3_resp = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             caller_pid,
             &conn.connection_id,
@@ -2372,7 +2382,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // 1. Multiple unbound providers -> MUST return Conflict instead of silently guessing!
     let ambig = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Contract {
@@ -2447,7 +2457,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     });
     let pool_err = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Contract {
@@ -2464,7 +2474,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
 
     let timeout_err = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Contract {
@@ -2505,7 +2515,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     });
     let conn_a = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Contract {
@@ -2523,7 +2533,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // 4. Headless worker attempting to activate a foreground Surface provider MUST fail!
     let headless_ui_err = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             worker_a_pid,
             ServiceTargetInput::Contract {
@@ -2540,7 +2550,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // 5. Unknown/inaccessible target spaceHex MUST be rejected; valid Space B worker can be connected by Instance.
     let unknown_space_err = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Contract {
@@ -2562,7 +2572,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
         .expect("ready b");
     let b_inst_conn = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             ServiceTargetInput::Instance {
@@ -2579,7 +2589,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // 6. Recursion depth hard cap (`MAX_CALL_DEPTH = 8`): depth 1..=8 succeed, depth 9 fails!
     let self_conn = bus
         .connect_target(
-            &facade,
+            facade.as_ref(),
             &pm,
             worker_a_pid,
             ServiceTargetInput::Contract {
@@ -2593,7 +2603,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
         .expect("self connect");
     // Depth 1 from client -> worker_a_pid.
     bus.start_userland_call(
-        &facade,
+        facade.as_ref(),
         &pm,
         client_pid,
         &conn_a.connection_id,
@@ -2608,7 +2618,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // Depth 2..=8 from worker_a_pid -> worker_a_pid.
     for d in 2..=MAX_CALL_DEPTH {
         bus.start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             worker_a_pid,
             &self_conn.connection_id,
@@ -2624,7 +2634,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     // Depth 9 MUST fail fast with ResourceExhausted!
     let depth_err = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             worker_a_pid,
             &self_conn.connection_id,
@@ -2650,7 +2660,7 @@ async fn userland_srv_prevents_binding_hijack_recursion_unknown_space_and_headle
     bus.disconnect_revoked_for_pids(&[client_pid], &pm);
     let post_revoke = bus
         .start_userland_call(
-            &facade,
+            facade.as_ref(),
             &pm,
             client_pid,
             &conn_a.connection_id,

@@ -34,7 +34,7 @@ use node_substrate::{
     UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
-    DomainGenesisSpec, FabricFacade, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
+    DomainGenesisSpec, FabricDataPlane, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
     StorageClass,
 };
 use space_os::{

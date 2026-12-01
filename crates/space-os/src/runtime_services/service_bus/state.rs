@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
-use peer_fabric::{AccessDomainId, EphemeralTarget, FabricEvent, FabricFacade, SpaceId};
+use peer_fabric::{AccessDomainId, EphemeralTarget, FabricDataPlane, FabricEvent, SpaceId};
 use tokio::sync::broadcast;
 
 use super::wire::{
@@ -260,7 +260,7 @@ impl ServiceBusState {
 
     pub(crate) fn insert(
         &self,
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &dyn FabricDataPlane,
         pid: u64,
         space: SpaceId,
         app_id: String,

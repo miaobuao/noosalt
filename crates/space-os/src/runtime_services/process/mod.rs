@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
-use peer_fabric::{AccessDomainId, FabricFacade, ObjectId, SpaceId};
+use peer_fabric::{AccessDomainId, FabricDataPlane, ObjectId, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     MountInfo, Namespace, ScopedFuture, StaticTreeBackend, VfsBackend, VfsError, VfsPath,
@@ -322,7 +322,7 @@ impl VfsBackend for NamespaceReadBridge {
 }
 
 pub struct ProcessManager {
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     sys: Arc<SysTree>,
     local_fs: Arc<LocalFsBackend>,
     grants: Arc<GrantStore>,
@@ -333,7 +333,7 @@ pub struct ProcessManager {
 }
 
 impl ProcessManager {
-    pub fn with_sys_tree(fabric: Arc<dyn FabricFacade>, sys: Arc<SysTree>) -> Self {
+    pub fn with_sys_tree(fabric: Arc<dyn FabricDataPlane>, sys: Arc<SysTree>) -> Self {
         let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
         let grants = Arc::new(GrantStore::new(Arc::clone(&local_fs)));
         Self {
@@ -352,7 +352,7 @@ impl ProcessManager {
         &self.grants
     }
 
-    pub fn new(fabric: Arc<dyn FabricFacade>, sys: Arc<StaticTreeBackend>) -> Self {
+    pub fn new(fabric: Arc<dyn FabricDataPlane>, sys: Arc<StaticTreeBackend>) -> Self {
         Self::with_sys_tree(fabric, Arc::new(SysTree::from_static(sys)))
     }
 

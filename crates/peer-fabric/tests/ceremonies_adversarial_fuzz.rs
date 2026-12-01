@@ -29,8 +29,8 @@ use node_substrate::{
     UserControlRecordV1, UserIdentity, WireValue,
 };
 use peer_fabric::{
-    ApproverPairingStateSnapshot, DomainGenesisSpec, EnrolleePairingPhase, FabricFacade,
-    FabricNode, InvitationClaimPhase, PeerCaps, ProtocolFlags, StorageClass,
+    ApproverPairingStateSnapshot, DomainGenesisSpec, EnrolleePairingPhase, FabricCeremonies,
+    FabricDataPlane, FabricNode, InvitationClaimPhase, PeerCaps, ProtocolFlags, StorageClass,
 };
 use tokio::task::JoinHandle;
 

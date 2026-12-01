@@ -569,43 +569,6 @@ pub async fn sys_abort_save_as(
         .map_err(Into::into)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit API/protocol parameters match bridge or workflow call contract"
-)]
-pub async fn bindings_set_privileged_contract(
-    node_id: u64,
-    space_hex: String,
-    scope: BindingScopeDto,
-    contract: String,
-    target_package_id: String,
-    target_source_space_hex: Option<String>,
-    target_unit_id: Option<String>,
-) -> Result<(), ClientErrorDto> {
-    host::bindings_set_privileged_contract(
-        node_id,
-        space_hex,
-        scope.into(),
-        contract,
-        target_package_id,
-        target_source_space_hex,
-        target_unit_id,
-    )
-    .await
-    .map_err(Into::into)
-}
-
-pub async fn bindings_clear_privileged_contract(
-    node_id: u64,
-    space_hex: String,
-    scope: BindingScopeDto,
-    contract: String,
-) -> Result<(), ClientErrorDto> {
-    host::bindings_clear_privileged_contract(node_id, space_hex, scope.into(), contract)
-        .await
-        .map_err(Into::into)
-}
-
 pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatDto, ClientErrorDto> {
     host::vfs_stat(node_id, pid, path)
         .await
@@ -1313,26 +1276,6 @@ pub async fn proc_report_surface_crashed(
 ) -> Result<Option<String>, ClientErrorDto> {
     host::proc_report_surface_crashed(node_id, pid)
         .await
-        .map_err(Into::into)
-}
-
-pub async fn proc_list_spaces_for_pid(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<SpaceSummaryDto>, ClientErrorDto> {
-    host::proc_list_spaces_for_pid(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn proc_list_installed(
-    node_id: u64,
-    pid: u64,
-) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
-    host::proc_list_installed(node_id, pid)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 

@@ -9,11 +9,10 @@ use space_vfs::{
 
 use crate::runtime_services::bindings::{BindingMatchKind, BindingScope};
 use crate::runtime_services::grants::{HandleResourceKind, HttpEndpointScheme};
-use crate::runtime_services::manifest::{LaunchType, UnitActivation, UnitKind};
+use crate::runtime_services::manifest::LaunchType;
 use crate::runtime_services::media::SafeRasterImage;
 use crate::runtime_services::model::*;
 use crate::runtime_services::open::OpenAction;
-use crate::runtime_services::package::{PackageInstallStatus, PackageSummary};
 use crate::runtime_services::process::{
     LaunchedProcess, OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, TargetKind,
 };
@@ -172,33 +171,10 @@ pub(super) fn map_process_kind(k: ProcessKind) -> ProcessKindInfo {
     }
 }
 
-pub(super) fn map_install_status(s: PackageInstallStatus) -> PackageInstallStatusKind {
-    match s {
-        PackageInstallStatus::NotInstalled => PackageInstallStatusKind::NotInstalled,
-        PackageInstallStatus::Installed => PackageInstallStatusKind::Installed,
-        PackageInstallStatus::UpdateAvailable => PackageInstallStatusKind::UpdateAvailable,
-    }
-}
-
 pub(super) fn map_target_kind(t: TargetKindInfo) -> TargetKind {
     match t {
         TargetKindInfo::SessionGraphical => TargetKind::SessionGraphical,
         TargetKindInfo::SessionRescue => TargetKind::SessionRescue,
-    }
-}
-
-pub(super) fn map_unit_kind(k: UnitKind) -> UnitKindInfo {
-    match k {
-        UnitKind::Surface => UnitKindInfo::Surface,
-        UnitKind::Service => UnitKindInfo::Service,
-        UnitKind::Oneshot => UnitKindInfo::Oneshot,
-    }
-}
-
-pub(super) fn map_unit_activation(a: UnitActivation) -> UnitActivationInfo {
-    match a {
-        UnitActivation::Manual => UnitActivationInfo::Manual,
-        UnitActivation::OnDemand => UnitActivationInfo::OnDemand,
     }
 }
 
@@ -222,61 +198,6 @@ pub(super) fn unmap_binding_match_kind(k: BindingMatchKindInfo) -> BindingMatchK
         BindingMatchKindInfo::Extension => BindingMatchKind::Extension,
         BindingMatchKindInfo::MimeExact => BindingMatchKind::MimeExact,
         BindingMatchKindInfo::MimeFamily => BindingMatchKind::MimeFamily,
-    }
-}
-
-pub(super) fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
-    PackageSummaryInfo {
-        app_id: p.app_id,
-        source_space_hex: p.source_space_hex,
-        name: p.name,
-        version: p.version,
-        entry: p.entry,
-        icon_data_url: p.icon_data_url,
-        description: p.description,
-        ui_kit: p.ui_kit,
-        launch_type: map_launch_type(p.launch_type),
-        source_path: p.source_path,
-        install_status: map_install_status(p.install_status),
-        installed_hash_hex: p.installed_hash_hex,
-        source_hash_hex: p.source_hash_hex,
-        permission_set_hash_hex: p.permission_set_hash_hex,
-        http_hosts: p.http_hosts,
-        requested_capabilities: p.requested_capabilities,
-        approved_capabilities: p.approved_capabilities,
-        capability_reasons: p.capability_reasons,
-        file_handlers: p
-            .file_handlers
-            .into_iter()
-            .map(|h| FileHandlerInfo {
-                id: h.id,
-                actions: h.actions,
-                mime_types: h.mime_types,
-                extensions: h.extensions,
-            })
-            .collect(),
-        services: p
-            .services
-            .into_iter()
-            .map(|s| ServiceSpecInfo {
-                id: s.id,
-                entry: s.entry,
-                triggers: s.triggers,
-            })
-            .collect(),
-        provides: p.provides,
-        units: p
-            .units
-            .into_iter()
-            .map(|u| UnitSummaryInfo {
-                id: u.id,
-                kind: map_unit_kind(u.kind),
-                activation: map_unit_activation(u.activation),
-                launch_type: map_launch_type(u.launch_type),
-                exported: u.exported,
-                provides: u.provides,
-            })
-            .collect(),
     }
 }
 

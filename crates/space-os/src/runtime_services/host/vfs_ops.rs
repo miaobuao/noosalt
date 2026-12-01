@@ -288,7 +288,7 @@ pub async fn vfs_begin_write(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         let proc_ref = pm
             .process(pid)
@@ -300,7 +300,7 @@ pub async fn vfs_begin_write(
             .begin_streaming_write(&vfs_path, expected_version_hex.as_deref())
             .await
             .map_err(|e| ClientError::from_vfs("vfs begin_write", &e))?;
-        let session_id = streaming.mint_id(&fabric, "vfsw");
+        let session_id = streaming.mint_id(fabric.as_ref(), "vfsw");
         let rollback_sid = target.session_id();
         if let Err(err) = streaming.insert_vfs_write(
             session_id.clone(),
@@ -347,7 +347,7 @@ pub async fn vfs_write_chunk(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         let proc_ref = pm
             .process(pid)
@@ -411,7 +411,7 @@ pub async fn vfs_commit_write(
         let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let now_ms = now_epoch_ms();
         streaming
-            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .sweep_expired(fabric.as_ref(), now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
             .await;
         let proc_ref = pm
             .process(pid)

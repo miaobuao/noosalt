@@ -15,8 +15,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, DomainControlOp, FabricFacade, GrantAudience, GrantableRole, InvitationId,
-    JoinGrantLifecycle, JoinGrantState, ObjectId, SpaceId, UserId,
+    AccessDomainId, DomainControlOp, FabricDataPlane, FabricFacade, GrantAudience, GrantableRole,
+    InvitationId, JoinGrantLifecycle, JoinGrantState, ObjectId, SpaceId, UserId,
 };
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,20 +24,20 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::accounts::now_epoch_ms;
 use super::bindings::{BindingMatchKind, BindingScope};
 use super::error::{ClientError, ClientErrorCode};
-use super::host::get_node_service_bus;
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::get_node_shell_state;
+use super::host::{build_space_info, get_node_service_bus};
 use super::host_assets;
 use super::manifest::KernelContract;
 use super::media::{self, SafeImageBounds};
 use super::model::{
-    BinaryAttachment, HostAssetInfo, PendingHostApprovalPrompt, ServiceCallResponse,
+    BinaryAttachment, HostAssetInfo, MemberRole, PendingHostApprovalPrompt, ServiceCallResponse,
     SpaceBindingInfo, SpaceMountBindingInput,
 };
 use super::package::{PackageSummary, UpdateIfNotExpandedOutcome};
 use super::process::{AppProcess, ProcessManager};
 use super::service_bus::ServiceConnectionRecord;
-use super::space_meta;
+use super::space_meta::{self, SpaceIconCache};
 use super::streaming::StreamingSessionRegistry;
 use crate::vfs::SpaceVfsBackend;
 
@@ -400,9 +400,9 @@ fn gate_kernel_approval<D: Serialize>(
     Ok(None)
 }
 
-async fn cleanup_killed_pids(
+pub(crate) async fn cleanup_killed_pids(
     node_id: u64,
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     streaming: &Arc<StreamingSessionRegistry>,
     killed_pids: &[u64],
 ) {
@@ -608,7 +608,8 @@ pub(crate) async fn handle_domains_governance_call(
             let audience = p
                 .audience
                 .ok_or_else(|| ClientError::invalid_input("audience is required"))?;
-            let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
+            let backend =
+                SpaceVfsBackend::for_space(Arc::clone(fabric) as Arc<dyn FabricDataPlane>, space);
             let hint_space_name = space_meta::read_space_name(&backend).await.ok().flatten();
             let domain = space.default_domain();
             let (inv_id, bundle) = fabric
@@ -929,7 +930,7 @@ struct UninstallOutcomeWire<'a> {
 )]
 pub(crate) async fn handle_pkg_call(
     node_id: u64,
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &Arc<ProcessManager>,
     streaming: &Arc<StreamingSessionRegistry>,
     conn: &ServiceConnectionRecord,
@@ -1256,7 +1257,7 @@ struct AssetRangeMetaWire {
 
 /// Handles calls to `kernel.host.assets.read@1` and `kernel.host.assets.write@1`.
 pub(crate) async fn handle_host_assets_call(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
@@ -1389,17 +1390,23 @@ pub(crate) async fn handle_portal_security_call(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SpaceSummaryWire {
-    space_hex: SpaceHex,
-    domain_hex: DomainHex,
+    space_hex: String,
+    domain_hex: String,
+    root_resource_hex: String,
     name: String,
+    owner_hex: String,
+    role: Option<&'static str>,
+    can_write: bool,
     is_personal: bool,
     crypto_ready: bool,
-    member_count: usize,
+    member_count: u64,
+    icon_data_url: Option<String>,
 }
 
 /// Handles calls to `kernel.spaces.read@1`.
 pub(crate) async fn handle_spaces_read_call(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
+    icon_cache: &Arc<SpaceIconCache>,
     pm: &Arc<ProcessManager>,
     conn: &ServiceConnectionRecord,
     method: &str,
@@ -1424,7 +1431,6 @@ pub(crate) async fn handle_spaces_read_call(
         .local_user()
         .await
         .map_err(|e| ClientError::from_fabric("spaces.read user", &e))?;
-    let personal = SpaceId::personal(local_user);
     let domains = fabric
         .list_domains()
         .await
@@ -1437,26 +1443,32 @@ pub(crate) async fn handle_spaces_read_call(
         if info.parent_domain.is_some() {
             continue;
         }
-        let space = SpaceId::from_bytes(*domain.as_bytes());
-        let name = if space == personal {
-            "Personal".to_owned()
-        } else {
-            let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
-            space_meta::read_space_name(&backend)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| hex::encode(&space.as_bytes()[..4]))
-        };
+        let sp = build_space_info(fabric, icon_cache, Some(local_user), info).await;
+        let role = sp.role.map(|r| match r {
+            MemberRole::Owner => "Owner",
+            MemberRole::Manager => "Manager",
+            MemberRole::Editor => "Editor",
+            MemberRole::Viewer => "Viewer",
+        });
+        let can_write = matches!(
+            sp.role,
+            Some(MemberRole::Owner | MemberRole::Manager | MemberRole::Editor)
+        );
         out.push(SpaceSummaryWire {
-            space_hex: SpaceHex(space),
-            domain_hex: DomainHex(domain),
-            name,
-            is_personal: space == personal,
-            crypto_ready: info.crypto_ready,
-            member_count: info.members.len(),
+            space_hex: sp.space_hex,
+            domain_hex: sp.domain_hex,
+            root_resource_hex: sp.root_resource_hex,
+            name: sp.name,
+            owner_hex: sp.owner_hex,
+            role,
+            can_write,
+            is_personal: sp.is_personal,
+            crypto_ready: sp.crypto_ready,
+            member_count: sp.member_count,
+            icon_data_url: sp.icon_data_url,
         });
     }
+    out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
     ok_typed(&out)
 }
 
@@ -1475,7 +1487,7 @@ struct KilledPidsWire<'a> {
 /// Handles calls to `kernel.wm@1`.
 pub(crate) async fn handle_wm_call(
     node_id: u64,
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &Arc<ProcessManager>,
     streaming: &Arc<StreamingSessionRegistry>,
     conn: &ServiceConnectionRecord,
@@ -1583,7 +1595,7 @@ mod tests {
         let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
 
         let personal = SpaceId::personal(user.user_id());
-        let os = SpaceOs::new(Arc::clone(&facade));
+        let os = SpaceOs::new(Arc::clone(&facade) as Arc<dyn FabricDataPlane>);
         let _personal_h = os
             .create_space(
                 personal.default_domain(),
@@ -1690,7 +1702,7 @@ mod tests {
         }
 
         let pm = Arc::new(ProcessManager::with_sys_tree(
-            Arc::clone(&facade),
+            Arc::clone(&facade) as Arc<dyn FabricDataPlane>,
             Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
         ));
         let wm = pm
@@ -1998,7 +2010,7 @@ mod tests {
             endpoint: ServiceEndpoint::Kernel(ServiceKind::HostAssets),
         };
         let set_resp = handle_host_assets_call(
-            &fabric,
+            fabric.as_ref(),
             &pm,
             &asset_conn,
             "setBytes",
@@ -2011,7 +2023,7 @@ mod tests {
         assert_eq!(set_json["asset"]["slot"], "workbench.backdrop");
 
         let range_resp = handle_host_assets_call(
-            &fabric,
+            fabric.as_ref(),
             &pm,
             &asset_conn,
             "readRange",
@@ -2023,7 +2035,7 @@ mod tests {
         assert_eq!(range_resp.binary.expect("binary").payload, TEST_ICON_WEBP);
 
         let _ = handle_host_assets_call(
-            &fabric,
+            fabric.as_ref(),
             &pm,
             &asset_conn,
             "clear",
@@ -2032,5 +2044,47 @@ mod tests {
         )
         .await
         .expect("clear");
+
+        let icon_cache = Arc::new(SpaceIconCache::default());
+        let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+        let spaces_conn = ServiceConnectionRecord {
+            connection_id: "srv-spaces".to_owned(),
+            pid: gov_pid,
+            space,
+            app_id: "org.example.gov".to_owned(),
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
+        };
+        let spaces_resp =
+            handle_spaces_read_call(&data_plane, &icon_cache, &pm, &spaces_conn, "list", "{}")
+                .await
+                .expect("spaces.read list");
+        let spaces_json: Value = serde_json::from_str(&spaces_resp.result_json).expect("json");
+        let arr = spaces_json.as_array().expect("spaces array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["isPersonal"], true);
+        assert_eq!(arr[0]["role"], "Owner");
+        assert_eq!(arr[0]["canWrite"], true);
+        assert_eq!(arr[1]["name"], "Team Space");
+        assert_eq!(arr[1]["isPersonal"], false);
+        assert_eq!(arr[1]["canWrite"], true);
+
+        let wild_spaces_conn = ServiceConnectionRecord {
+            connection_id: "srv-spaces-wild".to_owned(),
+            pid: wild_pid,
+            space,
+            app_id: "org.example.wildcard".to_owned(),
+            endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
+        };
+        let wild_spaces_err = handle_spaces_read_call(
+            &data_plane,
+            &icon_cache,
+            &pm,
+            &wild_spaces_conn,
+            "list",
+            "{}",
+        )
+        .await
+        .expect_err("wildcard caller must not read spaces");
+        assert_eq!(wild_spaces_err.code, ClientErrorCode::PermissionDenied);
     }
 }

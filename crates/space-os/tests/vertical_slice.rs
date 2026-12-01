@@ -18,8 +18,8 @@ use node_substrate::{
     UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
 };
 use peer_fabric::{
-    AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricFacade, FabricNode,
-    ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
+    AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricDataPlane,
+    FabricNode, ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
 };
 use space_os::vfs::SpaceVfsBackend;
 use space_os::{
@@ -85,7 +85,7 @@ async fn boot_test_node(
     .await
     .expect("boot fabric");
     let tasks = fabric.spawn_handlers();
-    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+    let os = SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
 
     TestNode {
         user,
@@ -418,7 +418,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .await
         .expect("fabric a2");
     let _tasks_a2 = fabric_a2.spawn_handlers();
-    let os_a2 = SpaceOs::new(Arc::clone(&fabric_a2) as Arc<dyn FabricFacade>);
+    let os_a2 = SpaceOs::new(Arc::clone(&fabric_a2) as Arc<dyn FabricDataPlane>);
     let alice2 = TestNode {
         user: alice.user.clone(),
         device: alice_dev2,
@@ -481,7 +481,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
     )
     .await;
     let alice_backend = SpaceVfsBackend::new(
-        Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
+        Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
         space.data_dir,
     );
@@ -655,7 +655,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         .bind(
             VfsPath::parse("/space").expect("p"),
             Arc::new(SpaceVfsBackend::new(
-                Arc::clone(&bob.fabric) as Arc<dyn FabricFacade>,
+                Arc::clone(&bob.fabric) as Arc<dyn FabricDataPlane>,
                 domain,
                 space.data_dir,
             )),
@@ -1745,7 +1745,7 @@ async fn kernel_hardening_and_persist_before_commit() {
     )
     .await;
     let alice_backend = SpaceVfsBackend::new(
-        Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
+        Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
         domain,
         space.data_dir,
     );

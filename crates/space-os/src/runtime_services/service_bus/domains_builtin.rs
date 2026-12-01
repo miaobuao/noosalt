@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp,
-    DomainGenesisSpec, FabricFacade, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    DomainGenesisSpec, FabricDataPlane, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags,
     ObjectGenesisV1, TypeId, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
@@ -156,7 +156,7 @@ fn resolve_domains_parent(
 }
 
 pub(super) async fn handle_domains_call(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &dyn FabricDataPlane,
     pm: &Arc<ProcessManager>,
     service_bus: &Arc<ServiceBusState>,
     streaming: &Arc<StreamingSessionRegistry>,

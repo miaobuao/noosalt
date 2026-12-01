@@ -1,5 +1,5 @@
-//! Concrete `space_vfs::VfsBackend` implementations backed strictly by L3 `FabricFacade`
-//! and L4 `crate::projectors` (`SpaceVfsBackend`, `SpaceResourceBackend`).
+//! Concrete `space_vfs::VfsBackend` implementations backed strictly by [`FabricDataPlane`]
+//! and `crate::projectors` (`SpaceVfsBackend`, `SpaceResourceBackend`).
 //! Strictly isolated: MUST NOT import `crate::runtime_services`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use bytes::Bytes;
 use peer_fabric::{
     AccessDomainId, AppendRecordRequest, BaseWritePolicy, BlobCompressionPolicy, BlobRef,
     BlobWriteSessionId, BoundedCanonicalSet, DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy,
-    DomainControlId, FabricError, FabricFacade, GroupId, InlinePayload, MAX_INLINE_RECORD_BYTES,
+    DomainControlId, FabricDataPlane, FabricError, GroupId, InlinePayload, MAX_INLINE_RECORD_BYTES,
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, OpenedRecord,
     RecordId, RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, SubkeyId, TipsPageLimit,
     TipsQuery, TypeId, UserId, WireValue, WritePolicy,
@@ -242,7 +242,7 @@ impl SpaceStreamingWriteTarget {
 
 /// `space_vfs::VfsBackend` bound to a single `AccessDomain` (root Space or managed child domain).
 pub struct SpaceVfsBackend {
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     explicit_root: Option<ObjectId>,
     nonce_counter: AtomicU64,
@@ -250,7 +250,11 @@ pub struct SpaceVfsBackend {
 }
 
 impl SpaceVfsBackend {
-    pub fn new(fabric: Arc<dyn FabricFacade>, domain: AccessDomainId, root_dir: ObjectId) -> Self {
+    pub fn new(
+        fabric: Arc<dyn FabricDataPlane>,
+        domain: AccessDomainId,
+        root_dir: ObjectId,
+    ) -> Self {
         Self {
             fabric,
             domain,
@@ -260,7 +264,7 @@ impl SpaceVfsBackend {
         }
     }
 
-    pub fn for_domain(fabric: Arc<dyn FabricFacade>, domain: AccessDomainId) -> Self {
+    pub fn for_domain(fabric: Arc<dyn FabricDataPlane>, domain: AccessDomainId) -> Self {
         Self {
             fabric,
             domain,
@@ -270,7 +274,7 @@ impl SpaceVfsBackend {
         }
     }
 
-    pub fn for_space(fabric: Arc<dyn FabricFacade>, space: SpaceId) -> Self {
+    pub fn for_space(fabric: Arc<dyn FabricDataPlane>, space: SpaceId) -> Self {
         Self::for_domain(fabric, space.default_domain())
     }
 
@@ -278,7 +282,7 @@ impl SpaceVfsBackend {
         self.domain
     }
 
-    pub fn fabric(&self) -> &Arc<dyn FabricFacade> {
+    pub fn fabric(&self) -> &Arc<dyn FabricDataPlane> {
         &self.fabric
     }
 
@@ -848,7 +852,7 @@ impl SpaceVfsBackend {
         reason = "grouped fan-in parent reduction mirrors AppendRecordRequest fields plus max_parents cap"
     )]
     async fn append_with_parent_reduction(
-        fabric: &Arc<dyn FabricFacade>,
+        fabric: &Arc<dyn FabricDataPlane>,
         domain: AccessDomainId,
         object: ObjectId,
         raw_parents: Vec<RecordId>,
@@ -2408,7 +2412,7 @@ impl VfsBackend for SpaceVfsBackend {
 
 /// Rename-resilient single-object capability directory mountable at `/open/<handle_id>`.
 pub struct SpaceResourceBackend {
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     object: ObjectId,
     file_name: VfsSegment,
@@ -2417,7 +2421,7 @@ pub struct SpaceResourceBackend {
 
 impl SpaceResourceBackend {
     pub fn new(
-        fabric: Arc<dyn FabricFacade>,
+        fabric: Arc<dyn FabricDataPlane>,
         domain: AccessDomainId,
         object: ObjectId,
         file_name: VfsSegment,

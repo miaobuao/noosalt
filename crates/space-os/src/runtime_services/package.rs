@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use peer_fabric::{FabricFacade, SpaceId};
+use peer_fabric::{FabricDataPlane, SpaceId};
 use serde::{Deserialize, Serialize};
 use space_vfs::{
     MemoryBackend, ReadOnlyBackend, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
@@ -19,12 +19,9 @@ use crate::vfs::{LocalFsBackend, SpaceVfsBackend};
 
 /// Deterministic cold-boot anchor: locates the account's default personal volume if crypto-ready.
 pub(crate) async fn ready_personal_space(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
 ) -> Result<Option<SpaceId>, VfsError> {
-    let Ok(status) = fabric.status().await else {
-        return Ok(None);
-    };
-    let Some(user) = status.user() else {
+    let Ok(user) = fabric.local_user().await else {
         return Ok(None);
     };
     let personal = SpaceId::personal(user);
@@ -749,7 +746,7 @@ async fn snapshot_verified_source_tree(
 }
 
 pub(crate) async fn inspect_source_package(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     sys: &SysTree,
     local_fs: &LocalFsBackend,
     source_space_hex: Option<&str>,
@@ -851,7 +848,7 @@ pub(crate) async fn inspect_source_package(
 }
 
 fn make_unique_stage_dir_name(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     source_hash: &str,
 ) -> Result<VfsSegment, VfsError> {
     let mut rand_bytes = [0u8; 4];
@@ -940,7 +937,7 @@ fn filter_approved_capabilities_against_manifest(
     reason = "explicit API/protocol parameters match bridge or workflow call contract"
 )]
 pub(crate) async fn install_from_source(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     sys: &SysTree,
     local_fs: &LocalFsBackend,
     source_space: Option<SpaceId>,
@@ -1097,7 +1094,7 @@ fn intersect_retained_capabilities(
 /// capabilities, HTTP hosts, or VFS mount grants. Any permission expansion returns
 /// `ReapprovalRequired(summary)` without mutating local state.
 pub(crate) async fn update_if_not_expanded(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     sys: &SysTree,
     local_fs: &LocalFsBackend,
     source_space: Option<SpaceId>,
@@ -1505,7 +1502,7 @@ mod tests {
     use node_substrate::{
         DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
     };
-    use peer_fabric::{FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
+    use peer_fabric::{FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
     use space_vfs::{MemoryBackend, VfsBackend, VfsPath};
 
     use super::*;
@@ -1546,7 +1543,7 @@ mod tests {
         )
         .await
         .expect("fabric");
-        let facade: Arc<dyn FabricFacade> = fabric;
+        let facade: Arc<dyn FabricDataPlane> = fabric;
         Arc::new(LocalFsBackend::for_user_local(facade))
     }
 

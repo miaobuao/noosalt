@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../../l10n/app_localizations.dart';
+import '../../../bridge/package_summary_model.dart';
 import '../../../rust/api/dto.dart';
 import '../../localized_text.dart';
 import '../../theme/app_theme.dart';

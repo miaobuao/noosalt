@@ -20,7 +20,7 @@ use node_substrate::{
 };
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropQuotaPolicy,
-    DropTtlMs, FabricEvent, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
+    DropTtlMs, FabricDataPlane, FabricEvent, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
     derive_domain_drop_bucket,
 };
 

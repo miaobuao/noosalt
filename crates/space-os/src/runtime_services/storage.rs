@@ -174,9 +174,11 @@ async fn compute_storage_overview(
         if info.parent_domain.is_some() {
             continue;
         }
-        let sp_info = build_space_info(fabric, icon_cache, local_user, info.clone()).await;
+        let data_plane: Arc<dyn peer_fabric::FabricDataPlane> =
+            Arc::clone(fabric) as Arc<dyn peer_fabric::FabricDataPlane>;
+        let sp_info = build_space_info(&data_plane, icon_cache, local_user, info.clone()).await;
         let space_id = SpaceId::from_domain(domain);
-        let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space_id);
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), space_id);
 
         let mut space_files_bytes: u64 = 0;
         let mut space_app_data_bytes: u64 = 0;
@@ -221,7 +223,8 @@ async fn compute_storage_overview(
                 if dom.domain != domain {
                     child_domain_blob_bytes =
                         child_domain_blob_bytes.saturating_add(dom.live_blob_bytes);
-                    let child_backend = SpaceVfsBackend::for_domain(Arc::clone(fabric), dom.domain);
+                    let child_backend =
+                        SpaceVfsBackend::for_domain(Arc::clone(&data_plane), dom.domain);
                     if let Ok(root) = VfsPath::parse("/") {
                         let walk = walk_vfs_files_metadata(
                             &child_backend,
@@ -413,7 +416,9 @@ mod tests {
         .await
         .expect("boot fabric");
         let fabric: Arc<dyn FabricFacade> = fabric_node;
-        let os = SpaceOs::new(Arc::clone(&fabric));
+        let data_plane: Arc<dyn peer_fabric::FabricDataPlane> =
+            Arc::clone(&fabric) as Arc<dyn peer_fabric::FabricDataPlane>;
+        let os = SpaceOs::new(Arc::clone(&data_plane));
 
         // Create Personal Space and a collaborative Design Studio Space.
         let personal_space = SpaceId::personal(user.user_id());
@@ -442,7 +447,7 @@ mod tests {
 
         // Write an external blob-backed file (> 64 KiB) in Design Studio, then overwrite it
         // so the previous version leaves reclaimable cache chunks!
-        let studio_backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), studio_space);
+        let studio_backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), studio_space);
         let v1_bytes = vec![0x42u8; 80_000];
         studio_backend
             .write(&VfsPath::parse("/data/deck.pdf").expect("p"), &v1_bytes)
@@ -455,7 +460,7 @@ mod tests {
             .expect("write v2");
 
         // Write a small inline note in Personal Space.
-        let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), personal_space);
+        let personal_backend = SpaceVfsBackend::for_space(Arc::clone(&data_plane), personal_space);
         personal_backend
             .write(
                 &VfsPath::parse("/data/notes.md").expect("p"),

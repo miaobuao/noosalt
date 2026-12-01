@@ -18,7 +18,7 @@ use node_substrate::{
     UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
     seal_manifest_branch,
 };
-use peer_fabric::{FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
+use peer_fabric::{FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
 
 async fn boot_peer(
     hub: &InMemoryNetHub,

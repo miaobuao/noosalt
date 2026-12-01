@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy,
-    DomainControlOp, FabricFacade, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    DomainControlOp, FabricDataPlane, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
     ObjectGenesisV1, ObjectId, RecordId, RecordPayloadV1, Role, SubkeyId, TypeId, UserId,
     WritePolicy,
 };
@@ -72,7 +72,7 @@ fn deterministic_entry_sort_key(e: &DirEntryView) -> (u64, RecordId, SubkeyId) {
 }
 
 async fn resolve_child_dir_id(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
@@ -95,7 +95,7 @@ async fn resolve_child_dir_id(
 }
 
 async fn resolve_child_file_id(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
@@ -118,7 +118,7 @@ async fn resolve_child_file_id(
 }
 
 async fn resolve_child_log_id(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     parent_dir: ObjectId,
     name: &str,
@@ -308,7 +308,7 @@ fn domain_layout_lock(domain: AccessDomainId) -> Arc<tokio::sync::Mutex<()>> {
 ///
 /// Idempotent when `DomainRoot` and its structural children already exist.
 pub async fn ensure_volume_layout(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
     space_name: Option<SpaceName>,
     owner: UserId,
@@ -430,7 +430,7 @@ pub async fn ensure_volume_layout(
 
 /// Resolves the `data/` user-data root directory object for `domain` if initialized.
 pub async fn resolve_data_dir(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
     let Some(info) = fabric.domain_info(domain).await.map_err(map_fabric_err)? else {
@@ -444,7 +444,7 @@ pub async fn resolve_data_dir(
 
 /// Resolves the `.meta/` system metadata directory object for `domain` if initialized.
 pub async fn resolve_meta_dir(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
     let Some(info) = fabric.domain_info(domain).await.map_err(map_fabric_err)? else {
@@ -458,7 +458,7 @@ pub async fn resolve_meta_dir(
 
 /// Resolves the `.meta/members/` isolated directory object for `domain` if initialized.
 pub async fn resolve_meta_members_dir(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
     let Some(meta_dir) = resolve_meta_dir(fabric, domain).await? else {
@@ -469,7 +469,7 @@ pub async fn resolve_meta_members_dir(
 
 /// Resolves the `.meta/members/profiles` `AppendLog` object for `domain` if initialized.
 pub async fn resolve_member_profiles_log(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
     let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await? else {
@@ -480,7 +480,7 @@ pub async fn resolve_member_profiles_log(
 
 /// Resolves the `.meta/members/avatars` directory object for `domain` if initialized.
 pub async fn resolve_member_avatars_dir(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<Option<ObjectId>, VfsError> {
     let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await? else {
@@ -494,7 +494,7 @@ pub async fn resolve_member_avatars_dir(
 /// exist inside `domain`.
 /// Returns `(members_dir, profiles_log, avatars_dir)`.
 pub async fn ensure_meta_members_layout(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<(ObjectId, ObjectId, ObjectId), VfsError> {
     if let Some(members_dir) = resolve_meta_members_dir(fabric, domain).await?
@@ -572,7 +572,7 @@ pub async fn ensure_meta_members_layout(
 /// Ensures `.meta/members/profiles` (`SubkeyAuthorOnly { base: DomainEditors }`) exists inside
 /// `.meta/members/`. Creates it lazily when missing and local user is `Owner | Manager`.
 pub async fn ensure_member_profiles_log(
-    fabric: &Arc<dyn FabricFacade>,
+    fabric: &Arc<dyn FabricDataPlane>,
     domain: AccessDomainId,
 ) -> Result<ObjectId, VfsError> {
     let (_, profiles_log, _) = ensure_meta_members_layout(fabric, domain).await?;

@@ -34,10 +34,6 @@ abstract class GuiBridgeLibApiImplPlatform
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
-  Map<String, Map<String, String>>
-  dco_decode_Map_String_Map_String_String_None_None(dynamic raw);
-
-  @protected
   Map<String, String> dco_decode_Map_String_String_None(dynamic raw);
 
   @protected
@@ -230,9 +226,6 @@ abstract class GuiBridgeLibApiImplPlatform
   EnrolleePairingPhaseDto dco_decode_enrollee_pairing_phase_dto(dynamic raw);
 
   @protected
-  FileHandlerDto dco_decode_file_handler_dto(dynamic raw);
-
-  @protected
   FileVersionDto dco_decode_file_version_dto(dynamic raw);
 
   @protected
@@ -304,9 +297,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<FileHandlerDto> dco_decode_list_file_handler_dto(dynamic raw);
-
-  @protected
   List<FileVersionDto> dco_decode_list_file_version_dto(dynamic raw);
 
   @protected
@@ -316,9 +306,6 @@ abstract class GuiBridgeLibApiImplPlatform
   List<OpenHandlerCandidateDto> dco_decode_list_open_handler_candidate_dto(
     dynamic raw,
   );
-
-  @protected
-  List<PackageSummaryDto> dco_decode_list_package_summary_dto(dynamic raw);
 
   @protected
   List<PendingInvitationDto> dco_decode_list_pending_invitation_dto(
@@ -337,10 +324,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
-
-  @protected
-  List<(String, Map<String, String>)>
-  dco_decode_list_record_string_map_string_string_none(dynamic raw);
 
   @protected
   List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
@@ -367,9 +350,6 @@ abstract class GuiBridgeLibApiImplPlatform
   dco_decode_list_service_provider_candidate_dto(dynamic raw);
 
   @protected
-  List<ServiceSpecDto> dco_decode_list_service_spec_dto(dynamic raw);
-
-  @protected
   List<ShellCommandRecordDto> dco_decode_list_shell_command_record_dto(
     dynamic raw,
   );
@@ -390,9 +370,6 @@ abstract class GuiBridgeLibApiImplPlatform
   List<SubjectPermissionsDto> dco_decode_list_subject_permissions_dto(
     dynamic raw,
   );
-
-  @protected
-  List<UnitSummaryDto> dco_decode_list_unit_summary_dto(dynamic raw);
 
   @protected
   List<VfsDirEntryDto> dco_decode_list_vfs_dir_entry_dto(dynamic raw);
@@ -443,9 +420,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   OpenTargetDto dco_decode_open_target_dto(dynamic raw);
-
-  @protected
-  Map<String, String>? dco_decode_opt_Map_String_String_None(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -554,12 +528,6 @@ abstract class GuiBridgeLibApiImplPlatform
   dco_decode_opt_list_service_handle_attachment_dto(dynamic raw);
 
   @protected
-  PackageInstallStatusDto dco_decode_package_install_status_dto(dynamic raw);
-
-  @protected
-  PackageSummaryDto dco_decode_package_summary_dto(dynamic raw);
-
-  @protected
   PackageTargetDto dco_decode_package_target_dto(dynamic raw);
 
   @protected
@@ -621,11 +589,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessKindDto dco_decode_process_kind_dto(dynamic raw);
 
   @protected
-  (String, Map<String, String>) dco_decode_record_string_map_string_string_none(
-    dynamic raw,
-  );
-
-  @protected
   (String, String) dco_decode_record_string_string(dynamic raw);
 
   @protected
@@ -678,9 +641,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ServiceProviderCandidateDto dco_decode_service_provider_candidate_dto(
     dynamic raw,
   );
-
-  @protected
-  ServiceSpecDto dco_decode_service_spec_dto(dynamic raw);
 
   @protected
   ServiceTargetInputDto dco_decode_service_target_input_dto(dynamic raw);
@@ -752,13 +712,7 @@ abstract class GuiBridgeLibApiImplPlatform
   void dco_decode_unit(dynamic raw);
 
   @protected
-  UnitActivationDto dco_decode_unit_activation_dto(dynamic raw);
-
-  @protected
   UnitKindDto dco_decode_unit_kind_dto(dynamic raw);
-
-  @protected
-  UnitSummaryDto dco_decode_unit_summary_dto(dynamic raw);
 
   @protected
   VfsDirEntryDto dco_decode_vfs_dir_entry_dto(dynamic raw);
@@ -816,12 +770,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
-
-  @protected
-  Map<String, Map<String, String>>
-  sse_decode_Map_String_Map_String_String_None_None(
-    SseDeserializer deserializer,
-  );
 
   @protected
   Map<String, String> sse_decode_Map_String_String_None(
@@ -1088,9 +1036,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  FileHandlerDto sse_decode_file_handler_dto(SseDeserializer deserializer);
-
-  @protected
   FileVersionDto sse_decode_file_version_dto(SseDeserializer deserializer);
 
   @protected
@@ -1180,11 +1125,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<FileHandlerDto> sse_decode_list_file_handler_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<FileVersionDto> sse_decode_list_file_version_dto(
     SseDeserializer deserializer,
   );
@@ -1196,11 +1136,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<OpenHandlerCandidateDto> sse_decode_list_open_handler_candidate_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<PackageSummaryDto> sse_decode_list_package_summary_dto(
     SseDeserializer deserializer,
   );
 
@@ -1221,12 +1156,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
-
-  @protected
-  List<(String, Map<String, String>)>
-  sse_decode_list_record_string_map_string_string_none(
-    SseDeserializer deserializer,
-  );
 
   @protected
   List<(String, String)> sse_decode_list_record_string_string(
@@ -1257,11 +1186,6 @@ abstract class GuiBridgeLibApiImplPlatform
   sse_decode_list_service_provider_candidate_dto(SseDeserializer deserializer);
 
   @protected
-  List<ServiceSpecDto> sse_decode_list_service_spec_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<ShellCommandRecordDto> sse_decode_list_shell_command_record_dto(
     SseDeserializer deserializer,
   );
@@ -1288,11 +1212,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<SubjectPermissionsDto> sse_decode_list_subject_permissions_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<UnitSummaryDto> sse_decode_list_unit_summary_dto(
     SseDeserializer deserializer,
   );
 
@@ -1361,11 +1280,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   OpenTargetDto sse_decode_open_target_dto(SseDeserializer deserializer);
-
-  @protected
-  Map<String, String>? sse_decode_opt_Map_String_String_None(
-    SseDeserializer deserializer,
-  );
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -1496,16 +1410,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  PackageInstallStatusDto sse_decode_package_install_status_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  PackageSummaryDto sse_decode_package_summary_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   PackageTargetDto sse_decode_package_target_dto(SseDeserializer deserializer);
 
   @protected
@@ -1587,11 +1491,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessKindDto sse_decode_process_kind_dto(SseDeserializer deserializer);
 
   @protected
-  (String, Map<String, String>) sse_decode_record_string_map_string_string_none(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   (String, String) sse_decode_record_string_string(
     SseDeserializer deserializer,
   );
@@ -1668,9 +1567,6 @@ abstract class GuiBridgeLibApiImplPlatform
   ServiceProviderCandidateDto sse_decode_service_provider_candidate_dto(
     SseDeserializer deserializer,
   );
-
-  @protected
-  ServiceSpecDto sse_decode_service_spec_dto(SseDeserializer deserializer);
 
   @protected
   ServiceTargetInputDto sse_decode_service_target_input_dto(
@@ -1764,15 +1660,7 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
-  UnitActivationDto sse_decode_unit_activation_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   UnitKindDto sse_decode_unit_kind_dto(SseDeserializer deserializer);
-
-  @protected
-  UnitSummaryDto sse_decode_unit_summary_dto(SseDeserializer deserializer);
 
   @protected
   VfsDirEntryDto sse_decode_vfs_dir_entry_dto(SseDeserializer deserializer);
@@ -1849,12 +1737,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_AnyhowException(
     AnyhowException self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_Map_String_Map_String_String_None_None(
-    Map<String, Map<String, String>> self,
     SseSerializer serializer,
   );
 
@@ -2186,12 +2068,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_file_handler_dto(
-    FileHandlerDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_file_version_dto(
     FileVersionDto self,
     SseSerializer serializer,
@@ -2303,12 +2179,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_file_handler_dto(
-    List<FileHandlerDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_file_version_dto(
     List<FileVersionDto> self,
     SseSerializer serializer,
@@ -2323,12 +2193,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_open_handler_candidate_dto(
     List<OpenHandlerCandidateDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_package_summary_dto(
-    List<PackageSummaryDto> self,
     SseSerializer serializer,
   );
 
@@ -2356,12 +2220,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_record_string_map_string_string_none(
-    List<(String, Map<String, String>)> self,
     SseSerializer serializer,
   );
 
@@ -2402,12 +2260,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_service_spec_dto(
-    List<ServiceSpecDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_shell_command_record_dto(
     List<ShellCommandRecordDto> self,
     SseSerializer serializer,
@@ -2440,12 +2292,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_subject_permissions_dto(
     List<SubjectPermissionsDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_unit_summary_dto(
-    List<UnitSummaryDto> self,
     SseSerializer serializer,
   );
 
@@ -2529,12 +2375,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_open_target_dto(OpenTargetDto self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_opt_Map_String_String_None(
-    Map<String, String>? self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
@@ -2684,18 +2524,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_package_install_status_dto(
-    PackageInstallStatusDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_package_summary_dto(
-    PackageSummaryDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_package_target_dto(
     PackageTargetDto self,
     SseSerializer serializer,
@@ -2804,12 +2632,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_record_string_map_string_string_none(
-    (String, Map<String, String>) self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_record_string_string(
     (String, String) self,
     SseSerializer serializer,
@@ -2902,12 +2724,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_service_provider_candidate_dto(
     ServiceProviderCandidateDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_service_spec_dto(
-    ServiceSpecDto self,
     SseSerializer serializer,
   );
 
@@ -3029,19 +2845,7 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_unit(void self, SseSerializer serializer);
 
   @protected
-  void sse_encode_unit_activation_dto(
-    UnitActivationDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_unit_kind_dto(UnitKindDto self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_unit_summary_dto(
-    UnitSummaryDto self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_vfs_dir_entry_dto(

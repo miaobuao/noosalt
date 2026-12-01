@@ -11,7 +11,7 @@ use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
-    AccessDomainId, FabricFacade, FabricNode, GrantableRole, PeerCaps, ProtocolFlags, SpaceId,
+    AccessDomainId, FabricDataPlane, FabricNode, GrantableRole, PeerCaps, ProtocolFlags, SpaceId,
     StorageClass,
 };
 use space_os::runtime_services::instances::LaunchOrigin;
@@ -42,7 +42,7 @@ struct Harness {
     endpoint: EndpointId,
     local: Arc<LocalNode>,
     fabric: Arc<FabricNode>,
-    facade: Arc<dyn FabricFacade>,
+    facade: Arc<dyn FabricDataPlane>,
     os: Arc<SpaceOs>,
     pm: Arc<ProcessManager>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -144,7 +144,7 @@ async fn boot_harness(
     .await
     .expect("boot fabric");
     let tasks = fabric.spawn_handlers();
-    let facade: Arc<dyn FabricFacade> = Arc::clone(&fabric) as Arc<dyn FabricFacade>;
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let os = SpaceOs::new(Arc::clone(&facade));
     let sys = make_desktop_sys_tree().await;
     let pm = Arc::new(ProcessManager::with_sys_tree(Arc::clone(&facade), sys));

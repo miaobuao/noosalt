@@ -47,8 +47,8 @@ mod native {
         TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
     };
     use peer_fabric::{
-        DropTtlMs, FabricFacade, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags, StorageClass,
-        UserDropPayloadV1,
+        DropTtlMs, FabricDataPlane, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
+        StorageClass, UserDropPayloadV1,
     };
     use protocol_core::{
         BlobChunkId, DomainControlId, DomainIndexKey, HpkeKeyPair, ObjectNonce, SigningKeyPair,
@@ -1073,7 +1073,7 @@ mod native {
 
         // Append 250 records on Alice, then measure full catchup sync on Bob
         let vfs_a = SpaceVfsBackend::new(
-            Arc::clone(&alice.fabric) as Arc<dyn FabricFacade>,
+            Arc::clone(&alice.fabric) as Arc<dyn FabricDataPlane>,
             domain,
             space.data_dir,
         );
@@ -1452,14 +1452,14 @@ mod native {
         )
         .await
         .expect("fabric");
-        let os = space_os::SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>);
+        let os = space_os::SpaceOs::new(Arc::clone(&fabric) as Arc<dyn FabricDataPlane>);
         let domain = AccessDomainId::from_bytes([0x71; 32]);
         let space = os
             .create_space(domain, "VfsBench", "/", BTreeMap::new(), [0x72; 32])
             .await
             .expect("space");
         let vfs = SpaceVfsBackend::new(
-            Arc::clone(&fabric) as Arc<dyn FabricFacade>,
+            Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
             domain,
             space.data_dir,
         );
@@ -1572,8 +1572,10 @@ mod native {
         ));
 
         // 3. LocalFsBackend 100 writes + 100 readdir
-        let local_fs =
-            LocalFsBackend::new(Arc::clone(&fabric) as Arc<dyn FabricFacade>, "bench_local");
+        let local_fs = LocalFsBackend::new(
+            Arc::clone(&fabric) as Arc<dyn FabricDataPlane>,
+            "bench_local",
+        );
         let ldir = VfsPath::parse("/cache").expect("p");
         local_fs.mkdir(&ldir).await.expect("mkdir local");
         let t0 = Instant::now();

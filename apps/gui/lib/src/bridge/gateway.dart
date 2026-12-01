@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import '../rust/api.dart' as frb;
 import '../rust/api/dto.dart';
 
+export 'package_summary_model.dart';
+
 enum HostAssetMediaKindDto { image, video }
 
 class HostAssetInfoDto {
@@ -708,16 +710,6 @@ abstract interface class ClientGateway {
   });
 
   Future<String?> procReportSurfaceCrashed({
-    required BigInt nodeId,
-    required BigInt pid,
-  });
-
-  Future<List<SpaceSummaryDto>> procListSpacesForPid({
-    required BigInt nodeId,
-    required BigInt pid,
-  });
-
-  Future<List<PackageSummaryDto>> procListInstalled({
     required BigInt nodeId,
     required BigInt pid,
   });
@@ -1889,21 +1881,4 @@ class FrbClientGateway implements ClientGateway {
     required BigInt pid,
   }) =>
       frb.procReportSurfaceCrashed(nodeId: nodeId, pid: pid);
-
-  @override
-  Future<List<SpaceSummaryDto>> procListSpacesForPid({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) =>
-      frb.procListSpacesForPid(nodeId: nodeId, pid: pid);
-
-  @override
-  Future<List<PackageSummaryDto>> procListInstalled({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) =>
-      frb.procListInstalled(
-        nodeId: nodeId,
-        pid: pid,
-      );
 }

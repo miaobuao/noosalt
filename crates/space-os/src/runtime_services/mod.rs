@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlId,
-    DomainControlOp, DomainGenesisSpec, EphemeralPublishRequest, FabricError, FabricEvent,
-    FabricFacade, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
+    DomainControlOp, DomainGenesisSpec, EphemeralPublishRequest, FabricDataPlane, FabricError,
+    FabricEvent, GrantableRole, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
     Role, TypeId, UserId, WritePolicy,
 };
 use space_vfs::{Namespace, VfsError, VfsPath};
@@ -85,12 +85,12 @@ pub struct SpaceHandle {
 }
 
 pub struct SpaceOs {
-    fabric: Arc<dyn FabricFacade>,
+    fabric: Arc<dyn FabricDataPlane>,
     namespace: Arc<Namespace>,
 }
 
 impl SpaceOs {
-    pub fn new(fabric: Arc<dyn FabricFacade>) -> Arc<Self> {
+    pub fn new(fabric: Arc<dyn FabricDataPlane>) -> Arc<Self> {
         Arc::new(Self {
             fabric,
             namespace: Arc::new(Namespace::new()),
@@ -283,5 +283,27 @@ impl SpaceOs {
         req: EphemeralPublishRequest,
     ) -> Result<(), SpaceOsError> {
         Ok(self.fabric.publish_ephemeral(req).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_services::process::ProcessManager;
+    use crate::vfs::{LocalFsBackend, SpaceVfsBackend};
+    use peer_fabric::SpaceId;
+    use space_vfs::StaticTreeBackend;
+
+    /// Compile-time decoupling proof: core runtime and VFS subsystems depend strictly on
+    /// `FabricDataPlane` and never require `FabricCeremonies` or `FabricStorageAdmin`.
+    #[test]
+    fn core_subsystems_construct_from_data_plane_only() {
+        fn assert_constructible(dp: Arc<dyn FabricDataPlane>, sys: Arc<StaticTreeBackend>) {
+            let _os = SpaceOs::new(Arc::clone(&dp));
+            let _space = SpaceVfsBackend::for_space(Arc::clone(&dp), SpaceId::from_bytes([1; 32]));
+            let _local = LocalFsBackend::for_user_local(Arc::clone(&dp));
+            let _pm = ProcessManager::new(dp, sys);
+        }
+        let _ = assert_constructible;
     }
 }
