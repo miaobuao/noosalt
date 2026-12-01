@@ -215,34 +215,33 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
         let bob_d1 = DeviceIdentity::from_seed(bob.user_id(), [seed_u8.wrapping_add(3); 32]);
         let carol_d1 = DeviceIdentity::from_seed(carol.user_id(), [seed_u8.wrapping_add(4); 32]);
 
+        let alice_uc0 = UserControlRecordV1::sign_genesis(
+            &alice,
+            UserControlOp::AuthorizeDevice {
+                device: alice_d1.device_id(),
+                hpke_pubkey: alice_d1.hpke_public_key(),
+            },
+        );
+        let alice_uc1 = UserControlRecordV1::sign_next(
+            &alice,
+            &alice_uc0,
+            UserControlOp::AuthorizeDevice {
+                device: alice_d2.device_id(),
+                hpke_pubkey: alice_d2.hpke_public_key(),
+            },
+        );
         let mut all_uc = vec![
-            UserControlRecordV1::sign(
-                &alice,
-                0,
-                UserControlOp::AuthorizeDevice {
-                    device: alice_d1.device_id(),
-                    hpke_pubkey: alice_d1.hpke_public_key(),
-                },
-            ),
-            UserControlRecordV1::sign(
-                &alice,
-                1,
-                UserControlOp::AuthorizeDevice {
-                    device: alice_d2.device_id(),
-                    hpke_pubkey: alice_d2.hpke_public_key(),
-                },
-            ),
-            UserControlRecordV1::sign(
+            alice_uc0,
+            alice_uc1.clone(),
+            UserControlRecordV1::sign_genesis(
                 &bob,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: bob_d1.device_id(),
                     hpke_pubkey: bob_d1.hpke_public_key(),
                 },
             ),
-            UserControlRecordV1::sign(
+            UserControlRecordV1::sign_genesis(
                 &carol,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: carol_d1.device_id(),
                     hpke_pubkey: carol_d1.hpke_public_key(),
@@ -480,9 +479,9 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                 6 => {
                     // Control op: SetGroupMember, SetMemberRole, EnableFeature, or RetireDevice.
                     if !alice_d2_retired && rng.next_usize(3) == 0 {
-                        let uc = UserControlRecordV1::sign(
+                        let uc = UserControlRecordV1::sign_next(
                             &alice,
-                            2,
+                            &alice_uc1,
                             UserControlOp::RetireDevice {
                                 device: alice_d2.device_id(),
                             },
@@ -778,9 +777,8 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     .expect("boot");
 
     for (u, d) in [(&owner, &owner_d), (&mgr, &mgr_d), (&member, &member_d)] {
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),

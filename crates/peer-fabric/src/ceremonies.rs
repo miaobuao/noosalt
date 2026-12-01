@@ -1602,26 +1602,28 @@ impl FabricNode {
         let mut dev_seed = Zeroizing::new([0u8; 32]);
         self.node.env().fill_random(&mut *dev_seed);
         let new_dev = DeviceIdentity::from_seed(user_identity.user_id(), *dev_seed);
-        let next_seq = verified_uc_state.records().len() as u64;
-        let c0 = UserControlRecordV1::sign(
+        let next_seq = verified_uc_state.next_seq();
+        let prev_hash = verified_uc_state.head_hash();
+        let c0 = UserControlRecordV1::sign_with_prev(
             user_identity,
             next_seq,
+            prev_hash,
             UserControlOp::AuthorizeDevice {
                 device: new_dev.device_id(),
                 hpke_pubkey: new_dev.hpke_public_key(),
             },
         );
-        let c1 = UserControlRecordV1::sign(
+        let c1 = UserControlRecordV1::sign_next(
             user_identity,
-            next_seq.saturating_add(1),
+            &c0,
             UserControlOp::SetDeviceEndpoint {
                 device: new_dev.device_id(),
                 endpoint: net.local_endpoint_id(),
             },
         );
-        let c2 = UserControlRecordV1::sign(
+        let c2 = UserControlRecordV1::sign_next(
             user_identity,
-            next_seq.saturating_add(2),
+            &c1,
             UserControlOp::SetManagementHost {
                 device: new_dev.device_id(),
             },
@@ -1721,9 +1723,8 @@ mod ceremony_security_tests {
         .await
         .expect("alice local");
         alice_local
-            .apply_user_control(UserControlRecordV1::sign(
+            .apply_user_control(UserControlRecordV1::sign_genesis(
                 &alice_user,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: alice_dev.device_id(),
                     hpke_pubkey: alice_dev.hpke_public_key(),
@@ -1745,9 +1746,8 @@ mod ceremony_security_tests {
         .await
         .expect("bob local");
         bob_local
-            .apply_user_control(UserControlRecordV1::sign(
+            .apply_user_control(UserControlRecordV1::sign_genesis(
                 &bob_user,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: bob_dev.device_id(),
                     hpke_pubkey: bob_dev.hpke_public_key(),

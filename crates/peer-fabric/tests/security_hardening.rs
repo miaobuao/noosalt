@@ -92,9 +92,8 @@ async fn boot_node(
     )
     .await
     .expect("boot local node");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -1453,36 +1452,39 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
 
     // --- Subordinate device unilateral SetManagementHost self-promotion rejected! ---
     let sub_dev = DeviceIdentity::from_seed(alice_user.user_id(), [0x44; 32]);
-    let ucs_len = alice_local
+    let alice_prev = alice_local
         .user_control_records(alice_user.user_id())
         .expect("ucs")
-        .len() as u64;
-    let auth_sub = UserControlRecordV1::sign(
+        .last()
+        .expect("alice uc")
+        .clone();
+    let auth_sub = UserControlRecordV1::sign_next(
         &alice_user,
-        ucs_len,
+        &alice_prev,
         UserControlOp::AuthorizeDevice {
             device: sub_dev.device_id(),
             hpke_pubkey: sub_dev.hpke_public_key(),
         },
     );
     alice_local
-        .apply_user_control(auth_sub)
+        .apply_user_control(auth_sub.clone())
         .await
         .expect("auth sub");
-    let set_host_a = UserControlRecordV1::sign(
+    let set_host_a = UserControlRecordV1::sign_next(
         &alice_user,
-        ucs_len + 1,
+        &auth_sub,
         UserControlOp::SetManagementHost {
             device: alice_dev.device_id(),
         },
     );
     alice_local
-        .apply_user_control(set_host_a)
+        .apply_user_control(set_host_a.clone())
         .await
         .expect("set host a");
-    let hijack_host = UserControlRecordV1::sign_by_device(
+    let hijack_host = UserControlRecordV1::sign_by_device_with_prev(
         &sub_dev,
-        ucs_len + 2,
+        set_host_a.seq + 1,
+        set_host_a.record_hash(),
         UserControlOp::SetManagementHost {
             device: sub_dev.device_id(),
         },
@@ -1793,13 +1795,15 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
 
     // --- Retired device GossipFrameV1::Ephemeral MUST be dropped! ---
     let mut alice_events = alice_fab.watch();
-    let bob_ucs_len = bob_local
+    let bob_prev = bob_local
         .user_control_records(bob_user.user_id())
         .expect("b ucs")
-        .len() as u64;
-    let retire_bob = UserControlRecordV1::sign(
+        .last()
+        .expect("bob uc")
+        .clone();
+    let retire_bob = UserControlRecordV1::sign_next(
         &bob_user,
-        bob_ucs_len,
+        &bob_prev,
         UserControlOp::RetireDevice {
             device: bob_dev.device_id(),
         },
@@ -1936,40 +1940,36 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         let u_new_owner = UserIdentity::from_seed([0xA5; 32]);
         let d_new_owner = DeviceIdentity::from_seed(u_new_owner.user_id(), [0xA6; 32]);
 
-        let uc_parent = UserControlRecordV1::sign(
+        let uc_parent = UserControlRecordV1::sign_genesis(
             &u_parent,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_parent.device_id(),
                 hpke_pubkey: d_parent.hpke_public_key(),
             },
         );
-        let uc_mgr = UserControlRecordV1::sign(
+        let uc_mgr = UserControlRecordV1::sign_genesis(
             &u_mgr,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_mgr.device_id(),
                 hpke_pubkey: d_mgr.hpke_public_key(),
             },
         );
-        let uc_ed_0 = UserControlRecordV1::sign(
+        let uc_ed_0 = UserControlRecordV1::sign_genesis(
             &u_ed,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_ed.device_id(),
                 hpke_pubkey: d_ed.hpke_public_key(),
             },
         );
-        let uc_ed_retire = UserControlRecordV1::sign(
+        let uc_ed_retire = UserControlRecordV1::sign_next(
             &u_ed,
-            1,
+            &uc_ed_0,
             UserControlOp::RetireDevice {
                 device: d_ed.device_id(),
             },
         );
-        let uc_new_owner = UserControlRecordV1::sign(
+        let uc_new_owner = UserControlRecordV1::sign_genesis(
             &u_new_owner,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d_new_owner.device_id(),
                 hpke_pubkey: d_new_owner.hpke_public_key(),
@@ -2444,25 +2444,22 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
     let peer_mgr_u = UserIdentity::from_seed([0xA8; 32]);
     let peer_mgr_d = DeviceIdentity::from_seed(peer_mgr_u.user_id(), [0xA9; 32]);
 
-    let uc_owner = UserControlRecordV1::sign(
+    let uc_owner = UserControlRecordV1::sign_genesis(
         &owner_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: owner_d.device_id(),
             hpke_pubkey: owner_d.hpke_public_key(),
         },
     );
-    let uc_mgr = UserControlRecordV1::sign(
+    let uc_mgr = UserControlRecordV1::sign_genesis(
         &mgr_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: mgr_d.device_id(),
             hpke_pubkey: mgr_d.hpke_public_key(),
         },
     );
-    let uc_peer_mgr = UserControlRecordV1::sign(
+    let uc_peer_mgr = UserControlRecordV1::sign_genesis(
         &peer_mgr_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: peer_mgr_d.device_id(),
             hpke_pubkey: peer_mgr_d.hpke_public_key(),

@@ -218,9 +218,8 @@ async fn boot_peer(
     )
     .await
     .expect("boot local");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -437,9 +436,8 @@ async fn ten_thousand_member_sharded_hpke_tree_complexity_and_on_demand_fetch() 
     for i in 0u64..138 {
         let u = UserIdentity::from_seed(seed32(0xD0, i));
         let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xD1, i));
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
@@ -819,9 +817,8 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
     for i in 0u64..70 {
         let u = UserIdentity::from_seed(seed32(0xF0, i));
         let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xF1, i));
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
@@ -944,9 +941,15 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
 
     // Bob authorizes Device 2.
     let bob_dev2 = DeviceIdentity::from_seed(bob_u.user_id(), [122; 32]);
-    let bob_uc2 = UserControlRecordV1::sign(
+    let bob_uc0 = alice_node
+        .user_control_records(bob_u.user_id())
+        .expect("b ucs")
+        .last()
+        .expect("bob uc0")
+        .clone();
+    let bob_uc2 = UserControlRecordV1::sign_next(
         &bob_u,
-        1,
+        &bob_uc0,
         UserControlOp::AuthorizeDevice {
             device: bob_dev2.device_id(),
             hpke_pubkey: bob_dev2.hpke_public_key(),
@@ -1031,9 +1034,9 @@ async fn sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_devi
     assert_eq!(rec.record_id, existing_phase_rec);
 
     // Attack 3: Bob retires Device 2 -> Owner calling grant_phase_access_to_device MUST fail closed (`DeviceRetired`)!
-    let bob_retire_uc = UserControlRecordV1::sign(
+    let bob_retire_uc = UserControlRecordV1::sign_next(
         &bob_u,
-        2,
+        &bob_uc2,
         UserControlOp::RetireDevice {
             device: bob_dev2.device_id(),
         },
@@ -1160,9 +1163,8 @@ async fn invitation_claim_large_domain_uses_lazy_essential_bootstrap_controls() 
     for i in 0u64..160 {
         let u = UserIdentity::from_seed(seed32(0x90, i));
         let d = DeviceIdentity::from_seed(u.user_id(), seed32(0x91, i));
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
@@ -1500,9 +1502,8 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     for i in 0u64..70 {
         let u = UserIdentity::from_seed(seed32(0xC0, i));
         let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xC1, i));
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
@@ -1529,9 +1530,15 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
 
     // Add Bob Device 2 and sync genesis to Bob2.
     let bob_dev2 = DeviceIdentity::from_seed(bob_u.user_id(), [176; 32]);
-    let bob_uc2 = UserControlRecordV1::sign(
+    let bob_prev_uc = alice_node
+        .user_control_records(bob_u.user_id())
+        .expect("b ucs")
+        .last()
+        .expect("bob uc0")
+        .clone();
+    let bob_uc2 = UserControlRecordV1::sign_next(
         &bob_u,
-        1,
+        &bob_prev_uc,
         UserControlOp::AuthorizeDevice {
             device: bob_dev2.device_id(),
             hpke_pubkey: bob_dev2.hpke_public_key(),
@@ -1868,9 +1875,8 @@ async fn owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants() 
     for i in 0u64..70 {
         let u = UserIdentity::from_seed(seed32(0xAA, i));
         let d = DeviceIdentity::from_seed(u.user_id(), seed32(0xAB, i));
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),

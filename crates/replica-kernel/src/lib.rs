@@ -61,8 +61,8 @@ pub use ceremony::{
 pub use error::KernelError;
 pub use identity::{
     DeviceIdentity, DeviceStatus, HandshakeAuth, HandshakeHello, MAX_HANDSHAKE_META_BYTES,
-    PeerHandshakeInitiator, PeerHandshakeResponder, UserControlOp, UserControlRecordV1,
-    UserControlSigner, UserControlState, UserIdentity, VerifiedPeerLink,
+    PeerHandshakeInitiator, PeerHandshakeResponder, USER_CONTROL_GENESIS_PREV_HASH, UserControlOp,
+    UserControlRecordV1, UserControlSigner, UserControlState, UserIdentity, VerifiedPeerLink,
 };
 pub use key_distribution::{
     KEY_DIST_INLINE_MAX_RECIPIENTS, KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS,

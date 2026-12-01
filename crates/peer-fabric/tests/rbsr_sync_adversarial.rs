@@ -184,9 +184,8 @@ async fn boot_metered_peer(
     )
     .await
     .expect("boot local");
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -657,18 +656,28 @@ async fn paginated_control_sync_converges_over_300_controls_across_multiple_page
 
     // Generate 310 UserControl records on Alice (exceeding MAX_SYNC_CONTROL_PAGE_ITEMS = 256!)
     // so SyncControls MUST paginate cleanly across >= 2 pages.
+    let mut prev_uc = alice_node
+        .user_control_records(alice_u.user_id())
+        .expect("a uc")
+        .last()
+        .expect("a uc0")
+        .clone();
     for seq in 1u64..=310 {
         let mut ep_b = [0u8; 32];
         ep_b[..8].copy_from_slice(&seq.to_le_bytes());
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_next(
             &alice_u,
-            seq,
+            &prev_uc,
             UserControlOp::SetDeviceEndpoint {
                 device: alice_d.device_id(),
                 endpoint: EndpointId::from_bytes(ep_b),
             },
         );
-        alice_node.apply_user_control(uc).await.expect("alice uc");
+        alice_node
+            .apply_user_control(uc.clone())
+            .await
+            .expect("alice uc");
+        prev_uc = uc;
     }
 
     // Bootstrap minimal cross-user device auth (seq 0) so handshake works, leaving 310 controls to sync!
@@ -1067,9 +1076,8 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
     //     UserControlRecord -> Alice MUST return `Unauthorized` AND MUST NOT persist stranger's UCR!
     let stranger = UserIdentity::from_seed([0xEE; 32]);
     let stranger_dev = DeviceIdentity::from_seed(stranger.user_id(), [0xEF; 32]);
-    let stranger_uc = UserControlRecordV1::sign(
+    let stranger_uc = UserControlRecordV1::sign_genesis(
         &stranger,
-        0,
         UserControlOp::AuthorizeDevice {
             device: stranger_dev.device_id(),
             hpke_pubkey: stranger_dev.hpke_public_key(),
@@ -1529,9 +1537,8 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     let mut initial_members = BTreeMap::new();
     initial_members.insert(bob_u.user_id(), GrantableRole::Editor);
     initial_members.insert(zebra_u.user_id(), GrantableRole::Manager);
-    let zebra_uc0 = UserControlRecordV1::sign(
+    let zebra_uc0 = UserControlRecordV1::sign_genesis(
         &zebra_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: zebra_d.device_id(),
             hpke_pubkey: zebra_d.hpke_public_key(),
@@ -1542,27 +1549,34 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
         .await
         .expect("alice zebra uc");
     for (u, d) in extra_users.iter().take(20) {
-        let uc0 = UserControlRecordV1::sign(
+        let uc0 = UserControlRecordV1::sign_genesis(
             u,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: d.device_id(),
                 hpke_pubkey: d.hpke_public_key(),
             },
         );
-        alice_node.apply_user_control(uc0).await.expect("uc0");
+        alice_node
+            .apply_user_control(uc0.clone())
+            .await
+            .expect("uc0");
+        let mut prev_uc = uc0;
         for seq in 1u64..15 {
             let mut ep_b = [0u8; 32];
             ep_b[..8].copy_from_slice(&seq.to_le_bytes());
-            let uc = UserControlRecordV1::sign(
+            let uc = UserControlRecordV1::sign_next(
                 u,
-                seq,
+                &prev_uc,
                 UserControlOp::SetDeviceEndpoint {
                     device: d.device_id(),
                     endpoint: EndpointId::from_bytes(ep_b),
                 },
             );
-            alice_node.apply_user_control(uc).await.expect("uc seq");
+            alice_node
+                .apply_user_control(uc.clone())
+                .await
+                .expect("uc seq");
+            prev_uc = uc;
         }
         initial_members.insert(u.user_id(), GrantableRole::Viewer);
     }
@@ -1683,9 +1697,8 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     )
     .await
     .expect("boot carol");
-    let carol_uc = UserControlRecordV1::sign(
+    let carol_uc = UserControlRecordV1::sign_genesis(
         &carol_u,
-        0,
         UserControlOp::AuthorizeDevice {
             device: carol_d.device_id(),
             hpke_pubkey: carol_d.hpke_public_key(),
@@ -1796,18 +1809,28 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     // 3f. Multi-page initiator `push_only` receiving `PeerLinkResp::Unauthorized` -> MUST abort
     //     with `FabricError::Unauthorized` (not silently swallow)!
     //     Add 270 local UCRs on Carol so Carol's push_only loop actually fires!
+    let mut prev_carol_uc = carol_node
+        .user_control_records(carol_u.user_id())
+        .expect("c ucs")
+        .last()
+        .expect("c uc0")
+        .clone();
     for seq in 1u64..=270 {
         let mut ep_b = [0u8; 32];
         ep_b[..8].copy_from_slice(&seq.to_le_bytes());
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_next(
             &carol_u,
-            seq,
+            &prev_carol_uc,
             UserControlOp::SetDeviceEndpoint {
                 device: carol_d.device_id(),
                 endpoint: EndpointId::from_bytes(ep_b),
             },
         );
-        carol_node.apply_user_control(uc).await.expect("c push uc");
+        carol_node
+            .apply_user_control(uc.clone())
+            .await
+            .expect("c push uc");
+        prev_carol_uc = uc;
     }
     // Make Carol a member of `dom` locally so `domain_member_user_controls` includes Carol's 271 UCRs!
     let st_c = alice_node.domain_state(dom).expect("s").expect("some");

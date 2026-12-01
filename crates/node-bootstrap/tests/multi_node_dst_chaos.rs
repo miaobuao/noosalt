@@ -282,9 +282,8 @@ async fn run_dst_chaos_scenario(seed: u64) -> Vec<u8> {
             Arc::clone(&env),
         )
         .await;
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),
@@ -667,9 +666,8 @@ async fn scale_260_concurrent_tips_full_pagination() {
     .await
     .expect("boot");
 
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: dev.device_id(),
             hpke_pubkey: dev.hpke_public_key(),
@@ -809,9 +807,8 @@ async fn run_dst_adversarial_revocation_oracle_scenario(seed: u64) -> Vec<u8> {
             Arc::clone(&env),
         )
         .await;
-        let uc = UserControlRecordV1::sign(
+        let uc = UserControlRecordV1::sign_genesis(
             &user,
-            0,
             UserControlOp::AuthorizeDevice {
                 device: device.device_id(),
                 hpke_pubkey: device.hpke_public_key(),

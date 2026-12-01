@@ -56,9 +56,8 @@ async fn boot_node(
     .await
     .expect("boot local node");
 
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),

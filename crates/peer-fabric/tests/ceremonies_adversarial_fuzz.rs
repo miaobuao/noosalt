@@ -101,21 +101,21 @@ impl NodeRig {
         )
         .await
         .expect("boot initialized local");
+        let uc0 = UserControlRecordV1::sign_genesis(
+            &user,
+            UserControlOp::AuthorizeDevice {
+                device: dev.device_id(),
+                hpke_pubkey: dev.hpke_public_key(),
+            },
+        );
         local
-            .apply_user_control(UserControlRecordV1::sign(
-                &user,
-                0,
-                UserControlOp::AuthorizeDevice {
-                    device: dev.device_id(),
-                    hpke_pubkey: dev.hpke_public_key(),
-                },
-            ))
+            .apply_user_control(uc0.clone())
             .await
             .expect("auth dev");
         local
-            .apply_user_control(UserControlRecordV1::sign(
+            .apply_user_control(UserControlRecordV1::sign_next(
                 &user,
-                1,
+                &uc0,
                 UserControlOp::SetDeviceEndpoint {
                     device: dev.device_id(),
                     endpoint: ep,
@@ -868,9 +868,8 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             .await
             .expect("rogue node");
             rogue_node
-                .apply_user_control(UserControlRecordV1::sign(
+                .apply_user_control(UserControlRecordV1::sign_genesis(
                     &rogue_user,
-                    0,
                     UserControlOp::AuthorizeDevice {
                         device: rogue_dev.device_id(),
                         hpke_pubkey: rogue_dev.hpke_public_key(),
@@ -1140,9 +1139,8 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
             let evil_net = hub.register_endpoint(evil_ep);
             let victim_user = UserIdentity::from_seed(rng.next_bytes32());
             let victim_dev = DeviceIdentity::from_seed(victim_user.user_id(), rng.next_bytes32());
-            let bogus_uc = UserControlRecordV1::sign(
+            let bogus_uc = UserControlRecordV1::sign_genesis(
                 &victim_user,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: victim_dev.device_id(),
                     hpke_pubkey: victim_dev.hpke_public_key(),
@@ -1223,9 +1221,8 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
             };
             let foreign_user = UserIdentity::from_seed(rng.next_bytes32());
             let foreign_dev = DeviceIdentity::from_seed(foreign_user.user_id(), rng.next_bytes32());
-            let foreign_uc = UserControlRecordV1::sign(
+            let foreign_uc = UserControlRecordV1::sign_genesis(
                 &foreign_user,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: foreign_dev.device_id(),
                     hpke_pubkey: foreign_dev.hpke_public_key(),

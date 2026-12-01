@@ -1560,9 +1560,8 @@ mod tests {
         .await
         .expect("boot local");
         local
-            .apply_user_control(UserControlRecordV1::sign(
+            .apply_user_control(UserControlRecordV1::sign_genesis(
                 &user,
-                0,
                 UserControlOp::AuthorizeDevice {
                     device: device.device_id(),
                     hpke_pubkey: device.hpke_public_key(),

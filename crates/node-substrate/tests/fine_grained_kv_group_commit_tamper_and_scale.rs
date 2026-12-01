@@ -102,9 +102,8 @@ fn setup_fixture(seed: u8) -> NodeFixture {
     ))
     .expect("boot node");
 
-    let uc = UserControlRecordV1::sign(
+    let uc = UserControlRecordV1::sign_genesis(
         &user,
-        0,
         UserControlOp::AuthorizeDevice {
             device: device.device_id(),
             hpke_pubkey: device.hpke_public_key(),
@@ -618,4 +617,88 @@ fn scale_independent_objects_have_no_checkpoint_ceiling_and_instant_cold_boot() 
             .expect("rec present");
         assert_eq!(rec.0.record_id(), rid);
     }
+}
+
+#[test]
+fn user_control_preemption_deletes_stale_tail_rows_so_cold_reboot_never_bricks() {
+    let f = setup_fixture(0xA7);
+    let stolen_dev = DeviceIdentity::from_seed(f.user.user_id(), [0xA8; 32]);
+
+    let uc0 = f.node.user_control_records(f.user.user_id()).expect("ucs")[0].clone();
+    let uc1 = UserControlRecordV1::sign_next(
+        &f.user,
+        &uc0,
+        UserControlOp::AuthorizeDevice {
+            device: stolen_dev.device_id(),
+            hpke_pubkey: stolen_dev.hpke_public_key(),
+        },
+    );
+    let stolen_2 = UserControlRecordV1::sign_by_device_with_prev(
+        &stolen_dev,
+        2,
+        uc1.record_hash(),
+        UserControlOp::SetDeviceEndpoint {
+            device: stolen_dev.device_id(),
+            endpoint: EndpointId::from_bytes([0xE1; 32]),
+        },
+    );
+    let stolen_3 = UserControlRecordV1::sign_by_device_with_prev(
+        &stolen_dev,
+        3,
+        stolen_2.record_hash(),
+        UserControlOp::SetDeviceEndpoint {
+            device: stolen_dev.device_id(),
+            endpoint: EndpointId::from_bytes([0xE2; 32]),
+        },
+    );
+    let root_preempt_2 = UserControlRecordV1::sign_next(
+        &f.user,
+        &uc1,
+        UserControlOp::RetireDevice {
+            device: stolen_dev.device_id(),
+        },
+    );
+
+    block_on(f.node.apply_user_control(uc1)).expect("uc1");
+    block_on(f.node.apply_user_control(stolen_2)).expect("stolen_2");
+    block_on(f.node.apply_user_control(stolen_3)).expect("stolen_3");
+    assert_eq!(
+        f.node
+            .user_control_records(f.user.user_id())
+            .expect("ucs before preempt")
+            .len(),
+        4
+    );
+
+    // RootKey preempts at seq=2, truncating seq=3 from both RAM and persisted NS_USERS.
+    block_on(f.node.apply_user_control(root_preempt_2)).expect("root preempt");
+    assert_eq!(
+        f.node
+            .user_control_records(f.user.user_id())
+            .expect("ucs after preempt")
+            .len(),
+        3
+    );
+
+    // Cold reboot MUST replay only seq 0..=2 cleanly without tripping on orphaned seq=3!
+    let store_after = f.store.crash_and_recover();
+    let net2 = f.net_hub.register_endpoint(f.endpoint);
+    let rebooted = block_on(LocalNode::boot_from_store(
+        f.device.clone(),
+        net2 as Arc<dyn RawNetPort>,
+        Arc::new(store_after) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&f.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("cold reboot after user control tail truncation MUST succeed");
+
+    let reloaded = rebooted
+        .user_control_records(f.user.user_id())
+        .expect("reloaded ucs");
+    assert_eq!(reloaded.len(), 3);
+    assert!(
+        !rebooted
+            .is_device_active(stolen_dev.device_ref())
+            .expect("active check")
+    );
 }
