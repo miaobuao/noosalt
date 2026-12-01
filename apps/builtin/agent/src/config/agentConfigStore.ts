@@ -6,7 +6,15 @@
  * Uses `vfs.readTips` + `vfs.mergeWrite` for deterministic multi-device merge
  * (last-writer-wins per record id by `updatedAtMs` + tombstone preservation).
  */
-import { isSpaceKernelError, type SpaceKernelApi, type SpaceKernelErrorCode } from "@spacekernel/sdk";
+import {
+  compareCodeUnits,
+  isSpaceKernelError,
+  mergeUnknownJsonFields,
+  parseVersionedJson,
+  serializeVersionedJson,
+  type SpaceKernelApi,
+  type SpaceKernelErrorCode,
+} from "@spacekernel/sdk";
 import { readMergedSpaceFile, writeMergedSpaceFile } from "../storage/spaceSyncedFile.ts";
 
 export type LlmApiKind =
@@ -383,9 +391,12 @@ export const CURATED_REMOTE_MCP_SERVERS: CuratedRemoteMcpServer[] = [
   },
 ];
 
+const AGENT_CONFIG_KNOWN_KEYS = new Set(["schema_version", "items"]);
+
 interface VersionedConfigDoc<T> {
-  version: 1;
+  schema_version: 1;
   items: T[];
+  unknownFields?: Record<string, unknown>;
 }
 
 import { resolveHomeBase } from "./homeRoot.ts";
@@ -411,7 +422,17 @@ function mergeByIdLww<T extends { id: string; updatedAtMs: number }>(
       }
     }
   }
-  return Array.from(byId.values()).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return Array.from(byId.values()).sort((a, b) => compareCodeUnits(a.id, b.id));
+}
+
+function mergeConfigDocs<T extends { id: string; updatedAtMs: number }>(
+  docs: Array<VersionedConfigDoc<StoredSyncRecord<T>>>,
+): VersionedConfigDoc<StoredSyncRecord<T>> {
+  return {
+    schema_version: 1,
+    items: mergeByIdLww<T>(docs),
+    unknownFields: mergeUnknownJsonFields(docs.map((d) => d.unknownFields)),
+  };
 }
 
 function parseConfigDoc<T extends { id: string; updatedAtMs: number }>(
@@ -419,27 +440,35 @@ function parseConfigDoc<T extends { id: string; updatedAtMs: number }>(
 ): VersionedConfigDoc<StoredSyncRecord<T>> {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { version: 1, items: [] };
+    return { schema_version: 1, items: [], unknownFields: {} };
   }
-  const parsed = JSON.parse(trimmed) as Partial<VersionedConfigDoc<StoredSyncRecord<T>>> | null;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Invalid agent config document: expected JSON object");
-  }
-  if (
-    parsed.version !== undefined &&
-    (typeof parsed.version !== "number" || !Number.isInteger(parsed.version) || parsed.version !== 1)
-  ) {
-    throw new Error(
-      `Unsupported agent config schema version ${String(parsed.version)} (supported: 1)`,
-    );
-  }
-  if (!Array.isArray(parsed.items)) {
-    throw new Error("Invalid agent config document: missing items array");
-  }
-  return { version: 1, items: parsed.items };
+  const env = parseVersionedJson(trimmed, {
+    documentName: "agent config",
+    knownKeys: AGENT_CONFIG_KNOWN_KEYS,
+    validate: (parsed) => {
+      if (!Array.isArray(parsed.items)) {
+        throw new Error("Invalid agent config document: missing items array");
+      }
+      return parsed.items as StoredSyncRecord<T>[];
+    },
+  });
+  return {
+    schema_version: 1,
+    items: env.data,
+    unknownFields: env.unknownFields,
+  };
+}
+
+function serializeConfigDoc<T>(doc: VersionedConfigDoc<T>): string {
+  return serializeVersionedJson(
+    { schema_version: 1, items: doc.items },
+    doc.unknownFields,
+    true,
+  );
 }
 
 const configKnownTips = new Map<string, string[]>();
+const configUnknownFields = new Map<string, Record<string, unknown>>();
 
 async function loadMergedConfigItems<
   T extends { id: string; updatedAtMs: number },
@@ -453,14 +482,16 @@ async function loadMergedConfigItems<
     path,
     useTips,
     parse: parseConfigDoc<T>,
-    merge: (docs) => ({ version: 1, items: mergeByIdLww<T>(docs) }),
-    serialize: (doc) => JSON.stringify(doc, null, 2),
+    merge: mergeConfigDocs<T>,
+    serialize: serializeConfigDoc,
   });
   if (!res.exists) {
     configKnownTips.delete(path);
+    configUnknownFields.delete(path);
     return [];
   }
   configKnownTips.set(path, res.tipHexes);
+  configUnknownFields.set(path, res.value.unknownFields ?? {});
   return res.value.items;
 }
 
@@ -478,13 +509,18 @@ async function saveMergedConfigItems<
     dir,
     path,
     useTips,
-    localValue: { version: 1, items },
+    localValue: {
+      schema_version: 1,
+      items,
+      unknownFields: configUnknownFields.get(path) ?? {},
+    },
     knownTipHexes: configKnownTips.get(path) ?? [],
     parse: parseConfigDoc<T>,
-    merge: (docs) => ({ version: 1, items: mergeByIdLww<T>(docs) }),
-    serialize: (doc) => JSON.stringify(doc, null, 2),
+    merge: mergeConfigDocs<T>,
+    serialize: serializeConfigDoc,
   });
   configKnownTips.set(path, res.tipHexes);
+  configUnknownFields.set(path, res.value.unknownFields ?? {});
   return res.value.items;
 }
 
@@ -519,8 +555,8 @@ export async function upsertProvider(
     removed: false,
   };
   const merged = mergeByIdLww<LlmProviderProfile>([
-    { version: 1, items: existing },
-    { version: 1, items: [updated] },
+    { schema_version: 1, items: existing },
+    { schema_version: 1, items: [updated] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
@@ -544,8 +580,8 @@ export async function deleteProvider(
     removed: true,
   };
   const merged = mergeByIdLww<LlmProviderProfile>([
-    { version: 1, items: existing },
-    { version: 1, items: [tombstone] },
+    { schema_version: 1, items: existing },
+    { schema_version: 1, items: [tombstone] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
@@ -588,8 +624,8 @@ export async function upsertMcpServer(
     removed: false,
   };
   const merged = mergeByIdLww<McpServerProfile>([
-    { version: 1, items: existing },
-    { version: 1, items: [updated] },
+    { schema_version: 1, items: existing },
+    { schema_version: 1, items: [updated] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);
@@ -613,8 +649,8 @@ export async function deleteMcpServer(
     removed: true,
   };
   const merged = mergeByIdLww<McpServerProfile>([
-    { version: 1, items: existing },
-    { version: 1, items: [tombstone] },
+    { schema_version: 1, items: existing },
+    { schema_version: 1, items: [tombstone] },
   ]);
   const saved = await saveMergedConfigItems(vfs, dir, path, hasHomeMount, merged);
   return saved.filter(isLiveSyncRecord).map(stripRemovedFlag);

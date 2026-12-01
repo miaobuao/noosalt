@@ -1,4 +1,4 @@
-import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
+import { compareCodeUnits, type SpaceKernelApi, type VfsMountInfo } from "@spacekernel/sdk";
 import {
   extractAgentHomeSubpath,
   findAgentHomeMount,
@@ -179,7 +179,7 @@ export function createWorkspacePlugin(api: WorkspacePluginApi): Plugin {
         snapshot.mounts
           .filter(isWorkspaceHandleMount)
           .slice()
-          .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint));
+          .sort((a, b) => compareCodeUnits(a.mountPoint, b.mountPoint));
 
       const emitWorkspacesChanged = (reason: string) => {
         instructionCacheByKey.clear();

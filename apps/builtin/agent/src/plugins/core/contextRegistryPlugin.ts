@@ -1,5 +1,6 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
+import { compareCodeUnits } from "@spacekernel/sdk";
 import type {
   ActivePlanSummary,
   ContextBaselineSnapshot,
@@ -113,7 +114,11 @@ export function createContextRegistryPlugin(): Plugin {
 
         listSections() {
           return [...sections.values()]
-            .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.key.localeCompare(b.key)))
+            .sort((a, b) =>
+              a.priority !== b.priority
+                ? a.priority - b.priority
+                : compareCodeUnits(a.key, b.key),
+            )
             .map((s) => ({
               key: s.key,
               layer: s.layer,
@@ -136,7 +141,9 @@ export function createContextRegistryPlugin(): Plugin {
           const runtime_fact: Record<string, string> = {};
 
           const ordered = [...sections.values()].sort((a, b) =>
-            a.priority !== b.priority ? a.priority - b.priority : a.key.localeCompare(b.key),
+            a.priority !== b.priority
+              ? a.priority - b.priority
+              : compareCodeUnits(a.key, b.key),
           );
 
           for (const spec of ordered) {
@@ -176,7 +183,7 @@ export function createContextRegistryPlugin(): Plugin {
             ...Object.keys(prevSections),
             ...Object.keys(nextSections),
           ]);
-          const sortedKeys = [...allKeys].sort((a, b) => a.localeCompare(b));
+          const sortedKeys = [...allKeys].sort(compareCodeUnits);
 
           for (const key of sortedKeys) {
             const prevVal = prevSections[key];

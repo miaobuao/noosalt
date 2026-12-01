@@ -1,4 +1,4 @@
-import type { SpaceKernelApi, VfsMountInfo } from "@spacekernel/sdk";
+import { compareCodeUnits, type SpaceKernelApi, type VfsMountInfo } from "@spacekernel/sdk";
 import type { ResolvedThreadWorkspace } from "../domain/types.ts";
 import { formatSize, truncateHead, utf8ByteLength } from "../utils/truncate.ts";
 
@@ -58,7 +58,7 @@ export async function discoverWorkspaceProjectInstructions(
     ? roots
         .filter(isWorkspaceHandleMount)
         .slice()
-        .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint))
+        .sort((a, b) => compareCodeUnits(a.mountPoint, b.mountPoint))
         .map((m, idx) => ({ path: m.mountPoint, primary: idx === 0 }))
     : (() => {
         const seen = new Set<string>();
@@ -237,7 +237,7 @@ export function formatWorkspaceMountsSection(
   const ctxMounts = mounts
     .filter(isWorkspaceHandleMount)
     .slice()
-    .sort((a, b) => a.mountPoint.localeCompare(b.mountPoint));
+    .sort((a, b) => compareCodeUnits(a.mountPoint, b.mountPoint));
 
   const lines: string[] = [];
   if (activeSpaceName?.trim()) {

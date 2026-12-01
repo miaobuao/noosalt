@@ -1,6 +1,13 @@
 import {
+  compareCodeUnits,
+  isNotFoundVfsError,
   isSpaceKernelError,
+  isVersionTooNewError,
+  mergeUnknownJsonFields,
+  parseVersionedJson,
+  parseVersionedJsonObject,
   personalConfigPath,
+  serializeVersionedJson,
   type BindingEntry,
   type BindingMatchKind,
   type CallOptions,
@@ -16,6 +23,12 @@ import {
 export function storeSyncPath(personalSpaceHex: string): string {
   return personalConfigPath(personalSpaceHex, "app-store", "store-sync.json");
 }
+
+const STORE_SYNC_KNOWN_KEYS = new Set([
+  "schema_version",
+  "installed",
+  "defaults",
+]);
 
 export const PRIVILEGED_SURFACE_WM = "sys.surface.wm@1";
 export const PRIVILEGED_SURFACE_FILES = "sys.surface.files@1";
@@ -80,7 +93,7 @@ export interface SyncedDefaultBinding {
 }
 
 export interface StoreSyncDocument {
-  schemaVersion: 1;
+  schema_version: 1;
   installed: SyncedInstalledApp[];
   defaults: SyncedDefaultBinding[];
 }
@@ -127,10 +140,6 @@ export interface PublishVfsAdapter {
   ): Promise<VfsWriteChunkAck>;
   commitWrite(sessionId: string, opts?: CallOptions): Promise<unknown>;
   abortWrite(sessionId: string, opts?: CallOptions): Promise<void>;
-}
-
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function hasErrorCode(err: unknown, code: "NotFound" | "AlreadyExists"): boolean {
@@ -184,7 +193,7 @@ export function makeDefaultBindingKey(
 }
 
 export function emptyStoreSyncDocument(): StoreSyncDocument {
-  return { schemaVersion: 1, installed: [], defaults: [] };
+  return { schema_version: 1, installed: [], defaults: [] };
 }
 
 function normalizeMatchKind(raw: unknown): BindingMatchKind | null {
@@ -210,11 +219,7 @@ function bumpLogicalClock(nowMs: number, prevTs: number | undefined): number {
   return Math.min(MAX_SAFE_TS, Math.max(baseNow, prev + 1));
 }
 
-export function parseStoreSyncDocument(raw: unknown): StoreSyncDocument {
-  if (!raw || typeof raw !== "object") return emptyStoreSyncDocument();
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) return emptyStoreSyncDocument();
-
+function validateStoreSyncObject(obj: Record<string, unknown>): StoreSyncDocument {
   const installed: SyncedInstalledApp[] = [];
   if (Array.isArray(obj.installed)) {
     for (const item of obj.installed) {
@@ -294,7 +299,22 @@ export function parseStoreSyncDocument(raw: unknown): StoreSyncDocument {
     }
   }
 
-  return mergeStoreSyncDocuments([{ schemaVersion: 1, installed, defaults }]);
+  return mergeStoreSyncDocuments([{ schema_version: 1, installed, defaults }]);
+}
+
+export function parseStoreSyncDocument(raw: unknown): StoreSyncDocument {
+  try {
+    return parseVersionedJsonObject(raw, {
+      documentName: "store sync",
+      knownKeys: STORE_SYNC_KNOWN_KEYS,
+      validate: validateStoreSyncObject,
+    }).data;
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return emptyStoreSyncDocument();
+  }
 }
 
 function compareInstalledPrecedence(
@@ -359,7 +379,7 @@ export function mergeStoreSyncDocuments(
   }
 
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     installed: Array.from(installedByKey.values()).sort((a, b) =>
       compareCodeUnits(a.key, b.key),
     ),
@@ -401,7 +421,7 @@ export function recordInstalledInDoc(
   };
   return mergeStoreSyncDocuments([
     doc,
-    { schemaVersion: 1, installed: [entry], defaults: [] },
+    { schema_version: 1, installed: [entry], defaults: [] },
   ]);
 }
 
@@ -428,7 +448,7 @@ export function recordUninstalledInDoc(
   };
   return mergeStoreSyncDocuments([
     doc,
-    { schemaVersion: 1, installed: [tombstone], defaults: [] },
+    { schema_version: 1, installed: [tombstone], defaults: [] },
   ]);
 }
 
@@ -469,7 +489,7 @@ export function recordDefaultBindingInDoc(
   };
   return mergeStoreSyncDocuments([
     doc,
-    { schemaVersion: 1, installed: [], defaults: [entry] },
+    { schema_version: 1, installed: [], defaults: [entry] },
   ]);
 }
 
@@ -496,7 +516,7 @@ export function recordDefaultClearedInDoc(
   };
   return mergeStoreSyncDocuments([
     doc,
-    { schemaVersion: 1, installed: [], defaults: [tombstone] },
+    { schema_version: 1, installed: [], defaults: [tombstone] },
   ]);
 }
 
@@ -601,32 +621,55 @@ async function readAndMergeStoreSyncTips(
   vfs: StoreSyncVfsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
-): Promise<{ doc: StoreSyncDocument; tips: VfsFileTip[]; path: string }> {
+): Promise<{
+  doc: StoreSyncDocument;
+  tips: VfsFileTip[];
+  path: string;
+  unknownFields: Record<string, unknown>;
+}> {
   const path = storeSyncPath(personalSpaceHex);
   let tips: VfsFileTip[];
   try {
     tips = await vfs.readTips(path, opts);
   } catch (err) {
-    if (hasErrorCode(err, "NotFound")) {
-      return { doc: emptyStoreSyncDocument(), tips: [], path };
+    if (isNotFoundVfsError(err) || hasErrorCode(err, "NotFound")) {
+      return { doc: emptyStoreSyncDocument(), tips: [], path, unknownFields: {} };
     }
     throw err;
   }
   if (!tips || tips.length === 0) {
-    return { doc: emptyStoreSyncDocument(), tips: [], path };
+    return { doc: emptyStoreSyncDocument(), tips: [], path, unknownFields: {} };
   }
 
+  const orderedTips = [...tips].sort((a, b) =>
+    compareCodeUnits(a.versionHex, b.versionHex),
+  );
   const docs: StoreSyncDocument[] = [];
-  for (const tip of tips) {
+  const unknownSources: Array<Record<string, unknown>> = [];
+  for (const tip of orderedTips) {
     const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
     try {
-      docs.push(parseStoreSyncDocument(JSON.parse(rawText)));
-    } catch {
+      const env = parseVersionedJson(rawText, {
+        documentName: "store sync",
+        knownKeys: STORE_SYNC_KNOWN_KEYS,
+        validate: validateStoreSyncObject,
+      });
+      docs.push(env.data);
+      unknownSources.push(env.unknownFields);
+    } catch (err) {
+      if (isVersionTooNewError(err)) {
+        throw err;
+      }
       // Ignore syntactically corrupt tip payloads while preserving valid sibling tips.
     }
   }
 
-  return { doc: mergeStoreSyncDocuments(docs), tips, path };
+  return {
+    doc: mergeStoreSyncDocuments(docs),
+    tips,
+    path,
+    unknownFields: mergeUnknownJsonFields(unknownSources),
+  };
 }
 
 export async function loadAndReconcileStoreSync(
@@ -634,7 +677,7 @@ export async function loadAndReconcileStoreSync(
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadStoreSyncResult> {
-  const { doc: merged, tips, path } = await readAndMergeStoreSyncTips(
+  const { doc: merged, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
     vfs,
     personalSpaceHex,
     opts,
@@ -644,7 +687,11 @@ export async function loadAndReconcileStoreSync(
     const mergedHex = await vfs.mergeWrite(
       path,
       parentHexes,
-      JSON.stringify(merged, null, 2),
+      serializeVersionedJson(
+        merged as unknown as Record<string, unknown>,
+        unknownFields,
+        true,
+      ),
       opts,
     );
     const nextTips = mergedHex
@@ -661,13 +708,17 @@ export async function mutateStoreSyncDocument(
   mutator: (current: StoreSyncDocument) => StoreSyncDocument,
   opts?: CallOptions,
 ): Promise<StoreSyncDocument> {
-  const { doc: current, tips, path } = await readAndMergeStoreSyncTips(
+  const { doc: current, tips, path, unknownFields } = await readAndMergeStoreSyncTips(
     vfs,
     personalSpaceHex,
     opts,
   );
   const next = mutator(current);
-  const serialized = JSON.stringify(next, null, 2);
+  const serialized = serializeVersionedJson(
+    next as unknown as Record<string, unknown>,
+    unknownFields,
+    true,
+  );
   if (tips.length > 0) {
     await vfs.mergeWrite(
       path,

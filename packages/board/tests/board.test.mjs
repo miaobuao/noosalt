@@ -330,3 +330,123 @@ test("createSpaceKernelBoardAdapter persists immediate pre-open strokes optimist
   );
   adapter2.dispose();
 });
+
+test("boardCrdtCodec retains tombstones when delete/restore arrives before upsert and merges zIndex commutatively", () => {
+  const stroke = {
+    kind: "stroke",
+    id: "obj_ooo",
+    brush: "pen",
+    color: "#111111",
+    size: 4,
+    opacity: 1,
+    points: [
+      [0, 0, 0.5],
+      [10, 10, 0.5],
+    ],
+  };
+
+  const upsertDelta = {
+    delta: { kind: "upsert", object: stroke, zIndex: 5, hlc: 10 },
+    meta: { authorUserHex: "aa".repeat(32), recordHex: "01".repeat(32) },
+  };
+  const deleteDelta = {
+    delta: { kind: "delete", objectId: "obj_ooo", hlc: 20 },
+    meta: { authorUserHex: "bb".repeat(32), recordHex: "02".repeat(32) },
+  };
+  const restoreDelta = {
+    delta: { kind: "restore", objectId: "obj_ooo", hlc: 30 },
+    meta: { authorUserHex: "cc".repeat(32), recordHex: "03".repeat(32) },
+  };
+
+  // All 6 permutations of (upsert, delete, restore) MUST converge identically!
+  const perms = [
+    [upsertDelta, deleteDelta, restoreDelta],
+    [upsertDelta, restoreDelta, deleteDelta],
+    [deleteDelta, upsertDelta, restoreDelta],
+    [deleteDelta, restoreDelta, upsertDelta],
+    [restoreDelta, upsertDelta, deleteDelta],
+    [restoreDelta, deleteDelta, upsertDelta],
+  ];
+
+  const states = perms.map((seq) => {
+    let st = boardCrdtCodec.createInitialState();
+    for (const item of seq) {
+      st = boardCrdtCodec.applyDelta(st, item.delta, item.meta);
+    }
+    return st;
+  });
+
+  const baseline = states[0];
+  assert.equal(getActiveBoardObjects(baseline).length, 1);
+  assert.equal(baseline.objects.obj_ooo.deleted, false);
+  assert.equal(baseline.objects.obj_ooo.hlc, 30);
+  for (let i = 1; i < states.length; i += 1) {
+    assert.deepEqual(states[i], baseline, `permutation ${i} diverged`);
+  }
+
+  // Delete (hlc=20) arriving BEFORE upsert (hlc=10) MUST stay deleted!
+  let delFirst = boardCrdtCodec.createInitialState();
+  delFirst = boardCrdtCodec.applyDelta(delFirst, deleteDelta.delta, deleteDelta.meta);
+  delFirst = boardCrdtCodec.applyDelta(delFirst, upsertDelta.delta, upsertDelta.meta);
+  let upsertFirst = boardCrdtCodec.createInitialState();
+  upsertFirst = boardCrdtCodec.applyDelta(upsertFirst, upsertDelta.delta, upsertDelta.meta);
+  upsertFirst = boardCrdtCodec.applyDelta(upsertFirst, deleteDelta.delta, deleteDelta.meta);
+  assert.deepEqual(delFirst, upsertFirst);
+  assert.equal(getActiveBoardObjects(delFirst).length, 0);
+  assert.equal(delFirst.objects.obj_ooo.deleted, true);
+
+  // Merge states where one side only saw delete and the other only saw upsert
+  const onlyDel = boardCrdtCodec.applyDelta(
+    boardCrdtCodec.createInitialState(),
+    deleteDelta.delta,
+    deleteDelta.meta,
+  );
+  const onlyUpsert = boardCrdtCodec.applyDelta(
+    boardCrdtCodec.createInitialState(),
+    upsertDelta.delta,
+    upsertDelta.meta,
+  );
+  assert.deepEqual(mergeBoardStates(onlyDel, onlyUpsert), mergeBoardStates(onlyUpsert, onlyDel));
+  assert.deepEqual(mergeBoardStates(onlyDel, onlyUpsert), upsertFirst);
+
+  // Concurrent upserts with different zIndex MUST converge commutatively
+  const uLow = {
+    delta: { kind: "upsert", object: stroke, zIndex: 1, hlc: 100 },
+    meta: { authorUserHex: "aa".repeat(32), recordHex: "10".repeat(32) },
+  };
+  const uHigh = {
+    delta: {
+      kind: "upsert",
+      object: { ...stroke, color: "#ef4444" },
+      zIndex: 42,
+      hlc: 105,
+    },
+    meta: { authorUserHex: "bb".repeat(32), recordHex: "20".repeat(32) },
+  };
+  let ab = boardCrdtCodec.applyDelta(
+    boardCrdtCodec.applyDelta(boardCrdtCodec.createInitialState(), uLow.delta, uLow.meta),
+    uHigh.delta,
+    uHigh.meta,
+  );
+  let ba = boardCrdtCodec.applyDelta(
+    boardCrdtCodec.applyDelta(boardCrdtCodec.createInitialState(), uHigh.delta, uHigh.meta),
+    uLow.delta,
+    uLow.meta,
+  );
+  assert.deepEqual(ab, ba);
+  assert.equal(ab.objects.obj_ooo.zIndex, 42);
+  assert.equal(ab.objects.obj_ooo.object.color, "#ef4444");
+
+  // Deltas & snapshots carry schema_version: 1 and reject schema_version: 2
+  const encoded = boardCrdtCodec.encodeDelta(upsertDelta.delta);
+  const parsedWire = JSON.parse(new TextDecoder().decode(encoded));
+  assert.equal(parsedWire.schema_version, 1);
+  assert.throws(() =>
+    boardCrdtCodec.decodeDelta(
+      new TextEncoder().encode(JSON.stringify({ ...parsedWire, schema_version: 2 })),
+    ),
+  );
+  const snap = boardCrdtCodec.exportSnapshot(baseline);
+  assert.equal(snap.schema_version, 1);
+  assert.throws(() => boardCrdtCodec.importSnapshot({ ...snap, schema_version: 2 }));
+});

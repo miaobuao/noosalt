@@ -1,6 +1,12 @@
 import {
-  isSpaceKernelError,
+  compareCodeUnits,
+  isNotFoundVfsError,
+  isVersionTooNewError,
+  mergeUnknownJsonFields,
+  parseVersionedJson,
+  parseVersionedJsonObject,
   personalConfigPath,
+  serializeVersionedJson,
   type CallOptions,
   type SpaceStatusSummary,
   type VfsFileTip,
@@ -9,6 +15,14 @@ import {
 export function workbenchPrefsPath(personalSpaceHex: string): string {
   return personalConfigPath(personalSpaceHex, "workbench", "prefs.json");
 }
+
+const WORKBENCH_PREFS_KNOWN_KEYS = new Set([
+  "schema_version",
+  "spaceOrder",
+  "dockPins",
+  "aliases",
+  "groups",
+]);
 
 const SPACE_HEX_RE = /^[0-9a-f]{64}$/;
 const APP_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -47,7 +61,7 @@ export interface SpaceGroupEntry {
 }
 
 export interface WorkbenchPrefsDocument {
-  schemaVersion: 1;
+  schema_version: 1;
   spaceOrder: SpaceOrderPref;
   dockPins: DockPinsPref;
   aliases: SpaceAliasEntry[];
@@ -68,18 +82,6 @@ export interface WorkbenchPrefsVfsAdapter {
     opts?: CallOptions,
   ): Promise<string | null>;
   writeText(path: string, text: string, opts?: CallOptions): Promise<void>;
-}
-
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function isNotFoundError(err: unknown): boolean {
-  if (isSpaceKernelError(err, "NotFound")) return true;
-  if (err && typeof err === "object" && "code" in err) {
-    return (err as { code?: unknown }).code === "NotFound";
-  }
-  return false;
 }
 
 export function isValidSpaceHex(raw: string): boolean {
@@ -145,7 +147,7 @@ function normalizeDockPinsList(raw: unknown): DockPinSpec[] {
 
 export function emptyWorkbenchPrefsDocument(): WorkbenchPrefsDocument {
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     spaceOrder: { order: [], updatedAtMs: 0 },
     dockPins: { items: [], updatedAtMs: 0 },
     aliases: [],
@@ -153,13 +155,9 @@ export function emptyWorkbenchPrefsDocument(): WorkbenchPrefsDocument {
   };
 }
 
-export function parseWorkbenchPrefsDocument(
-  raw: unknown,
+function validateWorkbenchPrefsObject(
+  obj: Record<string, unknown>,
 ): WorkbenchPrefsDocument {
-  if (!raw || typeof raw !== "object") return emptyWorkbenchPrefsDocument();
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) return emptyWorkbenchPrefsDocument();
-
   const rawOrder =
     obj.spaceOrder && typeof obj.spaceOrder === "object"
       ? (obj.spaceOrder as Record<string, unknown>)
@@ -229,8 +227,25 @@ export function parseWorkbenchPrefsDocument(
   }
 
   return mergeWorkbenchPrefsDocuments([
-    { schemaVersion: 1, spaceOrder, dockPins, aliases, groups },
+    { schema_version: 1, spaceOrder, dockPins, aliases, groups },
   ]);
+}
+
+export function parseWorkbenchPrefsDocument(
+  raw: unknown,
+): WorkbenchPrefsDocument {
+  try {
+    return parseVersionedJsonObject(raw, {
+      documentName: "workbench prefs",
+      knownKeys: WORKBENCH_PREFS_KNOWN_KEYS,
+      validate: validateWorkbenchPrefsObject,
+    }).data;
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return emptyWorkbenchPrefsDocument();
+  }
 }
 
 function compareOrderPref(a: SpaceOrderPref, b: SpaceOrderPref): number {
@@ -298,7 +313,7 @@ export function mergeWorkbenchPrefsDocuments(
   }
 
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     spaceOrder: bestOrder,
     dockPins: bestDockPins,
     aliases: Array.from(aliasByHex.values()).sort((a, b) =>
@@ -330,7 +345,7 @@ export function setDockPinsInPrefs(
   return mergeWorkbenchPrefsDocuments([
     doc,
     {
-      schemaVersion: 1,
+      schema_version: 1,
       spaceOrder: { order: [], updatedAtMs: 0 },
       dockPins: { items: normalized, updatedAtMs: nextTs },
       aliases: [],
@@ -402,7 +417,7 @@ export function setSpaceOrderInPrefs(
   return mergeWorkbenchPrefsDocuments([
     doc,
     {
-      schemaVersion: 1,
+      schema_version: 1,
       spaceOrder: { order: normalized, updatedAtMs: nextTs },
       dockPins: { items: [], updatedAtMs: 0 },
       aliases: [],
@@ -428,7 +443,7 @@ export function setSpaceAliasInPrefs(
   return mergeWorkbenchPrefsDocuments([
     doc,
     {
-      schemaVersion: 1,
+      schema_version: 1,
       spaceOrder: { order: [], updatedAtMs: 0 },
       dockPins: { items: [], updatedAtMs: 0 },
       aliases: [entry],
@@ -454,7 +469,7 @@ export function setSpaceGroupInPrefs(
   return mergeWorkbenchPrefsDocuments([
     doc,
     {
-      schemaVersion: 1,
+      schema_version: 1,
       spaceOrder: { order: [], updatedAtMs: 0 },
       dockPins: { items: [], updatedAtMs: 0 },
       aliases: [],
@@ -529,32 +544,55 @@ async function readAndMergePrefsTips(
   vfs: WorkbenchPrefsVfsAdapter,
   personalSpaceHex: string,
   opts?: CallOptions,
-): Promise<{ doc: WorkbenchPrefsDocument; tips: VfsFileTip[]; path: string }> {
+): Promise<{
+  doc: WorkbenchPrefsDocument;
+  tips: VfsFileTip[];
+  path: string;
+  unknownFields: Record<string, unknown>;
+}> {
   const path = workbenchPrefsPath(personalSpaceHex);
   let tips: VfsFileTip[];
   try {
     tips = await vfs.readTips(path, opts);
   } catch (err) {
-    if (isNotFoundError(err)) {
-      return { doc: emptyWorkbenchPrefsDocument(), tips: [], path };
+    if (isNotFoundVfsError(err)) {
+      return { doc: emptyWorkbenchPrefsDocument(), tips: [], path, unknownFields: {} };
     }
     throw err;
   }
   if (!tips || tips.length === 0) {
-    return { doc: emptyWorkbenchPrefsDocument(), tips: [], path };
+    return { doc: emptyWorkbenchPrefsDocument(), tips: [], path, unknownFields: {} };
   }
 
+  const orderedTips = [...tips].sort((a, b) =>
+    compareCodeUnits(a.versionHex, b.versionHex),
+  );
   const docs: WorkbenchPrefsDocument[] = [];
-  for (const tip of tips) {
+  const unknownSources: Array<Record<string, unknown>> = [];
+  for (const tip of orderedTips) {
     const rawText = await vfs.readVersionText(path, tip.versionHex, opts);
     try {
-      docs.push(parseWorkbenchPrefsDocument(JSON.parse(rawText)));
-    } catch {
+      const env = parseVersionedJson(rawText, {
+        documentName: "workbench prefs",
+        knownKeys: WORKBENCH_PREFS_KNOWN_KEYS,
+        validate: validateWorkbenchPrefsObject,
+      });
+      docs.push(env.data);
+      unknownSources.push(env.unknownFields);
+    } catch (err) {
+      if (isVersionTooNewError(err)) {
+        throw err;
+      }
       // Ignore corrupt tip JSON while preserving valid sibling tips.
     }
   }
 
-  return { doc: mergeWorkbenchPrefsDocuments(docs), tips, path };
+  return {
+    doc: mergeWorkbenchPrefsDocuments(docs),
+    tips,
+    path,
+    unknownFields: mergeUnknownJsonFields(unknownSources),
+  };
 }
 
 export async function loadAndReconcileWorkbenchPrefs(
@@ -562,7 +600,7 @@ export async function loadAndReconcileWorkbenchPrefs(
   personalSpaceHex: string,
   opts?: CallOptions,
 ): Promise<LoadWorkbenchPrefsResult> {
-  const { doc: merged, tips, path } = await readAndMergePrefsTips(
+  const { doc: merged, tips, path, unknownFields } = await readAndMergePrefsTips(
     vfs,
     personalSpaceHex,
     opts,
@@ -571,7 +609,11 @@ export async function loadAndReconcileWorkbenchPrefs(
     const mergedHex = await vfs.mergeWrite(
       path,
       tips.map((t) => t.versionHex),
-      JSON.stringify(merged, null, 2),
+      serializeVersionedJson(
+        merged as unknown as Record<string, unknown>,
+        unknownFields,
+        true,
+      ),
       opts,
     );
     const nextTips = mergedHex
@@ -588,13 +630,17 @@ export async function mutateWorkbenchPrefsDocument(
   mutator: (current: WorkbenchPrefsDocument) => WorkbenchPrefsDocument,
   opts?: CallOptions,
 ): Promise<WorkbenchPrefsDocument> {
-  const { doc: current, tips, path } = await readAndMergePrefsTips(
+  const { doc: current, tips, path, unknownFields } = await readAndMergePrefsTips(
     vfs,
     personalSpaceHex,
     opts,
   );
   const next = mutator(current);
-  const serialized = JSON.stringify(next, null, 2);
+  const serialized = serializeVersionedJson(
+    next as unknown as Record<string, unknown>,
+    unknownFields,
+    true,
+  );
   if (tips.length > 0) {
     await vfs.mergeWrite(
       path,

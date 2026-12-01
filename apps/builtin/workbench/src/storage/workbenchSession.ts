@@ -1,4 +1,10 @@
-import type { InstanceRecord } from "@spacekernel/sdk";
+import {
+  isVersionTooNewError,
+  parseVersionedJson,
+  parseVersionedJsonObject,
+  serializeVersionedJson,
+  type InstanceRecord,
+} from "@spacekernel/sdk";
 import {
   closeSurface,
   collectLeaves,
@@ -17,6 +23,14 @@ import {
   type SurfaceId,
 } from "../layout/types.ts";
 
+const WORKBENCH_SESSION_KNOWN_KEYS = new Set([
+  "schema_version",
+  "workspace",
+  "pinnedPane",
+  "windows",
+  "activeSurfaceId",
+]);
+
 export interface PersistedWindowDescriptor {
   appId: string;
   domainKind: "home" | "space";
@@ -26,11 +40,16 @@ export interface PersistedWindowDescriptor {
 }
 
 export interface PersistedWorkbenchSession {
-  schemaVersion: 1;
+  schema_version: 1;
   workspace: SpaceWorkspaceState;
   pinnedPane: GlobalPinnedPaneState;
   windows: Record<SurfaceId, PersistedWindowDescriptor>;
   activeSurfaceId: SurfaceId | null;
+}
+
+export interface ParsedPersistedSessionEnvelope {
+  session: PersistedWorkbenchSession;
+  unknownFields: Record<string, unknown>;
 }
 
 export function collectReferencedSurfaceIds(
@@ -78,7 +97,7 @@ export function buildPersistedSession(
     };
   }
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     workspace,
     pinnedPane,
     windows,
@@ -136,14 +155,10 @@ function sanitizeLayoutNode(raw: unknown): LayoutNode | null {
   return null;
 }
 
-export function parsePersistedSession(
-  raw: unknown,
-  viewportWidth = 1280,
-): PersistedWorkbenchSession | null {
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) return null;
-
+function validatePersistedSessionObject(
+  obj: Record<string, unknown>,
+  viewportWidth: number,
+): PersistedWorkbenchSession {
   const rawWs =
     obj.workspace && typeof obj.workspace === "object"
       ? (obj.workspace as Record<string, unknown>)
@@ -260,12 +275,59 @@ export function parsePersistedSession(
       : null;
 
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     workspace,
     pinnedPane,
     windows,
     activeSurfaceId,
   };
+}
+
+export function parsePersistedSessionEnvelope(
+  rawText: string,
+  viewportWidth = 1280,
+): ParsedPersistedSessionEnvelope | null {
+  try {
+    const env = parseVersionedJson(rawText, {
+      documentName: "workbench session",
+      knownKeys: WORKBENCH_SESSION_KNOWN_KEYS,
+      validate: (obj) => validatePersistedSessionObject(obj, viewportWidth),
+    });
+    return { session: env.data, unknownFields: env.unknownFields };
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return null;
+  }
+}
+
+export function serializePersistedSession(
+  session: PersistedWorkbenchSession,
+  unknownFields?: Readonly<Record<string, unknown>>,
+): string {
+  return serializeVersionedJson(
+    session as unknown as Record<string, unknown>,
+    unknownFields,
+  );
+}
+
+export function parsePersistedSession(
+  raw: unknown,
+  viewportWidth = 1280,
+): PersistedWorkbenchSession | null {
+  try {
+    return parseVersionedJsonObject(raw, {
+      documentName: "workbench session",
+      knownKeys: WORKBENCH_SESSION_KNOWN_KEYS,
+      validate: (obj) => validatePersistedSessionObject(obj, viewportWidth),
+    }).data;
+  } catch (err) {
+    if (isVersionTooNewError(err)) {
+      throw err;
+    }
+    return null;
+  }
 }
 
 function remapLayoutNode(

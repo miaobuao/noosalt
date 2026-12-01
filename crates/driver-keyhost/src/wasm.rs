@@ -471,7 +471,7 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
         let err = match dom_error_name(req_err.as_ref()).as_deref() {
             Some("VersionError") => HalError::VersionTooNew {
                 found: std::num::NonZeroU64::new(2),
-                supported: node_substrate::STORAGE_VERSION_V1,
+                supported: node_substrate::hal::STORAGE_VERSION_V1,
             },
             Some("QuotaExceededError") => {
                 HalError::DiskFull("browser storage quota exceeded during keyhost open".into())

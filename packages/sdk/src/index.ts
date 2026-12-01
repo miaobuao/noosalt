@@ -11,6 +11,7 @@ export * from "./localizedText.ts";
 export * from "./memberDisplay.ts";
 export * from "./pathUtil.ts";
 export * from "./transferables.ts";
+export * from "./versionedJson.ts";
 export * from "./prefs.ts";
 export * from "./crdtBundle.ts";
 export * from "./hostAssets.ts";

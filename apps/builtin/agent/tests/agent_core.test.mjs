@@ -2565,7 +2565,7 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   });
   const afterA = await vfs.readText(cfgPath);
   const remoteCfg = JSON.stringify({
-    version: 1,
+    schema_version: 1,
     items: [
       {
         id: "p_b",

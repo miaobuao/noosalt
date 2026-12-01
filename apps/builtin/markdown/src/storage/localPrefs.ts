@@ -5,7 +5,7 @@ const MARKDOWN_PREFS_PATH = "/var/markdown-prefs.json";
 export type MarkdownViewMode = "live" | "source" | "reading";
 
 export interface MarkdownPrefs {
-  schemaVersion: 1;
+  schema_version: 1;
   defaultMode: MarkdownViewMode;
   fontSize: number;
   readableWidth: boolean;
@@ -19,7 +19,7 @@ export const MAX_MD_FONT_SIZE = 32;
 
 export function defaultMarkdownPrefs(): MarkdownPrefs {
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     defaultMode: "live",
     fontSize: 15,
     readableWidth: true,
@@ -38,14 +38,14 @@ export function normalizeMarkdownPrefs(raw: unknown): MarkdownPrefs {
   const defaults = defaultMarkdownPrefs();
   if (!raw || typeof raw !== "object") return defaults;
   const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) return defaults;
+  if (obj.schema_version !== 1) return defaults;
   const mode = obj.defaultMode;
   const defaultMode: MarkdownViewMode =
     mode === "live" || mode === "source" || mode === "reading"
       ? mode
       : defaults.defaultMode;
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     defaultMode,
     fontSize:
       typeof obj.fontSize === "number"

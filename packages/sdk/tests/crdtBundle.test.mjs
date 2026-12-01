@@ -120,7 +120,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
 
   // Compact writes snapshot + CausalFrontierV1 via CAS
   const frontier = await docA.compact();
-  assert.equal(frontier.schemaVersion, 1);
+  assert.equal(frontier.schema_version, 1);
   assert.equal(frontier.coveredRecordHexes.length, 2);
   assert.equal(docA.getPendingOpsSinceSnapshot(), 0);
 
@@ -231,4 +231,79 @@ test("lwwMapCrdtCodec rejects prototype pollution keys, NaN HLC, and malformed s
   );
   assert.throws(() => lwwMapCrdtCodec.importSnapshot({ entries: { bad: { hlc: "x" } } }));
   assert.throws(() => lwwMapCrdtCodec.importSnapshot(null));
+});
+
+test("CRDT Bundle refuses to overwrite schema_version > 1 snapshots, preserves unknown v1 fields, and fails closed on I/O errors", async () => {
+  const vfs = createMemoryBundleVfs();
+  const bundleDir = "/space/docs/versioned.crdt";
+  const snapshotPath = `${bundleDir}/snapshot`;
+
+  // 1. Unknown additive v1 fields in snapshot survive compaction
+  const doc = await openCrdtBundle({
+    vfs,
+    bundleDir,
+    codec: lwwMapCrdtCodec,
+  });
+  await doc.applyDelta({ key: "k1", value: "v1", hlc: 1 });
+  await doc.compact();
+
+  const rawSnap = JSON.parse(await vfs.readText(snapshotPath));
+  assert.equal(rawSnap.schema_version, 1);
+  rawSnap.future_v1_metadata = { authorHint: "peer-x" };
+  const snapStat = await vfs.stat(snapshotPath);
+  await vfs.writeCas(snapshotPath, JSON.stringify(rawSnap), snapStat.versionHex);
+  doc.dispose();
+
+  const doc2 = await openCrdtBundle({
+    vfs,
+    bundleDir,
+    codec: lwwMapCrdtCodec,
+  });
+  await doc2.applyDelta({ key: "k2", value: "v2", hlc: 2 });
+  await doc2.compact();
+  const afterCompact = JSON.parse(await vfs.readText(snapshotPath));
+  assert.equal(afterCompact.schema_version, 1);
+  assert.deepEqual(afterCompact.future_v1_metadata, { authorHint: "peer-x" });
+  assert.equal(afterCompact.snapshot.entries.k2.value, "v2");
+  doc2.dispose();
+
+  // 2. schema_version: 2 snapshot MUST fail closed and NEVER be overwritten
+  const v2Snap = JSON.stringify({
+    schema_version: 2,
+    frontier: { schema_version: 2, coveredRecordHexes: [], compactedAtMs: 1 },
+    state: { entries: {} },
+  });
+  let writeCasCalls = 0;
+  const v2Vfs = createMemoryBundleVfs();
+  const origWriteCas = v2Vfs.writeCas.bind(v2Vfs);
+  await origWriteCas(snapshotPath, v2Snap, null);
+  v2Vfs.writeCas = async (...args) => {
+    writeCasCalls += 1;
+    return origWriteCas(...args);
+  };
+  await assert.rejects(
+    () => openCrdtBundle({ vfs: v2Vfs, bundleDir, codec: lwwMapCrdtCodec }),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
+  assert.equal(writeCasCalls, 0, "must never overwrite v2 snapshot");
+  assert.equal(await v2Vfs.readText(snapshotPath), v2Snap);
+
+  // 3. Non-NotFound read error on snapshot MUST fail closed and NEVER overwrite
+  const ioErrVfs = createMemoryBundleVfs();
+  await ioErrVfs.writeCas(snapshotPath, JSON.stringify(afterCompact), null);
+  let ioWriteCasCalls = 0;
+  ioErrVfs.readText = async () => {
+    const err = new Error("StorageBusy");
+    err.code = "StorageBusy";
+    throw err;
+  };
+  ioErrVfs.writeCas = async () => {
+    ioWriteCasCalls += 1;
+    return "never";
+  };
+  await assert.rejects(
+    () => openCrdtBundle({ vfs: ioErrVfs, bundleDir, codec: lwwMapCrdtCodec }),
+    /StorageBusy/,
+  );
+  assert.equal(ioWriteCasCalls, 0, "must never overwrite snapshot after non-NotFound I/O error");
 });

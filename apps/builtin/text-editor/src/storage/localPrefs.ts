@@ -5,7 +5,7 @@ const TEXT_EDITOR_PREFS_PATH = "/var/text-editor-prefs.json";
 export type TabSizeOption = 2 | 4;
 
 export interface TextEditorPrefs {
-  schemaVersion: 1;
+  schema_version: 1;
   wordWrap: boolean;
   tabSize: TabSizeOption;
   indentWithTabs: boolean;
@@ -19,7 +19,7 @@ export const MAX_FONT_SIZE = 32;
 
 export function defaultTextEditorPrefs(): TextEditorPrefs {
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     wordWrap: true,
     tabSize: 2,
     indentWithTabs: false,
@@ -38,9 +38,9 @@ export function normalizeTextEditorPrefs(raw: unknown): TextEditorPrefs {
   const defaults = defaultTextEditorPrefs();
   if (!raw || typeof raw !== "object") return defaults;
   const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) return defaults;
+  if (obj.schema_version !== 1) return defaults;
   return {
-    schemaVersion: 1,
+    schema_version: 1,
     wordWrap:
       typeof obj.wordWrap === "boolean" ? obj.wordWrap : defaults.wordWrap,
     tabSize: obj.tabSize === 4 ? 4 : 2,

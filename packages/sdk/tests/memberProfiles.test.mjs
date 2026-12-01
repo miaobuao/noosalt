@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { AVATAR_SAFE_IMAGE_BOUNDS } from "../src/avatarLoader.ts";
 import { personalConfigPath } from "../src/pathUtil.ts";
 import {
   commitSelfProfileInMount,
@@ -530,4 +531,103 @@ test("private member aliases persist in personal /data/.config/members/aliases.j
   assert.throws(() => personalConfigPath("not-hex", "workbench", "prefs.json"));
   assert.throws(() => personalConfigPath(HOME_SPACE, "../escape", "prefs.json"));
   assert.throws(() => personalConfigPath(HOME_SPACE, "workbench", "../escape.json"));
+});
+
+test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFAULT (512 KiB / 512px) and preserves unknown aliases.json v1 fields", async () => {
+  assert.deepEqual(AVATAR_SAFE_IMAGE_BOUNDS, {
+    maxBytes: 512 * 1024,
+    maxWidth: 512,
+    maxHeight: 512,
+    maxFrames: 120,
+    maxTotalPixels: 33_554_432,
+  });
+
+  // reduceProfileEvents MUST drop avatar metadata exceeding 512 KiB or 512px
+  const makeEvent = (recordHex, avatar) => ({
+    authorUserHex: ALICE,
+    subkeyOwnerHex: ALICE,
+    subkeyNonceHex: recordHex.slice(0, 32),
+    subkeyIdHex: recordHex,
+    latestRecordHex: recordHex,
+    activeRecordHexes: [recordHex],
+    storageEpoch: 1,
+    redacted: false,
+    hasConflict: false,
+    body: enc.encode(
+      JSON.stringify({
+        schema_version: 1,
+        profile_rev: 1,
+        display_name: "Alice",
+        avatar,
+        custom_name_for_space: false,
+        custom_avatar_for_space: false,
+        updated_at_ms: 100,
+      }),
+    ),
+  });
+
+  const oversizedBytes = reduceProfileEvents([
+    makeEvent("01".repeat(32), {
+      digest: DIGEST_1,
+      mime: "image/png",
+      width: 256,
+      height: 256,
+      size_bytes: 512 * 1024 + 1,
+      frames: 1,
+      animated: false,
+    }),
+  ]);
+  assert.equal(oversizedBytes.get(ALICE).entry.avatarMeta, null, "avatar > 512 KiB must be rejected");
+
+  const oversizedDim = reduceProfileEvents([
+    makeEvent("02".repeat(32), {
+      digest: DIGEST_1,
+      mime: "image/png",
+      width: 513,
+      height: 256,
+      size_bytes: 4096,
+      frames: 1,
+      animated: false,
+    }),
+  ]);
+  assert.equal(oversizedDim.get(ALICE).entry.avatarMeta, null, "avatar > 512px must be rejected");
+
+  const validAtCap = reduceProfileEvents([
+    makeEvent("03".repeat(32), {
+      digest: DIGEST_1,
+      mime: "image/png",
+      width: 512,
+      height: 512,
+      size_bytes: 512 * 1024,
+      frames: 1,
+      animated: false,
+    }),
+  ]);
+  assert.equal(validAtCap.get(ALICE).entry.avatarMeta?.digest, DIGEST_1);
+
+  const vfs = createInMemoryVfs(ALICE);
+  // Unknown additive v1 fields in aliases.json survive writeMemberAliasFile roundtrip
+  const aliasesFilePath = memberAliasesPath(HOME_SPACE);
+  await vfs.writeText(
+    aliasesFilePath,
+    JSON.stringify({
+      schema_version: 1,
+      aliases: { [BOB]: { alias: "Bobby", updatedAtMs: 100 } },
+      future_note: "keep-me",
+    }),
+  );
+  await writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Bob Updated", { nowMs: 200 });
+  const persisted = JSON.parse(await vfs.readText(aliasesFilePath));
+  assert.equal(persisted.schema_version, 1);
+  assert.equal(persisted.future_note, "keep-me");
+  assert.equal(persisted.aliases[BOB].alias, "Bob Updated");
+
+  // Writing over schema_version: 2 aliases.json MUST fail closed and never overwrite
+  const v2Raw = JSON.stringify({ schema_version: 2, aliases: {} });
+  await vfs.writeText(aliasesFilePath, v2Raw);
+  await assert.rejects(
+    () => writeMemberAliasFile(vfs, HOME_SPACE, ALICE, BOB, "Overwrite Attempt", { nowMs: 300 }),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
+  assert.equal(await vfs.readText(aliasesFilePath), v2Raw);
 });

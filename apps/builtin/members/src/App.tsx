@@ -3,6 +3,7 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_SRV_DOMAINS_GOVERNANCE,
   CAP_VFS_MOUNT_MEMBERS_RW,
+  compareCodeUnits,
   createAvatarLoader,
   localizeError,
   memberAvatarPath,
@@ -308,7 +309,10 @@ export function App() {
         const aSelf = String(a.userHex || "").toLowerCase() === self;
         const bSelf = String(b.userHex || "").toLowerCase() === self;
         if (aSelf !== bSelf) return aSelf ? -1 : 1;
-        return String(a.userHex || "").localeCompare(String(b.userHex || ""));
+        return compareCodeUnits(
+          String(a.userHex || ""),
+          String(b.userHex || ""),
+        );
       });
   });
 

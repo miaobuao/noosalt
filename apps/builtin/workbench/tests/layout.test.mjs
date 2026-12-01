@@ -374,7 +374,7 @@ test("workbenchSession persists and remaps split tree, tab order, pinned pane, a
   const saved = buildPersistedSession(ws, pinned, instances, "old-chat");
   const parsed = parsePersistedSession(JSON.parse(JSON.stringify(saved)), 1280);
   assert.ok(parsed);
-  assert.equal(parsed.schemaVersion, 1);
+  assert.equal(parsed.schema_version, 1);
   assert.deepEqual(
     collectReferencedSurfaceIds(parsed.workspace, parsed.pinnedPane),
     ["old-files", "old-chat", "old-members", "old-agent"],

@@ -381,7 +381,7 @@ test("storeSync tie-breaking is strictly commutative across targetUnitId and cla
 
   // Malformed huge timestamp (1e20) is clamped below MAX_SAFE_INTEGER.
   const clamped = parseStoreSyncDocument({
-    schemaVersion: 1,
+    schema_version: 1,
     installed: [
       {
         appId: "com.acme.big",
@@ -394,6 +394,12 @@ test("storeSync tie-breaking is strictly commutative across targetUnitId and cla
     defaults: [],
   });
   assert.ok(clamped.installed[0].updatedAtMs < Number.MAX_SAFE_INTEGER);
+
+  // schema_version > 1 fails closed instead of resetting to empty
+  assert.throws(
+    () => parseStoreSyncDocument({ schema_version: 2, installed: [], defaults: [] }),
+    (err) => err && err.code === "StorageVersionTooNew",
+  );
 });
 
 test("publishPackageBetweenSpaces streams bundle tree across writable Space apps mounts and rejects traversal", async () => {
