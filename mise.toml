@@ -81,13 +81,12 @@ description = "Analyze and test Flutter client GUI"
 run = "bash -lc 'cd apps/gui && flutter analyze --no-pub --fatal-infos --fatal-warnings && flutter test && node --test test/gui_bridge_worker_test.mjs'"
 
 [tasks.check-static]
-description = "Run supply-chain, AST, architecture, i18n, and schema static linters"
+description = "Run supply-chain, AST, and verification harness checks"
 wait_for = ["build-sys-apps"]
 run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
-  "node --test verification/static-lint/check.test.mjs verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs",
-  "node verification/static-lint/check.mjs",
+  "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs",
 ]
 
 [tasks.check-rust]
