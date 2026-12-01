@@ -1556,14 +1556,17 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'sync-controls-push-only-authz-bypass',
     layer: 'peer-fabric',
-    invariant: 'PeerLinkReq::SyncControls push_only MUST verify active domain membership before acknowledging',
+    invariant: 'PeerLinkReq::SyncControls push_only MUST verify active domain membership or a cryptographically verified control chain push before acknowledging',
     file: 'crates/peer-fabric/src/control_sync.rs',
-    before: `        if self.node.effective_role(domain, peer.user)?.is_none() {
+    before: `        let valid_control_chain_push = push_only && offered_scoped_dcs > 0 && all_scoped_dcs_valid;
+        if self.node.effective_role(domain, peer.user)?.is_none() && !valid_control_chain_push {
             return Ok(PeerLinkResp::Unauthorized);
         }
 
         if push_only {`,
-    after: `        if !push_only && self.node.effective_role(domain, peer.user)?.is_none() {
+    after: `        let valid_control_chain_push = push_only;
+        let _ = (offered_scoped_dcs, all_scoped_dcs_valid);
+        if self.node.effective_role(domain, peer.user)?.is_none() && !valid_control_chain_push {
             return Ok(PeerLinkResp::Unauthorized);
         }
 
@@ -1576,6 +1579,47 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'rbsr_sync_adversarial',
       'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'retention-pin-max-chunks-bypass',
+    layer: 'node-substrate',
+    invariant: 'LocalNode::pin_retention MUST reject single or merged RetentionPin sets exceeding MAX_RETENTION_PIN_CHUNKS so cold reboot never sees undecodable pin rows',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `            if merged.protected_chunks.len() > MAX_RETENTION_PIN_CHUNKS {
+                return Err(KernelError::QuotaExceeded.into());
+            }`,
+    after: `            if false && merged.protected_chunks.len() > MAX_RETENTION_PIN_CHUNKS {
+                return Err(KernelError::QuotaExceeded.into());
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'retention_pin_rejects_oversized_single_row_and_sharded_pins_survive_cold_reboot',
+    ],
+  },
+  {
+    id: 'gc-pending-domain-isolation-protect-bypass',
+    layer: 'node-substrate',
+    invariant: 'filter_reclaimable_for_pending_domains MUST protect chunks whose CipherHeaderV1 domain_id has unresolved pending_deps',
+    file: 'crates/node-substrate/src/gc.rs',
+    before: `            if !pending_domains.contains(&dom_id) {
+                safe.push(cid);
+            }`,
+    after: `            let _ = dom_id;
+            safe.push(cid);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--test',
+      'substrate_fault_and_gc_exhaustive',
+      'pending_deps_isolated_per_domain_and_cleared_on_register_phase_secret',
     ],
   },
   {

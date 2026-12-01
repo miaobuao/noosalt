@@ -1866,3 +1866,159 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
     }
     let _ = (alice_fab, bob_fab);
 }
+
+#[tokio::test]
+async fn sync_controls_onboards_new_member_across_256_plus_controls_and_members() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(9904, 1_700_000_000_000));
+    let (alice_u, alice_d, _alice_ep, _, alice_node, alice_fab, alice_tasks) =
+        boot_metered_peer(&hub, &env, [0x41; 32], [0x42; 32], [0x43; 32], [0x44; 32]).await;
+    let (bob_u, bob_d, _bob_ep, _, bob_node, bob_fab, bob_tasks) =
+        boot_metered_peer(&hub, &env, [0x45; 32], [0x46; 32], [0x47; 32], [0x48; 32]).await;
+    let (carol_u, carol_d, carol_ep, _, carol_node, carol_fab, carol_tasks) =
+        boot_metered_peer(&hub, &env, [0x49; 32], [0x4A; 32], [0x4B; 32], [0x4C; 32]).await;
+
+    // Seed Alice + Carol + Bob UCRs on all three peers; Carol only has Genesis (does NOT know
+    // Bob is a member of `dom`, and does NOT have any of the 265 intermediate members' UCRs!).
+    for uc in alice_node
+        .user_control_records(alice_u.user_id())
+        .expect("a uc")
+        .into_iter()
+        .chain(
+            carol_node
+                .user_control_records(carol_u.user_id())
+                .expect("c uc"),
+        )
+        .chain(
+            bob_node
+                .user_control_records(bob_u.user_id())
+                .expect("b uc"),
+        )
+    {
+        alice_node.apply_user_control(uc.clone()).await.expect("a");
+        bob_node.apply_user_control(uc.clone()).await.expect("b");
+        carol_node.apply_user_control(uc).await.expect("c");
+    }
+
+    let dom = AccessDomainId::from_bytes([0x4F; 32]);
+    let dc0 = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::empty(),
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: dom,
+                topology: DomainTopology::Root,
+                founder: alice_u.user_id(),
+            },
+            initial_members: BTreeMap::from([(carol_u.user_id(), GrantableRole::Editor)]),
+        },
+        &alice_d,
+    );
+    let mut prev_head = alice_node
+        .apply_domain_control(dc0.clone())
+        .await
+        .expect("a dc0");
+    bob_node
+        .apply_domain_control(dc0.clone())
+        .await
+        .expect("b dc0");
+    carol_node.apply_domain_control(dc0).await.expect("c dc0");
+
+    // Alice emits 265 sequential SetMemberRole ops adding 265 members (exceeding the 256-item
+    // SyncControls page limit on BOTH domain controls AND user controls!), then adds Bob at #266!
+    for idx in 1u64..=265 {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&idx.to_le_bytes());
+        seed[8] = 0x7A;
+        let u = UserIdentity::from_seed(seed);
+        seed[9] = 0x7B;
+        let d = DeviceIdentity::from_seed(u.user_id(), seed);
+        let uc = UserControlRecordV1::sign_genesis(
+            &u,
+            UserControlOp::AuthorizeDevice {
+                device: d.device_id(),
+                hpke_pubkey: d.hpke_public_key(),
+            },
+        );
+        alice_node
+            .apply_user_control(uc.clone())
+            .await
+            .expect("a u");
+        bob_node.apply_user_control(uc).await.expect("b u");
+
+        let dc = DomainControlRecordV1::sign(
+            dom,
+            BoundedCanonicalSet::singleton(prev_head).expect("p"),
+            idx,
+            0,
+            None,
+            DomainControlOp::SetMemberRole {
+                user: u.user_id(),
+                role: GrantableRole::Viewer,
+            },
+            &alice_d,
+        );
+        prev_head = alice_node
+            .apply_domain_control(dc.clone())
+            .await
+            .expect("a dc");
+        bob_node.apply_domain_control(dc).await.expect("b dc");
+    }
+
+    let add_bob = DomainControlRecordV1::sign(
+        dom,
+        BoundedCanonicalSet::singleton(prev_head).expect("p"),
+        266,
+        0,
+        None,
+        DomainControlOp::SetMemberRole {
+            user: bob_u.user_id(),
+            role: GrantableRole::Editor,
+        },
+        &alice_d,
+    );
+    let final_head = alice_node
+        .apply_domain_control(add_bob.clone())
+        .await
+        .expect("a add bob");
+    bob_node
+        .apply_domain_control(add_bob)
+        .await
+        .expect("b add bob");
+
+    // Carol does NOT yet know Bob is a member (Carol is still at dc0 while Bob is at #266!).
+    assert_eq!(
+        carol_node
+            .effective_role(dom, bob_u.user_id())
+            .expect("role before"),
+        None
+    );
+
+    // Bob syncs directly with Carol across multi-page `push_only` SyncControls -> MUST succeed!
+    bob_fab.sync_with_peer(carol_ep, dom).await.expect(
+        "new member Bob MUST onboard across >256 controls & members without Unauthorized deadlock",
+    );
+
+    assert_eq!(
+        carol_node
+            .effective_role(dom, bob_u.user_id())
+            .expect("role after"),
+        Some(node_substrate::Role::Editor)
+    );
+    assert_eq!(
+        carol_node
+            .domain_state(dom)
+            .expect("dom")
+            .expect("some")
+            .head(),
+        final_head
+    );
+
+    let _ = (alice_fab, carol_fab, bob_d, carol_d);
+    for t in alice_tasks.into_iter().chain(bob_tasks).chain(carol_tasks) {
+        t.abort();
+    }
+}

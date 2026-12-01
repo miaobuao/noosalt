@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 use bytes::Bytes;
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, DeviceRef, DomainControlId, EndpointId,
-    FabricKvOp, KernelError, ReconcileIndex, RecordId, RetentionPinRequest, SignedRecordV1,
-    WireValue, domain_separated_hash, reconcile_step,
+    FabricKvOp, KernelError, MAX_RETENTION_PIN_CHUNKS, ReconcileIndex, RecordId,
+    RetentionPinRequest, SignedRecordV1, WireValue, domain_separated_hash, reconcile_step,
 };
 
 use crate::control_sync::domain_frontier_id;
@@ -23,6 +23,8 @@ use crate::wire::{
     ObjectScope, PeerLinkReq, PeerLinkResp, StorageClass,
 };
 
+const PURPOSE_SYNC_PIN_SHARD_ID: &[u8] = b"spacekernel/sync-pin-shard-id/v1";
+
 fn derive_sync_pin_id(peer: DeviceRef, domain: AccessDomainId) -> RecordId {
     RecordId::from_bytes(domain_separated_hash(
         PURPOSE_SYNC_PIN_ID,
@@ -31,6 +33,17 @@ fn derive_sync_pin_id(peer: DeviceRef, domain: AccessDomainId) -> RecordId {
             peer.device.as_bytes(),
             domain.as_bytes(),
         ],
+    ))
+}
+
+fn derive_sync_pin_shard_id(peer: DeviceRef, domain: AccessDomainId, shard_idx: u32) -> RecordId {
+    let base = derive_sync_pin_id(peer, domain);
+    if shard_idx == 0 {
+        return base;
+    }
+    RecordId::from_bytes(domain_separated_hash(
+        PURPOSE_SYNC_PIN_SHARD_ID,
+        &[base.as_bytes(), &shard_idx.to_be_bytes()],
     ))
 }
 
@@ -289,42 +302,54 @@ impl FabricNode {
                     .collect_blobs_for_domain(domain, shared_s.as_subset())
                     .await?;
                 let dev = self.node.local_device()?;
-                let sync_pin_id = derive_sync_pin_id(peer, domain);
                 let durable_ack = if self.caps.storage_class == StorageClass::Ephemeral {
                     None
                 } else if all_blobs_present {
                     if !shared_chunks.is_empty() {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort release of superseded per-peer sync retention pin"
-                        )]
-                        let _ = self
-                            .node
-                            .release_retention_pin(sync_pin_id, Vec::new())
-                            .await;
+                        // Collect any active superseded sync pin shards for `(peer, domain)` and
+                        // atomically replace them with bounded `MAX_RETENTION_PIN_CHUNKS` shards.
+                        let mut old_pin_ids = Vec::new();
+                        for idx in 0u32.. {
+                            let pid = derive_sync_pin_shard_id(peer, domain, idx);
+                            if self.node.is_retention_pin_active(pid)? {
+                                old_pin_ids.push(pid);
+                            } else {
+                                break;
+                            }
+                        }
+                        let ordered_chunks: Vec<_> = shared_chunks.into_iter().collect();
+                        let mut new_pins = Vec::new();
+                        for (idx, slice) in
+                            ordered_chunks.chunks(MAX_RETENTION_PIN_CHUNKS).enumerate()
+                        {
+                            let shard_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+                            new_pins.push(RetentionPinRequest {
+                                pin_id: derive_sync_pin_shard_id(peer, domain, shard_idx),
+                                protected_chunks: slice.iter().copied().collect(),
+                                ttl_ms: DEFAULT_SYNC_PIN_TTL_MS,
+                            });
+                        }
                         match self
                             .node
-                            .pin_retention(
-                                RetentionPinRequest {
-                                    pin_id: sync_pin_id,
-                                    protected_chunks: shared_chunks,
-                                    ttl_ms: DEFAULT_SYNC_PIN_TTL_MS,
-                                },
-                                Vec::new(),
-                            )
+                            .replace_retention_pin_shards(&old_pin_ids, new_pins, Vec::new())
                             .await
                         {
-                            Ok(receipt) => NonZeroU64::new(receipt.remaining_ttl_ms).map(|ttl| {
-                                DurableAckV1::sign(
-                                    &dev,
-                                    AckScope::Domain {
-                                        domain,
-                                        coverage: AckCoverageKind::FullClosureWithBlobs,
-                                    },
-                                    shared_scope_root,
-                                    ttl,
-                                )
-                            }),
+                            Ok(receipts) => receipts
+                                .iter()
+                                .map(|r| r.remaining_ttl_ms)
+                                .min()
+                                .and_then(NonZeroU64::new)
+                                .map(|ttl| {
+                                    DurableAckV1::sign(
+                                        &dev,
+                                        AckScope::Domain {
+                                            domain,
+                                            coverage: AckCoverageKind::FullClosureWithBlobs,
+                                        },
+                                        shared_scope_root,
+                                        ttl,
+                                    )
+                                }),
                             Err(_) => Some(DurableAckV1::sign(
                                 &dev,
                                 AckScope::Domain {

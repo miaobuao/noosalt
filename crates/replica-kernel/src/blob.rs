@@ -294,6 +294,16 @@ impl CipherObjectV1 {
         &self.ciphertext
     }
 
+    /// Decodes only the unencrypted `CipherHeaderV1` prefix to identify the owning `AccessDomainId`
+    /// without allocating or copying the ciphertext payload.
+    pub fn peek_domain_id(bytes: &[u8]) -> Result<AccessDomainId, DecodeError> {
+        let mut decoder = Decoder::new(bytes);
+        decoder.array(3)?;
+        SchemaVersion::decode(&mut decoder)?;
+        let header = CipherHeaderV1::decode(&mut decoder)?;
+        Ok(header.domain_id())
+    }
+
     pub fn id(&self) -> BlobChunkId {
         let mut prefix = Encoder::with_capacity(128);
         prefix.array(3);

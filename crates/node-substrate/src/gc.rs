@@ -301,6 +301,10 @@ impl LocalGcState {
     }
 }
 
+/// Maximum `BlobChunkId` entries permitted in a single persisted `RetentionPin` row.
+/// Shared by encoder, decoder, and callers (`FinalizeSync` shards larger sets across pins).
+pub const MAX_RETENTION_PIN_CHUNKS: usize = 16_384;
+
 pub(crate) fn encode_pin_payload(pin: &RetentionPin) -> Vec<u8> {
     let mut enc = Encoder::default();
     enc.array(6);
@@ -325,7 +329,7 @@ pub(crate) fn decode_pin_payload(bytes: &[u8]) -> Result<RetentionPin, NodeError
     let checkpoint_boot_epoch = dec.unsigned().map_err(KernelError::from)?;
     let checkpoint_mono_ms = dec.unsigned().map_err(KernelError::from)?;
     let n = dec
-        .bounded_array_len_max(16_384)
+        .bounded_array_len_max(MAX_RETENTION_PIN_CHUNKS)
         .map_err(KernelError::from)?;
     let mut protected_chunks = BTreeSet::new();
     let mut prev_cid: Option<BlobChunkId> = None;
@@ -360,14 +364,6 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let chunk_list: Vec<BlobChunkId> = req.protected_chunks.iter().copied().collect();
-        if !chunk_list.is_empty() {
-            let present = self.store.has_blob_chunks(&chunk_list).await?;
-            if !present.is_superset(&req.protected_chunks) {
-                return Err(KernelError::MissingBlobChunk.into());
-            }
-        }
-
         let now_mono = self.env.monotonic_ms();
         let (boot_epoch, merged_pin) = {
             let guard = self.lock_inner()?;
@@ -375,7 +371,7 @@ impl LocalNode {
             guard.quota.check_current_quota()?;
             let incoming = RetentionPin {
                 pin_id: req.pin_id,
-                protected_chunks: req.protected_chunks,
+                protected_chunks: req.protected_chunks.clone(),
                 remaining_ttl_ms: req.ttl_ms.get(),
                 checkpoint_boot_epoch: guard.boot_epoch,
                 checkpoint_mono_ms: now_mono,
@@ -384,8 +380,19 @@ impl LocalNode {
                 guard
                     .gc
                     .preview_upsert_retention_pin(incoming, guard.boot_epoch, now_mono);
+            if merged.protected_chunks.len() > MAX_RETENTION_PIN_CHUNKS {
+                return Err(KernelError::QuotaExceeded.into());
+            }
             (guard.boot_epoch, merged)
         };
+
+        let chunk_list: Vec<BlobChunkId> = req.protected_chunks.iter().copied().collect();
+        if !chunk_list.is_empty() {
+            let present = self.store.has_blob_chunks(&chunk_list).await?;
+            if !present.is_superset(&req.protected_chunks) {
+                return Err(KernelError::MissingBlobChunk.into());
+            }
+        }
         let encoded = Bytes::from(encode_retention_pin(&merged_pin));
 
         let mut kv_ops: Vec<KvWriteOp> =
@@ -408,6 +415,93 @@ impl LocalNode {
             generation,
             remaining_ttl_ms: committed_pin.remaining_ttl_ms,
         })
+    }
+
+    /// Atomically replaces a set of superseded `RetentionPin` shards with `new_pins` in one
+    /// durable KV transaction, enforcing `MAX_RETENTION_PIN_CHUNKS` per shard so multi-GB syncs
+    /// never persist an undecodable pin row.
+    pub async fn replace_retention_pin_shards(
+        &self,
+        remove_pin_ids: &[RecordId],
+        new_pins: Vec<RetentionPinRequest>,
+        fabric_ops: Vec<FabricKvOp>,
+    ) -> Result<Vec<RetentionPinReceipt>, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        self.check_commit_healthy()?;
+
+        for req in &new_pins {
+            if req.protected_chunks.len() > MAX_RETENTION_PIN_CHUNKS {
+                return Err(KernelError::QuotaExceeded.into());
+            }
+        }
+        for req in &new_pins {
+            let chunk_list: Vec<BlobChunkId> = req.protected_chunks.iter().copied().collect();
+            if !chunk_list.is_empty() {
+                let present = self.store.has_blob_chunks(&chunk_list).await?;
+                if !present.is_superset(&req.protected_chunks) {
+                    return Err(KernelError::MissingBlobChunk.into());
+                }
+            }
+        }
+
+        let now_mono = self.env.monotonic_ms();
+        let new_pin_ids: BTreeSet<RecordId> = new_pins.iter().map(|r| r.pin_id).collect();
+        let (boot_epoch, prepared_pins) = {
+            let guard = self.lock_inner()?;
+            let _ = guard.unlocked()?;
+            guard.quota.check_current_quota()?;
+            let mut prepared = Vec::with_capacity(new_pins.len());
+            for req in new_pins {
+                let pin = RetentionPin {
+                    pin_id: req.pin_id,
+                    protected_chunks: req.protected_chunks,
+                    remaining_ttl_ms: req.ttl_ms.get(),
+                    checkpoint_boot_epoch: guard.boot_epoch,
+                    checkpoint_mono_ms: now_mono,
+                };
+                prepared.push(pin);
+            }
+            (guard.boot_epoch, prepared)
+        };
+
+        let mut kv_ops: Vec<KvWriteOp> =
+            fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
+        for &old_id in remove_pin_ids {
+            if !new_pin_ids.contains(&old_id) {
+                kv_ops.push(KvWriteOp::Delete {
+                    ns: NS_RETENTION_PINS,
+                    key: old_id.as_bytes().to_vec(),
+                });
+            }
+        }
+        for pin in &prepared_pins {
+            kv_ops.push(KvWriteOp::Put {
+                ns: NS_RETENTION_PINS,
+                key: pin.pin_id.as_bytes().to_vec(),
+                value: Bytes::from(encode_retention_pin(pin)),
+            });
+        }
+        if !kv_ops.is_empty() {
+            self.persist_batch_durable(kv_ops).await?;
+        }
+
+        let mut guard = self.lock_inner()?;
+        for &old_id in remove_pin_ids {
+            let _ = guard.gc.release_retention_pin(old_id);
+        }
+        let mut receipts = Vec::with_capacity(prepared_pins.len());
+        for pin in prepared_pins {
+            let pin_id = pin.pin_id;
+            let (committed_pin, generation) =
+                guard.gc.upsert_retention_pin(pin, boot_epoch, now_mono);
+            receipts.push(RetentionPinReceipt {
+                pin_id,
+                generation,
+                remaining_ttl_ms: committed_pin.remaining_ttl_ms,
+            });
+        }
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(receipts)
     }
 
     pub async fn release_retention_pin(
@@ -722,6 +816,35 @@ impl LocalNode {
         Ok(Some((chunks, roots)))
     }
 
+    /// Filters candidate reclaimable chunks against `pending_domains` fail-closed:
+    /// chunks whose `CipherHeaderV1.domain_id` belongs to a domain with unresolved `pending_deps`
+    /// (or whose header cannot be decoded) are NEVER reclaimed, while dead chunks belonging to
+    /// healthy domains remain reclaimable.
+    async fn filter_reclaimable_for_pending_domains(
+        &self,
+        candidates: Vec<BlobChunkId>,
+        pending_domains: &BTreeSet<AccessDomainId>,
+    ) -> Result<Vec<BlobChunkId>, NodeError> {
+        if pending_domains.is_empty() || candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let mut safe = Vec::new();
+        for cid in candidates {
+            let Some(raw) = self.store.get_blob_chunk(cid).await? else {
+                continue;
+            };
+            let Ok(dom_id) = CipherObjectV1::peek_domain_id(&raw) else {
+                // Fail-closed: unframed or unrecognized chunk bytes stay protected while any
+                // domain has unresolved pending dependencies.
+                continue;
+            };
+            if !pending_domains.contains(&dom_id) {
+                safe.push(cid);
+            }
+        }
+        Ok(safe)
+    }
+
     /// Lock-free resumable Mark step over `NS_OBJECTS` (never requires all objects resident in RAM).
     pub async fn step_gc_mark_only(&self, step_budget: usize) -> Result<GcStepOutcome, NodeError> {
         self.check_commit_healthy()?;
@@ -730,13 +853,9 @@ impl LocalNode {
         }
 
         let budget = step_budget.max(1);
-        let (has_pending, current_gen, needs_init) = {
-            let mut guard = self.lock_inner()?;
+        let (current_gen, needs_init) = {
+            let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            if !guard.pending_deps.is_empty() {
-                guard.gc.gc_state = GcMarkState::Idle;
-                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
-            }
             let cur_gen = guard.gc.retention_root_generation;
             let init = match &guard.gc.gc_state {
                 GcMarkState::Idle => true,
@@ -744,18 +863,13 @@ impl LocalNode {
                     start_generation, ..
                 } => *start_generation != cur_gen,
             };
-            (false, cur_gen, init)
+            (cur_gen, init)
         };
-        let _ = has_pending;
 
         if needs_init {
             let seeds = self.collect_gc_root_objects().await?;
             let mut guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            if !guard.pending_deps.is_empty() {
-                guard.gc.gc_state = GcMarkState::Idle;
-                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
-            }
             guard.gc.gc_state = GcMarkState::Marking {
                 worklist: seeds,
                 visited_objects: BTreeSet::new(),
@@ -770,10 +884,6 @@ impl LocalNode {
             let next_obj = {
                 let mut guard = self.lock_inner()?;
                 let _ = guard.unlocked()?;
-                if !guard.pending_deps.is_empty() {
-                    guard.gc.gc_state = GcMarkState::Idle;
-                    return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
-                }
                 let cur_gen = guard.gc.retention_root_generation;
                 match &mut guard.gc.gc_state {
                     GcMarkState::Marking {
@@ -838,10 +948,6 @@ impl LocalNode {
         let completed_mark = {
             let mut guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            if !guard.pending_deps.is_empty() {
-                guard.gc.gc_state = GcMarkState::Idle;
-                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
-            }
             let cur_gen = guard.gc.retention_root_generation;
             let done = match &guard.gc.gc_state {
                 GcMarkState::Marking {
@@ -870,11 +976,14 @@ impl LocalNode {
 
         let (mut protected, manifest_map, verified_generation) = completed_mark;
         let mono_ms = self.env.monotonic_ms();
-        let non_obj_protected = {
+        let (non_obj_protected, pending_domains) = {
             let guard = self.lock_inner()?;
-            guard
+            let non_obj = guard
                 .gc
-                .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms)
+                .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms);
+            let pending_doms: BTreeSet<AccessDomainId> =
+                guard.pending_deps.values().map(|d| d.domain).collect();
+            (non_obj, pending_doms)
         };
         protected.extend(non_obj_protected);
 
@@ -896,10 +1005,16 @@ impl LocalNode {
         }
 
         let stored = self.store.list_blob_chunk_ids().await?;
-        let reclaimable: Vec<BlobChunkId> = stored
+        let unreferenced: Vec<BlobChunkId> = stored
             .into_iter()
             .filter(|cid| !protected.contains(cid))
             .collect();
+        let reclaimable = self
+            .filter_reclaimable_for_pending_domains(unreferenced, &pending_domains)
+            .await?;
+        if reclaimable.is_empty() && !pending_domains.is_empty() {
+            return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+        }
 
         Ok(GcStepOutcome::Complete {
             reclaimable,
@@ -909,8 +1024,9 @@ impl LocalNode {
 
     /// Executes the linearized Sweep phase inside `write_sweep_gate`:
     /// re-verifies ALL 5 retention roots against current authoritative state (catching any writes,
-    /// leases, or pins that landed after Mark finished), deletes only genuinely unprotected chunks,
-    /// flushes durable, and prunes deleted chunk IDs from `dedup_index` & `quota`.
+    /// leases, or pins that landed after Mark finished), deletes only genuinely unprotected chunks
+    /// belonging to domains with zero unresolved pending dependencies, flushes durable, and prunes
+    /// deleted chunk IDs from `dedup_index` & `quota`.
     pub async fn finish_gc_sweep(
         &self,
         candidates: &[BlobChunkId],
@@ -918,17 +1034,20 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let (verified_gen, mut protected) = {
+        let (verified_gen, mut protected, mut pending_domains) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            if !guard.pending_deps.is_empty() {
-                return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
-            }
             let mono_ms = self.env.monotonic_ms();
             let base_protected = guard
                 .gc
                 .collect_non_object_protected_chunks(guard.boot_epoch, mono_ms);
-            (guard.gc.retention_root_generation, base_protected)
+            let pending_doms: BTreeSet<AccessDomainId> =
+                guard.pending_deps.values().map(|d| d.domain).collect();
+            (
+                guard.gc.retention_root_generation,
+                base_protected,
+                pending_doms,
+            )
         };
 
         let Some((lw_chunks, mut manifest_roots)) = self.collect_local_work_protection()? else {
@@ -970,11 +1089,12 @@ impl LocalNode {
             protected.extend(tree_protected);
         }
 
-        // Re-verify generation did not move during async reads (inside write_sweep_gate, leases
-        // can still be acquired lock-free!).
+        // Re-verify generation and pending domains did not move during async reads (inside
+        // write_sweep_gate, leases can still be acquired lock-free!).
         {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
+            pending_domains.extend(guard.pending_deps.values().map(|d| d.domain));
             if guard.gc.retention_root_generation != verified_gen {
                 // Re-collect lock-free leases/pins that could have been added concurrently.
                 let mono_ms = self.env.monotonic_ms();
@@ -987,11 +1107,18 @@ impl LocalNode {
         }
 
         let mut seen_cand = BTreeSet::new();
-        let final_reclaimable: Vec<BlobChunkId> = candidates
+        let filtered_candidates: Vec<BlobChunkId> = candidates
             .iter()
             .copied()
             .filter(|cid| !protected.contains(cid) && seen_cand.insert(*cid))
             .collect();
+        let final_reclaimable = self
+            .filter_reclaimable_for_pending_domains(filtered_candidates, &pending_domains)
+            .await?;
+
+        if final_reclaimable.is_empty() && !pending_domains.is_empty() {
+            return Ok(GcStepOutcome::ConservativeAbortPendingDeps);
+        }
 
         if !final_reclaimable.is_empty() {
             if let Err(err) = self.store.delete_blob_chunks(&final_reclaimable).await {
@@ -1047,7 +1174,7 @@ impl LocalNode {
             explicit_roots: Vec<ObjectId>,
         }
 
-        let (domain_metas, leased_objects, pending_deps_blocking_gc) = {
+        let (domain_metas, leased_objects, pending_domains) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             let mut metas = Vec::with_capacity(guard.domains.len());
@@ -1063,8 +1190,11 @@ impl LocalNode {
             for lease in guard.gc.object_leases.values() {
                 leased.extend(lease.objects.iter().copied());
             }
-            (metas, leased, !guard.pending_deps.is_empty())
+            let pending_doms: BTreeSet<AccessDomainId> =
+                guard.pending_deps.values().map(|d| d.domain).collect();
+            (metas, leased, pending_doms)
         };
+        let pending_deps_blocking_gc = !pending_domains.is_empty();
 
         let mut worklist: Vec<(AccessDomainId, ObjectId, bool)> = Vec::new();
         for meta in &domain_metas {
@@ -1190,8 +1320,7 @@ impl LocalNode {
             live_blob_bytes,
             history_blob_bytes,
             protected_other_blob_bytes,
-            reclaimable_blob_bytes,
-            reclaimable_chunk_count,
+            unreferenced_candidates,
             domains,
         ) = {
             let guard = self.lock_inner()?;
@@ -1231,23 +1360,20 @@ impl LocalNode {
                 .filter_map(|cid| guard.quota.chunk_size(cid))
                 .fold(0u64, u64::saturating_add);
 
-            let (reclaimable_bytes, reclaimable_count) =
-                if pending_deps_blocking_gc || truncated || manifest_incomplete {
-                    (0u64, 0u64)
-                } else {
-                    let mut bytes = 0u64;
-                    let mut count = 0u64;
-                    for (cid, &sz) in guard.quota.iter_chunk_sizes() {
-                        if !all_live_chunks.contains(cid)
+            let candidates: Vec<(BlobChunkId, u64)> = if truncated || manifest_incomplete {
+                Vec::new()
+            } else {
+                guard
+                    .quota
+                    .iter_chunk_sizes()
+                    .filter(|(cid, _)| {
+                        !all_live_chunks.contains(cid)
                             && !guard.gc.history_retained_chunks.contains(cid)
                             && !other_protected_chunks.contains(cid)
-                        {
-                            bytes = bytes.saturating_add(sz);
-                            count = count.saturating_add(1);
-                        }
-                    }
-                    (bytes, count)
-                };
+                    })
+                    .map(|(cid, &sz)| (*cid, sz))
+                    .collect()
+            };
 
             let domains_out: Vec<DomainStorageAccounting> = domain_metas
                 .into_iter()
@@ -1272,10 +1398,31 @@ impl LocalNode {
                 live_bytes,
                 history_bytes,
                 other_protected_bytes,
-                reclaimable_bytes,
-                reclaimable_count,
+                candidates,
                 domains_out,
             )
+        };
+
+        let (reclaimable_blob_bytes, reclaimable_chunk_count) = if pending_domains.is_empty() {
+            let bytes = unreferenced_candidates
+                .iter()
+                .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+            (bytes, unreferenced_candidates.len() as u64)
+        } else {
+            let size_map: BTreeMap<BlobChunkId, u64> =
+                unreferenced_candidates.iter().copied().collect();
+            let cids: Vec<BlobChunkId> = unreferenced_candidates
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
+            let safe = self
+                .filter_reclaimable_for_pending_domains(cids, &pending_domains)
+                .await?;
+            let bytes = safe
+                .iter()
+                .filter_map(|cid| size_map.get(cid).copied())
+                .fold(0u64, u64::saturating_add);
+            (bytes, safe.len() as u64)
         };
 
         let available_disk_bytes = self.store.available_storage_bytes().await;

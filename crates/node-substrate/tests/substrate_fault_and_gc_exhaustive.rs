@@ -18,11 +18,12 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
     BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, LocalNode,
-    NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce, PhaseSecret,
-    RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
-    StorageEpoch, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy,
+    ChunkLogicalLen, CipherHeaderV1, CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainTopology,
+    EndpointId, GcStepOutcome, KernelError, LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError,
+    ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce, PhaseSecret, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, RetentionRef, SignedRecordV1,
+    StorageEpoch, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 
 /// Deterministic synchronous executor for `LocalNode` futures (which only use in-memory
@@ -537,5 +538,216 @@ fn concurrent_step_bounded_gc_mark_sweep_races_and_monotonic_pin_reboot_safety()
             .expect("get expired pin")
             .is_none(),
         "expired RetentionPin chunk must be reclaimed once real monotonic TTL elapses"
+    );
+}
+
+#[test]
+fn retention_pin_rejects_oversized_single_row_and_sharded_pins_survive_cold_reboot() {
+    let h = setup_harness(0x70);
+    let total_chunks = MAX_RETENTION_PIN_CHUNKS + 616;
+    let mut all_cids = BTreeSet::new();
+    let mut batch = Vec::with_capacity(total_chunks);
+    for i in 0..total_chunks {
+        let mut id_bytes = [0u8; 32];
+        id_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        id_bytes[8] = 0xAA;
+        let cid = BlobChunkId::from_bytes(id_bytes);
+        all_cids.insert(cid);
+        batch.push((cid, Bytes::from_static(b"x")));
+    }
+    block_on(h.store.put_blob_chunks(batch)).expect("put 17k chunks");
+
+    // 1. Single RetentionPin exceeding MAX_RETENTION_PIN_CHUNKS MUST fail closed BEFORE writing
+    //    to NS_RETENTION_PINS (preventing undecodable rows that would brick cold reboot).
+    let oversized_err = block_on(h.node.pin_retention(
+        RetentionPinRequest {
+            pin_id: RecordId::from_bytes([0xE1; 32]),
+            protected_chunks: all_cids.clone(),
+            ttl_ms: NonZeroU64::new(60_000).expect("nz"),
+        },
+        Vec::new(),
+    ))
+    .expect_err("oversized single pin must be rejected");
+    assert!(matches!(
+        oversized_err,
+        NodeError::Kernel(KernelError::QuotaExceeded)
+    ));
+
+    // 2. Sharded replacement splits across two bounded pins atomically, protects all 17,000 chunks
+    //    from GC, and decodes cleanly across cold reboot.
+    let ordered: Vec<BlobChunkId> = all_cids.iter().copied().collect();
+    let shard0 = RecordId::from_bytes([0xE2; 32]);
+    let shard1 = RecordId::from_bytes([0xE3; 32]);
+    let new_pins = vec![
+        RetentionPinRequest {
+            pin_id: shard0,
+            protected_chunks: ordered[..MAX_RETENTION_PIN_CHUNKS]
+                .iter()
+                .copied()
+                .collect(),
+            ttl_ms: NonZeroU64::new(60_000).expect("nz"),
+        },
+        RetentionPinRequest {
+            pin_id: shard1,
+            protected_chunks: ordered[MAX_RETENTION_PIN_CHUNKS..]
+                .iter()
+                .copied()
+                .collect(),
+            ttl_ms: NonZeroU64::new(60_000).expect("nz"),
+        },
+    ];
+    let receipts = block_on(
+        h.node
+            .replace_retention_pin_shards(&[], new_pins, Vec::new()),
+    )
+    .expect("sharded");
+    assert_eq!(receipts.len(), 2);
+
+    // Cold reboot MUST decode both sharded pins without Corrupt/LimitExceeded and protect all chunks.
+    let reboot_store = h.store.crash_and_recover();
+    let rebooted = block_on(LocalNode::boot_from_store(
+        h.device.clone(),
+        h.net_hub.register_endpoint(h.endpoint) as Arc<dyn RawNetPort>,
+        Arc::new(reboot_store.clone()) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(h.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&h.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("cold reboot with sharded retention pins");
+    assert!(rebooted.is_retention_pin_active(shard0).expect("s0"));
+    assert!(rebooted.is_retention_pin_active(shard1).expect("s1"));
+    let gc_out = block_on(rebooted.step_conservative_gc(64)).expect("gc");
+    assert!(matches!(
+        gc_out,
+        GcStepOutcome::Complete { ref reclaimable, .. } if reclaimable.is_empty()
+    ));
+}
+
+#[test]
+fn pending_deps_isolated_per_domain_and_cleared_on_register_phase_secret() {
+    let h = setup_harness(0x80);
+    let healthy_dom = h.dom_id;
+    let stalled_dom = AccessDomainId::from_bytes([0x89; 32]);
+
+    let stalled_gen = DomainControlRecordV1::sign(
+        stalled_dom,
+        BoundedCanonicalSet::empty(),
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: stalled_dom,
+                topology: DomainTopology::Root,
+                founder: h.user.user_id(),
+            },
+            initial_members: BTreeMap::new(),
+        },
+        &h.device,
+    );
+    let stalled_phase = block_on(h.node.apply_domain_control(stalled_gen)).expect("stalled dom");
+    let stalled_secret = PhaseSecret::from_bytes([0x8A; 32]);
+
+    // Put one unreferenced valid CipherObjectV1 chunk in `healthy_dom` and one in `stalled_dom`.
+    let make_framed_chunk = |dom: AccessDomainId, tag: u8| -> (BlobChunkId, Bytes) {
+        let header = CipherHeaderV1::new(
+            CipherKind::DataChunk,
+            dom,
+            8,
+            ObjectNonce::from_bytes([tag; 24]),
+        )
+        .expect("hdr");
+        let obj = CipherObjectV1::new(header, vec![tag; 24]).expect("cipher obj");
+        (obj.id(), Bytes::from(obj.to_canonical_bytes()))
+    };
+    let (healthy_garbage_cid, healthy_garbage_bytes) = make_framed_chunk(healthy_dom, 0x11);
+    let (stalled_chunk_cid, stalled_chunk_bytes) = make_framed_chunk(stalled_dom, 0x22);
+    block_on(
+        h.store
+            .put_blob_chunk(healthy_garbage_cid, healthy_garbage_bytes),
+    )
+    .expect("put h");
+    block_on(
+        h.store
+            .put_blob_chunk(stalled_chunk_cid, stalled_chunk_bytes),
+    )
+    .expect("put s");
+
+    // Admit a remote record for `stalled_dom` BEFORE `stalled_secret` is registered -> records an
+    // empty-parent PendingRecorded entry in `NS_PENDING_DEPS` for `stalled_dom` only!
+    let spec = ObjectGenesisV1 {
+        type_id: TypeId::new("chat.msg@1").expect("tid"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: h.user.user_id(),
+        creation_nonce: [0x8B; 32],
+        initial_content_root: None,
+    };
+    let oid = spec.derive_object_id(stalled_dom);
+    let rec_waiting_secret = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: stalled_dom,
+            object: oid,
+            author: h.device.device_ref(),
+            policy_phase: stalled_phase,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
+            .expect("pt"),
+        &stalled_secret,
+        ObjectNonce::from_bytes([0x8C; 24]),
+        &h.device,
+    )
+    .expect("seal waiting");
+    assert!(matches!(
+        block_on(h.node.admit_record_with_fabric_ops(
+            rec_waiting_secret,
+            AdmissionOrigin::Remote,
+            Vec::new()
+        )),
+        Ok(AcceptOutcome::PendingDependency { .. })
+    ));
+
+    // 1. GC MUST still reclaim `healthy_dom`'s dead chunk while protecting `stalled_dom`'s chunk!
+    let gc1 = block_on(h.node.step_conservative_gc(64)).expect("gc1");
+    assert!(matches!(
+        gc1,
+        GcStepOutcome::Complete { ref reclaimable, .. } if reclaimable == &vec![healthy_garbage_cid]
+    ));
+    assert!(
+        block_on(h.store.get_blob_chunk(healthy_garbage_cid))
+            .expect("get h")
+            .is_none(),
+        "healthy domain dead chunk MUST be reclaimed despite unrelated domain pending dep"
+    );
+    assert!(
+        block_on(h.store.get_blob_chunk(stalled_chunk_cid))
+            .expect("get s")
+            .is_some(),
+        "stalled domain chunk MUST remain protected while stalled_dom has pending deps"
+    );
+
+    // 2. With only `stalled_dom`'s chunk remaining, GC aborts fail-closed for `stalled_dom`.
+    assert_eq!(
+        block_on(h.node.step_conservative_gc(64)).expect("gc2"),
+        GcStepOutcome::ConservativeAbortPendingDeps
+    );
+
+    // 3. Registering `stalled_secret` MUST atomically clear empty-parent pending deps for
+    //    `(stalled_dom, stalled_phase)`, unblocking GC cleanly (even without replaying the record)!
+    block_on(
+        h.node
+            .register_phase_secret(stalled_dom, stalled_phase, stalled_secret),
+    )
+    .expect("reg secret");
+    let gc3 = block_on(h.node.step_conservative_gc(64)).expect("gc3");
+    assert!(matches!(
+        gc3,
+        GcStepOutcome::Complete { ref reclaimable, .. } if reclaimable == &vec![stalled_chunk_cid]
+    ));
+    assert!(
+        block_on(h.store.get_blob_chunk(stalled_chunk_cid))
+            .expect("get s after")
+            .is_none()
     );
 }
