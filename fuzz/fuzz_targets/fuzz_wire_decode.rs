@@ -6,7 +6,8 @@ use peer_fabric::{
     DropEnvelopeV1, DropPendingEntry, DropStoredMeta, DropStreamFrame, DropSubscribeCursor,
     DropTtlMs, DropUserEnvelopeV1, DurableAckV1, EphemeralClass, GossipFrameV1, ObjectScope,
     OfflineDeliveryObligation, OfflineDeliveryState, PeerCaps, PeerLinkReq, PeerLinkResp,
-    StorageClass, SyncObligationEntry, UserDropPayloadV1, VerifiedDurableAck,
+    PeerLinkServerHandshake, ProtocolMismatch, StorageClass, SyncObligationEntry,
+    UserDropPayloadV1, VerifiedDurableAck,
 };
 use protocol_core::{
     BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, ChunkLogicalLen,
@@ -19,7 +20,7 @@ use replica_kernel::{
     HandshakeHello, HistorySealV1, InvitationBundleV1, InvitationWireReq, InvitationWireResp,
     JoinGrantSpec, KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1,
     KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef,
-    ObjectGenesisV1, ObjectHeadStateV1, PairingBundleV1, PairingWireReq, PairingWireResp,
+    ObjectGenesisV1, ObjectHeadCoreV1, PairingBundleV1, PairingWireReq, PairingWireResp,
     RangeNodeDigest, RecordMetaV1, RecoveryAssistBundleV1, RecoveryCard, RecoveryWireReq,
     RecoveryWireResp, RefScope, SignedRecordV1, UserControlRecordV1,
 };
@@ -81,12 +82,14 @@ fuzz_target!(|data: &[u8]| {
     check_canonical::<KeyDistributionPayloadV1>(data);
     check_canonical::<RefScope>(data);
     check_canonical::<LocalWorkEntry>(data);
-    check_canonical::<ObjectHeadStateV1>(data);
+    check_canonical::<ObjectHeadCoreV1>(data);
     check_canonical::<RecordMetaV1>(data);
 
     // Peer fabric wire & durable state types
     check_canonical::<StorageClass>(data);
+    check_canonical::<ProtocolMismatch>(data);
     check_canonical::<PeerCaps>(data);
+    check_canonical::<PeerLinkServerHandshake>(data);
     check_canonical::<ObjectScope>(data);
     check_canonical::<DropTtlMs>(data);
     check_canonical::<EphemeralClass>(data);
