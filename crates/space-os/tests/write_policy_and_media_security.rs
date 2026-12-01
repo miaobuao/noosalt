@@ -12,11 +12,11 @@ use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
-    AccessDomainId, AppendRecordRequest, BaseWritePolicy, BoundedCanonicalSet, DagPolicy,
-    DomainControlOp, FabricFacade, FabricNode, GrantableRole, InlinePayload, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId, PeerCaps, ProtocolFlags,
-    RecordPayloadV1, RetentionRef, SpaceId, StorageClass, SubkeyClaimV1, TipsPageLimit, TipsQuery,
-    TypeId, WireValue, WritePolicy,
+    AccessDomainId, AppendRecordRequest, BaseWritePolicy, BoundedCanonicalSet,
+    DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy, DomainControlOp, FabricFacade, FabricNode,
+    GrantableRole, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
+    PeerCaps, ProtocolFlags, RecordPayloadV1, RetentionRef, SpaceId, StorageClass, SubkeyClaimV1,
+    TipsPageLimit, TipsQuery, TypeId, WireValue, WritePolicy,
 };
 use space_os::SpaceOs;
 use space_os::projectors::{
@@ -506,7 +506,7 @@ async fn read_side_quarantines_modified_client_forgeries_and_aligns_already_exis
             ObjectGenesisV1 {
                 type_id: TypeId::new(TYPE_CORE_LOG).expect("t"),
                 write_policy: WritePolicy::Direct(BaseWritePolicy::AuthorOnly),
-                dag_policy: DagPolicy::author_chained(MAX_LOG_PARENTS).expect("dp"),
+                dag_policy: DagPolicy::mergeable(DEFAULT_LOG_MERGEABLE_PARENTS).expect("dp"),
                 flags: ObjectFlags::NONE,
                 creator_user: carol_id,
                 creation_nonce: [2; 32],
@@ -1085,4 +1085,187 @@ async fn stateless_media_read_safe_image_and_sanitize_raster_e2e() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_error() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(209, 1_760_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 91, 191, 91).await;
+
+    let space = SpaceId::from_bytes([0x91; 32]);
+    let domain = space.default_domain();
+    let _handle = alice
+        .os
+        .create_space(domain, "Reduce Space", "/space", BTreeMap::new(), [91; 32])
+        .await
+        .expect("create space");
+    let vfs = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+
+    // 1. Mergeable(64) file with 140 concurrent tips -> grouped tree-reduction (64 per group) to 1 tip!
+    let file_path = VfsPath::parse("/data/many-tips.txt").expect("p");
+    vfs.write(&file_path, b"base").await.expect("write base");
+    let file_ref = vfs
+        .resolve_object_ref(&file_path)
+        .await
+        .expect("resolve file");
+    let initial_tips = alice
+        .facade
+        .read_tips(TipsQuery {
+            domain,
+            object: file_ref.object,
+            cursor: None,
+            limit: TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("init tips");
+    let base_rid = initial_tips.items()[0].record_id;
+    let base_parent = BoundedCanonicalSet::singleton(base_rid).expect("parent");
+    let mut concurrent_hexes = Vec::new();
+    for i in 0u16..140 {
+        let rid = alice
+            .facade
+            .append_record(AppendRecordRequest {
+                domain,
+                object: file_ref.object,
+                parents: base_parent.clone(),
+                subkey: None,
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new(format!("branch-{i}").into_bytes()).expect("inline"),
+                ),
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
+            .await
+            .expect("append concurrent file tip");
+        concurrent_hexes.push(hex::encode(rid.as_bytes()));
+    }
+    // Plain write must auto-reduce all 140 tips down to 1!
+    vfs.write(&file_path, b"merged-via-write")
+        .await
+        .expect("write must reduce 140 tips cleanly");
+    assert_eq!(
+        vfs.read(&file_path).await.expect("read"),
+        b"merged-via-write"
+    );
+    assert_eq!(vfs.read_tips(&file_path).await.expect("tips").len(), 1);
+
+    // Explicit merge_write with 140 parent hexes must ALSO tree-reduce cleanly!
+    let mut branch2 = Vec::new();
+    let tip_after = alice
+        .facade
+        .read_tips(TipsQuery {
+            domain,
+            object: file_ref.object,
+            cursor: None,
+            limit: TipsPageLimit::DEFAULT,
+        })
+        .await
+        .expect("tip after")
+        .items()[0]
+        .record_id;
+    let p2 = BoundedCanonicalSet::singleton(tip_after).expect("p2");
+    for i in 0u16..140 {
+        let rid = alice
+            .facade
+            .append_record(AppendRecordRequest {
+                domain,
+                object: file_ref.object,
+                parents: p2.clone(),
+                subkey: None,
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new(format!("b2-{i}").into_bytes()).expect("inline"),
+                ),
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
+            .await
+            .expect("append b2");
+        branch2.push(hex::encode(rid.as_bytes()));
+    }
+    let _ = vfs
+        .merge_write(&file_path, &branch2, b"merged-via-merge-write")
+        .await
+        .expect("merge_write must reduce 140 parents cleanly");
+    assert_eq!(
+        vfs.read(&file_path).await.expect("read2"),
+        b"merged-via-merge-write"
+    );
+    assert_eq!(vfs.read_tips(&file_path).await.expect("tips2").len(), 1);
+
+    // 2. Mergeable(8) log with 20 concurrent edits on the SAME event subkey -> grouped tree-reduction (8 per group)!
+    let log_path = VfsPath::parse("/data/chat.log").expect("p");
+    vfs.create_log(&log_path, space_vfs::VfsLogFlags::default())
+        .await
+        .expect("create log");
+    let first_ev = vfs
+        .append_log(&log_path, b"hello")
+        .await
+        .expect("append log event");
+    let log_ref = vfs
+        .resolve_object_ref(&log_path)
+        .await
+        .expect("resolve log");
+    let ev_owner = peer_fabric::UserId::from_hex(&first_ev.subkey_owner_hex).expect("owner");
+    let ev_nonce: [u8; 32] = hex::decode(&first_ev.subkey_nonce_hex)
+        .expect("nonce hex")
+        .try_into()
+        .expect("32B");
+    let ev_subkey = SubkeyClaimV1 {
+        owner_user: ev_owner,
+        nonce: ev_nonce,
+    };
+    let ev_root = peer_fabric::RecordId::from_hex(&first_ev.latest_record_hex).expect("rid");
+    let ev_root_parent = BoundedCanonicalSet::singleton(ev_root).expect("p");
+    let mut edit_tips = Vec::new();
+    for i in 0u8..20 {
+        let payload = space_os::projectors::LogPayloadV1::MutateEvent {
+            target_subkey: ev_subkey,
+            op: space_os::projectors::LogMutationOp::Edit(format!("edit-{i}").into_bytes()),
+        };
+        let rid = alice
+            .facade
+            .append_record(AppendRecordRequest {
+                domain,
+                object: log_ref.object,
+                parents: ev_root_parent.clone(),
+                subkey: Some(ev_subkey),
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::new(payload.to_canonical_bytes()).expect("inline"),
+                ),
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
+            .await
+            .expect("append concurrent edit");
+        edit_tips.push(hex::encode(rid.as_bytes()));
+    }
+    // Mutating with 20 parents on a Mergeable(8) log MUST reduce in groups of 8 cleanly!
+    let _ = vfs
+        .mutate_log(
+            &log_path,
+            &first_ev.subkey_owner_hex,
+            &first_ev.subkey_nonce_hex,
+            &edit_tips,
+            space_vfs::VfsLogMutationOp::Edit(b"final-reduced-edit".to_vec()),
+        )
+        .await
+        .expect("mutate_log must reduce 20 parents in groups of 8");
+    let log_page = vfs
+        .read_log(
+            &log_path,
+            None,
+            10,
+            space_vfs::VfsLogReadDirection::Backward,
+        )
+        .await
+        .expect("read log");
+    assert_eq!(log_page.events.len(), 1);
+    assert_eq!(log_page.events[0].active_record_hexes.len(), 1);
+    assert_eq!(
+        log_page.events[0].content,
+        space_vfs::VfsLogEventContent::Active(b"final-reduced-edit".to_vec())
+    );
+    // Also verify append_log weaves concurrent tips cleanly without exceeding Mergeable(8).
+    let _ = vfs
+        .append_log(&log_path, b"second-msg")
+        .await
+        .expect("append second msg");
 }

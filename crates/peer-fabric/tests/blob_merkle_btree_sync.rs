@@ -356,8 +356,12 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         .await
         .expect("send hello");
     let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
-    let resp_auth =
-        node_substrate::HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("decode auth");
+    let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
+        peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes)
+            .expect("decode auth")
+    else {
+        panic!("expected PeerLinkServerHandshake::Auth");
+    };
     let (_, client_sig) = alice_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");

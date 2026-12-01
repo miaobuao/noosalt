@@ -125,7 +125,19 @@ impl LocalNode {
         &self,
         record: DomainControlRecordV1,
     ) -> Result<DomainControlId, NodeError> {
-        self.apply_domain_control_with_fabric_ops_mode(record, Vec::new(), false)
+        self.apply_domain_controls_atomic_with_fabric_ops_mode(vec![record], Vec::new(), false)
+            .await
+    }
+
+    /// Atomically stages and commits a same-domain sequence of `DomainControlRecordV1`s
+    /// (such as multi-chunk `SealHistoryChunk` chains followed by the consuming seal record)
+    /// in a single durable ACID KV batch so a crash or validation failure never advances the
+    /// domain head partially.
+    pub async fn apply_domain_controls_atomic(
+        &self,
+        records: Vec<DomainControlRecordV1>,
+    ) -> Result<DomainControlId, NodeError> {
+        self.apply_domain_controls_atomic_with_fabric_ops_mode(records, Vec::new(), false)
             .await
     }
 
@@ -134,7 +146,7 @@ impl LocalNode {
         record: DomainControlRecordV1,
         fabric_ops: Vec<FabricKvOp>,
     ) -> Result<DomainControlId, NodeError> {
-        self.apply_domain_control_with_fabric_ops_mode(record, fabric_ops, false)
+        self.apply_domain_controls_atomic_with_fabric_ops_mode(vec![record], fabric_ops, false)
             .await
     }
 
@@ -144,63 +156,111 @@ impl LocalNode {
         fabric_ops: Vec<FabricKvOp>,
         replay_prefix: bool,
     ) -> Result<DomainControlId, NodeError> {
+        self.apply_domain_controls_atomic_with_fabric_ops_mode(
+            vec![record],
+            fabric_ops,
+            replay_prefix,
+        )
+        .await
+    }
+
+    pub async fn apply_domain_controls_atomic_with_fabric_ops_mode(
+        &self,
+        records: Vec<DomainControlRecordV1>,
+        fabric_ops: Vec<FabricKvOp>,
+        replay_prefix: bool,
+    ) -> Result<DomainControlId, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let domain_id = record.domain;
-        let cid = record.control_id();
+        let Some(first) = records.first() else {
+            return Err(KernelError::InvalidControlChain.into());
+        };
+        let domain_id = first.domain;
+        if records.iter().any(|r| r.domain != domain_id) {
+            return Err(KernelError::InvalidControlChain.into());
+        }
+        let last_cid = records
+            .last()
+            .map(DomainControlRecordV1::control_id)
+            .ok_or(KernelError::InvalidControlChain)?;
 
-        let (already_present, staged_domain, delta_opt, staged_children, store_id, master_key_opt) = {
+        let (new_records, staged_domain, delta_opt, staged_children, store_id, master_key_opt) = {
             let guard = self.lock_inner()?;
             let mk_opt = guard.unlocked().ok().map(|u| u.master_key.clone());
-            if let Some(existing) = guard.domains.get(&domain_id) {
-                if existing.has_control(cid) {
-                    (
-                        true,
-                        existing.clone(),
-                        None,
-                        Vec::new(),
-                        guard.store_id,
-                        mk_opt,
-                    )
-                } else {
+            let mut staged_opt: Option<DomainState> = guard.domains.get(&domain_id).cloned();
+            let mut new_records: Vec<(DomainControlId, DomainControlRecordV1)> = Vec::new();
+            let mut merged_invalidated: BTreeSet<DomainControlId> = BTreeSet::new();
+            let mut merged_sealed: BTreeMap<DomainControlId, std::sync::Arc<BTreeSet<RecordId>>> =
+                BTreeMap::new();
+            let mut last_delta: Option<ControlApplyDelta> = None;
+
+            for rec in records {
+                let cid = rec.control_id();
+                if let Some(existing) = staged_opt.as_mut() {
+                    if existing.has_control(cid) {
+                        continue;
+                    }
                     let parent = guard.parent_domain_of(existing);
-                    let mut staged = existing.clone();
-                    let delta = staged.apply_control_mode(
-                        record.clone(),
+                    let delta = existing.apply_control_mode(
+                        rec.clone(),
                         &guard.users,
                         parent,
                         replay_prefix,
                     )?;
-                    let mut children = Vec::new();
-                    for (&child_id, child_state) in &guard.domains {
-                        if child_state.genesis().parent_domain() == Some(domain_id) {
-                            let mut staged_child = child_state.clone();
-                            let child_delta = staged_child.refresh_with_parent(Some(&staged));
-                            children.push((child_id, staged_child, child_delta));
-                        }
+                    merged_invalidated.extend(delta.newly_invalidated_phases.iter().copied());
+                    for (phase, set) in &delta.updated_sealed_phases {
+                        merged_sealed.insert(*phase, std::sync::Arc::clone(set));
                     }
-                    (false, staged, Some(delta), children, guard.store_id, mk_opt)
+                    last_delta = Some(delta);
+                    new_records.push((cid, rec));
+                } else {
+                    let parent_id = match &rec.op {
+                        DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
+                        _ => return Err(KernelError::UnknownDomain.into()),
+                    };
+                    let parent = parent_id.and_then(|pid| guard.domains.get(&pid));
+                    let state = DomainState::from_genesis_with_replay(
+                        rec.clone(),
+                        &guard.users,
+                        parent,
+                        replay_prefix,
+                    )?;
+                    staged_opt = Some(state);
+                    new_records.push((cid, rec));
                 }
-            } else {
-                let parent_id = match &record.op {
-                    DomainControlOp::Genesis { spec, .. } => spec.parent_domain(),
-                    _ => return Err(KernelError::UnknownDomain.into()),
-                };
-                let parent = parent_id.and_then(|pid| guard.domains.get(&pid));
-                let staged = DomainState::from_genesis_with_replay(
-                    record.clone(),
-                    &guard.users,
-                    parent,
-                    replay_prefix,
-                )?;
-                (false, staged, None, Vec::new(), guard.store_id, mk_opt)
             }
+
+            let staged_domain = staged_opt.ok_or(KernelError::UnknownDomain)?;
+            let mut children = Vec::new();
+            if !new_records.is_empty() {
+                for (&child_id, child_state) in &guard.domains {
+                    if child_state.genesis().parent_domain() == Some(domain_id) {
+                        let mut staged_child = child_state.clone();
+                        let child_delta = staged_child.refresh_with_parent(Some(&staged_domain));
+                        children.push((child_id, staged_child, child_delta));
+                    }
+                }
+            }
+            let merged_delta = last_delta.map(|mut delta| {
+                delta.newly_invalidated_phases = merged_invalidated.into_iter().collect();
+                delta.updated_sealed_phases = merged_sealed;
+                delta
+            });
+            (
+                new_records,
+                staged_domain,
+                merged_delta,
+                children,
+                guard.store_id,
+                mk_opt,
+            )
         };
 
+        let already_present = new_records.is_empty();
         let mut kv_ops: Vec<KvWriteOp> =
             fabric_ops.into_iter().map(FabricKvOp::into_kv_op).collect();
-        if !already_present {
+        for (cid, record) in new_records {
             kv_ops.push(KvWriteOp::Put {
                 ns: NS_DOMAINS,
                 key: domain_control_key(domain_id, record.depth, cid),
@@ -302,7 +362,7 @@ impl LocalNode {
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         }
 
-        Ok(cid)
+        Ok(last_cid)
     }
 
     #[expect(

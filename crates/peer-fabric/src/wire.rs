@@ -6,9 +6,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use node_substrate::{
     AccessDomainId, BlobChunkId, CanonicalSet, ContentHash, DecodeError, Decoder, DeviceIdentity,
-    DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HpkeBox,
-    KeyShardInclusionProofV1, KeyShardV1, ObjectId, ReconcileMessageV1, RecordId, SchemaVersion,
-    SignedRecordV1, UserControlRecordV1, UserId, WireValue, verify_ed25519,
+    DeviceRef, DomainControlId, DomainControlRecordV1, Ed25519Signature, Encoder, HandshakeAuth,
+    HpkeBox, KeyShardInclusionProofV1, KeyShardV1, ObjectId, ReconcileMessageV1, RecordId,
+    SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, WireValue, verify_ed25519,
 };
 
 use crate::drop::{
@@ -55,24 +55,116 @@ impl WireValue for StorageClass {
     }
 }
 
-/// Validated peer protocol capability flags (fail-closed on unknown bits or zero).
+/// Structured handshake rejection payload when peer protocol requirements cannot be satisfied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProtocolFlags(u32);
+pub struct ProtocolMismatch {
+    pub local_supported: u32,
+    pub local_required: u32,
+    pub peer_supported: u32,
+    pub peer_required: u32,
+}
+
+impl WireValue for ProtocolMismatch {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(u64::from(self.local_supported));
+        encoder.unsigned(u64::from(self.local_required));
+        encoder.unsigned(u64::from(self.peer_supported));
+        encoder.unsigned(u64::from(self.peer_required));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        let local_supported =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let local_required =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let peer_supported =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let peer_required =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        Ok(Self {
+            local_supported,
+            local_required,
+            peer_supported,
+            peer_required,
+        })
+    }
+}
+
+/// Validated peer protocol capability bitmasks splitting optional (`supported`) vs mandatory
+/// (`required`) features:
+/// - Invariant: `supported != 0` and `(required & !supported) == 0`.
+/// - Forward compatibility: unknown bits in a peer's `supported` mask are safely ignored during
+///   negotiation (`local.supported & peer.supported`), while any unknown bit in `required` fails
+///   closed with a structured [`ProtocolMismatch`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtocolFlags {
+    supported: u32,
+    required: u32,
+}
 
 impl ProtocolFlags {
-    pub const V1: Self = Self(1);
-    const VALID_MASK: u32 = Self::V1.0;
+    pub const V1_BIT: u32 = 1 << 0;
+    pub const LOCAL_SUPPORTED_MASK: u32 = Self::V1_BIT;
+    pub const V1: Self = Self {
+        supported: Self::V1_BIT,
+        required: Self::V1_BIT,
+    };
 
-    pub const fn from_bits(bits: u32) -> Option<Self> {
-        if bits != 0 && (bits & !Self::VALID_MASK) == 0 {
-            Some(Self(bits))
+    pub const fn from_masks(supported: u32, required: u32) -> Option<Self> {
+        if supported != 0 && (required & !supported) == 0 {
+            Some(Self {
+                supported,
+                required,
+            })
         } else {
             None
         }
     }
 
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits != 0 && (bits & !Self::LOCAL_SUPPORTED_MASK) == 0 {
+            Some(Self {
+                supported: bits,
+                required: bits,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub const fn supported_bits(self) -> u32 {
+        self.supported
+    }
+
+    pub const fn required_bits(self) -> u32 {
+        self.required
+    }
+
     pub const fn bits(self) -> u32 {
-        self.0
+        self.supported
+    }
+
+    /// Negotiates effective shared protocol flags between `self` (local) and `peer` (remote).
+    /// Succeeds iff every required feature on each side is supported by the other and the shared
+    /// feature intersection is non-empty.
+    pub const fn negotiate(self, peer: Self) -> Result<u32, ProtocolMismatch> {
+        let missing_local = peer.required & !self.supported;
+        let missing_peer = self.required & !peer.supported;
+        let shared = self.supported & peer.supported;
+        if missing_local == 0 && missing_peer == 0 && shared != 0 {
+            Ok(shared)
+        } else {
+            Err(ProtocolMismatch {
+                local_supported: self.supported,
+                local_required: self.required,
+                peer_supported: peer.supported,
+                peer_required: peer.required,
+            })
+        }
     }
 }
 
@@ -115,24 +207,27 @@ impl Default for PeerCaps {
 
 impl WireValue for PeerCaps {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(4);
+        encoder.array(5);
         SchemaVersion.encode(encoder);
         self.storage_class.encode(encoder);
         encoder.unsigned(u64::from(self.max_frame_bytes.get()));
-        encoder.unsigned(u64::from(self.protocol_flags.bits()));
+        encoder.unsigned(u64::from(self.protocol_flags.supported_bits()));
+        encoder.unsigned(u64::from(self.protocol_flags.required_bits()));
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(4)?;
+        decoder.array(5)?;
         SchemaVersion::decode(decoder)?;
         let storage_class = StorageClass::decode(decoder)?;
         let raw_max_frame =
             u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
         let max_frame_bytes = NonZeroU32::new(raw_max_frame).ok_or(DecodeError::InvalidValue)?;
-        let raw_flags =
+        let raw_supported =
             u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
-        let protocol_flags =
-            ProtocolFlags::from_bits(raw_flags).ok_or(DecodeError::InvalidValue)?;
+        let raw_required =
+            u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::InvalidValue)?;
+        let protocol_flags = ProtocolFlags::from_masks(raw_supported, raw_required)
+            .ok_or(DecodeError::InvalidValue)?;
         Ok(Self {
             storage_class,
             max_frame_bytes,
@@ -141,17 +236,64 @@ impl WireValue for PeerCaps {
     }
 }
 
-/// Cryptographically authenticated PeerLink identity & capabilities witness.
+/// Tagged responder handshake frame on `PEER_LINK_ALPN` allowing structured `VersionMismatch`
+/// rejections before closing incompatible connections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PeerLinkServerHandshake {
+    Auth(Box<HandshakeAuth>),
+    VersionMismatch(ProtocolMismatch),
+}
+
+impl WireValue for PeerLinkServerHandshake {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::Auth(auth) => {
+                encoder.unsigned(0);
+                auth.encode(encoder);
+            }
+            Self::VersionMismatch(mismatch) => {
+                encoder.unsigned(1);
+                mismatch.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Auth(Box::new(HandshakeAuth::decode(decoder)?))),
+            1 => Ok(Self::VersionMismatch(ProtocolMismatch::decode(decoder)?)),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Cryptographically authenticated PeerLink identity & negotiated capabilities witness.
 /// Private fields prevent forging an unverified peer link outside the handshake completion path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedFabricPeerLink {
     peer: DeviceRef,
     caps: PeerCaps,
+    negotiated_flags: u32,
+    effective_max_frame_bytes: NonZeroU32,
 }
 
 impl VerifiedFabricPeerLink {
-    pub(crate) const fn new(peer: DeviceRef, caps: PeerCaps) -> Self {
-        Self { peer, caps }
+    pub(crate) const fn new(
+        peer: DeviceRef,
+        caps: PeerCaps,
+        negotiated_flags: u32,
+        effective_max_frame_bytes: NonZeroU32,
+    ) -> Self {
+        Self {
+            peer,
+            caps,
+            negotiated_flags,
+            effective_max_frame_bytes,
+        }
     }
 
     pub const fn peer(&self) -> DeviceRef {
@@ -160,6 +302,14 @@ impl VerifiedFabricPeerLink {
 
     pub const fn caps(&self) -> PeerCaps {
         self.caps
+    }
+
+    pub const fn negotiated_flags(&self) -> u32 {
+        self.negotiated_flags
+    }
+
+    pub const fn effective_max_frame_bytes(&self) -> NonZeroU32 {
+        self.effective_max_frame_bytes
     }
 }
 

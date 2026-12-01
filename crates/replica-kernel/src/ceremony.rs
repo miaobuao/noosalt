@@ -30,6 +30,49 @@ const PURPOSE_PAIRING_BOOTSTRAP_AAD: &[u8] = b"spacekernel/pairing-bootstrap-aad
 const PURPOSE_DOMAIN_INVITATION: &[u8] = b"spacekernel/domain-invitation/v1";
 const PURPOSE_RECOVERY_ASSIST: &[u8] = b"spacekernel/recovery-assist/v1";
 const PURPOSE_RECOVERY_CHALLENGE: &[u8] = b"spacekernel/recovery-challenge/v1";
+const PURPOSE_EXCHANGE_CODE_CHECKSUM: &[u8] = b"spacekernel/exchange-code-checksum/v1";
+
+pub const PAIRING_CODE_PREFIX: &str = "sk-pair-v1-";
+pub const INVITATION_CODE_PREFIX: &str = "sk-invite-v1-";
+pub const RECOVERY_CODE_PREFIX: &str = "sk-recover-v1-";
+
+fn exchange_code_checksum(prefix: &str, payload: &[u8]) -> [u8; 4] {
+    let digest = domain_separated_hash(
+        PURPOSE_EXCHANGE_CODE_CHECKSUM,
+        &[prefix.as_bytes(), payload],
+    );
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+fn encode_exchange_code(prefix: &str, payload: &[u8]) -> String {
+    let checksum = exchange_code_checksum(prefix, payload);
+    format!("{prefix}{}-{}", hex::encode(payload), hex::encode(checksum))
+}
+
+fn decode_exchange_code(prefix: &str, raw: &str) -> Result<Vec<u8>, DecodeError> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix(prefix)
+        .ok_or(DecodeError::InvalidValue)?;
+    let (payload_hex, chk_hex) = body.rsplit_once('-').ok_or(DecodeError::InvalidValue)?;
+    if payload_hex.is_empty() || chk_hex.len() != 8 {
+        return Err(DecodeError::InvalidValue);
+    }
+    let payload = hex::decode(payload_hex).map_err(|_| DecodeError::InvalidValue)?;
+    let got_chk = hex::decode(chk_hex).map_err(|_| DecodeError::InvalidValue)?;
+    if got_chk.len() != 4 {
+        return Err(DecodeError::InvalidValue);
+    }
+    let expected = exchange_code_checksum(prefix, &payload);
+    let mut diff = 0u8;
+    for i in 0..4 {
+        diff |= got_chk[i] ^ expected[i];
+    }
+    if core::hint::black_box(diff) != 0 {
+        return Err(DecodeError::InvalidValue);
+    }
+    Ok(payload)
+}
 
 /// 32-byte ceremony shared secret (pairing / invitation / recovery assist):
 /// zeroized on drop, redacted in `Debug`, and constant-time equality compared.
@@ -372,13 +415,21 @@ pub struct PairingBundleV1 {
 }
 
 impl PairingBundleV1 {
+    pub fn to_exchange_code(&self) -> String {
+        encode_exchange_code(PAIRING_CODE_PREFIX, &self.to_canonical_bytes())
+    }
+
+    pub fn from_exchange_code(s: &str) -> Result<Self, DecodeError> {
+        let bytes = decode_exchange_code(PAIRING_CODE_PREFIX, s)?;
+        Self::from_canonical_bytes(&bytes)
+    }
+
     pub fn to_hex(&self) -> String {
-        hex::encode(self.to_canonical_bytes())
+        self.to_exchange_code()
     }
 
     pub fn from_hex(s: &str) -> Result<Self, DecodeError> {
-        let bytes = hex::decode(s.trim()).map_err(|_| DecodeError::InvalidValue)?;
-        Self::from_canonical_bytes(&bytes)
+        Self::from_exchange_code(s)
     }
 }
 
@@ -540,13 +591,21 @@ pub struct InvitationBundleV1 {
 }
 
 impl InvitationBundleV1 {
+    pub fn to_exchange_code(&self) -> String {
+        encode_exchange_code(INVITATION_CODE_PREFIX, &self.to_canonical_bytes())
+    }
+
+    pub fn from_exchange_code(s: &str) -> Result<Self, DecodeError> {
+        let bytes = decode_exchange_code(INVITATION_CODE_PREFIX, s)?;
+        Self::from_canonical_bytes(&bytes)
+    }
+
     pub fn to_hex(&self) -> String {
-        hex::encode(self.to_canonical_bytes())
+        self.to_exchange_code()
     }
 
     pub fn from_hex(s: &str) -> Result<Self, DecodeError> {
-        let bytes = hex::decode(s.trim()).map_err(|_| DecodeError::InvalidValue)?;
-        Self::from_canonical_bytes(&bytes)
+        Self::from_exchange_code(s)
     }
 }
 
@@ -593,13 +652,21 @@ pub struct RecoveryAssistBundleV1 {
 }
 
 impl RecoveryAssistBundleV1 {
+    pub fn to_exchange_code(&self) -> String {
+        encode_exchange_code(RECOVERY_CODE_PREFIX, &self.to_canonical_bytes())
+    }
+
+    pub fn from_exchange_code(s: &str) -> Result<Self, DecodeError> {
+        let bytes = decode_exchange_code(RECOVERY_CODE_PREFIX, s)?;
+        Self::from_canonical_bytes(&bytes)
+    }
+
     pub fn to_hex(&self) -> String {
-        hex::encode(self.to_canonical_bytes())
+        self.to_exchange_code()
     }
 
     pub fn from_hex(s: &str) -> Result<Self, DecodeError> {
-        let bytes = hex::decode(s.trim()).map_err(|_| DecodeError::InvalidValue)?;
-        Self::from_canonical_bytes(&bytes)
+        Self::from_exchange_code(s)
     }
 }
 
@@ -1103,6 +1170,7 @@ pub enum InvitationWireResp {
         member_user_controls: Vec<UserControlRecordV1>,
         domain_controls: Vec<DomainControlRecordV1>,
         phase_secrets: BTreeMap<DomainControlId, PhaseSecret>,
+        has_more: bool,
     },
     Rejected {
         reason: String,
@@ -1116,8 +1184,9 @@ impl WireValue for InvitationWireResp {
                 member_user_controls,
                 domain_controls,
                 phase_secrets,
+                has_more,
             } => {
-                encoder.array(5);
+                encoder.array(6);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 encoder.array(member_user_controls.len() as u64);
@@ -1134,6 +1203,7 @@ impl WireValue for InvitationWireResp {
                     cid.encode(encoder);
                     encoder.bytes(secret.expose_secret());
                 }
+                encoder.boolean(*has_more);
             }
             Self::Rejected { reason } => {
                 encoder.array(3);
@@ -1145,10 +1215,10 @@ impl WireValue for InvitationWireResp {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(5)?;
+        let len = decoder.bounded_array_len_max(6)?;
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, len) {
-            (0, 5) => {
+            (0, 6) => {
                 let ulen = decoder.bounded_array_len_max(512)?;
                 let mut member_user_controls = Vec::new();
                 for _ in 0..ulen {
@@ -1172,10 +1242,12 @@ impl WireValue for InvitationWireResp {
                         return Err(DecodeError::NonCanonical);
                     }
                 }
+                let has_more = decoder.boolean()?;
                 Ok(Self::Admitted {
                     member_user_controls,
                     domain_controls,
                     phase_secrets,
+                    has_more,
                 })
             }
             (1, 3) => Ok(Self::Rejected {

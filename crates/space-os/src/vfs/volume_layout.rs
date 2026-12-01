@@ -20,9 +20,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DagPolicy, DomainControlOp, FabricFacade,
-    InlinePayload, MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
-    RecordId, RecordPayloadV1, Role, SubkeyId, TypeId, UserId, WritePolicy,
+    AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy,
+    DomainControlOp, FabricFacade, InlinePayload, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    ObjectGenesisV1, ObjectId, RecordId, RecordPayloadV1, Role, SubkeyId, TypeId, UserId,
+    WritePolicy,
 };
 use serde::Serialize;
 use space_vfs::{VfsBackend, VfsError, VfsPath, VfsWritePolicy};
@@ -201,8 +202,8 @@ async fn ensure_child_log_object(
     let mut nonce = [0u8; 32];
     backend.fabric().fill_random(&mut nonce);
     let log_type = TypeId::new(TYPE_CORE_LOG).map_err(|e| VfsError::Backend(e.to_string()))?;
-    let dag_policy =
-        DagPolicy::author_chained(MAX_LOG_PARENTS).map_err(|e| VfsError::Backend(e.to_string()))?;
+    let dag_policy = DagPolicy::mergeable(DEFAULT_LOG_MERGEABLE_PARENTS)
+        .map_err(|e| VfsError::Backend(e.to_string()))?;
     let spec = ObjectGenesisV1 {
         type_id: log_type,
         write_policy: WritePolicy::SubkeyAuthorOnly { base: base_policy },

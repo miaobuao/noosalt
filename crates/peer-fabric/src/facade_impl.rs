@@ -346,7 +346,7 @@ impl FabricFacade for FabricNode {
             let net = self.node.raw_net();
             Ok(RecoveryAssistBundleV1 {
                 endpoint: net.local_endpoint_id(),
-                addrs: net.local_addrs(),
+                addrs: crate::ceremonies::sanitize_ceremony_addrs(net.local_addrs()),
                 assist_secret,
             })
         })
@@ -755,6 +755,7 @@ impl FabricFacade for FabricNode {
                 ),
             };
 
+            let mut staged_seal_chunks: Vec<DomainControlRecordV1> = Vec::new();
             let history_seal = if needs_seal {
                 let unsealed = self
                     .node
@@ -804,7 +805,8 @@ impl FabricFacade for FabricNode {
                             },
                             &dev,
                         );
-                        let chunk_head = self.node.apply_domain_control(chunk_rec).await?;
+                        let chunk_head = chunk_rec.control_id();
+                        staged_seal_chunks.push(chunk_rec);
                         parents = BoundedCanonicalSet::singleton(chunk_head)
                             .map_err(|_| KernelError::InvalidControlChain)?;
                         depth = depth.saturating_add(1);
@@ -913,7 +915,11 @@ impl FabricFacade for FabricNode {
                 key_dist_payload,
                 &dev,
             );
-            let new_head = self.node.apply_domain_control(record).await?;
+            staged_seal_chunks.push(record);
+            let new_head = self
+                .node
+                .apply_domain_controls_atomic(staged_seal_chunks)
+                .await?;
             if let Some((ref sealed, _)) = sealed_key_dist {
                 self.node
                     .store_key_distribution_shards(domain, new_head, &sealed.shards)

@@ -107,9 +107,6 @@ impl BootstrappedNode {
 fn herr(ctx: &str) -> impl FnOnce(HalError) -> ClientError + '_ {
     move |e| ClientError::from_hal(ctx, &e)
 }
-fn iid(dir: &str) -> String {
-    hex::encode(blake3::hash(dir.as_bytes()).as_bytes())
-}
 async fn boot_core(
     device: Option<DeviceIdentity>,
     storage_class: StorageClass,
@@ -202,8 +199,11 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
         Box::pin(async move {
             let d = &req.data_dir;
             let store = st::open_platform_store(d).await.map_err(herr("store"))?;
-            let kp = kh::open_platform_key_port(d, req.key_file.as_deref(), iid(d))
-                .map_err(herr("keyhost"))?;
+            LocalNode::check_store_version_gate(store.as_ref())
+                .await
+                .map_err(|e| ClientError::from_node("store version gate", &e))?;
+            let kp =
+                kh::open_platform_key_port(d, req.key_file.as_deref()).map_err(herr("keyhost"))?;
             let env = SystemEnv::default();
             let seed = node_substrate::load_or_create_sealed_seed_32(
                 &store,
@@ -280,10 +280,8 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
         kf: Option<&'a str>,
     ) -> FabricFuture<'a, Result<(), ClientError>> {
         Box::pin(async move {
-            if let Ok(kp) = kh::open_platform_key_port(d, kf, iid(d)) {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort wipe")]
-                let _ = kp.wipe_master_key().await;
-            }
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort wipe")]
+            let _ = kh::wipe_platform_key_port(d, kf).await;
             st::destroy_namespace(d).await.map_err(herr("destroy"))
         })
     }

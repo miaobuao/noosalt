@@ -261,16 +261,17 @@ impl LocalNode {
         Self::boot_internal(None, net, store, key_port, env).await
     }
 
-    async fn boot_internal(
-        explicit_device: Option<DeviceIdentity>,
-        net: Arc<dyn RawNetPort>,
-        store: Arc<dyn RawStorePort>,
-        key_port: Arc<dyn KeyPort>,
-        env: Arc<dyn EnvPort>,
-    ) -> Result<Arc<Self>, NodeError> {
-        let master_key = key_port.load_or_create_master_key().await?;
+    /// Read-only pre-flight check of the monotonic kernel-layer storage format version gate.
+    /// Allows composition roots to reject future-version (`VersionTooNew`) or corrupt unversioned
+    /// non-empty stores BEFORE touching OS keychains or writing transport seeds.
+    pub async fn check_store_version_gate(store: &dyn RawStorePort) -> Result<(), NodeError> {
+        let _ = Self::evaluate_store_version_gate(store).await?;
+        Ok(())
+    }
 
-        // 0. Check monotonic kernel-layer storage format version BEFORE replaying any rows.
+    async fn evaluate_store_version_gate(
+        store: &dyn RawStorePort,
+    ) -> Result<(Option<std::num::NonZeroU64>, bool), NodeError> {
         let stored_kernel_ver = store.get(NS_META, META_KEY_KERNEL_STORE_VERSION).await?;
         let is_kernel_store_empty = if stored_kernel_ver.is_none() {
             let one = NonZeroU32::MIN;
@@ -308,6 +309,20 @@ impl LocalNode {
                 ))));
             }
         };
+        Ok((kernel_store_version_to_stamp, is_kernel_store_empty))
+    }
+
+    async fn boot_internal(
+        explicit_device: Option<DeviceIdentity>,
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
+        // 0. Check monotonic kernel-layer storage format version BEFORE touching KeyPort or replaying rows.
+        let (kernel_store_version_to_stamp, is_kernel_store_empty) =
+            Self::evaluate_store_version_gate(store.as_ref()).await?;
+        let master_key = key_port.load_or_create_master_key().await?;
 
         // 1. Advance monotonic boot_epoch & ensure durable store_id FIRST.
         let prev_boot = match store.get(NS_META, META_KEY_BOOT_EPOCH).await? {

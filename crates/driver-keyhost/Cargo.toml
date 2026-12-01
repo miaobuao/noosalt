@@ -19,6 +19,7 @@ jni.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 core-foundation.workspace = true

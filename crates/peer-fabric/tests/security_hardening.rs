@@ -1912,7 +1912,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
     let d3_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.log@1").expect("t"),
         write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
-        dag_policy: DagPolicy::author_chained(2).expect("cap"),
+        dag_policy: DagPolicy::mergeable(2).expect("cap"),
         flags: ObjectFlags::NONE,
         creator_user: d3_user.user_id(),
         creation_nonce: [0x5A; 32],

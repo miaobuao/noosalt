@@ -564,7 +564,17 @@ impl FabricNode {
         let has_more_domain_controls = d_end < all_domain_controls.len();
         let domain_controls = all_domain_controls[d_off..d_end].to_vec();
 
-        let all_user_controls = self.node.domain_member_user_controls(domain)?;
+        let essential_uc = self
+            .node
+            .domain_essential_bootstrap_user_controls(domain, &[peer.user])?;
+        let member_uc = self.node.domain_member_user_controls(domain)?;
+        let mut seen_uc: BTreeSet<(UserId, u64)> = BTreeSet::new();
+        let mut all_user_controls = Vec::new();
+        for uc in essential_uc.into_iter().chain(member_uc) {
+            if seen_uc.insert((uc.user, uc.seq)) {
+                all_user_controls.push(uc);
+            }
+        }
         let u_off = usize::try_from(user_control_offset)
             .unwrap_or(all_user_controls.len())
             .min(all_user_controls.len());
@@ -577,7 +587,22 @@ impl FabricNode {
         let can_serve_key_dist = self
             .responder_can_serve_head_key_dist(domain, dom_opt.as_ref())
             .await?;
-        let phase_secret_envelopes = if domain_control_offset == 0 && !can_serve_key_dist {
+        let phase_secret_envelopes = if is_same_user_device && !domain_controls.is_empty() {
+            // Sibling device of the same user pulling historical control pages (e.g. after slim
+            // pairing/recovery bootstrap): seal authorized phase secrets for phases on this page.
+            let mut page_phases: Vec<DomainControlId> = domain_controls
+                .iter()
+                .filter(|dc| dc.domain == domain && dc.phase_secret_commit.is_some())
+                .map(DomainControlRecordV1::control_id)
+                .collect();
+            if domain_control_offset == 0
+                && !can_serve_key_dist
+                && let Some(ref dom) = dom_opt
+            {
+                page_phases.extend(dom.tips().iter().copied());
+            }
+            self.seal_authorized_phase_secrets(domain, peer, page_phases)?
+        } else if domain_control_offset == 0 && !can_serve_key_dist {
             if let Some(ref dom) = dom_opt {
                 let tip_phases: Vec<DomainControlId> = dom.tips().iter().copied().collect();
                 self.seal_authorized_phase_secrets(domain, peer, tip_phases)?

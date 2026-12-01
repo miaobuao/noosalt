@@ -18,9 +18,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use node_substrate::{
     AccessDomainId, AlpnId, BlobChunkId, ContentHash, DomainControlId, Ed25519Signature,
-    EndpointId, FabricKvOp, GcStepOutcome, HalError, HandshakeAuth, HandshakeHello, KernelError,
-    LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, ReconcileIndex,
-    RecordId, STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, WireValue,
+    EndpointId, FabricKvOp, GcStepOutcome, HalError, HandshakeHello, KernelError, LeaseId,
+    LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, ReconcileIndex, RecordId,
+    STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, WireValue,
     encode_storage_version, evaluate_storage_gate, storage_gate_error_to_hal,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,7 +32,8 @@ use crate::drop::DropSubsystemState;
 use crate::facade::FabricEvent;
 pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
-    ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, VerifiedFabricPeerLink,
+    ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake,
+    ProtocolMismatch, VerifiedFabricPeerLink,
 };
 
 /// Exclusive `FabricKv` bucket partition IDs (prevents numeric collisions across subsystems).
@@ -143,6 +144,7 @@ pub enum FabricError {
     Rejected(KernelError),
     RoutedToLocalWork(LocalWorkReason),
     Unauthorized,
+    VersionMismatch(ProtocolMismatch),
 }
 
 impl From<NodeError> for FabricError {
@@ -625,16 +627,37 @@ impl FabricNode {
         };
         let client_hello =
             HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
-        let _client_caps =
+        let client_caps =
             PeerCaps::from_canonical_bytes(client_hello.peer_meta()).map_err(KernelError::from)?;
+        let negotiated_flags = match self
+            .caps
+            .protocol_flags
+            .negotiate(client_caps.protocol_flags)
+        {
+            Ok(flags) => flags,
+            Err(mismatch) => {
+                let frame = PeerLinkServerHandshake::VersionMismatch(mismatch);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort mismatch notice before closing incompatible peer stream"
+                )]
+                let _ = inbound
+                    .stream
+                    .send_frame(Bytes::from(frame.to_canonical_bytes()))
+                    .await;
+                inbound.stream.close().await;
+                return Err(FabricError::VersionMismatch(mismatch));
+            }
+        };
         let (responder, server_auth) = self.node.respond_handshake(
             inbound.peer,
             self.caps.to_canonical_bytes(),
             client_hello,
         )?;
+        let server_frame = PeerLinkServerHandshake::Auth(Box::new(server_auth));
         inbound
             .stream
-            .send_frame(Bytes::from(server_auth.to_canonical_bytes()))
+            .send_frame(Bytes::from(server_frame.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
 
@@ -643,9 +666,15 @@ impl FabricNode {
         };
         let client_sig =
             Ed25519Signature::from_canonical_bytes(&client_sig_bytes).map_err(KernelError::from)?;
-        let verified = self
+        let verified_raw = self
             .node
             .finish_responder_handshake(responder, &client_sig)?;
+        let verified = VerifiedFabricPeerLink::new(
+            verified_raw.peer(),
+            client_caps,
+            negotiated_flags,
+            self.caps.max_frame_bytes.min(client_caps.max_frame_bytes),
+        );
 
         let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, ReconcileIndex)> = None;
         for _ in 0..MAX_FRAMES_PER_PEER_STREAM {
@@ -724,19 +753,38 @@ impl FabricNode {
             .recv_frame_timed(stream.as_ref())
             .await?
             .ok_or_else(|| FabricError::Transport("handshake closed".into()))?;
-        let server_auth =
-            HandshakeAuth::from_canonical_bytes(&server_auth_bytes).map_err(KernelError::from)?;
+        let server_auth = match PeerLinkServerHandshake::from_canonical_bytes(&server_auth_bytes)
+            .map_err(KernelError::from)?
+        {
+            PeerLinkServerHandshake::Auth(auth) => auth,
+            PeerLinkServerHandshake::VersionMismatch(mismatch) => {
+                stream.close().await;
+                return Err(FabricError::VersionMismatch(mismatch));
+            }
+        };
         let (verified, client_sig) = self
             .node
             .finish_initiator_handshake(initiator, &server_auth)?;
         let peer_caps =
             PeerCaps::from_canonical_bytes(verified.peer_meta()).map_err(KernelError::from)?;
+        let negotiated_flags = match self.caps.protocol_flags.negotiate(peer_caps.protocol_flags) {
+            Ok(flags) => flags,
+            Err(mismatch) => {
+                stream.close().await;
+                return Err(FabricError::VersionMismatch(mismatch));
+            }
+        };
         stream
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
         Ok((
-            VerifiedFabricPeerLink::new(verified.peer(), peer_caps),
+            VerifiedFabricPeerLink::new(
+                verified.peer(),
+                peer_caps,
+                negotiated_flags,
+                self.caps.max_frame_bytes.min(peer_caps.max_frame_bytes),
+            ),
             stream,
         ))
     }
