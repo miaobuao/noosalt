@@ -10,14 +10,10 @@ import {
   type JSX,
 } from "solid-js";
 import { Lexer, marked, type Token, type Tokens } from "marked";
-import { CheckIcon, CodeIcon, CopyIcon } from "@spacekernel/ui";
+import { CheckIcon, CopyIcon } from "@spacekernel/ui";
 import { findSearchHighlightRanges } from "../plugins/core/threadStorePlugin";
 import { copyTextToClipboard } from "../utils/clipboard";
-import {
-  highlightCodeToLines,
-  isMermaidLang,
-  renderMermaidToDataUrl,
-} from "./codeHighlight";
+import { highlightCodeToLines } from "./codeHighlight";
 
 const INLINE_CODE_CLS =
   "md-inline-code rounded-[4px] bg-ui-ink/[0.055] px-1 py-px font-mono text-[0.9em] dark:bg-white/[0.08]";
@@ -155,16 +151,9 @@ function CodeBlock(props: {
   copiedLabel: string;
 }) {
   const [copied, setCopied] = createSignal(false);
-  const [showMermaidSource, setShowMermaidSource] = createSignal(false);
 
-  const isMermaid = createMemo(() => isMermaidLang(props.lang));
-  const mermaidDataUrl = createMemo(() =>
-    isMermaid() && !showMermaidSource()
-      ? renderMermaidToDataUrl(props.code, Boolean(props.isDark))
-      : null,
-  );
   const highlightedLines = createMemo(() =>
-    mermaidDataUrl() ? null : highlightCodeToLines(props.code, props.lang),
+    highlightCodeToLines(props.code, props.lang),
   );
 
   const onCopy = async () => {
@@ -184,21 +173,6 @@ function CodeBlock(props: {
           {props.lang || "text"}
         </span>
         <div class="inline-flex items-center gap-1">
-          <Show when={isMermaid()}>
-            <button
-              type="button"
-              class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent transition hover:bg-ag-well hover:text-ui-ink ${
-                showMermaidSource()
-                  ? "bg-ui-primary/12 text-ui-primary"
-                  : "bg-transparent text-ui-muted"
-              }`}
-              title={showMermaidSource() ? "Render diagram" : "View Mermaid source"}
-              aria-label={showMermaidSource() ? "Render diagram" : "View Mermaid source"}
-              onClick={() => setShowMermaidSource((v) => !v)}
-            >
-              <CodeIcon size={12} />
-            </button>
-          </Show>
           <button
             type="button"
             class={`inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-md border border-transparent bg-transparent transition hover:bg-ag-well hover:text-ui-ink ${
@@ -215,57 +189,39 @@ function CodeBlock(props: {
         </div>
       </div>
 
-      <Show
-        when={mermaidDataUrl()}
-        fallback={
-          <pre class="m-0 overflow-x-auto px-3 py-2.5 font-mono text-[0.7188rem] leading-[1.55] sm:text-[0.75rem]">
-            <Show
-              when={highlightedLines()}
-              fallback={<code>{props.code}</code>}
-            >
-              {(lines) => (
-                <code class="shiki-code">
-                  <Index each={lines()}>
-                    {(line, idx) => (
-                      <>
-                        {idx > 0 ? "\n" : null}
-                        <For each={line()}>
-                          {(tok) => (
-                            <span
-                              class="shiki-tok"
-                              style={{
-                                "--shiki-light": tok.lightColor ?? "inherit",
-                                "--shiki-dark": tok.darkColor ?? "inherit",
-                                "font-style": tok.italic ? "italic" : undefined,
-                                "font-weight": tok.bold ? "600" : undefined,
-                              }}
-                            >
-                              {tok.content}
-                            </span>
-                          )}
-                        </For>
-                      </>
-                    )}
-                  </Index>
-                </code>
-              )}
-            </Show>
-          </pre>
-        }
-      >
-        {(url) => (
-          <div
-            class="flex items-center justify-center overflow-x-auto bg-transparent p-3"
-            data-testid="md-mermaid-diagram"
-          >
-            <img
-              class="block h-auto max-w-full"
-              src={url()}
-              alt="Mermaid diagram"
-            />
-          </div>
-        )}
-      </Show>
+      <pre class="m-0 overflow-x-auto px-3 py-2.5 font-mono text-[0.7188rem] leading-[1.55] sm:text-[0.75rem]">
+        <Show
+          when={highlightedLines()}
+          fallback={<code>{props.code}</code>}
+        >
+          {(lines) => (
+            <code class="shiki-code">
+              <Index each={lines()}>
+                {(line, idx) => (
+                  <>
+                    {idx > 0 ? "\n" : null}
+                    <For each={line()}>
+                      {(tok) => (
+                        <span
+                          class="shiki-tok"
+                          style={{
+                            "--shiki-light": tok.lightColor ?? "inherit",
+                            "--shiki-dark": tok.darkColor ?? "inherit",
+                            "font-style": tok.italic ? "italic" : undefined,
+                            "font-weight": tok.bold ? "600" : undefined,
+                          }}
+                        >
+                          {tok.content}
+                        </span>
+                      )}
+                    </For>
+                  </>
+                )}
+              </Index>
+            </code>
+          )}
+        </Show>
+      </pre>
     </div>
   );
 }

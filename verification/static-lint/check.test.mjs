@@ -9,6 +9,7 @@ import {
   checkCapabilityAndBoundaryInvariants,
   checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
+  checkFrontendLicenseCompliance,
   checkFrontendTestParity,
   checkGeneratedDrift,
   checkGuiLayerDag,
@@ -743,4 +744,29 @@ test('checkFrontendTestParity flags unreferenced and stale frontend test files i
   });
   assert.ok(bad.some((e) => e.includes('missing.test.mjs')));
   assert.ok(bad.some((e) => e.includes('stale.test.mjs')));
+});
+
+test('checkFrontendLicenseCompliance allows permissive SPDX licenses and rejects EPL/copyleft leaks', () => {
+  assert.deepEqual(
+    checkFrontendLicenseCompliance({
+      installedPackageLicenses: [
+        { pkg: 'solid-js@1.9.20', license: 'MIT' },
+        { pkg: 'dual-ok@1.0.0', license: '(EPL-2.0 OR MIT)' },
+        { pkg: 'and-ok@1.0.0', license: 'MIT AND Apache-2.0' },
+      ],
+    }),
+    [],
+  );
+
+  const bad = checkFrontendLicenseCompliance({
+    installedPackageLicenses: [
+      { pkg: 'elkjs@0.11.1', license: 'EPL-2.0' },
+      { pkg: 'elkjs@0.12.2', license: 'EPL-2.0 OR GPL-3.0-or-later' },
+      { pkg: 'mystery@1.0.0', license: '' },
+    ],
+  });
+  assert.equal(bad.length, 3);
+  assert.ok(bad.some((e) => e.includes('elkjs@0.11.1')));
+  assert.ok(bad.some((e) => e.includes('elkjs@0.12.2')));
+  assert.ok(bad.some((e) => e.includes('mystery@1.0.0')));
 });
