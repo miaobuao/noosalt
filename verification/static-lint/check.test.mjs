@@ -9,6 +9,7 @@ import {
   checkCapabilityAndBoundaryInvariants,
   checkConstantTimeSecretCompareInCeremonies,
   checkCrateLintParity,
+  checkFrontendTestParity,
   checkGeneratedDrift,
   checkGuiLayerDag,
   checkI18nAndFlutterText,
@@ -723,4 +724,23 @@ test('checkApplicationParity rejects builtIn/BuiltIn flags, hardcoded bundled ap
   assert.ok(violations.some((e) => e.includes('AppIcon.tsx') && e.includes('icon/accent')));
   assert.ok(violations.some((e) => e.includes('app-store/src/App.tsx') && e.includes('BuiltIn')));
   assert.ok(violations.some((e) => e.includes('StorageSection.tsx') && e.includes('chatMedia')));
+});
+
+test('checkFrontendTestParity flags unreferenced and stale frontend test files in package.json', () => {
+  const ok = checkFrontendTestParity({
+    packageJsonText: JSON.stringify({
+      scripts: { test: 'node --test packages/sdk/tests/a.test.mjs apps/builtin/agent/tests/b.test.mjs' },
+    }),
+    frontendTestFiles: ['packages/sdk/tests/a.test.mjs', 'apps/builtin/agent/tests/b.test.mjs'],
+  });
+  assert.deepEqual(ok, []);
+
+  const bad = checkFrontendTestParity({
+    packageJsonText: JSON.stringify({
+      scripts: { test: 'node --test packages/sdk/tests/a.test.mjs packages/sdk/tests/stale.test.mjs' },
+    }),
+    frontendTestFiles: ['packages/sdk/tests/a.test.mjs', 'apps/builtin/agent/tests/missing.test.mjs'],
+  });
+  assert.ok(bad.some((e) => e.includes('missing.test.mjs')));
+  assert.ok(bad.some((e) => e.includes('stale.test.mjs')));
 });

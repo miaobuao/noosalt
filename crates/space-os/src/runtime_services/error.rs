@@ -84,6 +84,7 @@ impl ClientError {
         let code = match err {
             RecoveryError::WrongRecoveryPassword => ClientErrorCode::WrongPassword,
             RecoveryError::UnsupportedRecoveryCardType => ClientErrorCode::UnsupportedCardType,
+            RecoveryError::InsufficientMemory => ClientErrorCode::ResourceExhausted,
             RecoveryError::WeakRecoveryPassword
             | RecoveryError::HintTooLong
             | RecoveryError::DisplayNameTooLong
