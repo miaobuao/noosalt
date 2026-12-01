@@ -2266,7 +2266,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         let p2 = p_transfer.control_id();
 
         // Stale-epoch TransferOwnership replay at owner_epoch=1 MUST fail (InvalidControlChain).
-        let stale_epoch_transfer = DomainControlRecordV1::sign_with_seal(
+        let stale_epoch_transfer = sign_rotating_control(
             p_dom,
             BoundedCanonicalSet::singleton(p2).expect("s"),
             3,
@@ -2276,7 +2276,10 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 new_owner: u_ed.user_id(),
             },
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &PhaseSecret::from_bytes([0xD8; 32]),
+            &[&d_parent, &d_new_owner],
             &d_new_owner,
+            0xD8,
         );
         // Revoked child founder u_mgr attempting AdvanceParentAnchor at p2 MUST fail (Unauthorized).
         let revoked_mgr_advance = DomainControlRecordV1::sign_with_seal(
