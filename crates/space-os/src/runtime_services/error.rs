@@ -1,10 +1,10 @@
 use std::fmt;
 
 use peer_fabric::{FabricError, HalError, KernelError, NodeError, RecoveryError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use space_vfs::VfsError;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ClientErrorCode {
     InvalidInput,
     NotFound,
@@ -37,7 +37,8 @@ pub enum ClientErrorCode {
     Internal,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClientError {
     pub code: ClientErrorCode,
     pub message: String,

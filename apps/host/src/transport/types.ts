@@ -1,0 +1,384 @@
+export type ClientErrorCode =
+  | "InvalidInput"
+  | "NotFound"
+  | "AlreadyExists"
+  | "DuplicateAccount"
+  | "PermissionDenied"
+  | "PermissionPromptRequired"
+  | "ResourceExhausted"
+  | "Timeout"
+  | "WrongPassword"
+  | "UnsupportedCardType"
+  | "KeyHostUnavailable"
+  | "StorageBusy"
+  | "StorageCorrupt"
+  | "StorageVersionTooNew"
+  | "StorageError"
+  | "MissingObject"
+  | "NetworkError"
+  | "DeviceRetired"
+  | "Conflict"
+  | "ReadOnly"
+  | "NotADirectory"
+  | "IsADirectory"
+  | "SessionInvalidated"
+  | "StaleFocusGrant"
+  | "Cancelled"
+  | "Unsupported"
+  | "Internal";
+
+export class HostClientError extends Error {
+  readonly code: ClientErrorCode;
+
+  constructor(code: ClientErrorCode, message: string) {
+    super(message);
+    this.name = "HostClientError";
+    this.code = code;
+  }
+}
+
+export type ClientThemeMode = "system" | "light" | "dark";
+export type ClientLocale = "system" | "enUs" | "zhCn";
+export type ClientUiScaleMode = "auto" | "manual";
+export type MemberRole = "Owner" | "Manager" | "Editor" | "Viewer";
+export type GrantableRoleKind = "Manager" | "Editor" | "Viewer";
+export type HostAssetMediaKind = "image" | "video";
+
+export interface ClientPreferences {
+  themeMode: ClientThemeMode;
+  locale: ClientLocale;
+  uiScaleMode: ClientUiScaleMode;
+  uiScalePct: number;
+  surfacePrefs: Record<string, string>;
+}
+
+export interface HostAssetInfo {
+  slot: string;
+  revision: number;
+  fileName: string;
+  mime: string;
+  kind: HostAssetMediaKind;
+  sizeBytes: number;
+}
+
+export interface AccountIdentityInfo {
+  userHex: string;
+  deviceHex: string;
+}
+
+export type AccountNodeState =
+  | { kind: "closed" }
+  | { kind: "open"; nodeId: number }
+  | { kind: "failed"; error: { code: ClientErrorCode; message: string } };
+
+export interface AccountSessionInfo {
+  accountId: string;
+  label: string | null;
+  identity: AccountIdentityInfo | null;
+  nodeState: AccountNodeState;
+  createdAtMs: number;
+}
+
+export interface AccountsWorkspace {
+  rootDir: string;
+  activeAccountId: string;
+  accounts: AccountSessionInfo[];
+  preferences: ClientPreferences;
+}
+
+export type NodeIdentityState =
+  | { kind: "uninitialized" }
+  | { kind: "locked" }
+  | { kind: "unlocked"; userHex: string; deviceHex: string };
+
+export interface NodeStatus {
+  nodeId: number;
+  storeHex: string;
+  identity: NodeIdentityState;
+  endpointHex: string;
+  addrs: string[];
+  defaultDisplayName: string | null;
+}
+
+export interface SpaceInfo {
+  spaceHex: string;
+  domainHex: string;
+  rootResourceHex: string;
+  name: string;
+  ownerHex: string;
+  role: MemberRole | null;
+  memberCount: number;
+  cryptoReady: boolean;
+  isPersonal: boolean;
+  iconDataUrl: string | null;
+}
+
+export interface PreparedEncryptedRecoveryCard {
+  preparationId: string;
+  userHex: string;
+  cardIdHex: string;
+  cardType: string;
+  hint: string | null;
+  cardBytes: number[];
+  cardArmor: string;
+}
+
+export interface StorageOverview {
+  totalUsedBytes: number;
+  physicalBlobBytes: number;
+  quotaBytes: number | null;
+  availableDiskBytes: number | null;
+  filesBytes: number;
+  appDataBytes: number;
+  historyBytes: number;
+  reclaimableBytes: number;
+  otherBytes: number;
+  reclaimableChunkCount: number;
+  reclaimBlockedPendingSync: boolean;
+  truncated: boolean;
+  largeFileThresholdBytes: number;
+  spaces: Array<{
+    spaceHex: string;
+    name: string;
+    isPersonal: boolean;
+    canRemove: boolean;
+    iconDataUrl: string | null;
+    totalBytes: number;
+    filesBytes: number;
+    appDataBytes: number;
+    otherBytes: number;
+  }>;
+}
+
+export interface StorageReclaimResult {
+  freedBytes: number;
+  freedChunks: number;
+  remainingPhysicalBytes: number;
+  abortedPendingDeps: boolean;
+}
+
+export interface VfsMountInfo {
+  mountPoint: string;
+  readonly: boolean;
+  source: string;
+}
+
+export interface AppBundleFileInfo {
+  path: string;
+  mime: string;
+  bytes: number[];
+}
+
+export interface LaunchedProcessInfo {
+  pid: number;
+  ppid: number | null;
+  kind: "gui" | "service";
+  appId: string;
+  sourceSpaceHex: string | null;
+  personalSpaceHex: string;
+  name: Record<string, string>;
+  iconDataUrl: string | null;
+  uiKit: boolean;
+  launchType: "singleton" | "specified" | "multiton";
+  treeHashHex: string;
+  entryPath: string;
+  entryHtml: string;
+  appFiles: AppBundleFileInfo[];
+  mounts: VfsMountInfo[];
+  capabilities: string[];
+  httpHosts: string[];
+}
+
+export interface LaunchedProcessSummary {
+  pid: number;
+  ppid: number | null;
+  kind: "gui" | "service";
+  appId: string;
+  sourceSpaceHex: string | null;
+  personalSpaceHex: string;
+  name: Record<string, string>;
+  iconDataUrl: string | null;
+  uiKit: boolean;
+  launchType: "singleton" | "specified" | "multiton";
+  treeHashHex: string;
+  entryPath: string;
+  mounts: VfsMountInfo[];
+  capabilities: string[];
+  httpHosts: string[];
+}
+
+export interface NativeSpawnedSurface {
+  process: LaunchedProcessSummary;
+  launchUrl: string;
+  origin: string;
+  port: number;
+}
+
+export interface NativeSpawnedInstanceResult {
+  launched: NativeSpawnedSurface | null;
+  eventJson: string;
+}
+
+export interface WatchEvent {
+  kind:
+    | "hostChanged"
+    | "domainConverged"
+    | "spaceChanged"
+    | "resourceUpdated"
+    | "outboxUpdated"
+    | "pairingUpdated"
+    | "invitationUpdated"
+    | "localRetired";
+  domainHex: string | null;
+  spaceHex: string | null;
+  resourceHex: string | null;
+  ceremonyHex: string | null;
+  invitationHex: string | null;
+  seq: number;
+}
+
+export interface ServiceEvent {
+  pid: number;
+  connectionId: string;
+  serviceId: string;
+  eventJson: string;
+  binaryPayload: number[] | null;
+}
+
+export interface ServiceBusDirective {
+  kind: "ensureProviderUnit" | "terminateIdleWorker";
+  requestId?: string;
+  contract?: string;
+  appId?: string;
+  sourceSpaceHex?: string | null;
+  unitId?: string;
+  unitKind?: "surface" | "service" | "oneshot";
+  callerPid?: number;
+  callerIsGui?: boolean;
+  pid?: number;
+  reason?: string;
+}
+
+export interface WatchBatch {
+  events: WatchEvent[];
+  serviceEvents: ServiceEvent[];
+  serviceDirectives: ServiceBusDirective[];
+  nextCursor: number;
+  lagged: boolean;
+  fault: { code: ClientErrorCode; message: string } | null;
+}
+
+export type PermissionTargetInput =
+  | { kind: "capability"; key: string }
+  | { kind: "httpEndpoint"; scheme: "http" | "https"; host: string; port: number }
+  | { kind: "handle"; handleId: string };
+
+export type PermissionDecisionKind = "grantSession" | "grantPersistent" | "prompt" | "deny";
+
+export interface PermissionRequestOutcomeInfo {
+  state: "granted" | "prompt" | "denied";
+  persistence: "session" | "persistent" | null;
+  approvalId: string | null;
+  reason: string | null;
+  handle: PickedHandleInfo | null;
+}
+
+export interface PickedHandleInfo {
+  handleId: string;
+  kind: "file" | "directory";
+  path: string;
+  displayName: string;
+  writable: boolean;
+  persistent: boolean;
+  spaceHex: string | null;
+  size: number | null;
+}
+
+export interface PermissionCommitInfo {
+  state: "granted" | "prompt" | "denied";
+  persistence: "session" | "persistent" | null;
+  handle: PickedHandleInfo | null;
+  updates: Array<{
+    pid: number;
+    mounts: VfsMountInfo[];
+    capabilities: string[];
+  }>;
+}
+
+export interface HostInvokeResponse<T = unknown> {
+  result: T;
+  binary: Uint8Array | null;
+}
+
+export interface NativeUiRpcRequest {
+  requestId: string;
+  pid: number;
+  method: string;
+  params: Record<string, unknown>;
+  connectionId?: string | null;
+}
+
+export interface HostVersionManifest {
+  buildId: string;
+  workerScript: string;
+  hostWasmJs: string;
+  hostWasmBg: string;
+  shellWasmJs?: string;
+  shellWasmBg?: string;
+}
+
+export interface HostBridge {
+  readonly kind: "tauri" | "web";
+  init(): Promise<void>;
+  defaultRootDir(): Promise<string>;
+  invoke<T = unknown>(
+    command: string,
+    params?: Record<string, unknown>,
+    binary?: Uint8Array | null,
+  ): Promise<HostInvokeResponse<T>>;
+  subscribeEvents(
+    nodeId: number,
+    cursor: number,
+    onBatch: (batch: WatchBatch) => void,
+  ): Promise<() => void>;
+  // Native-only LocalOriginServer & WebView controls (undefined on Web)
+  spawnNativeWorkbench?(args: {
+    nodeId: number;
+    targetKind: "sessionGraphical" | "sessionRescue";
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeSpawnedSurface>;
+  spawnNativeInstance?(args: {
+    nodeId: number;
+    callerPid: number;
+    appId: string;
+    sourceSpaceHex?: string | null;
+    unitId?: string | null;
+    domainHex?: string | null;
+    launchOrigin?: string;
+    instanceKey?: string | null;
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<NativeSpawnedInstanceResult>;
+  closeNativeSurface?(pid: number): Promise<void>;
+  pushNativeEvent?(pid: number, eventName: string, payload: Record<string, unknown>): Promise<void>;
+  updateNativeTokens?(args: {
+    tokens: Record<string, string>;
+    isDark: boolean;
+    env: Record<string, unknown>;
+  }): Promise<void>;
+  clearOriginData?(origin: string): Promise<void>;
+  teardownForAccountSwitch?(): Promise<void>;
+  replyNativeUiRpc?(args: {
+    requestId: string;
+    ok: boolean;
+    result?: unknown;
+    errorCode?: ClientErrorCode;
+    errorMessage?: string;
+  }): Promise<void>;
+  onNativeSafeMode?(handler: () => void): Promise<() => void>;
+  onNativeUiRpc?(handler: (req: NativeUiRpcRequest) => void): Promise<() => void>;
+  onVersionMismatch?(handler: (latestBuildId: string) => void): () => void;
+}

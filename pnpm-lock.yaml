@@ -345,6 +345,21 @@ importers:
         specifier: 1.9.20
         version: 1.9.20
 
+  apps/host:
+    dependencies:
+      '@spacekernel/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      '@tauri-apps/api':
+        specifier: 2.13.0
+        version: 2.13.0
+      lucide-solid:
+        specifier: 1.78.0
+        version: 1.78.0(solid-js@1.9.20)
+      solid-js:
+        specifier: 1.9.20
+        version: 1.9.20
+
   packages/board:
     dependencies:
       '@spacekernel/sdk':
@@ -1317,6 +1332,9 @@ packages:
 
   '@tanstack/virtual-core@3.19.13':
     resolution: {integrity: sha512-CyCvMm7m5JuvPW6eMPZkZBZk6diySrlUQNNRpQPiEnh2vakyghx82Hw3wW2THFUsl6xJ6uM4lSUaiA2T0oYW8w==}
+
+  '@tauri-apps/api@2.13.0':
+    resolution: {integrity: sha512-O0uLpOZcFxbHMtkSv8sE6WNTuoUu4pOHtKQn0R6GPAFNJaOgaFa+LrR3emw1jRWA9ebVC8PZUS3Q2p881yFNrA==}
 
   '@tiptap/core@3.31.3':
     resolution: {integrity: sha512-Cz50pvciQrxdSxgTkHOVz0uD0Yl/8Xt0QatGD6ILm47jW8EzyHR9RkUGs/D5IqzXKuVPntfw1ttaT926vXfiRg==}
@@ -3433,6 +3451,8 @@ snapshots:
       solid-js: 1.9.20
 
   '@tanstack/virtual-core@3.19.13': {}
+
+  '@tauri-apps/api@2.13.0': {}
 
   '@tiptap/core@3.31.3(@tiptap/pm@3.31.3)':
     dependencies:

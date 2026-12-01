@@ -1,6 +1,7 @@
 packages:
   - "packages/*"
   - "apps/builtin/*"
+  - "apps/host"
 minimumReleaseAgeExclude:
   - solid-js@1.9.20
   - "@tanstack/solid-virtual@3.13.55"

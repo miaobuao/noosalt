@@ -11,6 +11,7 @@ pub mod export;
 pub mod grants;
 pub mod host;
 pub mod host_assets;
+pub mod host_dispatch;
 pub mod instances;
 pub mod kernel_services;
 pub mod manifest;
