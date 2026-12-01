@@ -497,7 +497,7 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         self.check_commit_healthy()?;
 
-        let (is_new, store_id, master_key) = {
+        let (is_new, store_id, master_key, stale_empty_pending) = {
             let guard = self.lock_inner()?;
             let mk = guard.unlocked()?.master_key.clone();
             let dom = guard
@@ -506,7 +506,20 @@ impl LocalNode {
                 .ok_or(KernelError::UnknownDomain)?;
             let existing = guard.phase_secrets.get(&(domain, phase));
             let is_new = validate_phase_secret(dom, phase, &secret, existing)?;
-            (is_new, guard.store_id, mk)
+            // Any pending dependency waiting solely on this phase secret (`missing_parents` empty)
+            // is unblocked once the secret is persisted; clear stale tombstones atomically so an
+            // un-replayed or malformed ciphertext can never permanently paralyze GC.
+            let stale_pending: Vec<RecordId> = guard
+                .pending_deps
+                .iter()
+                .filter_map(|(&rid, dep)| {
+                    (dep.domain == domain
+                        && dep.policy_phase == phase
+                        && dep.missing_parents.is_empty())
+                    .then_some(rid)
+                })
+                .collect();
+            (is_new, guard.store_id, mk, stale_pending)
         };
 
         let mut kv_ops: Vec<KvWriteOp> =
@@ -522,14 +535,25 @@ impl LocalNode {
                 value: sealed_row,
             });
         }
+        for &rid in &stale_empty_pending {
+            kv_ops.push(KvWriteOp::Delete {
+                ns: NS_PENDING_DEPS,
+                key: rid.as_bytes().to_vec(),
+            });
+        }
 
         if !kv_ops.is_empty() {
             self.persist_batch_durable(kv_ops).await?;
         }
 
-        if is_new {
+        if is_new || !stale_empty_pending.is_empty() {
             let mut guard = self.lock_inner()?;
-            guard.phase_secrets.insert((domain, phase), secret);
+            if is_new {
+                guard.phase_secrets.insert((domain, phase), secret);
+            }
+            for rid in stale_empty_pending {
+                guard.clear_pending_dep(rid);
+            }
             guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         }
         Ok(())
@@ -623,10 +647,66 @@ impl LocalNode {
         candidate_user_controls: &[UserControlRecordV1],
         candidate_domain_controls: &[DomainControlRecordV1],
     ) -> Result<(BTreeSet<UserId>, BTreeSet<DomainControlId>), NodeError> {
+        // Clone only the target domain, its optional parent domain, and the bounded set of users
+        // referenced by those domains' headers or the current sync page (avoids O(M^2) whole-node clones).
         let (mut users, mut domains) = {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
-            (guard.users.clone(), guard.domains.clone())
+            let mut staged_domains: BTreeMap<AccessDomainId, DomainState> = BTreeMap::new();
+            let mut needed_users: BTreeSet<UserId> = BTreeSet::new();
+            for dom_id in std::iter::once(domain).chain(parent_domain) {
+                if let Some(d) = guard.domains.get(&dom_id) {
+                    needed_users.insert(d.genesis().founder);
+                    needed_users.insert(d.current_owner());
+                    staged_domains.insert(dom_id, d.clone());
+                }
+            }
+            for uc in candidate_user_controls {
+                needed_users.insert(uc.user);
+            }
+            for dc in candidate_domain_controls {
+                if dc.domain != domain && Some(dc.domain) != parent_domain {
+                    continue;
+                }
+                needed_users.insert(dc.author.user);
+                if let Some(replica_kernel::KeyDistributionPayloadV1::Inline { shard, .. }) =
+                    dc.key_distribution.as_deref()
+                {
+                    for entry in shard.entries() {
+                        needed_users.insert(entry.recipient.user);
+                    }
+                }
+                match &dc.op {
+                    DomainControlOp::Genesis {
+                        spec,
+                        initial_members,
+                    } => {
+                        needed_users.insert(spec.founder);
+                        needed_users.extend(initial_members.keys().copied());
+                    }
+                    DomainControlOp::SetMemberRole { user, .. }
+                    | DomainControlOp::RemoveMember { user }
+                    | DomainControlOp::SetGroupMember { user, .. }
+                    | DomainControlOp::AdmitByGrant { user, .. } => {
+                        needed_users.insert(*user);
+                    }
+                    DomainControlOp::TransferOwnership { new_owner } => {
+                        needed_users.insert(*new_owner);
+                    }
+                    DomainControlOp::GrantPhaseAccess { recipient, .. } => {
+                        needed_users.insert(recipient.user);
+                    }
+                    _ => {}
+                }
+            }
+            let mut staged_users: BTreeMap<UserId, replica_kernel::UserControlState> =
+                BTreeMap::new();
+            for u in needed_users {
+                if let Some(st) = guard.users.get(&u) {
+                    staged_users.insert(u, st.clone());
+                }
+            }
+            (staged_users, staged_domains)
         };
         for uc in candidate_user_controls {
             let _res = users.entry(uc.user).or_default().apply(uc.clone());
@@ -637,8 +717,14 @@ impl LocalNode {
             if dc.domain != domain && Some(dc.domain) != parent_domain {
                 continue;
             }
-            let replay = certified.contains(&dc.control_id());
-            if apply_staged_domain_control(&users, &mut domains, dc.clone(), replay).is_ok() {
+            let cid = dc.control_id();
+            let already_present = domains
+                .get(&dc.domain)
+                .is_some_and(|existing| existing.has_control(cid));
+            let replay = certified.contains(&cid);
+            if apply_staged_domain_control(&users, &mut domains, dc.clone(), replay).is_ok()
+                && !already_present
+            {
                 accepted_users.insert(dc.author.user);
                 match &dc.op {
                     DomainControlOp::Genesis {
@@ -1021,31 +1107,65 @@ impl LocalNode {
                 policy_phase,
                 missing_parents,
             } => {
-                let mp_set: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }> =
-                    BoundedCanonicalSet::try_new(missing_parents).map_err(KernelError::from)?;
-                let dep = StoredPendingDepV1 {
-                    domain,
-                    policy_phase,
-                    missing_parents: mp_set,
+                // Hard-bound persisted pending dependencies per domain and globally so a rogue
+                // member cannot bloat RAM/disk with fake missing-parent floods; once the cap is
+                // hit, the domain already has >= MAX_PENDING_DEPS_PER_DOMAIN entries blocking GC.
+                const MAX_PENDING_DEPS_PER_DOMAIN: usize = 4_096;
+                const MAX_PENDING_DEPS_TOTAL: usize = 16_384;
+                let within_cap = {
+                    let guard = self.lock_inner()?;
+                    let already_tracked = guard.pending_deps.contains_key(&record_id)
+                        || overlay.pending_inserts.contains_key(&record_id);
+                    if already_tracked {
+                        true
+                    } else {
+                        let existing_total = guard
+                            .pending_deps
+                            .len()
+                            .saturating_add(overlay.pending_inserts.len());
+                        let existing_domain = guard
+                            .pending_deps
+                            .values()
+                            .filter(|d| d.domain == domain)
+                            .count()
+                            .saturating_add(
+                                overlay
+                                    .pending_inserts
+                                    .values()
+                                    .filter(|d| d.domain == domain)
+                                    .count(),
+                            );
+                        existing_total < MAX_PENDING_DEPS_TOTAL
+                            && existing_domain < MAX_PENDING_DEPS_PER_DOMAIN
+                    }
                 };
-                overlay.kv_ops.push(KvWriteOp::Put {
-                    ns: NS_PENDING_DEPS,
-                    key: record_id.as_bytes().to_vec(),
-                    value: Bytes::from(dep.to_canonical_bytes()),
-                });
-                overlay.pending_removes.remove(&record_id);
-                overlay.pending_inserts.insert(record_id, dep);
-                overlay.record_states.insert(
-                    record_id,
-                    (
-                        RecordAdmissionState::PendingDependency {
-                            domain,
-                            policy_phase,
-                        },
-                        None,
-                    ),
-                );
-                overlay.mutated_state = true;
+                if within_cap {
+                    let mp_set: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }> =
+                        BoundedCanonicalSet::try_new(missing_parents).map_err(KernelError::from)?;
+                    let dep = StoredPendingDepV1 {
+                        domain,
+                        policy_phase,
+                        missing_parents: mp_set,
+                    };
+                    overlay.kv_ops.push(KvWriteOp::Put {
+                        ns: NS_PENDING_DEPS,
+                        key: record_id.as_bytes().to_vec(),
+                        value: Bytes::from(dep.to_canonical_bytes()),
+                    });
+                    overlay.pending_removes.remove(&record_id);
+                    overlay.pending_inserts.insert(record_id, dep);
+                    overlay.record_states.insert(
+                        record_id,
+                        (
+                            RecordAdmissionState::PendingDependency {
+                                domain,
+                                policy_phase,
+                            },
+                            None,
+                        ),
+                    );
+                    overlay.mutated_state = true;
+                }
             }
             AcceptPlan::LocalWork(entry) => {
                 let rid = entry.record.record_id();

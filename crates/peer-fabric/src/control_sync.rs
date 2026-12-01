@@ -404,17 +404,19 @@ impl FabricNode {
             allowed_uc_users.insert(pdom.current_owner());
         }
 
-        let (accepted_dc_users, certified_prefix_ids) =
-            if peer_is_member_before || is_same_user_device {
-                self.node.preview_accepted_control_sync_users(
-                    domain,
-                    parent_domain,
-                    &offered_user_controls,
-                    &offered_domain_controls,
-                )?
-            } else {
-                (BTreeSet::new(), BTreeSet::new())
-            };
+        // Dry-run offered domain controls even when `!peer_is_member_before`: this read-only
+        // preview admits ONLY users referenced by cryptographically verified Owner/Manager-signed
+        // domain controls, enabling >256-member/control onboarding without allowing foreign UCR injection.
+        let (accepted_dc_users, certified_prefix_ids) = if !offered_domain_controls.is_empty() {
+            self.node.preview_accepted_control_sync_users(
+                domain,
+                parent_domain,
+                &offered_user_controls,
+                &offered_domain_controls,
+            )?
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
         allowed_uc_users.extend(accepted_dc_users);
 
         for uc in offered_user_controls {
@@ -431,6 +433,8 @@ impl FabricNode {
         let local_dev_opt = self.node.local_device().ok();
         let mut controls_applied = false;
         let mut secrets_updated = false;
+        let mut offered_scoped_dcs = 0usize;
+        let mut all_scoped_dcs_valid = true;
         for dc in offered_domain_controls {
             let dc_domain = dc.domain;
             if dc_domain != domain && Some(dc_domain) != parent_domain {
@@ -442,6 +446,7 @@ impl FabricNode {
             {
                 continue;
             }
+            offered_scoped_dcs = offered_scoped_dcs.saturating_add(1);
             let dc_cid = dc.control_id();
             let dc_parents_digest = dc.parents_digest();
             let dc_epoch = dc.owner_epoch;
@@ -491,6 +496,8 @@ impl FabricNode {
                     domain: dc_domain,
                     head,
                 });
+            } else {
+                all_scoped_dcs_valid = false;
             }
         }
         if controls_applied || secrets_updated {
@@ -501,7 +508,8 @@ impl FabricNode {
             let _ = self.refresh_or_leave_domain_topic(domain).await;
         }
 
-        if self.node.effective_role(domain, peer.user)?.is_none() {
+        let valid_control_chain_push = push_only && offered_scoped_dcs > 0 && all_scoped_dcs_valid;
+        if self.node.effective_role(domain, peer.user)?.is_none() && !valid_control_chain_push {
             return Ok(PeerLinkResp::Unauthorized);
         }
 
@@ -618,46 +626,33 @@ impl FabricNode {
             }
             all_local_domain_controls.extend(dom.control_records_topo().into_iter().cloned());
         }
-        let all_local_user_controls = self.node.domain_member_user_controls(domain)?;
+        // Order essential control-chain UCRs (signers, owners, self) ahead of passive member UCRs
+        // and pair domain controls with user controls on every push_only page so newly onboarded
+        // peers deliver membership proof on the earliest possible round-trips.
+        let essential_uc = self
+            .node
+            .domain_essential_bootstrap_user_controls(domain, &[])?;
+        let all_member_uc = self.node.domain_member_user_controls(domain)?;
+        let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
+        let mut all_local_user_controls = Vec::with_capacity(all_member_uc.len());
+        for uc in essential_uc.into_iter().chain(all_member_uc) {
+            if seen_uc_keys.insert((uc.user, uc.seq)) {
+                all_local_user_controls.push(uc);
+            }
+        }
 
         let mut u_push_off = 0usize;
+        let mut d_push_off = 0usize;
         while all_local_user_controls.len().saturating_sub(u_push_off) > MAX_SYNC_CONTROL_PAGE_ITEMS
+            || all_local_domain_controls.len().saturating_sub(d_push_off)
+                > MAX_SYNC_CONTROL_PAGE_ITEMS
         {
             let u_end = u_push_off
                 .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                 .min(all_local_user_controls.len());
-            let push_req = PeerLinkReq::SyncControls {
-                domain,
-                aoi: local_aoi.clone(),
-                known_domain_head,
-                known_parent_head,
-                domain_control_offset: 0,
-                user_control_offset: 0,
-                push_only: true,
-                offered_domain_controls: Vec::new(),
-                offered_user_controls: all_local_user_controls[u_push_off..u_end].to_vec(),
-            };
-            let push_resp = self.stream_rpc(stream, &push_req).await?;
-            if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
-                return Err(FabricError::Unauthorized);
-            }
-            u_push_off = u_end;
-        }
-        let mut d_push_off = 0usize;
-        while all_local_domain_controls.len().saturating_sub(d_push_off)
-            > MAX_SYNC_CONTROL_PAGE_ITEMS
-        {
             let d_end = d_push_off
                 .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
                 .min(all_local_domain_controls.len());
-            let (offered_uc, next_u_off) = if u_push_off < all_local_user_controls.len() {
-                (
-                    all_local_user_controls[u_push_off..].to_vec(),
-                    all_local_user_controls.len(),
-                )
-            } else {
-                (Vec::new(), u_push_off)
-            };
             let push_req = PeerLinkReq::SyncControls {
                 domain,
                 aoi: local_aoi.clone(),
@@ -667,14 +662,14 @@ impl FabricNode {
                 user_control_offset: 0,
                 push_only: true,
                 offered_domain_controls: all_local_domain_controls[d_push_off..d_end].to_vec(),
-                offered_user_controls: offered_uc,
+                offered_user_controls: all_local_user_controls[u_push_off..u_end].to_vec(),
             };
             let push_resp = self.stream_rpc(stream, &push_req).await?;
             if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
                 return Err(FabricError::Unauthorized);
             }
+            u_push_off = u_end;
             d_push_off = d_end;
-            u_push_off = next_u_off;
         }
 
         let mut d_pull_off = 0u64;
