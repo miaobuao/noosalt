@@ -24,8 +24,55 @@ use replica_kernel::{
     ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret, RecordAdmissionState,
     RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionRef, Role,
     SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy,
+    UserIdentity, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
 };
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+)]
+fn sign_rotating_control(
+    domain: AccessDomainId,
+    parents: BoundedCanonicalSet<DomainControlId, { replica_kernel::MAX_DOMAIN_CONTROL_PARENTS }>,
+    depth: u64,
+    owner_epoch: u64,
+    parent_control_anchor: Option<DomainControlId>,
+    op: DomainControlOp,
+    history_seal: Option<HistorySealV1>,
+    secret: &PhaseSecret,
+    recipients: &[&DeviceIdentity],
+    signer: &DeviceIdentity,
+    eph_tag: u8,
+) -> DomainControlRecordV1 {
+    let commit = derive_phase_secret_commit(domain, secret);
+    let recip_pairs: Vec<_> = recipients
+        .iter()
+        .map(|d| (d.device_ref(), d.hpke_public_key()))
+        .collect();
+    let sealed = seal_sharded_key_distribution(
+        domain,
+        derive_parents_digest(parents.as_slice()),
+        owner_epoch,
+        secret,
+        commit,
+        &recip_pairs,
+        || [eph_tag; 32],
+    )
+    .expect("seal test key dist");
+    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        domain,
+        parents,
+        depth,
+        owner_epoch,
+        parent_control_anchor,
+        op,
+        history_seal,
+        Some(commit),
+        Some(sealed.payload),
+        signer,
+    )
+}
 
 fn make_blob(domain: AccessDomainId, phase: DomainControlId, tag: u8) -> (BlobRef, BlobChunkId) {
     let chunk_id = BlobChunkId::from_bytes([tag; 32]);
@@ -443,7 +490,7 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         o1.record_id(),
     ])
     .expect("seal set");
-    let dc_seal = DomainControlRecordV1::sign_with_seal(
+    let dc_seal = sign_rotating_control(
         dom_id,
         BoundedCanonicalSet::singleton(dc_set_root.control_id()).expect("p"),
         2,
@@ -451,7 +498,10 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         None,
         DomainControlOp::RotatePhase,
         Some(HistorySealV1::Inline(sealed_set)),
+        &PhaseSecret::from_bytes([0x91; 32]),
+        &[&dev],
         &dev,
+        0x91,
     );
 
     let mut base_replica = MemoryReplica::default();
@@ -633,7 +683,8 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
     //  4: owner_fire_1 (Owner fires M1 concurrently with M1's branch -> preempts M1!)
     //  5: r_preempted  (Data record authored by M1 under preempted phase m1_p1 -> MUST be evicted!)
     //  6: r_valid      (Data record authored by M2 under valid phase m2_p1 -> MUST survive!)
-    let m1_kick_bob = DomainControlRecordV1::sign_with_seal(
+    let m1_sec = PhaseSecret::from_bytes([0x51; 32]);
+    let m1_kick_bob = sign_rotating_control(
         dom,
         BoundedCanonicalSet::singleton(phase0).expect("p"),
         1,
@@ -643,10 +694,12 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             user: bob.user_id(),
         },
         keep_gen_seal.clone(),
+        &m1_sec,
+        &[&o_dev, &m1_dev, &m2_dev],
         &m1_dev,
+        0x51,
     );
     let m1_p1 = m1_kick_bob.control_id();
-    let m1_sec = PhaseSecret::from_bytes([0x51; 32]);
 
     let m1_add_c = DomainControlRecordV1::sign(
         dom,
@@ -691,7 +744,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
         &m2_dev,
     );
 
-    let owner_fire_1 = DomainControlRecordV1::sign_with_seal(
+    let owner_fire_1 = sign_rotating_control(
         dom,
         BoundedCanonicalSet::singleton(phase0).expect("p"),
         1,
@@ -701,7 +754,10 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             user: mgr1.user_id(),
         },
         keep_gen_seal,
+        &PhaseSecret::from_bytes([0x53; 32]),
+        &[&o_dev, &m2_dev, &b_dev],
         &o_dev,
+        0x53,
     );
 
     let r_preempted = SignedRecordV1::seal_and_sign(
@@ -909,7 +965,7 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
         },
         &o1_dev,
     );
-    let p1 = DomainControlRecordV1::sign_with_seal(
+    let p1 = sign_rotating_control(
         parent_id,
         BoundedCanonicalSet::singleton(p0.control_id()).expect("p"),
         1,
@@ -919,7 +975,10 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
             user: bob.user_id(),
         },
         empty_seal(),
+        &PhaseSecret::from_bytes([0x71; 32]),
+        &[&o1_dev, &o2_dev, &m_dev],
         &o1_dev,
+        0x71,
     );
     let p2 = DomainControlRecordV1::sign(
         parent_id,
@@ -933,7 +992,7 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
         },
         &o1_dev,
     );
-    let p3 = DomainControlRecordV1::sign_with_seal(
+    let p3 = sign_rotating_control(
         parent_id,
         BoundedCanonicalSet::singleton(p2.control_id()).expect("p"),
         3,
@@ -943,7 +1002,10 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
             new_owner: owner2.user_id(),
         },
         empty_seal(),
+        &PhaseSecret::from_bytes([0x73; 32]),
+        &[&o1_dev, &o2_dev, &m_dev, &b_dev],
         &o1_dev,
+        0x73,
     );
 
     // Child private channel created by Manager `mgr`: owner1 is automatically Owner;
@@ -968,7 +1030,7 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
         },
         &m_dev,
     );
-    let c1 = DomainControlRecordV1::sign_with_seal(
+    let c1 = sign_rotating_control(
         child_id,
         BoundedCanonicalSet::singleton(c0.control_id()).expect("p"),
         1,
@@ -976,7 +1038,10 @@ fn managed_child_private_channel_cascade_and_parent_transfer_converge_across_all
         Some(p3.control_id()),
         DomainControlOp::AdvanceParentAnchor,
         empty_seal(),
+        &PhaseSecret::from_bytes([0x74; 32]),
+        &[&o1_dev, &o2_dev, &m_dev],
         &o2_dev,
+        0x74,
     );
 
     let parent_seq = [p0, p1, p2, p3];

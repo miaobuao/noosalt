@@ -695,6 +695,10 @@ impl FabricFacade for FabricNode {
                     || parent_state.as_ref().is_some_and(|p| {
                         dom.members().keys().any(|u| !p.members().contains_key(u))
                     }));
+            let parent_demotes_manager = match (parent_state.as_ref(), parent_anchor) {
+                (Some(p), Some(anchor)) => dom.has_parent_manager_demotion_at(p, anchor),
+                _ => false,
+            };
             let admit_without_history = matches!(
                 &op,
                 DomainControlOp::AdmitByGrant { grant_id, .. }
@@ -720,7 +724,7 @@ impl FabricFacade for FabricNode {
                 DomainControlOp::AdvanceParentAnchor => (
                     base_owner_epoch,
                     true,
-                    parent_strips_member || merging_multiple_tips,
+                    parent_strips_member || parent_demotes_manager || merging_multiple_tips,
                 ),
                 DomainControlOp::SetMemberRole { user, role } => {
                     let is_downgrade = dom
@@ -730,7 +734,10 @@ impl FabricFacade for FabricNode {
                     (
                         base_owner_epoch,
                         parent_strips_member || merging_multiple_tips,
-                        is_downgrade || parent_strips_member || merging_multiple_tips,
+                        is_downgrade
+                            || parent_strips_member
+                            || parent_demotes_manager
+                            || merging_multiple_tips,
                     )
                 }
                 DomainControlOp::SetGroupMember { present: false, .. } => (
@@ -741,7 +748,10 @@ impl FabricFacade for FabricNode {
                 _ => (
                     base_owner_epoch,
                     parent_strips_member || admit_without_history || merging_multiple_tips,
-                    parent_strips_member || admit_without_history || merging_multiple_tips,
+                    parent_strips_member
+                        || parent_demotes_manager
+                        || admit_without_history
+                        || merging_multiple_tips,
                 ),
             };
 

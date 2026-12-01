@@ -27,7 +27,7 @@ use protocol_core::{
 use zeroize::Zeroizing;
 
 use crate::error::KernelError;
-use crate::identity::{DeviceIdentity, UserControlState};
+use crate::identity::{DeviceIdentity, DeviceStatus, UserControlState};
 
 /// Soft recipient-device target per shard along complete `UserId` boundaries.
 pub const KEY_SHARD_TARGET_RECIPIENTS: usize = 64;
@@ -710,6 +710,26 @@ pub fn compute_key_distribution_plan_root(
     phase_secret_commit: ContentHash,
     planned_shards: &[Vec<(DeviceRef, HpkePublicKey)>],
 ) -> Result<ContentHash, KernelError> {
+    let ref_shards: Vec<Vec<DeviceRef>> = planned_shards
+        .iter()
+        .map(|shard| shard.iter().map(|(dev_ref, _)| *dev_ref).collect())
+        .collect();
+    compute_key_distribution_plan_root_refs(
+        domain,
+        parents_digest,
+        owner_epoch,
+        phase_secret_commit,
+        &ref_shards,
+    )
+}
+
+fn compute_key_distribution_plan_root_refs(
+    domain: AccessDomainId,
+    parents_digest: ContentHash,
+    owner_epoch: u64,
+    phase_secret_commit: ContentHash,
+    planned_shards: &[Vec<DeviceRef>],
+) -> Result<ContentHash, KernelError> {
     if planned_shards.is_empty() {
         return Err(KernelError::InvalidControlChain);
     }
@@ -731,10 +751,10 @@ pub fn compute_key_distribution_plan_root(
         let mut leaf_enc =
             Encoder::with_capacity(shard.len().saturating_mul(68).saturating_add(72));
         leaf_enc.unsigned(idx as u64);
-        first.0.user.encode(&mut leaf_enc);
-        last.0.user.encode(&mut leaf_enc);
+        first.user.encode(&mut leaf_enc);
+        last.user.encode(&mut leaf_enc);
         leaf_enc.unsigned(shard.len() as u64);
-        for (dev_ref, _) in shard {
+        for dev_ref in shard {
             dev_ref.encode(&mut leaf_enc);
         }
         let leaf_hash = domain_separated_hash(PURPOSE_KEY_DIST_PLAN_LEAF, &[leaf_enc.as_bytes()]);
@@ -776,7 +796,8 @@ pub fn derive_key_distribution_aad(
 
 /// Validates a `KeyDistributionPayloadV1` strictly against a `RotationContext`.
 /// Enforces post-membership, active/ever-authorized devices, sovereign `Owner` inclusion on
-/// `Inline` shards (preventing a `Manager` from locking out `Owner`), and `plan_root` equality.
+/// `Inline` shards (preventing a `Manager` from locking out `Owner`), unconditional `plan_root`
+/// equality on `Inline`, and non-bypassable threshold/root/cardinality invariants on `External`.
 pub fn validate_key_distribution_payload(
     ctx: &RotationContext,
     phase_secret_commit: ContentHash,
@@ -784,53 +805,100 @@ pub fn validate_key_distribution_payload(
     users: &BTreeMap<UserId, UserControlState>,
     replay_prefix: bool,
 ) -> Result<(), KernelError> {
-    let KeyDistributionPayloadV1::Inline { plan_root, shard } = payload else {
-        return Ok(());
-    };
-    let mut owner_covered = false;
-    let mut resolved_recipients = Vec::with_capacity(shard.entries().len());
-    let mut all_hpke_known = true;
-    for entry in shard.entries() {
-        if !ctx.post_members.contains(&entry.recipient.user) {
-            return Err(KernelError::Unauthorized);
-        }
-        if entry.recipient.user == ctx.owner {
-            owner_covered = true;
-        }
-        if let Some(u) = users.get(&entry.recipient.user) {
-            let dev_ok = if replay_prefix {
-                u.was_device_ever_authorized(entry.recipient.device)
-            } else {
-                u.is_device_active(entry.recipient.device)
-            };
-            if !dev_ok {
-                return Err(KernelError::DeviceRetired);
+    let zero_hash = ContentHash::from_bytes([0u8; 32]);
+    if phase_secret_commit == zero_hash {
+        return Err(KernelError::InvalidControlChain);
+    }
+    match payload {
+        KeyDistributionPayloadV1::Inline { plan_root, shard } => {
+            if *plan_root == zero_hash {
+                return Err(KernelError::InvalidControlChain);
             }
-            if let Some(pk) = u.active_device_hpke_key(entry.recipient.device) {
-                resolved_recipients.push((entry.recipient, pk));
-            } else {
-                all_hpke_known = false;
+            let mut owner_covered = false;
+            let mut recipient_refs = Vec::with_capacity(shard.entries().len());
+            for entry in shard.entries() {
+                if !ctx.post_members.contains(&entry.recipient.user) {
+                    return Err(KernelError::Unauthorized);
+                }
+                if entry.recipient.user == ctx.owner {
+                    owner_covered = true;
+                }
+                if let Some(u) = users.get(&entry.recipient.user) {
+                    let dev_ok = if replay_prefix {
+                        u.was_device_ever_authorized(entry.recipient.device)
+                    } else {
+                        u.is_device_active(entry.recipient.device)
+                    };
+                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                } else if !replay_prefix && entry.recipient.user == ctx.owner {
+                    return Err(KernelError::UnknownUser);
+                }
+                recipient_refs.push(entry.recipient);
             }
-        } else {
-            all_hpke_known = false;
+            if !owner_covered {
+                return Err(KernelError::Unauthorized);
+            }
+            let expected = compute_key_distribution_plan_root_refs(
+                ctx.domain,
+                ctx.parents_digest,
+                ctx.owner_epoch,
+                phase_secret_commit,
+                &[recipient_refs],
+            )?;
+            if expected != *plan_root {
+                return Err(KernelError::InvalidControlChain);
+            }
+            Ok(())
+        }
+        KeyDistributionPayloadV1::External {
+            plan_root,
+            shards_root,
+            shard_count,
+            recipient_count,
+        } => {
+            if *plan_root == zero_hash || *shards_root == zero_hash {
+                return Err(KernelError::InvalidControlChain);
+            }
+            let sc = shard_count.get();
+            let rc = recipient_count.get();
+            // External distribution is only permitted above the Inline threshold so small
+            // domains cannot use External to evade Inline owner/device/plan_root checks.
+            if (rc as usize) <= KEY_DIST_INLINE_MAX_RECIPIENTS {
+                return Err(KernelError::InvalidControlChain);
+            }
+            if sc > MAX_KEY_SHARDS
+                || (sc as usize) > ctx.post_members.len()
+                || rc < sc
+                || u64::from(rc) > u64::from(sc).saturating_mul(MAX_RECIPIENTS_PER_KEY_SHARD as u64)
+            {
+                return Err(KernelError::InvalidControlChain);
+            }
+            if !replay_prefix {
+                let owner_state = users.get(&ctx.owner).ok_or(KernelError::UnknownUser)?;
+                let owner_has_active_device = owner_state
+                    .devices()
+                    .values()
+                    .any(|status| matches!(status, DeviceStatus::Active { .. }));
+                if !owner_has_active_device {
+                    return Err(KernelError::DeviceRetired);
+                }
+            }
+            if ctx.post_members.iter().all(|u| users.contains_key(u)) {
+                let known_ever_devices: usize = ctx
+                    .post_members
+                    .iter()
+                    .filter_map(|u| users.get(u))
+                    .map(|st| st.devices().len())
+                    .sum();
+                if (rc as usize) > known_ever_devices {
+                    return Err(KernelError::InvalidControlChain);
+                }
+            }
+            Ok(())
         }
     }
-    if !owner_covered {
-        return Err(KernelError::Unauthorized);
-    }
-    if all_hpke_known && !resolved_recipients.is_empty() {
-        let expected = compute_key_distribution_plan_root(
-            ctx.domain,
-            ctx.parents_digest,
-            ctx.owner_epoch,
-            phase_secret_commit,
-            &[resolved_recipients],
-        )?;
-        if expected != *plan_root {
-            return Err(KernelError::InvalidControlChain);
-        }
-    }
-    Ok(())
 }
 
 /// Builds a 16-ary range-authenticated Merkle tree over `shards`, returning `(shards_root, proofs)`.
@@ -1147,4 +1215,142 @@ pub fn open_grant_phase_access_envelope(
         return Err(KernelError::ContentRootMismatch);
     }
     Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_core::DeviceId;
+
+    #[test]
+    fn validate_key_distribution_rejects_forged_external_and_verifies_inline_plan_root_always() {
+        let owner = UserId::from_bytes([1; 32]);
+        let passive = UserId::from_bytes([2; 32]);
+        let owner_dev = DeviceRef {
+            user: owner,
+            device: DeviceId::from_bytes([11; 32]),
+        };
+        let passive_dev = DeviceRef {
+            user: passive,
+            device: DeviceId::from_bytes([12; 32]),
+        };
+        let dom = AccessDomainId::from_bytes([0xAA; 32]);
+        let parents_digest = derive_parents_digest(&[DomainControlId::from_bytes([0x01; 32])]);
+        let commit = ContentHash::from_bytes([0x55; 32]);
+        let ctx = RotationContext {
+            domain: dom,
+            parents_digest,
+            owner_epoch: 0,
+            requires_rotation: true,
+            invalidates_admin_state: false,
+            owner,
+            post_members: BTreeSet::from([owner, passive]),
+            revoked_users: BTreeSet::new(),
+            added_users: BTreeSet::new(),
+        };
+
+        let mut all_users = BTreeMap::new();
+        all_users.insert(
+            owner,
+            UserControlState::from_test_active_devices(owner, &[owner_dev.device]),
+        );
+        all_users.insert(
+            passive,
+            UserControlState::from_test_active_devices(passive, &[passive_dev.device]),
+        );
+
+        // 1. External payload on a small 2-member domain (rc <= 64) MUST be rejected.
+        let small_ext = KeyDistributionPayloadV1::new_external(
+            ContentHash::from_bytes([0x11; 32]),
+            ContentHash::from_bytes([0x22; 32]),
+            1,
+            2,
+        )
+        .expect("structurally valid");
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &small_ext, &all_users, false),
+            Err(KernelError::InvalidControlChain)
+        );
+
+        // 2. External payload claiming rc=65 on a fully-known 2-device domain MUST be rejected.
+        let inflated_ext = KeyDistributionPayloadV1::new_external(
+            ContentHash::from_bytes([0x11; 32]),
+            ContentHash::from_bytes([0x22; 32]),
+            2,
+            65,
+        )
+        .expect("structurally valid");
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &inflated_ext, &all_users, false),
+            Err(KernelError::InvalidControlChain)
+        );
+
+        // 3. External payload with zero plan_root or zero shards_root MUST be rejected even with lazy users.
+        let zero_root_ext = KeyDistributionPayloadV1::new_external(
+            ContentHash::from_bytes([0; 32]),
+            ContentHash::from_bytes([0x22; 32]),
+            2,
+            70,
+        )
+        .expect("structurally valid");
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &zero_root_ext, &all_users, false),
+            Err(KernelError::InvalidControlChain)
+        );
+
+        // 4. Inline payload with a passive member absent from `users` (lazy bootstrap) MUST STILL
+        //    enforce exact `plan_root` equality and reject forged plan_roots.
+        let mut lazy_users = BTreeMap::new();
+        lazy_users.insert(
+            owner,
+            UserControlState::from_test_active_devices(owner, &[owner_dev.device]),
+        );
+        let shard = KeyShardV1::new(
+            0,
+            owner,
+            passive,
+            vec![
+                KeyShardEntryV1 {
+                    recipient: owner_dev,
+                    envelope: HpkeBox::from_parts([0x11; 32], vec![0x22; 48]).expect("box"),
+                },
+                KeyShardEntryV1 {
+                    recipient: passive_dev,
+                    envelope: HpkeBox::from_parts([0x12; 32], vec![0x23; 48]).expect("box"),
+                },
+            ],
+        )
+        .expect("shard");
+        let forged_inline = KeyDistributionPayloadV1::Inline {
+            plan_root: ContentHash::from_bytes([0x99; 32]),
+            shard: shard.clone(),
+        };
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &forged_inline, &lazy_users, false),
+            Err(KernelError::InvalidControlChain)
+        );
+
+        // With the exact computed plan_root, lazy bootstrap succeeds when owner is known & active,
+        // and fails closed (`UnknownUser`) if owner itself is absent from `users` on `!replay_prefix`.
+        let exact_root = compute_key_distribution_plan_root_refs(
+            dom,
+            parents_digest,
+            0,
+            commit,
+            &[vec![owner_dev, passive_dev]],
+        )
+        .expect("root");
+        let valid_inline = KeyDistributionPayloadV1::Inline {
+            plan_root: exact_root,
+            shard,
+        };
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &valid_inline, &lazy_users, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_key_distribution_payload(&ctx, commit, &valid_inline, &BTreeMap::new(), false),
+            Err(KernelError::UnknownUser)
+        );
+    }
 }

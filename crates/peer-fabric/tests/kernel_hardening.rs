@@ -16,8 +16,57 @@ use node_substrate::{
     ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
     RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, TypeId,
     UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
-    derive_phase_secret_commit,
+    derive_parents_digest, derive_phase_secret_commit, seal_sharded_key_distribution,
 };
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+)]
+fn sign_rotating_control(
+    domain: AccessDomainId,
+    parents: BoundedCanonicalSet<
+        node_substrate::DomainControlId,
+        { node_substrate::MAX_DOMAIN_CONTROL_PARENTS },
+    >,
+    depth: u64,
+    owner_epoch: u64,
+    parent_control_anchor: Option<node_substrate::DomainControlId>,
+    op: DomainControlOp,
+    history_seal: Option<HistorySealV1>,
+    secret: &PhaseSecret,
+    recipients: &[&DeviceIdentity],
+    signer: &DeviceIdentity,
+    eph_tag: u8,
+) -> DomainControlRecordV1 {
+    let commit = derive_phase_secret_commit(domain, secret);
+    let recip_pairs: Vec<_> = recipients
+        .iter()
+        .map(|d| (d.device_ref(), d.hpke_public_key()))
+        .collect();
+    let sealed = seal_sharded_key_distribution(
+        domain,
+        derive_parents_digest(parents.as_slice()),
+        owner_epoch,
+        secret,
+        commit,
+        &recip_pairs,
+        || [eph_tag; 32],
+    )
+    .expect("seal test key dist");
+    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        domain,
+        parents,
+        depth,
+        owner_epoch,
+        parent_control_anchor,
+        op,
+        history_seal,
+        Some(commit),
+        Some(sealed.payload),
+        signer,
+    )
+}
 use peer_fabric::{
     DomainGenesisSpec, FabricFacade, FabricNode, PeerCaps, ProtocolFlags, StorageClass,
 };
@@ -442,7 +491,7 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
         },
         &d_mgr_a,
     );
-    let c1_b = DomainControlRecordV1::sign_with_seal(
+    let c1_b = sign_rotating_control(
         c_dom,
         BoundedCanonicalSet::singleton(c0_id).expect("s"),
         1,
@@ -452,7 +501,10 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
             user: u_member.user_id(),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &PhaseSecret::from_bytes([0xB1; 32]),
+        &[&d_parent, &d_mgr_a, &d_mgr_b],
         &d_mgr_b,
+        0xB1,
     );
     let c1_a_id = c1_a.control_id();
     let c1_b_id = c1_b.control_id();
@@ -476,7 +528,7 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
         &d_parent,
     );
     let c_chunk_id = c_chunk.control_id();
-    let c_merge = DomainControlRecordV1::sign_with_seal(
+    let c_merge = sign_rotating_control(
         c_dom,
         BoundedCanonicalSet::try_new(vec![c_chunk_id, c1_b_id]).expect("merge parents"),
         3,
@@ -487,11 +539,14 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
             seal_root,
             total_chunks,
         }),
+        &PhaseSecret::from_bytes([0xB2; 32]),
+        &[&d_parent, &d_mgr_a, &d_mgr_b],
         &d_parent,
+        0xB2,
     );
 
     // Parent Owner transfers Root Space ownership to u_mgr_a (owner_epoch = 1).
-    let p1_transfer = DomainControlRecordV1::sign_with_seal(
+    let p1_transfer = sign_rotating_control(
         p_dom,
         BoundedCanonicalSet::singleton(p0_id).expect("s"),
         1,
@@ -501,7 +556,10 @@ async fn strict_hierarchy_transfer_ownership_dag_merge_and_chunked_seal_converge
             new_owner: u_mgr_a.user_id(),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &PhaseSecret::from_bytes([0xB3; 32]),
+        &[&d_parent, &d_mgr_a, &d_mgr_b, &d_member],
         &d_parent,
+        0xB3,
     );
     let p1_id = p1_transfer.control_id();
     // Stale owner_epoch replay MUST fail!
@@ -956,7 +1014,7 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
     .expect("r1");
 
     // Remove viewer_u at c3 while sealing {r0, r1} BEFORE r1 is even admitted!
-    let dc3 = DomainControlRecordV1::sign_with_seal(
+    let dc3 = sign_rotating_control(
         dom,
         BoundedCanonicalSet::singleton(c2).expect("s"),
         3,
@@ -968,7 +1026,10 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
         Some(HistorySealV1::Inline(
             BoundedCanonicalSet::try_new(vec![r0.record_id(), r1.record_id()]).expect("seal"),
         )),
+        &PhaseSecret::from_bytes([0x84; 32]),
+        &[&owner_d],
         &owner_d,
+        0x84,
     );
     node.apply_domain_control(dc3).await.expect("c3");
 

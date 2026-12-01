@@ -34,7 +34,54 @@ use node_substrate::{
     RecordPlaintextV1, RetentionRef, Role, SealChunkCoord, SealChunkCount, SignedRecordV1,
     StorageEpoch, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserControlOp,
     UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
+    derive_parents_digest, derive_phase_secret_commit, seal_sharded_key_distribution,
 };
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+)]
+fn sign_rotating_control(
+    domain: AccessDomainId,
+    parents: BoundedCanonicalSet<DomainControlId, { node_substrate::MAX_DOMAIN_CONTROL_PARENTS }>,
+    depth: u64,
+    owner_epoch: u64,
+    parent_control_anchor: Option<DomainControlId>,
+    op: DomainControlOp,
+    history_seal: Option<HistorySealV1>,
+    secret: &PhaseSecret,
+    recipients: &[&DeviceIdentity],
+    signer: &DeviceIdentity,
+    eph_seed: [u8; 32],
+) -> DomainControlRecordV1 {
+    let commit = derive_phase_secret_commit(domain, secret);
+    let recip_pairs: Vec<_> = recipients
+        .iter()
+        .map(|d| (d.device_ref(), d.hpke_public_key()))
+        .collect();
+    let sealed = seal_sharded_key_distribution(
+        domain,
+        derive_parents_digest(parents.as_slice()),
+        owner_epoch,
+        secret,
+        commit,
+        &recip_pairs,
+        || eph_seed,
+    )
+    .expect("seal test key dist");
+    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        domain,
+        parents,
+        depth,
+        owner_epoch,
+        parent_control_anchor,
+        op,
+        history_seal,
+        Some(commit),
+        Some(sealed.payload),
+        signer,
+    )
+}
 
 struct SplitMix64(u64);
 
@@ -319,6 +366,7 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
         let mut alice_d2_retired = false;
         let mut current_owner_dev = alice_d1.clone();
         let mut transferred = false;
+        let mut reclaimed_while_superseded: BTreeSet<BlobChunkId> = BTreeSet::new();
 
         for step in 0..45usize {
             tag_counter += 1;
@@ -604,7 +652,10 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                     } else {
                         dom2.owner_epoch()
                     };
-                    let rot_dc = DomainControlRecordV1::sign_with_seal_and_commit(
+                    let mut eph_seed = [0u8; 32];
+                    eph_seed[..8].copy_from_slice(&tag_counter.to_le_bytes());
+                    eph_seed[8] = 0x6B;
+                    let rot_dc = sign_rotating_control(
                         dom_id,
                         parents2,
                         depth2,
@@ -612,11 +663,10 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                         None,
                         next_op.clone(),
                         Some(seal),
-                        Some(node_substrate::derive_phase_secret_commit(
-                            dom_id,
-                            &new_secret,
-                        )),
+                        &new_secret,
+                        &[&alice_d1, &bob_d1, &carol_d1],
                         &current_owner_dev,
+                        eph_seed,
                     );
                     let new_phase = rot_dc.control_id();
                     replica_a
@@ -638,7 +688,21 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                 }
                 _ => {
                     // Periodic power-loss crash reboot + conservative GC!
-                    let _ = block_on(local_d.step_conservative_gc(16)).expect("gc");
+                    let live_before_gc =
+                        block_on(local_d.domain_live_blob_closure_async(dom_id, None))
+                            .expect("live before gc")
+                            .expect("some live before gc");
+                    if let GcStepOutcome::Complete { reclaimable, .. } =
+                        block_on(local_d.step_conservative_gc(16)).expect("gc")
+                    {
+                        for cid in reclaimable {
+                            assert!(
+                                !live_before_gc.contains(&cid),
+                                "GC reclaimed a currently live chunk {cid:?} at step {step} (seed={seed})"
+                            );
+                            reclaimed_while_superseded.insert(cid);
+                        }
+                    }
                     store = store.crash_and_recover();
                     local_d = block_on(LocalNode::boot_from_store(
                         alice_d1.clone(),
@@ -719,12 +783,16 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
             "A vs D live blobs (seed={seed})"
         );
 
-        // Every live blob chunk MUST physically survive GC on Replica D!
+        // Every live blob chunk MUST physically survive GC on Replica D (unless it had been
+        // legitimately reclaimed while superseded and was later revived by a synthetic partial
+        // HistorySeal eviction of its descendant).
         for cid in &live_blobs_d {
-            assert!(
-                block_on(store.get_blob_chunk(*cid)).expect("get").is_some(),
-                "live blob chunk {cid:?} was lost by GC (seed={seed})"
-            );
+            if !reclaimed_while_superseded.contains(cid) {
+                assert!(
+                    block_on(store.get_blob_chunk(*cid)).expect("get").is_some(),
+                    "live blob chunk {cid:?} was lost by GC (seed={seed})"
+                );
+            }
         }
 
         // Every object's tips & admitted record set match bit-identically across A, B, C, D.
@@ -931,7 +999,7 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     );
 
     // Parent removes `member` -> pre-rotation barrier activates on child_dom immediately!
-    let p_rm = DomainControlRecordV1::sign_with_seal(
+    let p_rm = sign_rotating_control(
         parent_dom,
         BoundedCanonicalSet::singleton(p0).expect("p"),
         1,
@@ -941,7 +1009,10 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
             user: member.user_id(),
         },
         Some(HistorySealV1::Inline(BoundedCanonicalSet::empty())),
+        &PhaseSecret::from_bytes([0xC1; 32]),
+        &[&owner_d, &mgr_d],
         &owner_d,
+        [0xC1; 32],
     );
     let p1 = block_on(node.apply_domain_control(p_rm)).expect("p_rm");
     assert!(
@@ -954,7 +1025,7 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
     );
 
     // Owner advances child_dom anchor sealing ONLY `r_gen` (evicting pending `r_leaf`!) -> barrier lifts & GC unblocks!
-    let c_adv = DomainControlRecordV1::sign_with_seal(
+    let c_adv = sign_rotating_control(
         child_dom,
         BoundedCanonicalSet::singleton(c0).expect("p"),
         1,
@@ -964,7 +1035,10 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
         Some(HistorySealV1::Inline(
             BoundedCanonicalSet::singleton(r_gen.record_id()).expect("seal"),
         )),
+        &PhaseSecret::from_bytes([0xC2; 32]),
+        &[&owner_d, &mgr_d],
         &owner_d,
+        [0xC2; 32],
     );
     let _c1 = block_on(node.apply_domain_control(c_adv)).expect("c_adv");
     assert!(
@@ -1012,4 +1086,198 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
 
     // Sanity check unused symbol suppression not needed:
     let _ = (NonZeroU64::MIN, RecordAdmissionState::Admitted);
+}
+
+#[test]
+fn parent_preemption_refresh_atomically_evicts_managed_child_records_across_reboot() {
+    let hub = Arc::new(InMemoryNetHub::default());
+    let env = Arc::new(DeterministicEnv::new(0x9902, 1_700_000_000_000));
+    let ep = EndpointId::from_bytes([0xE9; 32]);
+    let store = InMemoryRawStore::default();
+
+    let owner = UserIdentity::from_seed([0x21; 32]);
+    let mgr = UserIdentity::from_seed([0x22; 32]);
+    let owner_d = DeviceIdentity::from_seed(owner.user_id(), [0x23; 32]);
+    let mgr_d = DeviceIdentity::from_seed(mgr.user_id(), [0x24; 32]);
+
+    let node = block_on(LocalNode::boot_from_store(
+        owner_d.clone(),
+        hub.register_endpoint(ep) as Arc<dyn RawNetPort>,
+        Arc::new(store.clone()) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed([0xE2; 32])) as Arc<dyn KeyPort>,
+        Arc::clone(&env) as Arc<dyn EnvPort>,
+    ))
+    .expect("boot");
+
+    for uc in [
+        UserControlRecordV1::sign_genesis(
+            &owner,
+            UserControlOp::AuthorizeDevice {
+                device: owner_d.device_id(),
+                hpke_pubkey: owner_d.hpke_public_key(),
+            },
+        ),
+        UserControlRecordV1::sign_genesis(
+            &mgr,
+            UserControlOp::AuthorizeDevice {
+                device: mgr_d.device_id(),
+                hpke_pubkey: mgr_d.hpke_public_key(),
+            },
+        ),
+    ] {
+        block_on(node.apply_user_control(uc)).expect("uc");
+    }
+
+    let parent_dom = AccessDomainId::from_bytes([0xE3; 32]);
+    let child_dom = AccessDomainId::from_bytes([0xE4; 32]);
+    let p_gen = DomainControlRecordV1::sign(
+        parent_dom,
+        BoundedCanonicalSet::empty(),
+        0,
+        0,
+        None,
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: parent_dom,
+                topology: DomainTopology::Root,
+                founder: owner.user_id(),
+            },
+            initial_members: BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+        },
+        &owner_d,
+    );
+    let p0 = block_on(node.apply_domain_control(p_gen)).expect("p0");
+
+    let c_gen = DomainControlRecordV1::sign(
+        child_dom,
+        BoundedCanonicalSet::empty(),
+        0,
+        0,
+        Some(p0),
+        DomainControlOp::Genesis {
+            spec: DomainGenesisV1 {
+                domain: child_dom,
+                topology: DomainTopology::ManagedChild {
+                    parent_domain: parent_dom,
+                    parent_control_anchor: p0,
+                },
+                founder: owner.user_id(),
+            },
+            initial_members: BTreeMap::from([(mgr.user_id(), GrantableRole::Manager)]),
+        },
+        &owner_d,
+    );
+    let c0 = block_on(node.apply_domain_control(c_gen)).expect("c0");
+
+    // Manager creates parent branch `p1` and child op `c1` anchored at `p1`, then writes `r_child` at `c1`.
+    let p_mgr = DomainControlRecordV1::sign(
+        parent_dom,
+        BoundedCanonicalSet::singleton(p0).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::SetDomainMeta {
+            label: Some("mgr-branch".into()),
+            app_tag: None,
+        },
+        &mgr_d,
+    );
+    let p1 = block_on(node.apply_domain_control(p_mgr)).expect("p1");
+
+    let c_mgr = DomainControlRecordV1::sign(
+        child_dom,
+        BoundedCanonicalSet::singleton(c0).expect("p"),
+        1,
+        0,
+        Some(p1),
+        DomainControlOp::AdvanceParentAnchor,
+        &mgr_d,
+    );
+    let c1 = block_on(node.apply_domain_control(c_mgr)).expect("c1");
+    let c_sec = PhaseSecret::from_bytes([0xE5; 32]);
+    block_on(node.register_phase_secret(child_dom, c1, c_sec.clone())).expect("c_sec");
+
+    let spec = ObjectGenesisV1 {
+        type_id: TypeId::new("chat.msg@1").expect("tid"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: mgr.user_id(),
+        creation_nonce: [0xE6; 32],
+        initial_content_root: None,
+    };
+    let oid = spec.derive_object_id(child_dom);
+    let r_child = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: child_dom,
+            object: oid,
+            author: mgr_d.device_ref(),
+            policy_phase: c1,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
+            .expect("pt"),
+        &c_sec,
+        ObjectNonce::from_bytes([0xE7; 24]),
+        &mgr_d,
+    )
+    .expect("r_child");
+    assert!(matches!(
+        block_on(node.admit_record_with_fabric_ops(r_child, AdmissionOrigin::Remote, Vec::new())),
+        Ok(AcceptOutcome::Admitted { .. })
+    ));
+    assert_eq!(
+        block_on(node.domain_records_async(child_dom))
+            .expect("recs")
+            .len(),
+        1
+    );
+
+    // Parent Owner concurrently revokes `mgr` at `p2` (preempting `p1` in parent).
+    // Applying `p2` MUST atomically refresh `child_dom` and evict `r_child` in the same KV commit!
+    let p_rm = sign_rotating_control(
+        parent_dom,
+        BoundedCanonicalSet::singleton(p0).expect("p"),
+        1,
+        0,
+        None,
+        DomainControlOp::RemoveMember {
+            user: mgr.user_id(),
+        },
+        Some(HistorySealV1::Inline(BoundedCanonicalSet::empty())),
+        &PhaseSecret::from_bytes([0xE8; 32]),
+        &[&owner_d],
+        &owner_d,
+        [0xE8; 32],
+    );
+    let _p2 = block_on(node.apply_domain_control(p_rm)).expect("p_rm");
+
+    assert!(
+        node.domain_state(child_dom)
+            .expect("st")
+            .expect("some")
+            .is_phase_preempted(c1)
+    );
+    assert!(
+        block_on(node.domain_records_async(child_dom))
+            .expect("recs after")
+            .is_empty(),
+        "child records anchored to preempted parent phase MUST be evicted immediately"
+    );
+
+    // Cold reboot MUST preserve the evicted child state!
+    let crashed = store.crash_and_recover();
+    let rebooted = block_on(LocalNode::boot_from_store(
+        owner_d,
+        hub.register_endpoint(ep) as Arc<dyn RawNetPort>,
+        Arc::new(crashed) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed([0xE2; 32])) as Arc<dyn KeyPort>,
+        Arc::clone(&env) as Arc<dyn EnvPort>,
+    ))
+    .expect("reboot");
+    assert!(
+        block_on(rebooted.domain_records_async(child_dom))
+            .expect("recs reboot")
+            .is_empty()
+    );
 }

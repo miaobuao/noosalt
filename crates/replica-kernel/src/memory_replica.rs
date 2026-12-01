@@ -179,8 +179,13 @@ impl MemoryReplica {
             for cid in child_ids {
                 if let Some(mut child) = self.domains.remove(&cid) {
                     let parent_ref = self.domains.get(&domain_id);
-                    child.refresh_with_parent(parent_ref);
+                    let child_delta = child.refresh_with_parent(parent_ref);
                     self.domains.insert(cid, child);
+                    if let Some(cd) = child_delta
+                        && cd.requires_record_reconciliation()
+                    {
+                        self.reconcile_domain_records(cid, &cd);
+                    }
                 }
             }
             delta

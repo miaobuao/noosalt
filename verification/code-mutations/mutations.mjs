@@ -755,12 +755,12 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'validate_key_distribution_payload MUST reject Inline key-distribution shards targeting retired or unauthorized devices',
     file: 'crates/replica-kernel/src/key_distribution.rs',
-    before: `            if !dev_ok {
-                return Err(KernelError::DeviceRetired);
-            }`,
-    after: `            if false && !dev_ok {
-                return Err(KernelError::DeviceRetired);
-            }`,
+    before: `                    if !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }`,
+    after: `                    if false && !dev_ok {
+                        return Err(KernelError::DeviceRetired);
+                    }`,
     cargoArgs: [
       'test',
       '-p',
@@ -769,6 +769,174 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'sharded_key_distribution_scale',
       'owner_offline_member_relay_corrupt_shard_and_control_rbac_invariants',
+    ],
+  },
+  {
+    id: 'user-control-prev-hash-splicing-bypass',
+    layer: 'replica-kernel',
+    invariant: 'UserControlState::apply MUST enforce prev_hash chaining so forked tails cannot splice onto a winning history',
+    file: 'crates/replica-kernel/src/identity.rs',
+    before: `        if record.seq != expected_seq || record.prev_hash != self.head_hash() {
+            return Err(KernelError::InvalidControlChain);
+        }`,
+    after: `        if record.seq != expected_seq {
+            return Err(KernelError::InvalidControlChain);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'identity::tests::same_rank_concurrent_user_control_forks_converge_order_independently',
+    ],
+  },
+  {
+    id: 'cross-epoch-stale-owner-preemption-bypass',
+    layer: 'replica-kernel',
+    invariant: 'evaluate_cone MUST preempt lower-epoch control branches not strictly preceding the winning TransferOwnership into epoch + 1',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `                if let Some(&next_win) = transfer_winner_by_epoch.get(&epoch.saturating_add(1))
+                    && !dag.is_strict_ancestor(id, next_win)
+                {
+                    preempted_phases.insert(id);
+                }`,
+    after: `                if false
+                    && let Some(&next_win) = transfer_winner_by_epoch.get(&epoch.saturating_add(1))
+                    && !dag.is_strict_ancestor(id, next_win)
+                {
+                    preempted_phases.insert(id);
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'authority::tests::cross_epoch_stale_owner_branches_are_preempted_across_multiple_transfers',
+    ],
+  },
+  {
+    id: 'transfer-ownership-non-grindable-tiebreak-bypass',
+    layer: 'replica-kernel',
+    invariant: 'TransferOwnership tie-break MUST sort by non-grindable semantic fields rather than raw DomainControlId',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            valid_candidates.sort_by_key(|&cid| {
+                let digest = nodes
+                    .get(&cid)
+                    .map_or([0u8; 32], |n| transfer_tiebreak_digest(&n.record));
+                (digest, cid)
+            });`,
+    after: `            valid_candidates.sort();`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'authority::tests::transfer_ownership_tiebreak_is_non_grindable_by_rotation_randomness',
+    ],
+  },
+  {
+    id: 'concurrent-non-sealing-sibling-seal-bypass',
+    layer: 'replica-kernel',
+    invariant: 'evaluate_cone MUST close concurrent non-sealing sibling branches sharing the pre-revocation epoch sealed by a revocation',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            for &s in &sealing_nodes {
+                if dag.is_concurrent(p, s)
+                    && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
+                {
+                    applicable_sealers.push(s);
+                }
+            }`,
+    after: `            for &s in &sealing_nodes {
+                if false
+                    && dag.is_concurrent(p, s)
+                    && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
+                {
+                    applicable_sealers.push(s);
+                }
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'authority::tests::concurrent_non_sealing_sibling_is_sealed_without_sealing_post_revocation_epoch',
+    ],
+  },
+  {
+    id: 'mandatory-key-rotation-commit-reuse-bypass',
+    layer: 'replica-kernel',
+    invariant: 'apply_control_verified_mode MUST reject reusing any causal ancestor phase_secret_commit on mandatory key rotations',
+    file: 'crates/replica-kernel/src/authority.rs',
+    before: `            if ancestor_ids.iter().any(|aid| {
+                self.nodes
+                    .get(aid)
+                    .and_then(|n| n.record.phase_secret_commit)
+                    == Some(commit)
+            }) {
+                return Err(KernelError::InvalidControlChain);
+            }`,
+    after: `            if false
+                && ancestor_ids.iter().any(|aid| {
+                    self.nodes
+                        .get(aid)
+                        .and_then(|n| n.record.phase_secret_commit)
+                        == Some(commit)
+                })
+            {
+                return Err(KernelError::InvalidControlChain);
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'authority::tests::mandatory_key_rotation_rejects_missing_zero_or_reused_commit_and_missing_key_dist',
+    ],
+  },
+  {
+    id: 'key-dist-external-threshold-bypass',
+    layer: 'replica-kernel',
+    invariant: 'validate_key_distribution_payload MUST reject External key distribution below the Inline recipient threshold',
+    file: 'crates/replica-kernel/src/key_distribution.rs',
+    before: `            if (rc as usize) <= KEY_DIST_INLINE_MAX_RECIPIENTS {
+                return Err(KernelError::InvalidControlChain);
+            }`,
+    after: `            if false && (rc as usize) <= KEY_DIST_INLINE_MAX_RECIPIENTS {
+                return Err(KernelError::InvalidControlChain);
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'key_distribution::tests::validate_key_distribution_rejects_forged_external_and_verifies_inline_plan_root_always',
+    ],
+  },
+  {
+    id: 'causal-policy-phase-parent-order-bypass',
+    layer: 'replica-kernel',
+    invariant: 'verify_and_plan_accept MUST reject data records whose policy_phase does not causally descend from every parent record policy_phase',
+    file: 'crates/replica-kernel/src/causal.rs',
+    before: `                    if p_meta.domain != record.context.domain
+                        || p_meta.object != record.context.object
+                        || !domain.is_ancestor_or_eq(p_meta.policy_phase, phase)
+                    {`,
+    after: `                    if p_meta.domain != record.context.domain
+                        || p_meta.object != record.context.object
+                    {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'causal::tests::verify_and_plan_accept_rejects_policy_phase_older_than_parent_phase',
     ],
   },
 

@@ -21,8 +21,58 @@ use node_substrate::{
     PairingWireReq, PairingWireResp, PhaseSecret, RECOVERY_ALPN, RecordContextV1, RecordPayloadV1,
     RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp, RetentionRef, SignedRecordV1, SpaceId,
     StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
-    WireValue, WritePolicy,
+    WireValue, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
 };
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors DomainControlRecordV1::sign_with_seal_commit_and_key_dist"
+)]
+fn sign_rotating_control(
+    domain: AccessDomainId,
+    parents: BoundedCanonicalSet<
+        node_substrate::DomainControlId,
+        { node_substrate::MAX_DOMAIN_CONTROL_PARENTS },
+    >,
+    depth: u64,
+    owner_epoch: u64,
+    parent_control_anchor: Option<node_substrate::DomainControlId>,
+    op: DomainControlOp,
+    history_seal: Option<HistorySealV1>,
+    secret: &PhaseSecret,
+    recipients: &[&DeviceIdentity],
+    signer: &DeviceIdentity,
+    eph_tag: u8,
+) -> DomainControlRecordV1 {
+    let commit = derive_phase_secret_commit(domain, secret);
+    let recip_pairs: Vec<_> = recipients
+        .iter()
+        .map(|d| (d.device_ref(), d.hpke_public_key()))
+        .collect();
+    let sealed = seal_sharded_key_distribution(
+        domain,
+        derive_parents_digest(parents.as_slice()),
+        owner_epoch,
+        secret,
+        commit,
+        &recip_pairs,
+        || [eph_tag; 32],
+    )
+    .expect("seal test key dist");
+    DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+        domain,
+        parents,
+        depth,
+        owner_epoch,
+        parent_control_anchor,
+        op,
+        history_seal,
+        Some(commit),
+        Some(sealed.payload),
+        signer,
+    )
+}
 use peer_fabric::{
     AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
     EphemeralPublishRequest, EphemeralTarget, FabricEvent, FabricFacade, FabricNode, GossipFrameV1,
@@ -2138,7 +2188,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         // Sovereign Owner rotates & seals c0..=c1 with HistorySeal({r0, r_in}), excluding r_out.
         let seal_set =
             BoundedCanonicalSet::try_new(vec![r0.record_id(), r_in.record_id()]).expect("seal");
-        let c_seal = DomainControlRecordV1::sign_with_seal(
+        let c_seal = sign_rotating_control(
             c_dom,
             BoundedCanonicalSet::singleton(c1).expect("s"),
             2,
@@ -2146,7 +2196,10 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             Some(p0),
             DomainControlOp::RotatePhase,
             Some(HistorySealV1::Inline(seal_set)),
+            &PhaseSecret::from_bytes([0xD5; 32]),
+            &[&d_parent, &d_mgr, &d_new_owner],
             &d_parent,
+            0xD5,
         );
         let c2 = c_seal.control_id();
 
@@ -2179,7 +2232,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         );
 
         // Parent Owner removes u_mgr from Root p_dom, then transfers Root ownership to u_new_owner (epoch 0 -> 1).
-        let p_rm_mgr = DomainControlRecordV1::sign_with_seal(
+        let p_rm_mgr = sign_rotating_control(
             p_dom,
             BoundedCanonicalSet::singleton(p0).expect("s"),
             1,
@@ -2189,10 +2242,13 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 user: u_mgr.user_id(),
             },
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &PhaseSecret::from_bytes([0xD6; 32]),
+            &[&d_parent, &d_new_owner],
             &d_parent,
+            0xD6,
         );
         let p1 = p_rm_mgr.control_id();
-        let p_transfer = DomainControlRecordV1::sign_with_seal(
+        let p_transfer = sign_rotating_control(
             p_dom,
             BoundedCanonicalSet::singleton(p1).expect("s"),
             2,
@@ -2202,7 +2258,10 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 new_owner: u_new_owner.user_id(),
             },
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &PhaseSecret::from_bytes([0xD7; 32]),
+            &[&d_parent, &d_new_owner],
             &d_parent,
+            0xD7,
         );
         let p2 = p_transfer.control_id();
 
@@ -2243,7 +2302,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
         );
         // New parent Owner u_new_owner advances child parent anchor to p2 (owner_epoch = 1),
         // atomically inheriting child sovereignty AND stripping parent-revoked u_mgr!
-        let c_advance = DomainControlRecordV1::sign_with_seal(
+        let c_advance = sign_rotating_control(
             c_dom,
             BoundedCanonicalSet::singleton(c2).expect("s"),
             3,
@@ -2251,7 +2310,10 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             Some(p2),
             DomainControlOp::AdvanceParentAnchor,
             Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+            &PhaseSecret::from_bytes([0xD8; 32]),
+            &[&d_parent, &d_new_owner],
             &d_new_owner,
+            0xD8,
         );
 
         // Replica 1: admits r_out BEFORE c_seal arrives -> retroactive seal eviction.
@@ -2716,7 +2778,7 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
 
     // 3. Owner RemoveMember racing concurrently at depth=1 (sealing {r_owner}) deterministically
     //    preempts Manager's entire concurrent branch (invalidating gid and retroactively evicting r_mgr)!
-    let owner_rm_d1 = DomainControlRecordV1::sign_with_seal(
+    let owner_rm_d1 = sign_rotating_control(
         dom,
         BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
@@ -2728,7 +2790,10 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
         Some(HistorySealV1::Inline(
             BoundedCanonicalSet::singleton(r_owner.record_id()).expect("s"),
         )),
+        &PhaseSecret::from_bytes([0xE1; 32]),
+        &[&owner_d, &peer_mgr_d],
         &owner_d,
+        0xE1,
     );
     let _ = node
         .apply_domain_control(owner_rm_d1.clone())
@@ -2760,7 +2825,7 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
     // 4. Reverse order on a second replica: Owner RemoveMember arrives FIRST, then a concurrent
     //    rogue Manager branch carrying an EMPTY HistorySeal arrives alongside c1_mgr.
     //    The preempted rogue Manager seal MUST NOT wipe r_owner, and r_mgr MUST be rejected!
-    let rogue_empty_seal = DomainControlRecordV1::sign_with_seal(
+    let rogue_empty_seal = sign_rotating_control(
         dom,
         BoundedCanonicalSet::singleton(c0).expect("s"),
         1,
@@ -2768,7 +2833,10 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
         None,
         DomainControlOp::RotatePhase,
         Some(HistorySealV1::Inline(BoundedCanonicalSet::default())),
+        &PhaseSecret::from_bytes([0xE2; 32]),
+        &[&owner_d, &mgr_d, &peer_mgr_d],
         &mgr_d,
+        0xE2,
     );
     let node_rev = LocalNode::boot_from_store(
         owner_d.clone(),

@@ -1874,6 +1874,7 @@ pub fn verify_and_plan_accept(
                 if let Some(p_meta) = view.parent_metas.get(&p) {
                     if p_meta.domain != record.context.domain
                         || p_meta.object != record.context.object
+                        || !domain.is_ancestor_or_eq(p_meta.policy_phase, phase)
                     {
                         return AcceptPlan::Rejected {
                             record_id,
@@ -2368,5 +2369,171 @@ mod tests {
             ObjectHeadStateV1::from_canonical_bytes(&hbytes).expect("decode head"),
             head
         );
+    }
+
+    #[test]
+    fn verify_and_plan_accept_rejects_policy_phase_older_than_parent_phase() {
+        let owner = UserIdentity::from_seed([0x61; 32]);
+        let owner_d = DeviceIdentity::from_seed(owner.user_id(), [0x62; 32]);
+        let uc = UserControlRecordV1::sign_genesis(
+            &owner,
+            UserControlOp::AuthorizeDevice {
+                device: owner_d.device_id(),
+                hpke_pubkey: owner_d.hpke_public_key(),
+            },
+        );
+        let mut u_state = UserControlState::default();
+        u_state.apply(uc).expect("uc");
+        let users = BTreeMap::from([(owner.user_id(), u_state)]);
+
+        let dom_id = AccessDomainId::from_bytes([0x63; 32]);
+        let dc0 = DomainControlRecordV1::sign(
+            dom_id,
+            BoundedCanonicalSet::empty(),
+            0,
+            0,
+            None,
+            DomainControlOp::Genesis {
+                spec: DomainGenesisV1 {
+                    domain: dom_id,
+                    topology: DomainTopology::Root,
+                    founder: owner.user_id(),
+                },
+                initial_members: BTreeMap::new(),
+            },
+            &owner_d,
+        );
+        let phase0 = dc0.control_id();
+        let mut domain = DomainState::from_genesis(dc0, &users, None).expect("gen");
+        // Advance control DAG with a non-sealing metadata op so phase0 remains unsealed.
+        let dc1 = DomainControlRecordV1::sign(
+            dom_id,
+            BoundedCanonicalSet::singleton(phase0).expect("p"),
+            1,
+            0,
+            None,
+            DomainControlOp::SetDomainMeta {
+                label: Some("v2".into()),
+                app_tag: None,
+            },
+            &owner_d,
+        );
+        let phase1 = dc1.control_id();
+        domain.apply_control(dc1, &users, None).expect("dc1");
+
+        let sec = PhaseSecret::from_bytes([0x64; 32]);
+        let spec = ObjectGenesisV1 {
+            type_id: TypeId::new("core.file@1").expect("tid"),
+            write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+            dag_policy: DagPolicy::mergeable(8).expect("dag"),
+            flags: ObjectFlags::NONE,
+            creator_user: owner.user_id(),
+            creation_nonce: [0x65; 32],
+            initial_content_root: None,
+        };
+        let oid = spec.derive_object_id(dom_id);
+        let r0 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom_id,
+                object: oid,
+                author: owner_d.device_ref(),
+                policy_phase: phase0,
+                parents: BoundedCanonicalSet::empty(),
+            },
+            &RecordPlaintextV1::genesis(
+                StorageEpoch(1),
+                spec.clone(),
+                None,
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt0"),
+            &sec,
+            ObjectNonce::from_bytes([1; 24]),
+            &owner_d,
+        )
+        .expect("r0");
+        let r1 = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom_id,
+                object: oid,
+                author: owner_d.device_ref(),
+                policy_phase: phase1,
+                parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("p"),
+            },
+            &RecordPlaintextV1::append(
+                StorageEpoch(1),
+                None,
+                RecordPayloadV1::Inline(InlinePayload::from_slice(b"at-phase1").expect("in")),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt1"),
+            &sec,
+            ObjectNonce::from_bytes([2; 24]),
+            &owner_d,
+        )
+        .expect("r1");
+        // Malicious child record cites `r1` (at `phase1`) as parent while claiming older `phase0`!
+        let r2_inverted = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: dom_id,
+                object: oid,
+                author: owner_d.device_ref(),
+                policy_phase: phase0,
+                parents: BoundedCanonicalSet::singleton(r1.record_id()).expect("p"),
+            },
+            &RecordPlaintextV1::append(
+                StorageEpoch(1),
+                None,
+                RecordPayloadV1::Inline(InlinePayload::from_slice(b"inverted").expect("in")),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt2"),
+            &sec,
+            ObjectNonce::from_bytes([3; 24]),
+            &owner_d,
+        )
+        .expect("r2");
+
+        let head = ObjectHeadStateV1 {
+            domain: dom_id,
+            object: oid,
+            genesis: spec,
+            genesis_record_ids: BTreeSet::from([r0.record_id()]),
+            tips: BTreeSet::from([r1.record_id()]),
+            active_refs: BTreeMap::from([((RefScope::Object, r1.record_id()), Vec::new())]),
+            admitted_count: 2,
+        };
+        let r1_meta = RecordMetaV1 {
+            record_id: r1.record_id(),
+            domain: dom_id,
+            object: oid,
+            author: owner_d.device_ref(),
+            policy_phase: phase1,
+            scope: RefScope::Object,
+            causal_height: 1,
+            is_genesis: false,
+            parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("p"),
+            same_domain_refs: Vec::new(),
+        };
+        let parent_states = BTreeMap::from([(r1.record_id(), RecordAdmissionState::Admitted)]);
+        let parent_metas = BTreeMap::from([(r1.record_id(), r1_meta)]);
+        let view = AdmissionContextView {
+            domain: Some(&domain),
+            parent_domain: None,
+            author_user: users.get(&owner.user_id()),
+            phase_secret: Some(&sec),
+            object_head: Some(&head),
+            existing_record_state: None,
+            parent_states: &parent_states,
+            parent_metas: &parent_metas,
+        };
+        let plan = verify_and_plan_accept(&view, r2_inverted, AdmissionOrigin::Remote);
+        assert!(matches!(
+            plan,
+            AcceptPlan::Rejected {
+                err: KernelError::InvalidBodyForParents,
+                ..
+            }
+        ));
     }
 }
