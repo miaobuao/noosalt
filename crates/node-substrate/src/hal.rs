@@ -22,6 +22,7 @@ pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum HalError {
     Net(String),
     Store(String),
+    DiskFull(String),
     Corrupt(String),
     Busy(String),
     Key(String),
@@ -212,6 +213,40 @@ impl KvPage {
     }
 }
 
+/// Ordered blob chunk scan page: `next_cursor` is derived solely from `entries.last()` when
+/// `has_more`, making empty pages with dangling cursors unrepresentable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobChunkPage {
+    entries: Vec<(BlobChunkId, u64)>,
+    next_cursor: Option<BlobChunkId>,
+}
+
+impl BlobChunkPage {
+    pub fn new(entries: Vec<(BlobChunkId, u64)>, has_more: bool) -> Self {
+        let next_cursor = if has_more {
+            entries.last().map(|(id, _)| *id)
+        } else {
+            None
+        };
+        Self {
+            entries,
+            next_cursor,
+        }
+    }
+
+    pub fn entries(&self) -> &[(BlobChunkId, u64)] {
+        &self.entries
+    }
+
+    pub fn next_cursor(&self) -> Option<BlobChunkId> {
+        self.next_cursor
+    }
+
+    pub fn into_parts(self) -> (Vec<(BlobChunkId, u64)>, Option<BlobChunkId>) {
+        (self.entries, self.next_cursor)
+    }
+}
+
 /// 2. Domain-agnostic transactional ordered KV + flat content-addressed Blob chunk store.
 pub trait RawStorePort: Send + Sync {
     fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>>;
@@ -311,6 +346,44 @@ pub trait RawStorePort: Send + Sync {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Paginated enumeration of stored blob chunks `(id, physical_byte_len)` strictly greater than
+    /// `cursor` in ascending `BlobChunkId` order.
+    fn list_blob_chunks_page(
+        &self,
+        cursor: Option<BlobChunkId>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<BlobChunkPage, HalError>> {
+        Box::pin(async move {
+            let mut all = self.list_blob_chunk_sizes().await?;
+            all.sort_unstable_by_key(|(id, _)| *id);
+            let max = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+            let mut entries = Vec::new();
+            let mut has_more = false;
+            for (id, sz) in all {
+                if let Some(after) = cursor
+                    && id <= after
+                {
+                    continue;
+                }
+                if entries.len() < max {
+                    entries.push((id, sz));
+                } else {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok(BlobChunkPage::new(entries, has_more))
+        })
+    }
+
+    /// O(1) probe reporting whether at least one blob chunk exists in storage.
+    fn has_any_blob_chunks(&self) -> HalFuture<'_, Result<bool, HalError>> {
+        Box::pin(async move {
+            let page = self.list_blob_chunks_page(None, NonZeroU32::MIN).await?;
+            Ok(!page.entries().is_empty())
         })
     }
 

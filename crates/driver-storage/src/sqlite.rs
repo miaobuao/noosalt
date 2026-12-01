@@ -9,7 +9,7 @@
 //!   `PRAGMA checkpoint_fullfsync=ON`, `PRAGMA trusted_schema=OFF`.
 //! - `flush_durable()` fails closed on any non-`NotFound` WAL open/sync error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -25,6 +25,8 @@ use node_substrate::hal::{
     storage_gate_error_to_hal,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+
+use crate::fs_blobs::FsBlobStore;
 
 const APPLICATION_ID: u32 = 0x5350_4B4E; // "SPKN" (Space Kernel Substrate v1)
 const SCHEMA_USER_VERSION: u32 = 1;
@@ -117,13 +119,19 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-/// Domain-agnostic Native SQLite WAL transactional KV + flat opaque Blob chunk store.
+enum BlobBacking {
+    Disk(FsBlobStore),
+    Memory(Mutex<BTreeMap<BlobChunkId, Bytes>>),
+}
+
+/// Domain-agnostic Native SQLite WAL transactional KV + content-addressed filesystem Blob store.
 pub struct SqliteRawStore {
     inner: Mutex<SqliteInner>,
+    blobs: BlobBacking,
 }
 
 impl SqliteRawStore {
-    /// Opens or creates a durable WAL SQLite store inside `dir_path` (creates directory if needed).
+    /// Opens or creates a durable WAL SQLite KV store + content-addressed `blobs/` store inside `dir_path`.
     pub fn open(dir_path: impl AsRef<Path>) -> Result<Self, HalError> {
         let dir = dir_path.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)
@@ -152,6 +160,7 @@ impl SqliteRawStore {
         )
         .map_err(map_sql_err)?;
         configure_connection(&mut conn, true)?;
+        let blobs = FsBlobStore::open(&dir)?;
         #[cfg(unix)]
         {
             for suffix in ["-wal", "-shm"] {
@@ -179,6 +188,7 @@ impl SqliteRawStore {
                     _lock: lock,
                 },
             }),
+            blobs: BlobBacking::Disk(blobs),
         })
     }
 
@@ -191,6 +201,7 @@ impl SqliteRawStore {
                 conn,
                 backing: SqliteBacking::InMemory,
             }),
+            blobs: BlobBacking::Memory(Mutex::new(BTreeMap::new())),
         })
     }
 }
@@ -222,30 +233,10 @@ fn ensure_private_regular_file(path: &Path, create_if_missing: bool) -> Result<(
     Ok(())
 }
 
-fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(), HalError> {
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(map_sql_err)?;
-
-    let app_id: u32 = conn
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .map_err(map_sql_err)?;
-    let user_ver: u32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(map_sql_err)?;
-
-    if app_id == 0 && user_ver == 0 {
-        let pre_objects: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
-            .map_err(map_sql_err)?;
-        if pre_objects == 0 {
-            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
-                .map_err(map_sql_err)?;
-        }
-    }
-
+fn apply_runtime_pragmas(conn: &mut Connection, durable_disk: bool) -> Result<(), HalError> {
     if durable_disk {
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+        #[cfg(not(target_pointer_width = "32"))]
+        let pragmas = "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              PRAGMA fullfsync=ON;
              PRAGMA checkpoint_fullfsync=ON;
@@ -254,9 +245,18 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
              PRAGMA temp_store=MEMORY;
              PRAGMA trusted_schema=OFF;
              PRAGMA cache_size=-32768;
-             PRAGMA mmap_size=268435456;",
-        )
-        .map_err(map_sql_err)?;
+             PRAGMA mmap_size=268435456;";
+        #[cfg(target_pointer_width = "32")]
+        let pragmas = "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA fullfsync=ON;
+             PRAGMA checkpoint_fullfsync=ON;
+             PRAGMA wal_autocheckpoint=4000;
+             PRAGMA journal_size_limit=33554432;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA trusted_schema=OFF;
+             PRAGMA cache_size=-32768;";
+        conn.execute_batch(pragmas).map_err(map_sql_err)?;
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(map_sql_err)?;
@@ -272,15 +272,24 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
         conn.execute_batch("PRAGMA trusted_schema=OFF;")
             .map_err(map_sql_err)?;
     }
+    Ok(())
+}
+
+fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(), HalError> {
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(map_sql_err)?;
+
+    // Zero-write read-only header inspection FIRST: never toggle WAL mode or write any bytes
+    // before verifying `application_id` and `user_version` against the linear storage gate!
+    let app_id: u32 = conn
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .map_err(map_sql_err)?;
+    let user_ver: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sql_err)?;
 
     if app_id == 0 && user_ver == 0 {
-        // Atomic schema bootstrap inside a single IMMEDIATE transaction so a crash can never
-        // leave `user_version = 1` without `kv_store` and `blob_chunks`, and foreign non-empty
-        // SQLite databases (whose default application_id/user_version are 0) are rejected fail-closed.
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        let existing_objects: i64 = tx
+        let existing_objects: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
             .map_err(map_sql_err)?;
         let is_empty = existing_objects == 0;
@@ -292,6 +301,14 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
                 "unexpected SQLite bootstrap gate state".into(),
             ));
         };
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
+            .map_err(map_sql_err)?;
+        apply_runtime_pragmas(conn, durable_disk)?;
+        // Atomic schema bootstrap inside a single IMMEDIATE transaction so a crash can never
+        // leave `user_version = 1` without `kv_store`.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
         tx.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS kv_store (
                  ns_kind INTEGER NOT NULL,
@@ -300,14 +317,6 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
                  value BLOB NOT NULL,
                  PRIMARY KEY (ns_kind, ns_bucket, key)
              ) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS blob_chunks (
-                 id INTEGER PRIMARY KEY,
-                 chunk_id BLOB NOT NULL UNIQUE,
-                 byte_len INTEGER NOT NULL DEFAULT 0,
-                 data BLOB NOT NULL
-             );
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_blob_chunks_id_len
-                 ON blob_chunks(chunk_id, byte_len);
              PRAGMA application_id = {APPLICATION_ID};
              PRAGMA user_version = {SCHEMA_USER_VERSION};"
         ))
@@ -321,7 +330,9 @@ fn configure_connection(conn: &mut Connection, durable_disk: bool) -> Result<(),
         match evaluate_numeric_storage_gate(Some(u64::from(user_ver)), false, STORAGE_VERSION_V1)
             .map_err(|err| storage_gate_error_to_hal("sqlite store", err))?
         {
-            StorageGateAction::Ready => {}
+            StorageGateAction::Ready => {
+                apply_runtime_pragmas(conn, durable_disk)?;
+            }
             StorageGateAction::Bootstrap(_) | StorageGateAction::Upgrade { .. } => {
                 return Err(HalError::Corrupt(format!(
                     "unsupported SQLite user_version={user_ver} (expected {STORAGE_VERSION_V1})"
@@ -355,6 +366,9 @@ fn map_sql_err(err: rusqlite::Error) -> HalError {
             }
             ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {
                 return HalError::Corrupt(format!("sqlite corrupt: {err}"));
+            }
+            ErrorCode::DiskFull => {
+                return HalError::DiskFull(format!("sqlite disk full: {err}"));
             }
             _ => {}
         }
@@ -740,23 +754,7 @@ impl RawStorePort for SqliteRawStore {
     }
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
-        Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let byte_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-            let mut stmt = guard
-                .conn
-                .prepare(
-                    "INSERT INTO blob_chunks (chunk_id, byte_len, data) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(chunk_id) DO UPDATE SET byte_len = excluded.byte_len, data = excluded.data",
-                )
-                .map_err(map_sql_err)?;
-            stmt.execute(params![id.as_bytes().as_slice(), byte_len, bytes.as_ref()])
-                .map_err(map_sql_err)?;
-            Ok(())
-        })
+        self.put_blob_chunks(vec![(id, bytes)])
     }
 
     fn put_blob_chunks(
@@ -767,56 +765,32 @@ impl RawStorePort for SqliteRawStore {
             if chunks.is_empty() {
                 return Ok(());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "INSERT INTO blob_chunks (chunk_id, byte_len, data) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(chunk_id) DO UPDATE SET byte_len = excluded.byte_len, data = excluded.data",
-                    )
-                    .map_err(map_sql_err)?;
-                for (id, bytes) in chunks {
-                    let byte_len = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-                    stmt.execute(params![id.as_bytes().as_slice(), byte_len, bytes.as_ref()])
-                        .map_err(map_sql_err)?;
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.put_chunks(&chunks),
+                BlobBacking::Memory(mem) => {
+                    let mut guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    for (id, bytes) in chunks {
+                        guard.insert(id, bytes);
+                    }
+                    Ok(())
                 }
             }
-            if let Err(err) = tx.commit() {
-                if let SqliteBacking::DurableDisk {
-                    force_next_wal_sync,
-                    ..
-                } = &mut guard.backing
-                {
-                    *force_next_wal_sync = true;
-                }
-                return Err(map_sql_err(err));
-            }
-            Ok(())
         })
     }
 
     fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
         Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let mut stmt = guard
-                .conn
-                .prepare("SELECT data FROM blob_chunks WHERE chunk_id = ?1")
-                .map_err(map_sql_err)?;
-            let val: Option<Vec<u8>> = stmt
-                .query_row(params![id.as_bytes().as_slice()], |row| row.get(0))
-                .optional()
-                .map_err(map_sql_err)?;
-            Ok(val.map(Bytes::from))
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.get_chunk(id),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    Ok(guard.get(&id).cloned())
+                }
+            }
         })
     }
 
@@ -829,34 +803,18 @@ impl RawStorePort for SqliteRawStore {
             if ids_owned.is_empty() {
                 return Ok(BTreeSet::new());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(map_sql_err)?;
-            let mut present = BTreeSet::new();
-            {
-                let mut stmt = tx
-                    .prepare("SELECT 1 FROM blob_chunks WHERE chunk_id = ?1")
-                    .map_err(map_sql_err)?;
-                for id in ids_owned {
-                    let exists = stmt
-                        .query_row(params![id.as_bytes().as_slice()], |row| {
-                            row.get::<_, i64>(0)
-                        })
-                        .optional()
-                        .map_err(map_sql_err)?
-                        .is_some();
-                    if exists {
-                        present.insert(id);
-                    }
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.has_chunks(&ids_owned),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    Ok(ids_owned
+                        .into_iter()
+                        .filter(|id| guard.contains_key(id))
+                        .collect())
                 }
             }
-            tx.commit().map_err(map_sql_err)?;
-            Ok(present)
         })
     }
 
@@ -866,107 +824,94 @@ impl RawStorePort for SqliteRawStore {
             if ids_owned.is_empty() {
                 return Ok(());
             }
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let tx = guard
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_sql_err)?;
-            {
-                let mut stmt = tx
-                    .prepare("DELETE FROM blob_chunks WHERE chunk_id = ?1")
-                    .map_err(map_sql_err)?;
-                for id in ids_owned {
-                    stmt.execute(params![id.as_bytes().as_slice()])
-                        .map_err(map_sql_err)?;
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.delete_chunks(&ids_owned),
+                BlobBacking::Memory(mem) => {
+                    let mut guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    for id in ids_owned {
+                        guard.remove(&id);
+                    }
+                    Ok(())
                 }
             }
-            tx.commit().map_err(map_sql_err)?;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort incremental page reclamation after blob chunk deletion"
-            )]
-            let _ = guard.conn.execute_batch("PRAGMA incremental_vacuum(64);");
-            Ok(())
         })
     }
 
     fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
         Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let mut stmt = guard
-                .conn
-                .prepare("SELECT chunk_id FROM blob_chunks ORDER BY chunk_id ASC")
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                let raw = r.map_err(map_sql_err)?;
-                let arr: [u8; 32] = raw
-                    .try_into()
-                    .map_err(|_| HalError::Corrupt("corrupt 32B chunk_id in blob_chunks".into()))?;
-                out.push(BlobChunkId::from_bytes(arr));
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.list_all_ids(),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    Ok(guard.keys().copied().collect())
+                }
             }
-            Ok(out)
         })
     }
 
     fn list_blob_chunk_sizes(&self) -> HalFuture<'_, Result<Vec<(BlobChunkId, u64)>, HalError>> {
         Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| HalError::Store("sqlite lock poisoned".into()))?;
-            let mut stmt = guard
-                .conn
-                .prepare("SELECT chunk_id, byte_len FROM blob_chunks ORDER BY chunk_id ASC")
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            let mut zero_len_indices = Vec::new();
-            for r in rows {
-                let (raw, blen) = r.map_err(map_sql_err)?;
-                let arr: [u8; 32] = raw
-                    .try_into()
-                    .map_err(|_| HalError::Corrupt("corrupt 32B chunk_id in blob_chunks".into()))?;
-                let cid = BlobChunkId::from_bytes(arr);
-                let size = u64::try_from(blen).unwrap_or(0);
-                if size == 0 {
-                    zero_len_indices.push(out.len());
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.list_all_sizes(),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    Ok(guard
+                        .iter()
+                        .map(|(&id, bytes)| (id, bytes.len() as u64))
+                        .collect())
                 }
-                out.push((cid, size));
             }
-            drop(stmt);
-            if !zero_len_indices.is_empty() {
-                let mut len_stmt = guard
-                    .conn
-                    .prepare("SELECT length(data) FROM blob_chunks WHERE chunk_id = ?1")
-                    .map_err(map_sql_err)?;
-                for idx in zero_len_indices {
-                    if let Some((cid, sz)) = out.get_mut(idx)
-                        && let Some(actual) = len_stmt
-                            .query_row(params![cid.as_bytes().as_slice()], |row| {
-                                row.get::<_, i64>(0)
-                            })
-                            .optional()
-                            .map_err(map_sql_err)?
-                    {
-                        *sz = u64::try_from(actual).unwrap_or(0);
+        })
+    }
+
+    fn list_blob_chunks_page(
+        &self,
+        cursor: Option<BlobChunkId>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<node_substrate::hal::BlobChunkPage, HalError>> {
+        Box::pin(async move {
+            match &self.blobs {
+                BlobBacking::Disk(fs) => fs.list_page(cursor, limit),
+                BlobBacking::Memory(mem) => {
+                    let guard = mem
+                        .lock()
+                        .map_err(|_| HalError::Store("memory blob lock poisoned".into()))?;
+                    let max = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                    let mut entries = Vec::with_capacity(max.min(guard.len()));
+                    let mut has_more = false;
+                    let iter: Box<dyn Iterator<Item = (&BlobChunkId, &Bytes)>> = match cursor {
+                        Some(after) => Box::new(
+                            guard.range((
+                                std::ops::Bound::Excluded(after),
+                                std::ops::Bound::Unbounded,
+                            )),
+                        ),
+                        None => Box::new(guard.iter()),
+                    };
+                    for (&id, bytes) in iter {
+                        if entries.len() < max {
+                            entries.push((id, bytes.len() as u64));
+                        } else {
+                            has_more = true;
+                            break;
+                        }
                     }
+                    Ok(node_substrate::hal::BlobChunkPage::new(entries, has_more))
                 }
             }
-            Ok(out)
+        })
+    }
+
+    fn has_any_blob_chunks(&self) -> HalFuture<'_, Result<bool, HalError>> {
+        Box::pin(async move {
+            let page = self.list_blob_chunks_page(None, NonZeroU32::MIN).await?;
+            Ok(!page.entries().is_empty())
         })
     }
 

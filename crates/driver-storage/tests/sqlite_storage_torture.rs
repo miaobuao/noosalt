@@ -438,7 +438,7 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 5. Corrupt non-32-byte chunk_id row MUST return Err fail-closed (zero panic)!
+    // 5. Corrupt non-64-hex blob filename MUST return Err(Corrupt) fail-closed (zero panic)!
     {
         let dir = fresh_temp_dir("corrupt-chunk-id");
         {
@@ -446,19 +446,126 @@ async fn sqlite_corruption_foreign_db_and_truncated_wal_torture() {
             store.flush_durable().await.expect("flush");
         }
         {
-            let conn = rusqlite::Connection::open(dir.join("substrate.sqlite3")).expect("raw");
-            conn.execute(
-                "INSERT INTO blob_chunks (chunk_id, data) VALUES (?1, ?2)",
-                rusqlite::params![&[1u8, 2, 3][..], &b"bad"[..]],
-            )
-            .expect("insert corrupt row");
+            let bad_shard = dir.join("blobs").join("01").join("02");
+            std::fs::create_dir_all(&bad_shard).expect("mkdir shard");
+            std::fs::write(bad_shard.join("0102bad"), b"bad").expect("write corrupt chunk file");
         }
         let store = SqliteRawStore::open(&dir).expect("reopen");
         assert!(
-            store.list_blob_chunk_ids().await.is_err(),
-            "corrupt chunk_id length must fail closed instead of panicking"
+            matches!(store.list_blob_chunk_ids().await, Err(HalError::Corrupt(_))),
+            "corrupt chunk filename must fail closed with Corrupt instead of panicking"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 6. Zero-write version gate: opening a user_version=2 non-WAL DB leaves file untouched & no -wal created.
+    {
+        let dir = fresh_temp_dir("zero-write-v2");
+        let db_path = dir.join("substrate.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 PRAGMA application_id = 0x53504B4E;
+                 PRAGMA user_version = 2;
+                 CREATE TABLE future_v2 (k BLOB PRIMARY KEY);",
+            )
+            .expect("seed v2");
+        }
+        let before_bytes = std::fs::read(&db_path).expect("read v2 before");
+        let err = SqliteRawStore::open(&dir);
+        assert!(
+            matches!(err, Err(HalError::VersionTooNew { .. })),
+            "user_version=2 must report VersionTooNew"
+        );
+        let after_bytes = std::fs::read(&db_path).expect("read v2 after");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "rejecting user_version=2 MUST NOT modify a single byte of the DB file"
+        );
+        assert!(
+            !dir.join("substrate.sqlite3-wal").exists(),
+            "rejecting user_version=2 MUST NOT create a WAL sidecar"
+        );
+        assert!(
+            !dir.join("blobs").exists(),
+            "rejecting user_version=2 MUST NOT create blobs/ directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 7. Paginated blob listing + stale `.tmp.` sweep on open.
+    {
+        let dir = fresh_temp_dir("blob-pages-and-tmp");
+        let ids: Vec<BlobChunkId> = [0x00u8, 0x01, 0x01, 0x7F, 0xFE, 0xFF]
+            .into_iter()
+            .enumerate()
+            .map(|(i, b0)| {
+                let mut raw = [b0; 32];
+                raw[1] = u8::try_from(i).expect("u8");
+                raw[31] = u8::try_from(i).expect("u8");
+                BlobChunkId::from_bytes(raw)
+            })
+            .collect();
+        {
+            let store = SqliteRawStore::open(&dir).expect("open");
+            let batch: Vec<(BlobChunkId, Bytes)> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, Bytes::from(vec![0xAB; 16 + i])))
+                .collect();
+            store.put_blob_chunks(batch).await.expect("put chunks");
+            // Plant a crash-orphaned staging temp file inside shard 00/00.
+            let stale_tmp = dir
+                .join("blobs")
+                .join("00")
+                .join("00")
+                .join(".000000.tmp.999.1");
+            std::fs::write(&stale_tmp, b"partial-crash").expect("write stale tmp");
+            assert!(stale_tmp.exists());
+        }
+        let reopened = SqliteRawStore::open(&dir).expect("reopen sweeps tmp");
+        assert!(
+            !dir.join("blobs")
+                .join("00")
+                .join("00")
+                .join(".000000.tmp.999.1")
+                .exists(),
+            "reopen must sweep stale staging temp files"
+        );
+        assert!(reopened.has_any_blob_chunks().await.expect("has_any"));
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        let page_limit = NonZeroU32::new(2).expect("nz");
+        loop {
+            let page = reopened
+                .list_blob_chunks_page(cursor, page_limit)
+                .await
+                .expect("page");
+            let (entries, next) = page.into_parts();
+            assert!(entries.len() <= 2);
+            paged.extend(entries);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        let all = reopened.list_blob_chunk_sizes().await.expect("all sizes");
+        assert_eq!(paged, all, "paginated blob listing must match full scan");
+        assert_eq!(paged.len(), ids.len());
+
+        // Deleting all chunks must immediately delete physical files and report has_any == false.
+        reopened.delete_blob_chunks(&ids).await.expect("del all");
+        assert!(!reopened.has_any_blob_chunks().await.expect("empty"));
+        for id in &ids {
+            let h = hex::encode(id.as_bytes());
+            assert!(
+                !dir.join("blobs").join(&h[0..2]).join(&h[2..4]).join(&h).exists(),
+                "deleted blob file must be unlinked from filesystem immediately"
+            );
+        }
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

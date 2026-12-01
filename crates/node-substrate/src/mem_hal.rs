@@ -720,6 +720,49 @@ impl RawStorePort for InMemoryRawStore {
                 .collect())
         })
     }
+
+    fn list_blob_chunks_page(
+        &self,
+        cursor: Option<BlobChunkId>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<crate::hal::BlobChunkPage, HalError>> {
+        Box::pin(async move {
+            let st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            let max = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+            let mut entries = Vec::with_capacity(max.min(st.live.blobs.len()));
+            let mut has_more = false;
+            let iter: Box<dyn Iterator<Item = (&BlobChunkId, &Bytes)>> = match cursor {
+                Some(after) => Box::new(
+                    st.live
+                        .blobs
+                        .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
+                ),
+                None => Box::new(st.live.blobs.iter()),
+            };
+            for (&id, bytes) in iter {
+                if entries.len() < max {
+                    entries.push((id, bytes.len() as u64));
+                } else {
+                    has_more = true;
+                    break;
+                }
+            }
+            Ok(crate::hal::BlobChunkPage::new(entries, has_more))
+        })
+    }
+
+    fn has_any_blob_chunks(&self) -> HalFuture<'_, Result<bool, HalError>> {
+        Box::pin(async move {
+            let st = self
+                .inner
+                .lock()
+                .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            Ok(!st.live.blobs.is_empty())
+        })
+    }
 }
 
 // ==================== In-Memory KeyPort & DeterministicEnv ====================
