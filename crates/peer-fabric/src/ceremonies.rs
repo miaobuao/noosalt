@@ -232,6 +232,109 @@ const PAIRING_OFFER_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_SEEN_POLL_NONCES: usize = 256;
 const MAX_PERSISTED_INVITATION_SECRETS: usize = 512;
 const SEALED_INVITATION_SECRETS_KV_KEY: &[u8] = b"fabric/ceremonies/issued_invitation_secrets/v1";
+const MAX_INLINE_BOOTSTRAP_DOMAIN_CONTROLS: usize = 64;
+const MAX_INLINE_BOOTSTRAP_PHASE_SECRETS: usize = 32;
+const MAX_INLINE_BOOTSTRAP_TOTAL_CONTROLS: usize = 512;
+const INVITATION_PAGE_ITEMS: usize = 256;
+const MAX_INVITATION_PAGES: usize = 128;
+
+fn is_non_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // RFC 6598 CGNAT 100.64.0.0/10
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // RFC 2544 benchmarking
+        || o[0] >= 240 // Reserved / Class E
+}
+
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ipv4(v4);
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+        }
+    }
+}
+
+fn is_public_relay_url(raw: &str) -> bool {
+    let rest = if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return !is_non_global_ip(ip);
+    }
+    true
+}
+
+/// Strips private/LAN/link-local/CGNAT/ULA IP addresses across ALL external ceremony exchange
+/// exits (`pairing`, `invitation`, `recovery`). Loopback addresses are retained ONLY when no
+/// public relay or globally routable direct address exists (e.g. local `--no-relay` loopback runs).
+pub(crate) fn sanitize_ceremony_addrs(addrs: Vec<String>) -> Vec<String> {
+    let mut public = Vec::new();
+    let mut loopback_only = Vec::new();
+    for raw in addrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            continue;
+        }
+        if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+            if sock.port() == 0 {
+                continue;
+            }
+            if !is_non_global_ip(sock.ip()) {
+                if !public.iter().any(|s| s == trimmed) {
+                    public.push(trimmed.to_owned());
+                }
+            } else if sock.ip().is_loopback() && !loopback_only.iter().any(|s| s == trimmed) {
+                loopback_only.push(trimmed.to_owned());
+            }
+        } else if is_public_relay_url(trimmed) && !public.iter().any(|s| s == trimmed) {
+            public.push(trimmed.to_owned());
+        }
+    }
+    if !public.is_empty() {
+        public
+    } else {
+        loopback_only
+    }
+}
 
 /// Constant-time 32-byte secret equality (avoids short-circuit timing leaks on ceremony secrets).
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -382,23 +485,68 @@ impl FabricNode {
         let mut root_domains = Vec::new();
         let mut child_domains = Vec::new();
         let mut included_domains = Vec::new();
-        for domain in self.node.list_domains()? {
+        let mut total_inline_controls = 0usize;
+        let all_domains = self.node.list_domains()?;
+        // Track parent domains that have active managed children so we keep parent anchors valid.
+        let mut parents_with_children: BTreeSet<AccessDomainId> = BTreeSet::new();
+        for &domain in &all_domains {
+            if self.node.effective_role(domain, for_user)?.is_none() {
+                continue;
+            }
+            if let Some(pid) = self
+                .node
+                .domain_state(domain)?
+                .and_then(|d| d.genesis().parent_domain())
+            {
+                parents_with_children.insert(pid);
+            }
+        }
+        for domain in all_domains {
             if self.node.effective_role(domain, for_user)?.is_none() {
                 continue;
             }
             let ctrls = self.node.domain_control_records(domain)?;
             let secrets = self.node.domain_all_phase_secrets(domain)?;
-            let Ok(bundle) = DomainBootstrapBundle::new(ctrls, secrets) else {
-                continue;
-            };
-            included_domains.push(domain);
-            let is_child = bundle.controls().first().is_some_and(|dc| {
+            let is_child = ctrls.first().is_some_and(|dc| {
                 matches!(
                     &dc.op,
                     DomainControlOp::Genesis { spec, .. }
                         if matches!(spec.topology, DomainTopology::ManagedChild { .. })
                 )
             });
+            let fits_inline = ctrls.len() <= MAX_INLINE_BOOTSTRAP_DOMAIN_CONTROLS
+                && secrets.len() <= MAX_INLINE_BOOTSTRAP_PHASE_SECRETS
+                && total_inline_controls.saturating_add(ctrls.len())
+                    <= MAX_INLINE_BOOTSTRAP_TOTAL_CONTROLS;
+            let (bundle_ctrls, bundle_secrets) = if fits_inline {
+                total_inline_controls = total_inline_controls.saturating_add(ctrls.len());
+                (ctrls, secrets)
+            } else if !is_child && !parents_with_children.contains(&domain) {
+                // Slim bootstrap anchor: emit only Genesis (+ genesis phase secret if known);
+                // `sync_all_domains_with_peer` streams the remaining control history & phase
+                // secrets via paginated `SyncControls` right after adoption.
+                let Some(genesis) = ctrls.into_iter().next() else {
+                    continue;
+                };
+                let gid = genesis.control_id();
+                let mut slim_secrets = BTreeMap::new();
+                if let Some(sec) = secrets.get(&gid) {
+                    slim_secrets.insert(gid, sec.clone());
+                }
+                total_inline_controls = total_inline_controls.saturating_add(1);
+                (vec![genesis], slim_secrets)
+            } else {
+                // Managed child or parent with active children: keep bounded inline set within
+                // decode caps; SyncControls fills any remaining history after adoption.
+                let capped_ctrls: Vec<_> = ctrls.into_iter().take(2048).collect();
+                let capped_secrets: BTreeMap<_, _> = secrets.into_iter().take(512).collect();
+                total_inline_controls = total_inline_controls.saturating_add(capped_ctrls.len());
+                (capped_ctrls, capped_secrets)
+            };
+            let Ok(bundle) = DomainBootstrapBundle::new(bundle_ctrls, bundle_secrets) else {
+                continue;
+            };
+            included_domains.push(domain);
             if is_child {
                 child_domains.push(bundle);
             } else {
@@ -406,21 +554,21 @@ impl FabricNode {
             }
         }
         let mut user_controls = Vec::new();
-        let mut seen_users = BTreeSet::new();
-        if seen_users.insert(for_user) {
-            user_controls.extend(self.node.user_control_records(for_user)?);
-        }
-        for domain in included_domains {
-            for uc in self.node.domain_member_user_controls(domain)? {
-                if seen_users.contains(&uc.user) {
-                    continue;
-                }
+        let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
+        for uc in self.node.user_control_records(for_user)? {
+            if seen_uc_keys.insert((uc.user, uc.seq)) {
                 user_controls.push(uc);
             }
-            // Mark users added from this domain as seen so multi-domain co-members aren't duplicated.
-            if let Some(dom) = self.node.domain_state(domain)? {
-                for u in dom.all_historical_members() {
-                    seen_users.insert(u);
+        }
+        for domain in included_domains {
+            // Send ONLY essential control-chain UCRs (founder, owner, control signers, self);
+            // passive co-members load lazily via paginated SyncControls.
+            for uc in self
+                .node
+                .domain_essential_bootstrap_user_controls(domain, &[for_user])?
+            {
+                if seen_uc_keys.insert((uc.user, uc.seq)) {
+                    user_controls.push(uc);
                 }
             }
         }
@@ -692,20 +840,61 @@ impl FabricNode {
             return Ok(());
         };
         let req = InvitationWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
-        let resp = match self
+        match self
             .process_inbound_invitation_claim(inbound.peer, req)
             .await
         {
-            Ok(admitted) => admitted,
-            Err(err) => InvitationWireResp::Rejected {
-                reason: err.to_string(),
-            },
-        };
-        inbound
-            .stream
-            .send_frame(Bytes::from(resp.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+            Ok((all_ucs, all_dcs, all_secrets)) => {
+                let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
+                let mut u_off = 0usize;
+                let mut d_off = 0usize;
+                let mut s_off = 0usize;
+                loop {
+                    let u_end = u_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_ucs.len());
+                    let d_end = d_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(all_dcs.len());
+                    let s_end = s_off
+                        .saturating_add(INVITATION_PAGE_ITEMS)
+                        .min(secrets_vec.len());
+                    let has_more =
+                        u_end < all_ucs.len() || d_end < all_dcs.len() || s_end < secrets_vec.len();
+                    let page_secrets: BTreeMap<_, _> = secrets_vec[s_off..s_end]
+                        .iter()
+                        .map(|(cid, sec)| (*cid, sec.clone()))
+                        .collect();
+                    let resp = InvitationWireResp::Admitted {
+                        member_user_controls: all_ucs[u_off..u_end].to_vec(),
+                        domain_controls: all_dcs[d_off..d_end].to_vec(),
+                        phase_secrets: page_secrets,
+                        has_more,
+                    };
+                    inbound
+                        .stream
+                        .send_frame(Bytes::from(resp.to_canonical_bytes()))
+                        .await
+                        .map_err(|e| FabricError::Transport(e.to_string()))?;
+                    u_off = u_end;
+                    d_off = d_end;
+                    s_off = s_end;
+                    if !has_more {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                let resp = InvitationWireResp::Rejected {
+                    reason: err.to_string(),
+                };
+                inbound
+                    .stream
+                    .send_frame(Bytes::from(resp.to_canonical_bytes()))
+                    .await
+                    .map_err(|e| FabricError::Transport(e.to_string()))?;
+            }
+        }
         inbound.stream.close().await;
         Ok(())
     }
@@ -714,7 +903,14 @@ impl FabricNode {
         &self,
         transport_peer: EndpointId,
         req: InvitationWireReq,
-    ) -> Result<InvitationWireResp, FabricError> {
+    ) -> Result<
+        (
+            Vec<UserControlRecordV1>,
+            Vec<node_substrate::DomainControlRecordV1>,
+            BTreeMap<node_substrate::DomainControlId, node_substrate::PhaseSecret>,
+        ),
+        FabricError,
+    > {
         if req.claimer_endpoint != transport_peer {
             return Err(FabricError::Unauthorized);
         }
@@ -826,11 +1022,7 @@ impl FabricNode {
         let member_user_controls = self
             .node
             .domain_essential_bootstrap_user_controls(domain, &[req.claimer_device.user])?;
-        Ok(InvitationWireResp::Admitted {
-            member_user_controls,
-            domain_controls,
-            phase_secrets,
-        })
+        Ok((member_user_controls, domain_controls, phase_secrets))
     }
 
     pub(crate) async fn handle_inbound_recovery_stream(
@@ -1017,7 +1209,7 @@ impl FabricNode {
         let secret = CeremonySecret::from_bytes(*secret_bytes);
         let ep = self.node.raw_net().local_endpoint_id();
         let offer = PairingOfferV1::sign(ceremony, secret.clone(), &dev, ep);
-        let addrs = self.node.raw_net().local_addrs();
+        let addrs = sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
         let now_mono = self.node.env().monotonic_ms();
         {
             let mut guard = self
@@ -1344,7 +1536,7 @@ impl FabricNode {
             )
             .await?;
         let ep = self.node.raw_net().local_endpoint_id();
-        let addrs = self.node.raw_net().local_addrs();
+        let addrs = sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
         let invitation = DomainInvitationV1::sign(grant, domain, space, secret.clone(), &dev, ep)?;
         {
             let mut guard = self
@@ -1405,90 +1597,118 @@ impl FabricNode {
                     .send_frame(Bytes::from(req.to_canonical_bytes()))
                     .await
                     .is_ok()
-                    && let Ok(Some(resp_bytes)) = self.recv_frame_timed(stream.as_ref()).await
-                    && let Ok(resp) = InvitationWireResp::from_canonical_bytes(&resp_bytes)
                 {
-                    match resp {
-                        InvitationWireResp::Admitted {
-                            member_user_controls,
-                            domain_controls,
-                            phase_secrets,
-                        } => {
-                            // Fail-closed: reject empty or foreign-domain control payloads and
-                            // verify on a pure snapshot that the admitted chain actually contains
-                            // `bundle.invitation.grant` and admits our user BEFORE mutating state!
-                            if domain_controls.is_empty()
-                                || domain_controls
-                                    .iter()
-                                    .any(|dc| dc.domain != bundle.invitation.domain)
-                            {
-                                phase = InvitationClaimPhase::Rejected;
-                                stream.close().await;
-                                break;
+                    let mut member_user_controls = Vec::new();
+                    let mut domain_controls = Vec::new();
+                    let mut phase_secrets = BTreeMap::new();
+                    let mut got_admitted = false;
+                    let mut stream_rejected = false;
+                    for _ in 0..MAX_INVITATION_PAGES {
+                        let Ok(Some(resp_bytes)) = self.recv_frame_timed(stream.as_ref()).await
+                        else {
+                            if got_admitted {
+                                stream_rejected = true;
                             }
-                            let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
-                                bundle.invitation.domain,
-                                &bundle.invitation.grant,
-                                dev.user_id(),
-                                &member_user_controls,
-                                &domain_controls,
-                            ) else {
-                                phase = InvitationClaimPhase::Rejected;
-                                stream.close().await;
-                                break;
-                            };
-                            for uc in member_user_controls {
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "best-effort intake of verified bootstrap member user controls"
-                                )]
-                                let _ = self.node.apply_user_control(uc).await;
-                            }
-                            for dc in domain_controls {
-                                let replay = certified_prefix_ids.contains(&dc.control_id());
-                                let _ = self
-                                    .node
-                                    .apply_domain_control_with_fabric_ops_mode(
-                                        dc,
-                                        Vec::new(),
-                                        replay,
-                                    )
-                                    .await?;
-                            }
-                            if self
-                                .node
-                                .effective_role(bundle.invitation.domain, dev.user_id())?
-                                .is_none()
-                            {
-                                phase = InvitationClaimPhase::Rejected;
-                                stream.close().await;
-                                break;
-                            }
-                            for (cid, sec) in phase_secrets {
-                                self.node
-                                    .register_phase_secret(bundle.invitation.domain, cid, sec)
-                                    .await?;
-                            }
-                            self.add_peer(target);
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort mesh topic join after space admission"
-                            )]
-                            let _ = self.join_domain_topic(bundle.invitation.domain).await;
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort initial sync after space admission"
-                            )]
-                            let _ = self.sync_with_peer(target, bundle.invitation.domain).await;
-                            phase = InvitationClaimPhase::Admitted;
-                            stream.close().await;
                             break;
+                        };
+                        let Ok(resp) = InvitationWireResp::from_canonical_bytes(&resp_bytes) else {
+                            stream_rejected = true;
+                            break;
+                        };
+                        match resp {
+                            InvitationWireResp::Admitted {
+                                member_user_controls: page_ucs,
+                                domain_controls: page_dcs,
+                                phase_secrets: page_secs,
+                                has_more,
+                            } => {
+                                got_admitted = true;
+                                member_user_controls.extend(page_ucs);
+                                domain_controls.extend(page_dcs);
+                                for (cid, sec) in page_secs {
+                                    phase_secrets.insert(cid, sec);
+                                }
+                                if !has_more {
+                                    break;
+                                }
+                            }
+                            InvitationWireResp::Rejected { .. } => {
+                                stream_rejected = true;
+                                break;
+                            }
                         }
-                        InvitationWireResp::Rejected { .. } => {
+                    }
+                    if stream_rejected {
+                        phase = InvitationClaimPhase::Rejected;
+                        stream.close().await;
+                        break;
+                    }
+                    if got_admitted {
+                        // Fail-closed: reject empty or foreign-domain control payloads and
+                        // verify on a pure snapshot that the admitted chain actually contains
+                        // `bundle.invitation.grant` and admits our user BEFORE mutating state!
+                        if domain_controls.is_empty()
+                            || domain_controls
+                                .iter()
+                                .any(|dc| dc.domain != bundle.invitation.domain)
+                        {
                             phase = InvitationClaimPhase::Rejected;
                             stream.close().await;
                             break;
                         }
+                        let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
+                            bundle.invitation.domain,
+                            &bundle.invitation.grant,
+                            dev.user_id(),
+                            &member_user_controls,
+                            &domain_controls,
+                        ) else {
+                            phase = InvitationClaimPhase::Rejected;
+                            stream.close().await;
+                            break;
+                        };
+                        for uc in member_user_controls {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort intake of verified bootstrap member user controls"
+                            )]
+                            let _ = self.node.apply_user_control(uc).await;
+                        }
+                        for dc in domain_controls {
+                            let replay = certified_prefix_ids.contains(&dc.control_id());
+                            let _ = self
+                                .node
+                                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay)
+                                .await?;
+                        }
+                        if self
+                            .node
+                            .effective_role(bundle.invitation.domain, dev.user_id())?
+                            .is_none()
+                        {
+                            phase = InvitationClaimPhase::Rejected;
+                            stream.close().await;
+                            break;
+                        }
+                        for (cid, sec) in phase_secrets {
+                            self.node
+                                .register_phase_secret(bundle.invitation.domain, cid, sec)
+                                .await?;
+                        }
+                        self.add_peer(target);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort mesh topic join after space admission"
+                        )]
+                        let _ = self.join_domain_topic(bundle.invitation.domain).await;
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort initial sync after space admission"
+                        )]
+                        let _ = self.sync_with_peer(target, bundle.invitation.domain).await;
+                        phase = InvitationClaimPhase::Admitted;
+                        stream.close().await;
+                        break;
                     }
                 }
                 stream.close().await;
@@ -1667,7 +1887,22 @@ impl FabricNode {
 
     async fn sync_all_domains_with_peer(&self, peer: EndpointId) {
         if let Ok(domains) = self.node.list_domains() {
+            let mut roots = Vec::new();
+            let mut children = Vec::new();
             for d in domains {
+                let is_child = self
+                    .node
+                    .domain_state(d)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| st.genesis().is_managed_child());
+                if is_child {
+                    children.push(d);
+                } else {
+                    roots.push(d);
+                }
+            }
+            for d in roots.into_iter().chain(children) {
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "best-effort post-enrollment topic join and initial sync"
@@ -1685,6 +1920,49 @@ impl FabricNode {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ceremony_security_tests {
+    use super::sanitize_ceremony_addrs;
+
+    #[test]
+    fn sanitize_ceremony_addrs_strips_private_lan_and_loopback_when_public_present() {
+        let raw = vec![
+            "192.168.1.42:4433".to_owned(),
+            "10.0.0.5:4433".to_owned(),
+            "172.16.20.1:4433".to_owned(),
+            "100.64.1.2:4433".to_owned(),
+            "169.254.1.2:4433".to_owned(),
+            "127.0.0.1:4433".to_owned(),
+            "[fe80::1]:4433".to_owned(),
+            "[fc00::1]:4433".to_owned(),
+            "[::1]:4433".to_owned(),
+            "https://localhost:8443/".to_owned(),
+            "https://192.168.1.1:8443/".to_owned(),
+            "https://relay.example.org/".to_owned(),
+            "203.0.114.9:4433".to_owned(),
+        ];
+        assert_eq!(
+            sanitize_ceremony_addrs(raw),
+            vec![
+                "https://relay.example.org/".to_owned(),
+                "203.0.114.9:4433".to_owned(),
+            ]
+        );
+        // When only LAN private IPs exist (no relay/public IP), LAN IPs are STILL stripped!
+        assert!(
+            sanitize_ceremony_addrs(vec![
+                "192.168.1.42:4433".to_owned(),
+                "10.0.0.5:4433".to_owned(),
+            ])
+            .is_empty()
+        );
+        // Local --no-relay loopback-only fallback works when no public addr exists.
+        assert_eq!(
+            sanitize_ceremony_addrs(vec![
+                "192.168.1.42:4433".to_owned(),
+                "127.0.0.1:4433".to_owned(),
+            ]),
+            vec!["127.0.0.1:4433".to_owned()]
+        );
+    }
     use std::collections::BTreeMap;
     use std::num::{NonZeroU32, NonZeroU64};
     use std::sync::Arc;

@@ -8,12 +8,12 @@
 //! - Zeroes JS heap plaintext `Uint8Array` buffers immediately after copying.
 //! - Serializes `load_or_create_master_key` & `wipe_master_key` under an async mutex and atomically wipes both sealed key and KEK.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use js_sys::{Array, ArrayBuffer, Function, Object, Reflect, Uint8Array};
+use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex as AsyncMutex;
@@ -27,7 +27,9 @@ use zeroize::Zeroizing;
 
 use crate::generate_master_key;
 
-const DB_PREFIX: &str = "spacekernel-keyhost-v1:";
+const DB_PREFIX: &str = "spacekernel-keyhost:";
+const LOCK_PREFIX: &str = "spacekernel-keyhost-lock:";
+const IDB_BLOCKED_TIMEOUT_MS: i32 = 15_000;
 const STORE_KEK: &str = "wrapping_keys";
 const STORE_SEALED: &str = "sealed_master_keys";
 const KEK_KEY_ID: &str = "kek-v1";
@@ -121,11 +123,15 @@ impl Drop for DbCloseGuard {
     }
 }
 
+type BlockedTimerSlot = Rc<RefCell<Option<(JsValue, Closure<dyn FnMut()>)>>>;
+
 struct OpenReqGuard {
     req: IdbOpenDbRequest,
     _on_upgrade: Closure<dyn FnMut(Event)>,
     _on_success: Closure<dyn FnMut(Event)>,
     _on_error: Closure<dyn FnMut(Event)>,
+    _on_blocked: Closure<dyn FnMut(Event)>,
+    blocked_timer: BlockedTimerSlot,
 }
 
 impl Drop for OpenReqGuard {
@@ -133,7 +139,154 @@ impl Drop for OpenReqGuard {
         self.req.set_onupgradeneeded(None);
         self.req.set_onsuccess(None);
         self.req.set_onerror(None);
+        self.req.set_onblocked(None);
+        if let Some((timer_id, _cb)) = self.blocked_timer.borrow_mut().take() {
+            clear_js_timeout(&timer_id);
+        }
     }
+}
+
+fn dom_error_name(target: &JsValue) -> Option<String> {
+    let err = Reflect::get(target, &JsValue::from_str("error")).ok()?;
+    if err.is_null() || err.is_undefined() {
+        return None;
+    }
+    Reflect::get(&err, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+fn clear_js_timeout(timer_id: &JsValue) {
+    let global = js_sys::global();
+    if let Ok(clear_val) = Reflect::get(&global, &JsValue::from_str("clearTimeout"))
+        && let Ok(clear_fn) = clear_val.dyn_into::<Function>()
+    {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort clearTimeout during guard cleanup"
+        )]
+        let _ = clear_fn.call1(&global, timer_id);
+    }
+}
+
+fn schedule_js_timeout(ms: i32, cb: &Closure<dyn FnMut()>) -> Option<JsValue> {
+    let global = js_sys::global();
+    let set_fn = Reflect::get(&global, &JsValue::from_str("setTimeout"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Function>().ok())?;
+    set_fn
+        .call2(
+            &global,
+            cb.as_ref().unchecked_ref(),
+            &JsValue::from_f64(f64::from(ms)),
+        )
+        .ok()
+}
+
+struct WebLockCancelGuard {
+    cancelled: Rc<Cell<bool>>,
+    slot: Rc<RefCell<OneshotState<Function>>>,
+    armed: bool,
+}
+
+impl Drop for WebLockCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled.set(true);
+            if let Ok(mut g) = self.slot.try_borrow_mut()
+                && let OneshotState::Ready(Ok(releaser)) =
+                    std::mem::replace(&mut *g, OneshotState::Consumed)
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "Drop cannot propagate Web Locks releaser JS exceptions"
+                )]
+                let _ = releaser.call0(&JsValue::UNDEFINED);
+            }
+        }
+    }
+}
+
+struct WebKeyhostLock {
+    releaser: Function,
+    _request: Promise,
+}
+
+impl Drop for WebKeyhostLock {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate Web Locks releaser JS exceptions"
+        )]
+        let _ = self.releaser.call0(&JsValue::UNDEFINED);
+    }
+}
+
+async fn acquire_keyhost_web_lock(namespace: &str) -> Result<Option<WebKeyhostLock>, HalError> {
+    let global = js_sys::global();
+    let Ok(navigator) = Reflect::get(&global, &JsValue::from_str("navigator")) else {
+        return Ok(None);
+    };
+    let Ok(locks) = Reflect::get(&navigator, &JsValue::from_str("locks")) else {
+        return Ok(None);
+    };
+    if locks.is_null() || locks.is_undefined() {
+        return Ok(None);
+    }
+    let Ok(request_fn) =
+        Reflect::get(&locks, &JsValue::from_str("request")).and_then(|v| v.dyn_into::<Function>())
+    else {
+        return Ok(None);
+    };
+    let options = Object::new();
+    Reflect::set(
+        &options,
+        &JsValue::from_str("mode"),
+        &JsValue::from_str("exclusive"),
+    )
+    .map_err(|_| HalError::Key("web keyhost lock options failed".into()))?;
+    let lock_name = format!("{LOCK_PREFIX}{namespace}");
+    let (slot, fut) = oneshot_pair::<Function>();
+    let cancelled = Rc::new(Cell::new(false));
+    let mut cancel_guard = WebLockCancelGuard {
+        cancelled: Rc::clone(&cancelled),
+        slot: Rc::clone(&slot),
+        armed: true,
+    };
+
+    let cb_slot = Rc::clone(&slot);
+    let cb_cancelled = Rc::clone(&cancelled);
+    let callback = Closure::once(move |_lock: JsValue| -> Promise {
+        if cb_cancelled.get() {
+            return Promise::resolve(&JsValue::UNDEFINED);
+        }
+        Promise::new(&mut |resolve: Function, _reject: Function| {
+            resolve_oneshot(&cb_slot, Ok(resolve));
+        })
+    });
+    let lock_promise: Promise = request_fn
+        .call3(
+            &locks,
+            &JsValue::from_str(&lock_name),
+            &options,
+            callback.as_ref().unchecked_ref(),
+        )
+        .and_then(|v| v.dyn_into::<Promise>())
+        .map_err(|_| HalError::Key("navigator.locks.request failed".into()))?;
+    let rej_slot = Rc::clone(&slot);
+    let on_reject = Closure::once(move |_err: JsValue| {
+        resolve_oneshot(
+            &rej_slot,
+            Err(HalError::Key("web keyhost lock rejected".into())),
+        );
+    });
+    let settled = lock_promise.catch(&on_reject);
+    let releaser = fut.await?;
+    cancel_guard.armed = false;
+    Ok(Some(WebKeyhostLock {
+        releaser,
+        _request: settled,
+    }))
 }
 
 struct ReqGuard {
@@ -294,27 +447,78 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
     request.set_onupgradeneeded(Some(on_upgrade.as_ref().unchecked_ref()));
 
     let (slot, fut) = oneshot_pair::<IdbDatabase>();
+    let blocked_timer: BlockedTimerSlot = Rc::new(RefCell::new(None));
     let req_ok = request.clone();
     let slot_ok = Rc::clone(&slot);
+    let timer_ok = Rc::clone(&blocked_timer);
     let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        if let Some((tid, _)) = timer_ok.borrow_mut().take() {
+            clear_js_timeout(&tid);
+        }
         let res = req_ok
             .result()
             .and_then(|v| v.dyn_into::<IdbDatabase>())
             .map_err(|_| HalError::Key("idb open invalid result".into()));
         resolve_oneshot(&slot_ok, res);
     });
+    let req_err = request.clone();
     let slot_err = Rc::clone(&slot);
+    let timer_err = Rc::clone(&blocked_timer);
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
-        resolve_oneshot(&slot_err, Err(HalError::Key("idb open error".into())));
+        if let Some((tid, _)) = timer_err.borrow_mut().take() {
+            clear_js_timeout(&tid);
+        }
+        let err = match dom_error_name(req_err.as_ref()).as_deref() {
+            Some("VersionError") => HalError::VersionTooNew {
+                found: std::num::NonZeroU64::new(2),
+                supported: node_substrate::STORAGE_VERSION_V1,
+            },
+            Some("QuotaExceededError") => {
+                HalError::DiskFull("browser storage quota exceeded during keyhost open".into())
+            }
+            Some(name) => HalError::Key(format!("idb open error: {name}")),
+            None => HalError::Key("idb open error".into()),
+        };
+        resolve_oneshot(&slot_err, Err(err));
+    });
+    let slot_blocked = Rc::clone(&slot);
+    let timer_blocked = Rc::clone(&blocked_timer);
+    let on_blocked = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let mut guard = timer_blocked.borrow_mut();
+        if guard.is_some() {
+            return;
+        }
+        let s = Rc::clone(&slot_blocked);
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            resolve_oneshot(
+                &s,
+                Err(HalError::Busy(
+                    "keyhost IndexedDB open blocked by another tab".into(),
+                )),
+            );
+        });
+        if let Some(tid) = schedule_js_timeout(IDB_BLOCKED_TIMEOUT_MS, &cb) {
+            *guard = Some((tid, cb));
+        } else {
+            resolve_oneshot(
+                &slot_blocked,
+                Err(HalError::Busy(
+                    "keyhost IndexedDB open blocked by another tab".into(),
+                )),
+            );
+        }
     });
     request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
     request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    request.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
 
     let _guard = OpenReqGuard {
         req: request,
         _on_upgrade: on_upgrade,
         _on_success: on_success,
         _on_error: on_error,
+        _on_blocked: on_blocked,
+        blocked_timer,
     };
     let db = fut.await?;
     Ok(DbCloseGuard(db))
@@ -479,6 +683,7 @@ impl KeyPort for WebSubtleKeyPort {
         let ns = self.namespace.clone();
         let fut = SendWrapper::new(async move {
             let _gate = self.gate.lock().await;
+            let _web_lock = acquire_keyhost_web_lock(&ns).await?;
             let subtle = web_subtle()?;
             let db_guard = open_keyhost_idb(&ns).await?;
             let kek = load_or_create_kek(&db_guard.0, &subtle).await?;
@@ -567,6 +772,7 @@ impl KeyPort for WebSubtleKeyPort {
         let ns = self.namespace.clone();
         let fut = SendWrapper::new(async move {
             let _gate = self.gate.lock().await;
+            let _web_lock = acquire_keyhost_web_lock(&ns).await?;
             let db_guard = open_keyhost_idb(&ns).await?;
             strict_write_stores(&db_guard.0, &[STORE_SEALED, STORE_KEK], move |tx| {
                 let s1 = tx.object_store(STORE_SEALED)?;
@@ -619,5 +825,43 @@ mod tests {
         let k3 = port.load_or_create_master_key().await.expect("recreate");
         assert_ne!(*k1, *k3);
         port.wipe_master_key().await.expect("final wipe");
+    }
+
+    #[wasm_bindgen_test]
+    async fn web_subtle_key_port_maps_future_idb_version_to_version_too_new() {
+        if !has_web_keyhost() {
+            return;
+        }
+        let ns = "driver-keyhost-version-future";
+        let full_name = format!("{DB_PREFIX}{ns}");
+        let global = js_sys::global();
+        let factory = Reflect::get(&global, &JsValue::from_str("indexedDB"))
+            .expect("indexedDB")
+            .dyn_into::<IdbFactory>()
+            .expect("IdbFactory");
+        // Seed version 2 directly in IndexedDB.
+        let req = factory.open_with_u32(&full_name, 2).expect("open v2");
+        let (slot, fut) = oneshot_pair::<IdbDatabase>();
+        let req_ok = req.clone();
+        let slot_ok = Rc::clone(&slot);
+        let on_ok = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let db = req_ok.result().unwrap().dyn_into::<IdbDatabase>().unwrap();
+            resolve_oneshot(&slot_ok, Ok(db));
+        });
+        req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
+        let db = fut.await.expect("v2 db");
+        req.set_onsuccess(None);
+        db.close();
+
+        let port = WebSubtleKeyPort::new(ns).expect("port");
+        let err = port
+            .load_or_create_master_key()
+            .await
+            .expect_err("v2 keyhost db must fail closed as VersionTooNew");
+        assert!(
+            matches!(err, HalError::VersionTooNew { .. }),
+            "expected VersionTooNew, got {err:?}"
+        );
+        let _ = factory.delete_database(&full_name);
     }
 }

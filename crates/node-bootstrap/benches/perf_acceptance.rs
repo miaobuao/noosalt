@@ -505,7 +505,7 @@ mod native {
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::DomainEditors,
                 },
-                dag_policy: DagPolicy::author_chained(8).expect("dag"),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
                 flags: ObjectFlags::NONE,
                 creator_user: owner.user_id(),
                 creation_nonce: seed32(31, n as u64),
@@ -649,7 +649,7 @@ mod native {
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::DomainEditors,
                 },
-                dag_policy: DagPolicy::author_chained(8).expect("dag"),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
                 flags: ObjectFlags::NONE,
                 creator_user: owner.user_id(),
                 creation_nonce: seed32(60, n as u64),
@@ -876,7 +876,7 @@ mod native {
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::DomainEditors,
                 },
-                dag_policy: DagPolicy::author_chained(8).expect("dag"),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
                 flags: ObjectFlags::NONE,
                 creator_user: owner.user_id(),
                 creation_nonce: seed32(62, n as u64),
@@ -1196,7 +1196,7 @@ mod native {
             write_policy: WritePolicy::SubkeyAuthorOnly {
                 base: BaseWritePolicy::DomainEditors,
             },
-            dag_policy: DagPolicy::author_chained(8).expect("d"),
+            dag_policy: DagPolicy::mergeable(8).expect("d"),
             flags: ObjectFlags::NONE,
             creator_user: owner.user_id(),
             creation_nonce: seed32(75, n as u64),
@@ -1661,7 +1661,7 @@ mod native {
                 write_policy: WritePolicy::SubkeyAuthorOnly {
                     base: BaseWritePolicy::DomainEditors,
                 },
-                dag_policy: DagPolicy::author_chained(8).expect("dag"),
+                dag_policy: DagPolicy::mergeable(8).expect("dag"),
                 flags: ObjectFlags::NONE,
                 creator_user: owner.user_id(),
                 creation_nonce: [0xB3; 32],

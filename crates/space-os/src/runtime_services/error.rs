@@ -152,6 +152,7 @@ pub fn map_fabric_error_code(err: &FabricError) -> ClientErrorCode {
         FabricError::RoutedToLocalWork(reason) => map_kernel_error_code(&reason.as_kernel_error()),
         FabricError::Node(n) => map_node_error_code(n),
         FabricError::Transport(_) => ClientErrorCode::NetworkError,
+        FabricError::VersionMismatch(_) => ClientErrorCode::Unsupported,
     }
 }
 

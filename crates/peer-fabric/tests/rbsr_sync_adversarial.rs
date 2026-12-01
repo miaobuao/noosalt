@@ -608,7 +608,11 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
         .await
         .expect("send hello");
     let resp_bytes = stream.recv_frame().await.expect("recv").expect("some");
-    let resp_auth = node_substrate::HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("auth");
+    let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
+        peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes).expect("auth")
+    else {
+        panic!("expected PeerLinkServerHandshake::Auth");
+    };
     let (_, client_sig) = bob_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");
@@ -1030,8 +1034,11 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
             .await
             .expect("send hello");
         let resp_bytes = stream.recv_frame().await.expect("recv").expect("some");
-        let resp_auth =
-            node_substrate::HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("auth");
+        let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
+            peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes).expect("auth")
+        else {
+            panic!("expected PeerLinkServerHandshake::Auth");
+        };
         let (_, client_sig) = client
             .finish_initiator_handshake(init, &resp_auth)
             .expect("finish");
@@ -1238,8 +1245,10 @@ impl RawNetPort for ByzantineResponderNet {
                     ) else {
                         return;
                     };
+                    let server_frame =
+                        peer_fabric::PeerLinkServerHandshake::Auth(Box::new(resp_auth));
                     if server_tx
-                        .send(Bytes::from(resp_auth.to_canonical_bytes()))
+                        .send(Bytes::from(server_frame.to_canonical_bytes()))
                         .await
                         .is_err()
                     {

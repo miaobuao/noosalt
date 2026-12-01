@@ -16,14 +16,14 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use node_substrate::hal::{AlpnId, KeyPort, KvNamespace, RawStorePort};
+use node_substrate::hal::{AlpnId, EnvPort, KeyPort, KvNamespace, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet, DagPolicy,
-    DeviceIdentity, DomainControlOp, EndpointId, GrantAudience, GrantableRole, InlinePayload,
-    LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN, PairingWireReq, PairingWireResp,
-    PhaseSecret, RecordPayloadV1, RetentionRef, UserControlOp, UserControlRecordV1, UserIdentity,
-    WireValue, WritePolicy,
+    DeviceIdentity, DomainControlOp, DomainControlRecordV1, EndpointId, GrantAudience,
+    GrantableRole, InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN,
+    PairingWireReq, PairingWireResp, PhaseSecret, RecordPayloadV1, RetentionRef, SpaceId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
     DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel,
@@ -984,6 +984,268 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     );
 
     for t in alice_tasks.into_iter().chain(t_bob).chain(t_carol) {
+        t.abort();
+    }
+}
+
+#[tokio::test]
+async fn handshake_protocol_flags_negotiation_exchange_codes_addr_sanitization_and_atomic_seal_chunks()
+ {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(909, 1_760_000_000_000));
+
+    // 1. Handshake negotiation: optional future bit succeeds; unknown required bit returns VersionMismatch!
+    let a_user = UserIdentity::from_seed([0x11; 32]);
+    let a_dev = DeviceIdentity::from_seed(a_user.user_id(), [0x21; 32]);
+    let a_ep = EndpointId::from_bytes([0x31; 32]);
+    let a_local = LocalNode::boot_from_store(
+        a_dev.clone(),
+        hub.register_endpoint(a_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([0x41; 32])),
+        env.clone() as Arc<dyn EnvPort>,
+    )
+    .await
+    .expect("a local");
+    let a_uc = UserControlRecordV1::sign_genesis(
+        &a_user,
+        UserControlOp::AuthorizeDevice {
+            device: a_dev.device_id(),
+            hpke_pubkey: a_dev.hpke_public_key(),
+        },
+    );
+    a_local
+        .apply_user_control(a_uc.clone())
+        .await
+        .expect("a uc");
+    let a_fab = FabricNode::boot(
+        Arc::clone(&a_local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(64 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("a fab");
+    let a_tasks = a_fab.spawn_handlers();
+
+    let dom = a_fab
+        .create_domain(peer_fabric::DomainGenesisSpec {
+            domain: AccessDomainId::from_bytes([0x55; 32]),
+            parent_domain: None,
+            initial_members: BTreeMap::new(),
+        })
+        .await
+        .expect("dom");
+
+    // Peer B advertises an optional future feature bit (supported=0x3, required=0x1): MUST interoperate!
+    let b_user = UserIdentity::from_seed([0x12; 32]);
+    let b_dev = DeviceIdentity::from_seed(b_user.user_id(), [0x22; 32]);
+    let b_ep = EndpointId::from_bytes([0x32; 32]);
+    let b_local = LocalNode::boot_from_store(
+        b_dev.clone(),
+        hub.register_endpoint(b_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([0x42; 32])),
+        env.clone() as Arc<dyn EnvPort>,
+    )
+    .await
+    .expect("b local");
+    let b_uc = UserControlRecordV1::sign_genesis(
+        &b_user,
+        UserControlOp::AuthorizeDevice {
+            device: b_dev.device_id(),
+            hpke_pubkey: b_dev.hpke_public_key(),
+        },
+    );
+    b_local
+        .apply_user_control(b_uc.clone())
+        .await
+        .expect("b uc");
+    a_local.apply_user_control(b_uc).await.expect("a sees b");
+    b_local
+        .apply_user_control(a_uc.clone())
+        .await
+        .expect("b sees a");
+    let _ = a_fab
+        .apply_domain_control(
+            dom,
+            DomainControlOp::SetMemberRole {
+                user: b_user.user_id(),
+                role: GrantableRole::Editor,
+            },
+        )
+        .await
+        .expect("admit b");
+    let b_fab = FabricNode::boot(
+        Arc::clone(&b_local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(64 * 1024).expect("nz"),
+            ProtocolFlags::from_masks(0b11, 0b01).expect("opt future bit"),
+        ),
+    )
+    .await
+    .expect("b fab");
+    b_fab
+        .sync_with_peer(a_ep, dom)
+        .await
+        .expect("optional future feature bit must interoperate with v1");
+
+    // Peer C requires an unknown mandatory feature bit (supported=0x5, required=0x5): MUST fail closed with VersionMismatch!
+    let c_user = UserIdentity::from_seed([0x13; 32]);
+    let c_dev = DeviceIdentity::from_seed(c_user.user_id(), [0x23; 32]);
+    let c_ep = EndpointId::from_bytes([0x33; 32]);
+    let c_local = LocalNode::boot_from_store(
+        c_dev.clone(),
+        hub.register_endpoint(c_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([0x43; 32])),
+        env.clone() as Arc<dyn EnvPort>,
+    )
+    .await
+    .expect("c local");
+    let c_uc = UserControlRecordV1::sign_genesis(
+        &c_user,
+        UserControlOp::AuthorizeDevice {
+            device: c_dev.device_id(),
+            hpke_pubkey: c_dev.hpke_public_key(),
+        },
+    );
+    c_local
+        .apply_user_control(c_uc.clone())
+        .await
+        .expect("c uc");
+    a_local.apply_user_control(c_uc).await.expect("a sees c");
+    c_local.apply_user_control(a_uc).await.expect("c sees a");
+    let c_fab = FabricNode::boot(
+        Arc::clone(&c_local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(64 * 1024).expect("nz"),
+            ProtocolFlags::from_masks(0b101, 0b101).expect("req future bit"),
+        ),
+    )
+    .await
+    .expect("c fab");
+    let mismatch_err = c_fab
+        .sync_with_peer(a_ep, dom)
+        .await
+        .expect_err("unknown required feature bit must fail closed");
+    assert!(
+        matches!(
+            mismatch_err,
+            peer_fabric::FabricError::VersionMismatch(m) if m.peer_required == 0b101
+        ),
+        "expected structured VersionMismatch, got {mismatch_err:?}"
+    );
+
+    // 2. External exchange codes: versioned prefix, cross-type rejection, checksum tamper rejection.
+    let pair_bundle = a_fab.create_pairing_offer().await.expect("pair");
+    let pair_code = pair_bundle.to_exchange_code();
+    assert!(pair_code.starts_with("sk-pair-v1-"));
+    assert_eq!(
+        peer_fabric::PairingBundleV1::from_exchange_code(&pair_code).expect("decode pair"),
+        pair_bundle
+    );
+    assert!(peer_fabric::InvitationBundleV1::from_exchange_code(&pair_code).is_err());
+    assert!(peer_fabric::RecoveryAssistBundleV1::from_exchange_code(&pair_code).is_err());
+    let mut tampered = pair_code.into_bytes();
+    let last = tampered.last_mut().expect("non-empty");
+    *last = if *last == b'0' { b'1' } else { b'0' };
+    assert!(
+        peer_fabric::PairingBundleV1::from_exchange_code(
+            std::str::from_utf8(&tampered).expect("utf8")
+        )
+        .is_err(),
+        "1-char checksum flip must fail closed"
+    );
+
+    let (_, inv_bundle) = a_fab
+        .create_invitation(
+            dom,
+            Some(SpaceId::from_bytes([0x55; 32])),
+            GrantableRole::Editor,
+            GrantAudience::Open { max_uses: None },
+            None,
+            Some("Proto Test".into()),
+        )
+        .await
+        .expect("invite");
+    let inv_code = inv_bundle.to_exchange_code();
+    assert!(inv_code.starts_with("sk-invite-v1-"));
+    assert_eq!(
+        peer_fabric::InvitationBundleV1::from_exchange_code(&inv_code).expect("decode inv"),
+        inv_bundle
+    );
+
+    let rec_bundle = a_fab
+        .create_recovery_assist_bundle()
+        .await
+        .expect("recover");
+    let rec_code = rec_bundle.to_exchange_code();
+    assert!(rec_code.starts_with("sk-recover-v1-"));
+    assert_eq!(
+        peer_fabric::RecoveryAssistBundleV1::from_exchange_code(&rec_code).expect("decode rec"),
+        rec_bundle
+    );
+
+    // 3. Atomic multi-control batch: if final record fails validation, earlier SealHistoryChunk MUST NOT advance head!
+    let head_before = a_local
+        .domain_state(dom)
+        .expect("dom state")
+        .expect("some")
+        .head();
+    let dom_before = a_local.domain_state(dom).expect("dom").expect("some");
+    let (parents, depth) = dom_before.next_parents_and_depth();
+    let seal_root = peer_fabric::derive_history_seal_root(&[Vec::new()]);
+    let chunk0 = DomainControlRecordV1::sign(
+        dom,
+        parents,
+        depth,
+        dom_before.owner_epoch(),
+        None,
+        DomainControlOp::SealHistoryChunk {
+            seal_root,
+            coord: peer_fabric::SealChunkCoord::new(
+                0,
+                peer_fabric::SealChunkCount::new(1).expect("cnt"),
+            )
+            .expect("coord"),
+            records: node_substrate::BoundedCanonicalSet::empty(),
+        },
+        &a_dev,
+    );
+    let chunk0_id = chunk0.control_id();
+    // Second record signed by unauthorized Bob attempting TransferOwnership -> MUST reject whole batch!
+    let bad_final = DomainControlRecordV1::sign(
+        dom,
+        node_substrate::BoundedCanonicalSet::singleton(chunk0_id).expect("p"),
+        depth + 1,
+        dom_before.owner_epoch() + 1,
+        None,
+        DomainControlOp::TransferOwnership {
+            new_owner: b_user.user_id(),
+        },
+        &b_dev,
+    );
+    assert!(
+        a_local
+            .apply_domain_controls_atomic(vec![chunk0, bad_final])
+            .await
+            .is_err(),
+        "invalid trailing record must reject entire atomic batch"
+    );
+    let dom_after = a_local.domain_state(dom).expect("dom").expect("some");
+    assert_eq!(
+        dom_after.head(),
+        head_before,
+        "failed atomic SealHistoryChunk batch MUST NOT advance domain head"
+    );
+    assert!(!dom_after.has_control(chunk0_id));
+
+    for t in a_tasks {
         t.abort();
     }
 }

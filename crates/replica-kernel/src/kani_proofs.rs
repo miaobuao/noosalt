@@ -22,9 +22,9 @@ use crate::blob::{
     verify_chunk_header_binding, verify_manifest_branch_header_binding,
 };
 use crate::causal::{
-    BaseWritePolicy, DagPolicy, InlinePayload, LocalWorkReason, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, ObjectFlags, RecordPayloadV1, RetentionRef, WritePolicy,
-    evaluate_base_write_policy, validate_genesis_retention_refs, validate_no_compression_flag,
+    BaseWritePolicy, DagPolicy, InlinePayload, LocalWorkReason, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    RecordPayloadV1, RetentionRef, WritePolicy, evaluate_base_write_policy,
+    validate_genesis_retention_refs, validate_no_compression_flag,
 };
 use crate::ceremony::GrantAudience;
 use crate::error::KernelError;
@@ -49,10 +49,6 @@ fn wire_types_canonical_bijection_and_bounds() {
             } => {
                 assert!(max_parents_per_record.get() >= 1);
                 assert!(max_parents_per_record.get() <= MAX_MERGEABLE_PARENTS);
-            }
-            DagPolicy::AuthorChained { max_parents } => {
-                assert!(max_parents.get() >= 1);
-                assert!(max_parents.get() <= MAX_LOG_PARENTS);
             }
         }
     }

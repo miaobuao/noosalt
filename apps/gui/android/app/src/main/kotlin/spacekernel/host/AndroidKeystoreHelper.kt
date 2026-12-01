@@ -7,6 +7,8 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.ProviderException
 import java.util.Arrays
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -106,6 +108,11 @@ object AndroidKeystoreHelper {
                 } catch (_: StrongBoxUnavailableException) {
                     // Fall through to standard TEE-backed AndroidKeyStore only;
                     // never fall back to non-KeyStore software/plaintext storage.
+                } catch (_: ProviderException) {
+                    // OEM StrongBox HALs frequently throw ProviderException instead of
+                    // StrongBoxUnavailableException; fall through strictly to TEE KeyStore.
+                } catch (_: KeyStoreException) {
+                    // Fall through strictly to TEE-backed AndroidKeyStore.
                 }
             }
             return generateAesKey(alias, strongBox = false)

@@ -7,6 +7,8 @@
 //! - Uses `SecItemAdd` (atomic create-only; fails on duplicates instead of clobbering).
 
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -29,6 +31,8 @@ use crate::{InstallationId, generate_master_key};
 
 const SERVICE_NAME: &str = "spacekernel.master-key.v1";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+#[cfg(target_os = "macos")]
+const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 
 #[allow(
     unsafe_code,
@@ -38,6 +42,8 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
     static kSecMatchLimitOne: CFStringRef;
+    #[cfg(target_os = "macos")]
+    static kSecUseDataProtectionKeychain: CFStringRef;
 }
 
 /// Reads an immutable `Security.framework` `extern static CFStringRef` constant into a `CFString`
@@ -62,9 +68,14 @@ macro_rules! sec_cf_string {
 }
 
 /// Apple Keychain generic-password adapter for macOS and iOS.
+/// On macOS, prefers the modern Data Protection Keychain (`kSecUseDataProtectionKeychain = true`)
+/// when signed with entitlements, falling back to the legacy Login Keychain ONLY on
+/// `errSecMissingEntitlement` (`-34018`) for ad-hoc/unsigned dev builds.
 pub struct AppleKeychainKeyPort {
     account: InstallationId,
     gate: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    use_data_protection: AtomicBool,
 }
 
 impl AppleKeychainKeyPort {
@@ -72,11 +83,28 @@ impl AppleKeychainKeyPort {
         Self {
             account: installation_id,
             gate: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            use_data_protection: AtomicBool::new(true),
         }
     }
 
-    fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
-        let pairs: Vec<(CFString, CFType)> = vec![
+    fn append_dp_flag(pairs: &mut Vec<(CFString, CFType)>, use_dp: bool) {
+        #[cfg(target_os = "macos")]
+        if use_dp {
+            pairs.push((
+                sec_cf_string!(kSecUseDataProtectionKeychain),
+                CFBoolean::true_value().into_CFType(),
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (pairs, use_dp);
+    }
+
+    fn read_existing_with_mode(
+        &self,
+        use_dp: bool,
+    ) -> Result<(i32, Option<Zeroizing<[u8; 32]>>), HalError> {
+        let mut pairs: Vec<(CFString, CFType)> = vec![
             (
                 sec_cf_string!(kSecClass),
                 sec_cf_string!(kSecClassGenericPassword).into_CFType(),
@@ -102,6 +130,7 @@ impl AppleKeychainKeyPort {
                 sec_cf_string!(kSecMatchLimitOne).into_CFType(),
             ),
         ];
+        Self::append_dp_flag(&mut pairs, use_dp);
         let query = CFDictionary::from_CFType_pairs(&pairs);
         let mut result: CFTypeRef = std::ptr::null();
         #[allow(
@@ -111,12 +140,10 @@ impl AppleKeychainKeyPort {
         // SAFETY: `query` is a valid immutable CFDictionary and `result` is a valid out-pointer.
         let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
         if status == ERR_SEC_ITEM_NOT_FOUND {
-            return Ok(None);
+            return Ok((status, None));
         }
         if status != 0 {
-            return Err(HalError::Key(format!(
-                "Apple Keychain read failed (OSStatus={status})"
-            )));
+            return Ok((status, None));
         }
         if result.is_null() {
             return Err(HalError::Key("Apple Keychain returned null data".into()));
@@ -148,12 +175,43 @@ impl AppleKeychainKeyPort {
             .bytes()
             .try_into()
             .map_err(|_| HalError::Key("corrupt 32B secret in Apple Keychain".into()))?;
-        Ok(Some(Zeroizing::new(arr)))
+        Ok((0, Some(Zeroizing::new(arr))))
     }
 
-    fn store_new(&self, key: &[u8; 32]) -> Result<(), HalError> {
+    fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
+        #[cfg(target_os = "macos")]
+        let use_dp = self.use_data_protection.load(Ordering::Acquire);
+        #[cfg(not(target_os = "macos"))]
+        let use_dp = false;
+        let (status, item) = self.read_existing_with_mode(use_dp)?;
+        #[cfg(target_os = "macos")]
+        if use_dp && status == ERR_SEC_MISSING_ENTITLEMENT {
+            self.use_data_protection.store(false, Ordering::Release);
+            let (fb_status, fb_item) = self.read_existing_with_mode(false)?;
+            if fb_status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(None);
+            }
+            if fb_status != 0 {
+                return Err(HalError::Key(format!(
+                    "Apple Keychain read failed (OSStatus={fb_status})"
+                )));
+            }
+            return Ok(fb_item);
+        }
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(HalError::Key(format!(
+                "Apple Keychain read failed (OSStatus={status})"
+            )));
+        }
+        Ok(item)
+    }
+
+    fn store_new_with_mode(&self, key: &[u8; 32], use_dp: bool) -> i32 {
         let cf_data = CFData::from_buffer(key);
-        let pairs: Vec<(CFString, CFType)> = vec![
+        let mut pairs: Vec<(CFString, CFType)> = vec![
             (
                 sec_cf_string!(kSecClass),
                 sec_cf_string!(kSecClassGenericPassword).into_CFType(),
@@ -176,19 +234,66 @@ impl AppleKeychainKeyPort {
             ),
             (sec_cf_string!(kSecValueData), cf_data.into_CFType()),
         ];
+        Self::append_dp_flag(&mut pairs, use_dp);
         let attrs = CFDictionary::from_CFType_pairs(&pairs);
         #[allow(
             unsafe_code,
             reason = "SecItemAdd FFI call with valid immutable CFDictionary; fails closed on duplicates"
         )]
         // SAFETY: `attrs` is a valid immutable CFDictionary; null out-pointer requests no return ref.
-        let status = unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        unsafe {
+            SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut())
+        }
+    }
+
+    fn store_new(&self, key: &[u8; 32]) -> Result<(), HalError> {
+        #[cfg(target_os = "macos")]
+        let use_dp = self.use_data_protection.load(Ordering::Acquire);
+        #[cfg(not(target_os = "macos"))]
+        let use_dp = false;
+        let mut status = self.store_new_with_mode(key, use_dp);
+        #[cfg(target_os = "macos")]
+        if use_dp && status == ERR_SEC_MISSING_ENTITLEMENT {
+            self.use_data_protection.store(false, Ordering::Release);
+            status = self.store_new_with_mode(key, false);
+        }
         if status != 0 {
             return Err(HalError::Key(format!(
                 "Apple Keychain SecItemAdd failed (OSStatus={status})"
             )));
         }
         Ok(())
+    }
+
+    fn delete_with_mode(&self, use_dp: bool) -> i32 {
+        let mut pairs: Vec<(CFString, CFType)> = vec![
+            (
+                sec_cf_string!(kSecClass),
+                sec_cf_string!(kSecClassGenericPassword).into_CFType(),
+            ),
+            (
+                sec_cf_string!(kSecAttrService),
+                CFString::new(SERVICE_NAME).into_CFType(),
+            ),
+            (
+                sec_cf_string!(kSecAttrAccount),
+                CFString::new(self.account.as_str()).into_CFType(),
+            ),
+            (
+                sec_cf_string!(kSecAttrSynchronizable),
+                CFBoolean::false_value().into_CFType(),
+            ),
+        ];
+        Self::append_dp_flag(&mut pairs, use_dp);
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        #[allow(
+            unsafe_code,
+            reason = "SecItemDelete FFI call matching only this local keychain item"
+        )]
+        // SAFETY: `query` is a valid immutable CFDictionary matching only this local store item.
+        unsafe {
+            SecItemDelete(query.as_concrete_TypeRef())
+        }
     }
 }
 
@@ -218,31 +323,16 @@ impl KeyPort for AppleKeychainKeyPort {
                 .gate
                 .lock()
                 .map_err(|_| HalError::Key("apple keyhost lock poisoned".into()))?;
-            let pairs: Vec<(CFString, CFType)> = vec![
-                (
-                    sec_cf_string!(kSecClass),
-                    sec_cf_string!(kSecClassGenericPassword).into_CFType(),
-                ),
-                (
-                    sec_cf_string!(kSecAttrService),
-                    CFString::new(SERVICE_NAME).into_CFType(),
-                ),
-                (
-                    sec_cf_string!(kSecAttrAccount),
-                    CFString::new(self.account.as_str()).into_CFType(),
-                ),
-                (
-                    sec_cf_string!(kSecAttrSynchronizable),
-                    CFBoolean::false_value().into_CFType(),
-                ),
-            ];
-            let query = CFDictionary::from_CFType_pairs(&pairs);
-            #[allow(
-                unsafe_code,
-                reason = "SecItemDelete FFI call matching only this local keychain item"
-            )]
-            // SAFETY: `query` is a valid immutable CFDictionary matching only this local store item.
-            let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+            #[cfg(target_os = "macos")]
+            let use_dp = self.use_data_protection.load(Ordering::Acquire);
+            #[cfg(not(target_os = "macos"))]
+            let use_dp = false;
+            let mut status = self.delete_with_mode(use_dp);
+            #[cfg(target_os = "macos")]
+            if use_dp && status == ERR_SEC_MISSING_ENTITLEMENT {
+                self.use_data_protection.store(false, Ordering::Release);
+                status = self.delete_with_mode(false);
+            }
             if status == 0 || status == ERR_SEC_ITEM_NOT_FOUND {
                 Ok(())
             } else {

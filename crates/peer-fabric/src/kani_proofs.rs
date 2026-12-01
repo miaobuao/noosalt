@@ -97,6 +97,34 @@ fn drop_ttl_and_protocol_flags_full_domain_safety() {
         assert_eq!(clamped.get(), raw_ms.min(MAX_DROP_TTL_MS));
     }
 
+    let raw_supported: u32 = kani::any();
+    let raw_required: u32 = kani::any();
+    match ProtocolFlags::from_masks(raw_supported, raw_required) {
+        Some(flags) => {
+            assert!(raw_supported != 0);
+            assert_eq!(raw_required & !raw_supported, 0);
+            assert_eq!(flags.supported_bits(), raw_supported);
+            assert_eq!(flags.required_bits(), raw_required);
+            let neg = ProtocolFlags::V1.negotiate(flags);
+            let expect_ok = (raw_required & !ProtocolFlags::V1_BIT) == 0
+                && (raw_supported & ProtocolFlags::V1_BIT) != 0;
+            match neg {
+                Ok(shared) => {
+                    assert!(expect_ok);
+                    assert_eq!(shared, ProtocolFlags::V1_BIT);
+                }
+                Err(mismatch) => {
+                    assert!(!expect_ok);
+                    assert_eq!(mismatch.peer_required, raw_required);
+                    assert_eq!(mismatch.peer_supported, raw_supported);
+                }
+            }
+        }
+        None => {
+            assert!(raw_supported == 0 || (raw_required & !raw_supported) != 0);
+        }
+    }
+
     let raw_flags: u32 = kani::any();
     match ProtocolFlags::from_bits(raw_flags) {
         Some(flags) => {
@@ -185,7 +213,7 @@ fn fabric_wire_primitives_canonical_bijection() {
     }
 }
 
-/// Proves canonical CBOR bijection and `ProtocolFlags::V1` enforcement for 5-byte `PeerCaps`
+/// Proves canonical CBOR bijection and `ProtocolFlags` invariant enforcement for 6-byte `PeerCaps`
 /// and fail-closed rejection of short/invalid framing.
 #[kani::proof]
 #[kani::unwind(8)]
@@ -193,11 +221,16 @@ fn peer_caps_canonical_bijection() {
     let v: u8 = kani::any();
     let s: u8 = kani::any();
     let m0: u8 = kani::any();
-    let f: u8 = kani::any();
-    let wire5 = [0x84u8, v, s, m0, f];
-    if let Ok(caps) = PeerCaps::from_canonical_bytes(&wire5) {
-        assert_eq!(caps.protocol_flags, ProtocolFlags::V1);
-        assert_eq!(caps.to_canonical_bytes().as_slice(), &wire5);
+    let sup: u8 = kani::any();
+    let req: u8 = kani::any();
+    let wire6 = [0x85u8, v, s, m0, sup, req];
+    if let Ok(caps) = PeerCaps::from_canonical_bytes(&wire6) {
+        assert!(caps.protocol_flags.supported_bits() != 0);
+        assert_eq!(
+            caps.protocol_flags.required_bits() & !caps.protocol_flags.supported_bits(),
+            0
+        );
+        assert_eq!(caps.to_canonical_bytes().as_slice(), &wire6);
     }
 
     let b0: u8 = kani::any();
@@ -212,10 +245,10 @@ fn peer_caps_canonical_bijection() {
 fn peer_caps_multibyte_anti_malleability() {
     let m0: u8 = kani::any();
     let m1: u8 = kani::any();
-    let wire6 = [0x84u8, 0x01, 0x00, m0, m1, 0x01];
-    if let Ok(caps) = PeerCaps::from_canonical_bytes(&wire6) {
+    let wire7 = [0x85u8, 0x01, 0x00, m0, m1, 0x01, 0x01];
+    if let Ok(caps) = PeerCaps::from_canonical_bytes(&wire7) {
         assert_eq!(caps.protocol_flags, ProtocolFlags::V1);
-        assert_eq!(caps.to_canonical_bytes().as_slice(), &wire6);
+        assert_eq!(caps.to_canonical_bytes().as_slice(), &wire7);
     }
 }
 

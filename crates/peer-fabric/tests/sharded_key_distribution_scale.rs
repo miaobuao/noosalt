@@ -43,12 +43,12 @@ use node_substrate::{
     AccessDomainId, BaseWritePolicy, BoundedCanonicalSet, ContentHash, DagPolicy, DeviceId,
     DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
     DomainGenesisV1, DomainTopology, Encoder, EndpointId, GrantAudience, GrantableRole,
-    HandshakeAuth, HpkeKeyPair, InlinePayload, KEY_SHARD_TARGET_RECIPIENTS, KernelError,
-    KeyDistributionPayloadV1, KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1,
-    LocalNode, MAX_MERGEABLE_PARENTS, MAX_RECIPIENTS_PER_KEY_SHARD, ObjectFlags, ObjectGenesisV1,
-    PhaseSecret, RangeNodeDigest, RecordPayloadV1, SchemaVersion, TypeId, UserControlOp,
-    UserControlRecordV1, UserId, UserIdentity, WireValue, WritePolicy, derive_parents_digest,
-    derive_phase_secret_commit, open_grant_phase_access_envelope, open_key_distribution_shard,
+    HpkeKeyPair, InlinePayload, KEY_SHARD_TARGET_RECIPIENTS, KernelError, KeyDistributionPayloadV1,
+    KeyShardInclusionProofV1, KeyShardProofLevelV1, KeyShardV1, LocalNode, MAX_MERGEABLE_PARENTS,
+    MAX_RECIPIENTS_PER_KEY_SHARD, ObjectFlags, ObjectGenesisV1, PhaseSecret, RangeNodeDigest,
+    RecordPayloadV1, SchemaVersion, TypeId, UserControlOp, UserControlRecordV1, UserId,
+    UserIdentity, WireValue, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
+    open_grant_phase_access_envelope, open_key_distribution_shard,
     seal_grant_phase_access_envelope, seal_sharded_key_distribution,
 };
 use peer_fabric::{
@@ -264,7 +264,12 @@ async fn raw_peer_link_rpc(
         .await
         .expect("send hello");
     let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
-    let resp_auth = HandshakeAuth::from_canonical_bytes(&resp_bytes).expect("decode auth");
+    let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
+        peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes)
+            .expect("decode auth")
+    else {
+        panic!("expected PeerLinkServerHandshake::Auth");
+    };
     let (_, client_sig) = client_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");

@@ -6,7 +6,7 @@
 //! Zero async, zero IO, zero clocks, zero `HashMap`/`HashSet`, zero local storage/GC concepts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU8, NonZeroU16};
+use std::num::NonZeroU16;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ use crate::identity::{DeviceIdentity, UserControlState};
 pub const MAX_INLINE_RECORD_BYTES: usize = 64 * 1024;
 pub const MAX_RETAINED_REFS_PER_RECORD: usize = 64;
 pub const MAX_MERGEABLE_PARENTS: u16 = 64;
-pub const MAX_LOG_PARENTS: u8 = 8;
+pub const DEFAULT_LOG_MERGEABLE_PARENTS: u16 = 8;
 
 const PURPOSE_SIGNED_RECORD: &[u8] = b"spacekernel/signed-record/v1";
 
@@ -183,33 +183,10 @@ impl MergeableParentCap {
     }
 }
 
-/// Validated parent cap (`1..=MAX_LOG_PARENTS`) for `DagPolicy::AuthorChained`.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct LogParentCap(NonZeroU8);
-
-impl LogParentCap {
-    pub const fn new(raw: u8) -> Result<Self, DecodeError> {
-        let Some(nz) = NonZeroU8::new(raw) else {
-            return Err(DecodeError::InvalidValue);
-        };
-        if nz.get() > MAX_LOG_PARENTS {
-            return Err(DecodeError::InvalidValue);
-        }
-        Ok(Self(nz))
-    }
-
-    pub const fn get(self) -> u8 {
-        self.0.get()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DagPolicy {
     Mergeable {
         max_parents_per_record: MergeableParentCap,
-    },
-    AuthorChained {
-        max_parents: LogParentCap,
     },
 }
 
@@ -223,19 +200,11 @@ impl DagPolicy {
         }
     }
 
-    pub const fn author_chained(max_parents: u8) -> Result<Self, DecodeError> {
-        match LogParentCap::new(max_parents) {
-            Ok(cap) => Ok(Self::AuthorChained { max_parents: cap }),
-            Err(e) => Err(e),
-        }
-    }
-
     pub const fn max_parents(self) -> usize {
         match self {
             Self::Mergeable {
                 max_parents_per_record,
             } => max_parents_per_record.get() as usize,
-            Self::AuthorChained { max_parents } => max_parents.get() as usize,
         }
     }
 }
@@ -250,10 +219,6 @@ impl WireValue for DagPolicy {
                 encoder.unsigned(0);
                 encoder.unsigned(u64::from(max_parents_per_record.get()));
             }
-            Self::AuthorChained { max_parents } => {
-                encoder.unsigned(1);
-                encoder.unsigned(u64::from(max_parents.get()));
-            }
         }
     }
 
@@ -264,11 +229,6 @@ impl WireValue for DagPolicy {
                 let raw = decoder.unsigned()?;
                 let cap = u16::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
                 Self::mergeable(cap)
-            }
-            1 => {
-                let raw = decoder.unsigned()?;
-                let cap = u8::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
-                Self::author_chained(cap)
             }
             _ => Err(DecodeError::InvalidValue),
         }

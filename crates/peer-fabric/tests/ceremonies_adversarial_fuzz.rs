@@ -907,6 +907,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                         member_user_controls: foreign_ucs,
                         domain_controls: foreign_dcs,
                         phase_secrets: BTreeMap::new(),
+                        has_more: false,
                     };
                     let _ = inb
                         .stream

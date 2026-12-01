@@ -324,7 +324,7 @@ async fn append_log_with_refs(
             domain,
             object: log_obj,
             cursor: None,
-            limit: peer_fabric::TipsPageLimit::new(peer_fabric::MAX_LOG_PARENTS as u16)
+            limit: peer_fabric::TipsPageLimit::new(peer_fabric::DEFAULT_LOG_MERGEABLE_PARENTS)
                 .expect("limit"),
         })
         .await

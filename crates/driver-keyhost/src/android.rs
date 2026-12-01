@@ -92,6 +92,8 @@ impl AndroidKeystoreKeyPort {
         let runtime = ANDROID_RUNTIME
             .get()
             .ok_or_else(|| HalError::Key("android keystore JNI not initialized".into()))?;
+        std::fs::create_dir_all(data_dir.as_ref())
+            .map_err(|e| HalError::Key(format!("create android key dir: {e}")))?;
         let dir = data_dir
             .as_ref()
             .canonicalize()
