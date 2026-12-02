@@ -227,7 +227,20 @@ impl MultiSpaceNode {
         drop(self.local);
 
         let net = hub.register_endpoint(endpoint);
-        let store = Arc::new(SqliteRawStore::open(dir).expect("reopen sqlite store"));
+        let mut store_opt = None;
+        for _ in 0..40 {
+            match SqliteRawStore::open(dir) {
+                Ok(s) => {
+                    store_opt = Some(Arc::new(s));
+                    break;
+                }
+                Err(node_substrate::HalError::Busy(_)) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(other) => panic!("reopen sqlite store: {other:?}"),
+            }
+        }
+        let store = store_opt.expect("reopen sqlite store after dropping old owner");
         let local = LocalNode::boot_from_store(
             device.clone(),
             Arc::clone(&net) as Arc<dyn RawNetPort>,

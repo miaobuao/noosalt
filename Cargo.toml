@@ -142,8 +142,22 @@ todo = "deny"
 undocumented_unsafe_blocks = "deny"
 unimplemented = "deny"
 
-# Keep workspace debug checks while avoiding debug-mode crypto in body tests.
+# Keep workspace debug checks while avoiding debug-mode bottlenecks in dependencies
+# and core protocol/kernel/storage/fabric crates (leaving large integration-test
+# crates like `space-os` and `node-bootstrap` at opt-level = 0 for fast rebuilds).
 [profile.test.package."*"]
+opt-level = 2
+[profile.test.package.protocol-core]
+opt-level = 2
+[profile.test.package.replica-kernel]
+opt-level = 2
+[profile.test.package.node-substrate]
+opt-level = 2
+[profile.test.package.driver-storage]
+opt-level = 2
+[profile.test.package.peer-fabric]
+opt-level = 2
+[profile.test.package.space-vfs]
 opt-level = 2
 
 # Optimized profile with debug assertions & overflow checks preserved for

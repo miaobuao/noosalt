@@ -29,8 +29,18 @@ sources = [
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "tsconfig*.json",
-  "apps/builtin/**/*",
-  "packages/**/*",
+  "apps/builtin/*/index.html",
+  "apps/builtin/*/package.json",
+  "apps/builtin/*/vite.config.*",
+  "apps/builtin/*/tsconfig*.json",
+  "apps/builtin/*/src/**/*",
+  "apps/builtin/*/public/**/*",
+  "apps/builtin/*/assets/**/*",
+  "packages/*/package.json",
+  "packages/*/vite.*",
+  "packages/*/tsconfig*.json",
+  "packages/*/src/**/*",
+  "packages/*/assets/**/*",
 ]
 outputs = [
   "crates/sys-apps/dist/**/*",
@@ -44,7 +54,7 @@ run = [
 [tasks.test]
 description = "Run native workspace tests"
 depends = ["build-sys-apps"]
-run = "cargo nextest run --workspace --locked"
+run = "node tool/run_nextest.mjs run --workspace --locked"
 
 [tasks.test-doc]
 description = "Run Rust workspace doctests"
@@ -54,16 +64,16 @@ run = "cargo test --workspace --doc --locked"
 [tasks.test-fast]
 description = "Fast inner-loop native workspace tests (excludes heavy soak/chaos runs)"
 depends = ["build-sys-apps"]
-run = "cargo nextest run --workspace --locked --profile fast"
+run = "node tool/run_nextest.mjs run --workspace --locked --profile fast"
 
 [tasks.test-adversarial]
 description = "Run Byzantine, proptest, fuzz-regression, chaos, storage-torture, and concurrency stress tests"
 depends = ["build-sys-apps"]
-run = "cargo nextest run --workspace --locked --profile adversarial"
+run = "node tool/run_nextest.mjs run --workspace --locked --profile adversarial"
 
 [tasks.test-sim]
 description = "Run deterministic multi-node chaos simulation engine"
-run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
+run = "node tool/run_nextest.mjs run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
 [tasks.test-chaos-10k]
 description = "Run heavy nuclear chaos suites: 10k-member + dual 2 GiB streaming, 32 always-online Profiles churn, and 1,000 always-online Spaces World War (release)"
@@ -82,13 +92,15 @@ run = [
   "pnpm run test",
 ]
 
+[tasks.check-host-bundle]
+description = "Build unified SolidJS host shell bundle"
+depends = ["build-sys-apps"]
+run = "pnpm --filter @spacekernel/host run build"
+
 [tasks.check-host]
 description = "Verify unified SolidJS + Tauri v2 host shell bundle and native host tests"
-depends = ["build-sys-apps"]
-run = [
-  "pnpm --filter @spacekernel/host run build",
-  "cargo test -p space-host --locked",
-]
+depends = ["check-host-bundle"]
+run = "node tool/run_nextest.mjs run -p space-host --locked"
 
 [tasks.check-static]
 description = "Run supply-chain, AST, and verification harness checks"
@@ -105,12 +117,12 @@ depends = ["build-sys-apps"]
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  "cargo nextest run --workspace --locked",
+  "node tool/run_nextest.mjs run --workspace --locked",
 ]
 
 [tasks.check]
 description = "Check protocol contracts, identity rules, exhaustive tests, frontend, and host shell"
-depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "check-host"]
+depends = ["build-sys-apps", "check-rust", "check-static", "check-frontend", "check-host-bundle"]
 
 [tasks.check-wasm]
 description = "Check WASM32 build, lazy sys-apps feature, tree purity (zero bashkit/space-shell/loro), and tests"
