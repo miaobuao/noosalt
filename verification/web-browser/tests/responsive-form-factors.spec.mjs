@@ -41,8 +41,11 @@ test("Portrait Tablet vertical BSP split & Mobile Activity Stack form factors", 
   const notesEditor = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
     .first();
+  await notesEditor.locator("#tabHistoryBtn:not([disabled])").waitFor({ state: "visible", timeout: 25000 });
   await fillCodeEditor(page, notesEditor, "responsive-layout-note");
-  await notesEditor.locator("#saveBtn").click();
+  const saveBtn = notesEditor.locator("#saveBtn:not([disabled])");
+  await saveBtn.waitFor({ state: "visible", timeout: 20000 });
+  await saveBtn.click();
   await notesEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
   // 1. Portrait Tablet (768x980) form factor check: single Dock rail + real vertical BSP split!

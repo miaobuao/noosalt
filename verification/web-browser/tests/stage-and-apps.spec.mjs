@@ -158,12 +158,15 @@ test("Flat Stage, lazy-loading, Members invite isolation, BSP split, Save As, Qu
   const notesEditor = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.markdown"]:not([inert])')
     .first();
+  await notesEditor.locator("#tabHistoryBtn:not([disabled])").waitFor({ state: "visible", timeout: 25000 });
   await fillCodeEditor(page, notesEditor, "hello-os-kernel");
   assert(
     sysAppRequests.some((u) => u.includes("/sys-apps/apps/sys.markdown/assets/main.js")),
     `Expected Markdown main.js to be lazily fetched when opening notes.md, saw: ${JSON.stringify(sysAppRequests)}`,
   );
-  await notesEditor.locator("#saveBtn").click();
+  const saveBtn = notesEditor.locator("#saveBtn:not([disabled])");
+  await saveBtn.waitFor({ state: "visible", timeout: 20000 });
+  await saveBtn.click();
   await notesEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
   // Assert real horizontal BSP split on Desktop (1280x800): Files left | Markdown right, both visible & non-overlapping!

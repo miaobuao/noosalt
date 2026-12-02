@@ -72,7 +72,7 @@ export function App() {
   const [isDirty, setIsDirty] = createSignal(false);
 
   const [docState, setDocState] = createSignal<DocumentLoadState>({
-    kind: "ready",
+    kind: "loading",
   });
   const [byteLength, setByteLength] = createSignal(0);
   const [loadedVersionHex, setLoadedVersionHex] = createSignal<string | null>(
@@ -184,7 +184,7 @@ export function App() {
   }
 
   const canSave = createMemo(() => {
-    if (!canWrite() || docState().kind !== "ready" || saving()) {
+    if (!sdkReady() || !canWrite() || docState().kind !== "ready" || saving()) {
       return false;
     }
     return target() ? isDirty() : true;
@@ -595,13 +595,21 @@ export function App() {
 
     void spacekernel.ready().then(async (readyMeta) => {
       setSdkReady(true);
-      const loadedPrefs = await loadMarkdownPrefs();
-      setPrefs(loadedPrefs);
-      setViewMode(loadedPrefs.defaultMode);
+      const prefsPromise = loadMarkdownPrefs()
+        .then((loadedPrefs) => {
+          setPrefs(loadedPrefs);
+          if (canWrite()) {
+            setViewMode(loadedPrefs.defaultMode);
+          }
+        })
+        .catch(() => {});
       const initial = readyMeta?.launchTarget;
       if (initial && initial.path) {
         await loadTargetFile(initial);
+      } else if (openSeq === 0 && !target()) {
+        setDocState({ kind: "ready" });
       }
+      await prefsPromise;
     });
   });
 
