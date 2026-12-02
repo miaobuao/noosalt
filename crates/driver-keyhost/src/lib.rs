@@ -24,6 +24,8 @@ mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file::FileKeyPort;
 
+pub mod android_blob;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]

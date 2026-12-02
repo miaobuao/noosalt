@@ -557,7 +557,9 @@ cat /space/docs/list.txt /space/docs/out.txt
 
         impl FsPermissionHook for DenySecretHook {
             fn check(&self, _op: FsOperation, path: &Path) -> std::result::Result<(), String> {
-                if path == Path::new("/space/secret.txt") {
+                if path == Path::new("/space/secret.txt")
+                    || path == Path::new("/space/nested/secret.txt")
+                {
                     return Err("blocked by custom hook".to_owned());
                 }
                 Ok(())
@@ -569,6 +571,12 @@ cat /space/docs/list.txt /space/docs/out.txt
             .await
             .unwrap();
         ns.write(&VfsPath::parse("/space/secret.txt").unwrap(), b"sec")
+            .await
+            .unwrap();
+        ns.mkdir(&VfsPath::parse("/space/nested").unwrap())
+            .await
+            .unwrap();
+        ns.write(&VfsPath::parse("/space/nested/secret.txt").unwrap(), b"top")
             .await
             .unwrap();
 
@@ -598,6 +606,19 @@ cat /space/docs/list.txt /space/docs/out.txt
             st_rw.mode & 0o200,
             0,
             "read-write stat must preserve write bit"
+        );
+
+        // Recursive removal of parent directory MUST enforce child hook and leave secret intact!
+        let rm_err = perm
+            .remove(Path::new("/space/nested"), true)
+            .await
+            .unwrap_err();
+        assert!(rm_err.to_string().contains("blocked by custom hook"));
+        assert_eq!(
+            ns.read(&VfsPath::parse("/space/nested/secret.txt").unwrap())
+                .await
+                .unwrap(),
+            b"top"
         );
 
         // Ensure PosixFs wrapper over PermissionFsBackend enforces hook inside Bash.

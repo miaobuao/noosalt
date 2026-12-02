@@ -285,3 +285,55 @@ jobs:
           set -euo pipefail
           cargo nextest run --workspace --locked --profile adversarial
           cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak
+
+  fuzz-smoke:
+    name: Bounded libFuzzer Execution (Timed & Memory-Capped)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Nightly Rust (for libFuzzer sanitizers)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache fuzz build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: deep-fuzz-linux
+          workspaces: fuzz
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-fuzz
+        shell: bash
+        run: cargo binstall --no-confirm cargo-fuzz
+
+      - name: Download and extract sys-apps dist
+        uses: actions/download-artifact@v4
+        with:
+          name: deep-sys-apps-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Unpack sys-apps dist
+        shell: bash
+        run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
+
+      - name: Run bounded memory-capped fuzz targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in fuzz_wire_decode fuzz_rbsr_adversarial fuzz_svg_manifest fuzz_vfs_shell; do
+            echo "=== Fuzzing ${target} (15s, 1024 MiB RSS cap) ==="
+            cargo +nightly fuzz run "${target}" -- -max_total_time=15 -rss_limit_mb=1024
+          done
