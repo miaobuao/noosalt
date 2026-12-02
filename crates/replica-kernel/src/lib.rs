@@ -100,6 +100,6 @@ pub use protocol_core::{
     TopicScope, TypeId, UserId, WireValue, aead_decrypt, aead_decrypt_detached, aead_encrypt,
     check_storage_version, decode_storage_version, derive_content_hash, derive_phase_secret_commit,
     derive_scoped_topic_keys, derive_topic_keys, domain_separated_hash, encode_storage_version,
-    evaluate_numeric_storage_gate, evaluate_storage_gate, hpke_seal, reconcile_step, split_fastcdc,
-    verify_ed25519,
+    evaluate_numeric_storage_gate, evaluate_storage_gate, hpke_seal, is_non_public_ip,
+    is_non_public_ipv4, is_non_public_ipv6, reconcile_step, split_fastcdc, verify_ed25519,
 };

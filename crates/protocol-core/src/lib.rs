@@ -19,6 +19,7 @@ pub mod error;
 pub mod ids;
 #[cfg(kani)]
 mod kani_proofs;
+pub mod net;
 pub mod reconcile;
 pub mod version;
 
@@ -48,6 +49,7 @@ pub use ids::{
     ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
     RecoveryCardId, RecoveryPublicKey, SpaceId, SubkeyId, TopicId, TypeId, UserId,
 };
+pub use net::{is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6};
 pub use reconcile::{
     MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,
     MAX_RECONCILE_TOTAL_IDS_PER_FRAME, RECONCILE_ID_LIST_THRESHOLD, RECONCILE_SPLIT_FACTOR,

@@ -13,7 +13,8 @@ use bytes::Bytes;
 pub use replica_kernel::{
     BlobChunkId, EndpointId, STORAGE_VERSION_V1, StorageGateAction, StorageGateError,
     StorageVersionDecision, TopicId, check_storage_version, decode_storage_version,
-    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate,
+    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate, is_non_public_ip,
+    is_non_public_ipv4, is_non_public_ipv6,
 };
 use zeroize::Zeroizing;
 

@@ -679,3 +679,100 @@ pub fn split_fastcdc(plaintext: &[u8]) -> Vec<FastCdcSplit> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::UserId;
+
+    #[test]
+    fn verify_ed25519_enforces_verify_strict_against_small_order_and_non_canonical_signatures() {
+        let kp = SigningKeyPair::from_seed([0x42; 32]);
+        let pub_id = UserId::from_bytes(kp.verifying_bytes());
+        let purpose = b"spacekernel/test-ed25519-strict/v1";
+        let msg = b"strict-verification-payload";
+        let valid_sig = kp.sign(purpose, msg);
+        assert!(verify_ed25519(&pub_id, purpose, msg, &valid_sig).is_ok());
+
+        // 1. Small-order public key (Ed25519 identity point A = [1, 0..0]) paired with
+        //    small-order R = [1, 0..0] and S = 0:
+        //    Standard non-strict `VerifyingKey::verify` ACCEPTS this trivial forgery because
+        //    8*S*B == 0 == 8*R + 8*k*A, whereas `verify_strict` MUST reject it!
+        let mut identity_point = [0u8; 32];
+        identity_point[0] = 1;
+        let small_order_id = UserId::from_bytes(identity_point);
+        let mut forged_bytes = [0u8; 64];
+        forged_bytes[0] = 1; // R = identity point, S = 0
+        let forged_sig = Ed25519Signature::from_bytes(forged_bytes);
+
+        // Sanity check that non-strict `verify` would accept this forgery (proving our test
+        // specifically discriminates `verify_strict` from `verify`).
+        let vk = VerifyingKey::from_bytes(&identity_point).expect("identity point decodes");
+        let dalek_sig = ed25519_dalek::Signature::from_bytes(&forged_bytes);
+        let mut h = blake3::Hasher::new();
+        h.update(purpose);
+        h.update(msg);
+        let digest = h.finalize();
+        assert!(
+            vk.verify_strict(digest.as_bytes(), &dalek_sig).is_err(),
+            "verify_strict must reject small-order forgery"
+        );
+        assert!(
+            ed25519_dalek::Verifier::verify(&vk, digest.as_bytes(), &dalek_sig).is_ok(),
+            "non-strict verify accepts identity-point forgery, proving strict check is load-bearing"
+        );
+        assert_eq!(
+            verify_ed25519(&small_order_id, purpose, msg, &forged_sig),
+            Err(CoreError::InvalidSignature)
+        );
+
+        // Additional small-order torsion points (order 2, 4, 8) with R = identity, S = 0.
+        let torsion_points: [[u8; 32]; 3] = [
+            // (0, -1): [0xec, 0xff, ..., 0xff, 0x7f]
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // Order-4 torsion point (x, 0)
+            [0x00; 32],
+            // Order-8 torsion point
+            [
+                0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+                0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+                0x92, 0xac, 0x03, 0x7a,
+            ],
+        ];
+        for pt in torsion_points {
+            let tid = UserId::from_bytes(pt);
+            assert_eq!(
+                verify_ed25519(&tid, purpose, msg, &forged_sig),
+                Err(CoreError::InvalidSignature)
+            );
+        }
+
+        // 2. Non-canonical scalar S >= L (RFC 8032 malleability: add group order L to valid S).
+        //    L = 2^252 + 27742317777372353535851937790883648493 (little-endian).
+        const ED25519_L_LE: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut malleated = *valid_sig.as_bytes();
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = u16::from(malleated[32 + i]) + u16::from(ED25519_L_LE[i]) + carry;
+            malleated[32 + i] = (sum & 0xff) as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(
+            verify_ed25519(
+                &pub_id,
+                purpose,
+                msg,
+                &Ed25519Signature::from_bytes(malleated)
+            ),
+            Err(CoreError::InvalidSignature)
+        );
+    }
+}

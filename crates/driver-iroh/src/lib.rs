@@ -1114,42 +1114,15 @@ fn is_forbidden_peer_socket_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Returns true strictly for globally routable public IPs safe for untrusted peer relay hints.
-fn is_public_relay_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)))
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_relay_ip(std::net::IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            // Allow only public global unicast (2000::/3 excluding 2001:db8::/32, 2002::/16, 2001::/32)
-            (seg[0] & 0xe000) == 0x2000
-                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
-                && seg[0] != 0x2002
-                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
-        }
-    }
-}
-
 /// Validates DNS-resolved IPs for an untrusted peer relay hint: must resolve to at least one
 /// address and EVERY resolved address must be a globally routable public IP (prevents SSRF
 /// via dual-record or private-IP DNS hints).
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_resolved_relay_ips(ips: &[std::net::IpAddr]) -> bool {
-    !ips.is_empty() && ips.iter().all(|&ip| is_public_relay_ip(ip))
+    !ips.is_empty()
+        && ips
+            .iter()
+            .all(|&ip| !node_substrate::hal::is_non_public_ip(ip))
 }
 
 /// Validates untrusted peer relay URL hints strictly against SSRF:
@@ -1181,7 +1154,7 @@ fn is_safe_peer_relay_url(raw: &str) -> bool {
     }
     let stripped = lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
-        return is_public_relay_ip(ip);
+        return !node_substrate::hal::is_non_public_ip(ip);
     }
     true
 }
@@ -1529,6 +1502,22 @@ mod tests {
         assert!(!verify_resolved_relay_ips(&[pub_v4, priv_v4]));
         assert!(!verify_resolved_relay_ips(&[pub_v4, meta_v4]));
         assert!(!verify_resolved_relay_ips(&[mapped_loopback]));
+        for special in [
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "2001::1",
+            "2002:7f00:0001::1",
+        ] {
+            let ip: std::net::IpAddr = special.parse().expect("special ip");
+            assert!(
+                !verify_resolved_relay_ips(&[ip]),
+                "special non-public IP must be blocked: {special}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

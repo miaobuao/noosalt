@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::num::NonZeroU16;
 use std::time::Duration;
 
@@ -7,6 +6,7 @@ use futures_util::StreamExt;
 use reqwest::Method;
 use space_os::runtime_services::host;
 use space_os::runtime_services::model::{HttpHostPolicyDecision, HttpSchemeKind};
+use space_os::runtime_services::process::is_non_public_ip;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -83,30 +83,6 @@ impl TargetAuthorizer {
             }
             #[cfg(test)]
             Self::AllowLoopbackForTest => Ok(true),
-        }
-    }
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                // Carrier-grade NAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00) // unique local fc00::/7
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80) // link-local fe80::/10
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_forbidden_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -190,7 +166,7 @@ async fn validate_hop(url: &Url, auth: &TargetAuthorizer) -> Result<(), ProxyErr
         let mut saw_any = false;
         for sock in addrs {
             saw_any = true;
-            if is_forbidden_ip(sock.ip()) {
+            if is_non_public_ip(sock.ip()) {
                 return Err(ProxyError::Forbidden(format!(
                     "blocked non-public IP address {}",
                     sock.ip()
