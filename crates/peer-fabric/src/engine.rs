@@ -27,7 +27,7 @@ use node_substrate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::Semaphore;
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast};
 
 use crate::ceremonies::CeremonyRuntimeState;
 use crate::drop::DropSubsystemState;
@@ -66,12 +66,26 @@ pub(crate) const DEFAULT_SYNC_PIN_TTL_MS: NonZeroU64 = match NonZeroU64::new(3_6
 pub(crate) const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"spacekernel/sync-phase-secret-info/v1";
 pub(crate) const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"spacekernel/sync-phase-secret-aad/v1";
 pub(crate) const PURPOSE_SYNC_PIN_ID: &[u8] = b"spacekernel/sync-retention-pin/v1";
-const MAX_CONCURRENT_INBOUND_STREAMS: usize = 64;
+const MAX_CONCURRENT_INBOUND_STREAMS: usize = 256;
+/// Per-peer fair concurrency ceiling for inbound `PeerLink` streams so one noisy peer cannot
+/// monopolize all global `stream_semaphore` permits and starve unrelated Spaces/peers.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONCURRENT_INBOUND_STREAMS_PER_PEER: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_CEREMONY_STREAMS: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_DROP_SUBSCRIBES: usize = 64;
 pub(crate) const MAX_CONCURRENT_MESH_SYNCS: usize = 32;
+/// Per-domain fair concurrency ceiling for background mesh syncs so one hot Space cannot
+/// monopolize all global `mesh_sync_semaphore` permits and starve hundreds of other Spaces.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_CONCURRENT_MESH_SYNCS_PER_DOMAIN: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONCURRENT_MESH_BLOB_FETCHES: usize = 8;
+/// Per-domain fair concurrency ceiling for background gossip blob fetches so one hot Space
+/// streaming large files cannot starve other online Spaces.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_CONCURRENT_MESH_BLOB_FETCHES_PER_DOMAIN: usize = 2;
 const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
 pub(crate) const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
 pub(crate) const MAX_SYNC_RECORDS_BYTES: usize = 3 * 1024 * 1024;
@@ -251,7 +265,8 @@ impl TopicRegistry {
     }
 }
 
-/// RAII guard removing `(peer, domain)` from `in_flight_syncs` even if a task panics or aborts.
+/// RAII guard removing `(peer, domain)` from `in_flight_syncs` and decrementing per-domain
+/// sync concurrency even if a task panics or aborts.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct InFlightSyncGuard {
     pub(crate) fabric: Arc<FabricNode>,
@@ -263,6 +278,54 @@ impl Drop for InFlightSyncGuard {
     fn drop(&mut self) {
         if let Ok(mut st) = self.fabric.state.lock() {
             st.in_flight_syncs.remove(&self.key);
+            if let Some(count) = st.in_flight_syncs_per_domain.get_mut(&self.key.1) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    st.in_flight_syncs_per_domain.remove(&self.key.1);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard decrementing per-domain background blob-fetch concurrency even on panic/abort.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct InFlightBlobFetchGuard {
+    pub(crate) fabric: Arc<FabricNode>,
+    pub(crate) domain: AccessDomainId,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for InFlightBlobFetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.fabric.state.lock()
+            && let Some(count) = st.in_flight_blob_fetches_per_domain.get_mut(&self.domain)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                st.in_flight_blob_fetches_per_domain.remove(&self.domain);
+            }
+        }
+    }
+}
+
+/// RAII guard decrementing per-peer inbound stream concurrency even on panic/abort.
+#[cfg(not(target_arch = "wasm32"))]
+struct InFlightInboundPeerGuard {
+    fabric: Arc<FabricNode>,
+    peer: EndpointId,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for InFlightInboundPeerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.fabric.state.lock()
+            && let Some(count) = st.inbound_streams_per_peer.get_mut(&self.peer)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                st.inbound_streams_per_peer.remove(&self.peer);
+            }
         }
     }
 }
@@ -295,6 +358,12 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) in_flight_syncs: BTreeSet<(EndpointId, AccessDomainId)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_flight_syncs_per_domain: BTreeMap<AccessDomainId, usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_flight_blob_fetches_per_domain: BTreeMap<AccessDomainId, usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) inbound_streams_per_peer: BTreeMap<EndpointId, usize>,
 }
 
 pub struct FabricNode {
@@ -303,7 +372,7 @@ pub struct FabricNode {
     pub(crate) state: Mutex<FabricRuntimeState>,
     pub(crate) drop: Mutex<DropSubsystemState>,
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
-    pub(crate) domain_control_gate: AsyncMutex<()>,
+    pub(crate) domain_control_gates: Mutex<BTreeMap<AccessDomainId, Arc<AsyncRwLock<()>>>>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
     pub(crate) drop_subscriptions:
@@ -316,6 +385,8 @@ pub struct FabricNode {
     drop_subscribe_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mesh_sync_semaphore: Arc<Semaphore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) mesh_blob_semaphore: Arc<Semaphore>,
     pub(crate) events_tx: broadcast::Sender<FabricEvent>,
 }
 
@@ -410,7 +481,7 @@ impl FabricNode {
             state: Mutex::new(st),
             drop: Mutex::new(DropSubsystemState::new(caps.storage_class)),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
-            domain_control_gate: AsyncMutex::new(()),
+            domain_control_gates: Mutex::new(BTreeMap::new()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
@@ -422,6 +493,8 @@ impl FabricNode {
             drop_subscribe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DROP_SUBSCRIBES)),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_sync_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_SYNCS)),
+            #[cfg(not(target_arch = "wasm32"))]
+            mesh_blob_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_BLOB_FETCHES)),
             events_tx,
         });
 
@@ -503,6 +576,20 @@ impl FabricNode {
             .lock()
             .map(|st| st.known_peers.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns the per-domain async `RwLock` coordinating local record commits (`read`) with
+    /// local domain control transitions & sealing (`write`) without blocking unrelated Spaces.
+    pub(crate) fn domain_control_gate(&self, domain: AccessDomainId) -> Arc<AsyncRwLock<()>> {
+        self.domain_control_gates
+            .lock()
+            .map(|mut map| {
+                Arc::clone(
+                    map.entry(domain)
+                        .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+                )
+            })
+            .unwrap_or_else(|_| Arc::new(AsyncRwLock::new(())))
     }
 
     pub fn local_node(&self) -> &Arc<LocalNode> {
@@ -614,12 +701,43 @@ impl FabricNode {
                 } else {
                     Arc::clone(&self.stream_semaphore)
                 };
+                let peer_guard = if is_ceremony {
+                    None
+                } else {
+                    let admitted = self
+                        .state
+                        .lock()
+                        .map(|mut st| {
+                            let active = st
+                                .inbound_streams_per_peer
+                                .get(&inbound.peer)
+                                .copied()
+                                .unwrap_or(0);
+                            if active >= MAX_CONCURRENT_INBOUND_STREAMS_PER_PEER {
+                                return false;
+                            }
+                            st.inbound_streams_per_peer
+                                .insert(inbound.peer, active.saturating_add(1));
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !admitted {
+                        inbound.stream.close().await;
+                        continue;
+                    }
+                    Some(InFlightInboundPeerGuard {
+                        fabric: Arc::clone(&self),
+                        peer: inbound.peer,
+                    })
+                };
                 let Ok(permit) = pool.try_acquire_owned() else {
+                    drop(peer_guard);
                     inbound.stream.close().await;
                     continue;
                 };
                 let handler = Arc::clone(&self);
                 tokio::spawn(async move {
+                    let _peer_guard = peer_guard;
                     if let Err(err) = handler.handle_inbound_stream(inbound, Some(permit)).await {
                         let _ = err;
                     }

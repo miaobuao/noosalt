@@ -842,21 +842,21 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'evaluate_cone MUST close concurrent non-sealing sibling branches sharing the pre-revocation epoch sealed by a revocation',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `            for &s in &sealing_nodes {
-                if dag.is_concurrent(p, s)
-                    && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                {
-                    applicable_sealers.push(s);
-                }
-            }`,
-    after: `            for &s in &sealing_nodes {
-                if false
-                    && dag.is_concurrent(p, s)
-                    && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
-                {
-                    applicable_sealers.push(s);
-                }
-            }`,
+    before: `                for &s in &suffix_sealers {
+                    if dag.is_concurrent(p, s)
+                        && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
+                    {
+                        applicable_sealers.push(s);
+                    }
+                }`,
+    after: `                for &s in &suffix_sealers {
+                    if false
+                        && dag.is_concurrent(p, s)
+                        && epoch_roots.iter().any(|&a| dag.is_strict_ancestor(a, s))
+                    {
+                        applicable_sealers.push(s);
+                    }
+                }`,
     cargoArgs: [
       'test',
       '-p',
@@ -871,22 +871,36 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'apply_control_verified_mode MUST reject reusing any causal ancestor phase_secret_commit on mandatory key rotations',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `            if ancestor_ids.iter().any(|aid| {
+    before: `            let reused_commit = if is_head_continuation {
                 self.nodes
-                    .get(aid)
-                    .and_then(|n| n.record.phase_secret_commit)
-                    == Some(commit)
-            }) {
-                return Err(KernelError::InvalidControlChain);
-            }`,
-    after: `            if false
-                && ancestor_ids.iter().any(|aid| {
+                    .values()
+                    .any(|n| n.record.phase_secret_commit == Some(commit))
+            } else {
+                let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
+                ancestor_ids.iter().any(|aid| {
                     self.nodes
                         .get(aid)
                         .and_then(|n| n.record.phase_secret_commit)
                         == Some(commit)
                 })
-            {
+            };
+            if reused_commit {
+                return Err(KernelError::InvalidControlChain);
+            }`,
+    after: `            let reused_commit = if is_head_continuation {
+                self.nodes
+                    .values()
+                    .any(|n| n.record.phase_secret_commit == Some(commit))
+            } else {
+                let ancestor_ids = collect_past(&self.nodes, record.parents.iter().copied());
+                ancestor_ids.iter().any(|aid| {
+                    self.nodes
+                        .get(aid)
+                        .and_then(|n| n.record.phase_secret_commit)
+                        == Some(commit)
+                })
+            };
+            if false && reused_commit {
                 return Err(KernelError::InvalidControlChain);
             }`,
     cargoArgs: [
@@ -1234,10 +1248,12 @@ export const CODE_SECURITY_MUTATIONS = [
     file: 'crates/node-substrate/src/blob_store.rs',
     before: `                    if branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
                         return Err(KernelError::QuotaExceeded.into());
-                    }`,
+                    }
+                    let raw = self`,
     after: `                    if false && branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
                         return Err(KernelError::QuotaExceeded.into());
-                    }`,
+                    }
+                    let raw = self`,
     cargoArgs: [
       'test',
       '-p',
@@ -1631,12 +1647,14 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'peer-fabric',
     invariant: 'PeerLinkReq::SyncControls MUST reject offered UserControl records for users outside the domain scope',
     file: 'crates/peer-fabric/src/control_sync.rs',
-    before: `            if !allowed_uc_users.contains(&uc.user) {
-                continue;
-            }`,
-    after: `            if false && !allowed_uc_users.contains(&uc.user) {
-                continue;
-            }`,
+    before: `                let filtered_ucs: Vec<_> = offered_user_controls
+                    .into_iter()
+                    .filter(|uc| allowed_uc_users.contains(&uc.user))
+                    .collect();`,
+    after: `                let filtered_ucs: Vec<_> = offered_user_controls
+                    .into_iter()
+                    .filter(|_uc| true)
+                    .collect();`,
     cargoArgs: [
       'test',
       '-p',

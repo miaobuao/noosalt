@@ -8,9 +8,8 @@ use node_substrate::{
     AccessDomainId, ContentHash, DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp,
     DomainControlRecordV1, DomainState, HpkeBox, KernelError, KeyDistributionPayloadV1,
     KeyShardInclusionProofV1, NodeError, PhaseSecret, UserControlRecordV1, UserId,
-    derive_parents_digest, derive_phase_secret_commit, domain_separated_hash, hpke_seal,
-    open_grant_phase_access_envelope, open_key_distribution_shard,
-    seal_grant_phase_access_envelope,
+    derive_parents_digest, domain_separated_hash, hpke_seal, open_grant_phase_access_envelope,
+    open_key_distribution_shard, seal_grant_phase_access_envelope,
 };
 use zeroize::Zeroizing;
 
@@ -34,6 +33,18 @@ pub(crate) fn domain_frontier_id(dom: &DomainState) -> DomainControlId {
     }
     let tips: Vec<DomainControlId> = dom.tips().iter().copied().collect();
     DomainControlId::from_bytes(*derive_parents_digest(&tips).as_bytes())
+}
+
+pub(crate) fn frontier_id_from_tips(tips: &[DomainControlId]) -> Option<DomainControlId> {
+    if tips.is_empty() {
+        return None;
+    }
+    if tips.len() == 1 {
+        return Some(tips[0]);
+    }
+    Some(DomainControlId::from_bytes(
+        *derive_parents_digest(tips).as_bytes(),
+    ))
 }
 
 fn sync_phase_secret_aad(
@@ -111,53 +122,14 @@ impl FabricNode {
         phase: DomainControlId,
         secret: PhaseSecret,
     ) -> Result<bool, FabricError> {
-        let mut updated = false;
+        let existed = self.node.domain_phase_secret(domain, phase)?.is_some();
         if self
             .node
-            .register_phase_secret(domain, phase, secret.clone())
+            .register_phase_secret(domain, phase, secret)
             .await
             .is_ok()
         {
-            updated = true;
-        }
-        let commit = derive_phase_secret_commit(domain, &secret);
-        for dc in self.node.domain_control_records(domain)? {
-            let cid = dc.control_id();
-            if cid == phase || dc.phase_secret_commit != Some(commit) {
-                continue;
-            }
-            if self.node.domain_phase_secret(domain, cid)?.is_none()
-                && self
-                    .node
-                    .register_phase_secret(domain, cid, secret.clone())
-                    .await
-                    .is_ok()
-            {
-                updated = true;
-            }
-        }
-        Ok(updated)
-    }
-
-    pub(crate) async fn propagate_known_phase_secret_for_commit(
-        &self,
-        domain: AccessDomainId,
-        control_id: DomainControlId,
-        expected_commit: ContentHash,
-    ) -> Result<bool, FabricError> {
-        if self.node.domain_phase_secret(domain, control_id)?.is_some() {
-            return Ok(false);
-        }
-        for sec in self.node.domain_all_phase_secrets(domain)?.into_values() {
-            if derive_phase_secret_commit(domain, &sec) == expected_commit
-                && self
-                    .node
-                    .register_phase_secret(domain, control_id, sec)
-                    .await
-                    .is_ok()
-            {
-                return Ok(true);
-            }
+            return Ok(!existed);
         }
         Ok(false)
     }
@@ -348,13 +320,6 @@ impl FabricNode {
                 }
             }
         }
-        if let Some(commit) = commit_opt
-            && self
-                .propagate_known_phase_secret_for_commit(domain, phase_id, commit)
-                .await?
-        {
-            updated = true;
-        }
         Ok(updated)
     }
 
@@ -375,129 +340,184 @@ impl FabricNode {
         offered_domain_controls: Vec<DomainControlRecordV1>,
         offered_user_controls: Vec<UserControlRecordV1>,
     ) -> Result<PeerLinkResp, FabricError> {
-        let existing_dom = self.node.domain_state(domain)?;
+        let existing_summary = self.node.domain_sync_summary(domain)?;
         let is_same_user_device = self.node.local_user_opt() == Some(peer.user);
-        if existing_dom.is_none() && !is_same_user_device {
+        if existing_summary.is_none() && !is_same_user_device {
             return Ok(PeerLinkResp::Unauthorized);
         }
         let peer_is_member_before = self.node.effective_role(domain, peer.user)?.is_some();
-        let parent_domain = existing_dom
-            .as_ref()
-            .and_then(|d| d.genesis().parent_domain());
-
-        let mut allowed_uc_users: BTreeSet<UserId> = BTreeSet::new();
-        allowed_uc_users.insert(peer.user);
-        if let Some(ref dom) = existing_dom
-            && (peer_is_member_before || is_same_user_device)
-        {
-            allowed_uc_users.insert(dom.genesis().founder);
-            allowed_uc_users.insert(dom.current_owner());
-            for &u in dom.members().keys() {
-                allowed_uc_users.insert(u);
-            }
-        }
-        if let Some(pid) = parent_domain
-            && (peer_is_member_before || is_same_user_device)
-            && let Some(pdom) = self.node.domain_state(pid)?
-        {
-            allowed_uc_users.insert(pdom.genesis().founder);
-            allowed_uc_users.insert(pdom.current_owner());
-        }
-
-        // Dry-run offered domain controls even when `!peer_is_member_before`: this read-only
-        // preview admits ONLY users referenced by cryptographically verified Owner/Manager-signed
-        // domain controls, enabling >256-member/control onboarding without allowing foreign UCR injection.
-        let (accepted_dc_users, certified_prefix_ids) = if !offered_domain_controls.is_empty() {
-            self.node.preview_accepted_control_sync_users(
-                domain,
-                parent_domain,
-                &offered_user_controls,
-                &offered_domain_controls,
-            )?
-        } else {
-            (BTreeSet::new(), BTreeSet::new())
-        };
-        allowed_uc_users.extend(accepted_dc_users);
-
-        for uc in offered_user_controls {
-            if !allowed_uc_users.contains(&uc.user) {
-                continue;
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort sync intake of scoped peer user controls"
-            )]
-            let _ = self.node.apply_user_control(uc).await;
-        }
+        let parent_domain = existing_summary.as_ref().and_then(|s| s.parent_domain);
 
         let local_dev_opt = self.node.local_device().ok();
         let mut controls_applied = false;
         let mut secrets_updated = false;
         let mut offered_scoped_dcs = 0usize;
         let mut all_scoped_dcs_valid = true;
-        for dc in offered_domain_controls {
-            let dc_domain = dc.domain;
-            if dc_domain != domain && Some(dc_domain) != parent_domain {
-                continue;
+
+        let all_offered_ucs_known = offered_user_controls.is_empty()
+            || self.node.has_all_user_controls(&offered_user_controls)?;
+        let all_offered_dcs_known = offered_domain_controls.is_empty()
+            || self.node.has_all_domain_controls(
+                domain,
+                parent_domain,
+                &offered_domain_controls,
+            )?;
+
+        if all_offered_ucs_known && all_offered_dcs_known {
+            offered_scoped_dcs = offered_domain_controls
+                .iter()
+                .filter(|dc| {
+                    (dc.domain == domain || Some(dc.domain) == parent_domain)
+                        && !(existing_summary.is_none()
+                            && !is_same_user_device
+                            && matches!(dc.op, DomainControlOp::Genesis { .. }))
+                })
+                .count();
+        } else {
+            let mut allowed_uc_users = self.node.domain_allowed_uc_users(
+                domain,
+                peer.user,
+                peer_is_member_before || is_same_user_device,
+            )?;
+            let (accepted_dc_users, certified_prefix_ids) =
+                if !all_offered_dcs_known && !offered_domain_controls.is_empty() {
+                    self.node.preview_accepted_control_sync_users(
+                        domain,
+                        parent_domain,
+                        &offered_user_controls,
+                        &offered_domain_controls,
+                    )?
+                } else {
+                    (BTreeSet::new(), BTreeSet::new())
+                };
+            allowed_uc_users.extend(accepted_dc_users);
+
+            if !all_offered_ucs_known {
+                let filtered_ucs: Vec<_> = offered_user_controls
+                    .into_iter()
+                    .filter(|uc| allowed_uc_users.contains(&uc.user))
+                    .collect();
+                if !filtered_ucs.is_empty() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort sync intake of scoped peer user controls"
+                    )]
+                    let _ = self.node.apply_user_controls_batch(filtered_ucs).await;
+                }
             }
-            if existing_dom.is_none()
-                && !is_same_user_device
-                && matches!(dc.op, DomainControlOp::Genesis { .. })
-            {
-                continue;
-            }
-            offered_scoped_dcs = offered_scoped_dcs.saturating_add(1);
-            let dc_cid = dc.control_id();
-            let dc_parents_digest = dc.parents_digest();
-            let dc_epoch = dc.owner_epoch;
-            let dc_commit = dc.phase_secret_commit;
-            let dc_key_dist = dc.key_distribution.clone();
-            let dc_grant_op = match &dc.op {
-                DomainControlOp::GrantPhaseAccess {
-                    target_phase,
-                    recipient,
-                    envelope,
-                } => Some((*target_phase, *recipient, envelope.clone())),
-                _ => None,
-            };
-            let replay_prefix = certified_prefix_ids.contains(&dc_cid);
-            if let Ok(head) = self
-                .node
-                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay_prefix)
-                .await
-            {
-                controls_applied = true;
-                if dc_domain == domain
-                    && let Some(ref local_dev) = local_dev_opt
-                {
-                    let grant_ref = dc_grant_op.as_ref().map(|(tp, rec, env)| (*tp, *rec, env));
-                    if self
-                        .extract_secrets_from_control(
-                            local_dev,
-                            domain,
-                            head,
-                            dc_parents_digest,
-                            dc_epoch,
-                            dc_commit,
-                            dc_key_dist.as_deref(),
-                            grant_ref,
-                            None,
-                        )
-                        .await?
+
+            if !offered_domain_controls.is_empty() {
+                let mut grouped_runs: Vec<(AccessDomainId, Vec<(DomainControlRecordV1, bool)>)> =
+                    Vec::new();
+                for dc in offered_domain_controls {
+                    let dc_domain = dc.domain;
+                    if dc_domain != domain && Some(dc_domain) != parent_domain {
+                        continue;
+                    }
+                    if existing_summary.is_none()
+                        && !is_same_user_device
+                        && matches!(dc.op, DomainControlOp::Genesis { .. })
                     {
-                        secrets_updated = true;
+                        continue;
+                    }
+                    offered_scoped_dcs = offered_scoped_dcs.saturating_add(1);
+                    let replay_prefix = certified_prefix_ids.contains(&dc.control_id());
+                    if let Some((last_dom, run)) = grouped_runs.last_mut()
+                        && *last_dom == dc_domain
+                    {
+                        run.push((dc, replay_prefix));
+                    } else {
+                        grouped_runs.push((dc_domain, vec![(dc, replay_prefix)]));
                     }
                 }
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "watch channel may have no subscribers"
-                )]
-                let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
-                    domain: dc_domain,
-                    head,
-                });
-            } else {
-                all_scoped_dcs_valid = false;
+                for (run_domain, run_records) in grouped_runs {
+                    let expected_len = run_records.len();
+                    let secret_candidates: Vec<_> =
+                        if run_domain == domain && local_dev_opt.is_some() {
+                            run_records
+                                .iter()
+                                .filter(|(dc, _)| {
+                                    dc.key_distribution.is_some()
+                                        || matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
+                                })
+                                .map(|(dc, _)| {
+                                    let grant_op = match &dc.op {
+                                        DomainControlOp::GrantPhaseAccess {
+                                            target_phase,
+                                            recipient,
+                                            envelope,
+                                        } => Some((*target_phase, *recipient, envelope.clone())),
+                                        _ => None,
+                                    };
+                                    (
+                                        dc.control_id(),
+                                        dc.parents_digest(),
+                                        dc.owner_epoch,
+                                        dc.phase_secret_commit,
+                                        dc.key_distribution.clone(),
+                                        grant_op,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    if let Ok(applied_ids) = self
+                        .node
+                        .apply_domain_controls_best_effort_batch(run_domain, run_records)
+                        .await
+                    {
+                        if applied_ids.len() < expected_len {
+                            all_scoped_dcs_valid = false;
+                        }
+                        if !applied_ids.is_empty() {
+                            controls_applied = true;
+                            if run_domain == domain
+                                && let Some(ref local_dev) = local_dev_opt
+                            {
+                                let applied_set: BTreeSet<DomainControlId> =
+                                    applied_ids.iter().copied().collect();
+                                for (cid, parents_digest, epoch, commit, key_dist, grant_op) in
+                                    secret_candidates
+                                {
+                                    if !applied_set.contains(&cid) {
+                                        continue;
+                                    }
+                                    let grant_ref =
+                                        grant_op.as_ref().map(|(tp, rec, env)| (*tp, *rec, env));
+                                    if self
+                                        .extract_secrets_from_control(
+                                            local_dev,
+                                            domain,
+                                            cid,
+                                            parents_digest,
+                                            epoch,
+                                            commit,
+                                            key_dist.as_deref(),
+                                            grant_ref,
+                                            None,
+                                        )
+                                        .await?
+                                    {
+                                        secrets_updated = true;
+                                    }
+                                }
+                            }
+                            if let Some(&last_head) = applied_ids.last() {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "watch channel may have no subscribers"
+                                )]
+                                let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                                    domain: run_domain,
+                                    head: last_head,
+                                });
+                            }
+                        }
+                    } else {
+                        all_scoped_dcs_valid = false;
+                    }
+                }
             }
         }
         if controls_applied || secrets_updated {
@@ -536,57 +556,47 @@ impl FabricNode {
             .unwrap_or((0, ObjectScope::All));
         let shared_s = local_aoi.intersect(&remote_aoi);
 
-        let dom_opt = self.node.domain_state(domain)?;
-        let remote_control_head = dom_opt.as_ref().map(domain_frontier_id);
-        let mut all_domain_controls = Vec::new();
-        let mut parent_head_opt = None;
-        if let Some(ref dom) = dom_opt {
-            if let Some(pid) = dom.genesis().parent_domain() {
-                parent_head_opt = self
-                    .node
-                    .domain_state(pid)?
-                    .as_ref()
-                    .map(domain_frontier_id);
-                if known_parent_head != parent_head_opt {
-                    all_domain_controls.extend(self.node.domain_control_records(pid)?);
+        let summary_opt = self.node.domain_sync_summary(domain)?;
+        let remote_control_head = summary_opt
+            .as_ref()
+            .and_then(|s| frontier_id_from_tips(&s.tips));
+        let parent_head_opt = summary_opt
+            .as_ref()
+            .and_then(|s| s.parent_tips.as_deref())
+            .and_then(frontier_id_from_tips);
+        let include_parent = summary_opt
+            .as_ref()
+            .is_some_and(|s| s.parent_domain.is_some() && known_parent_head != parent_head_opt);
+        let include_domain =
+            known_domain_head != remote_control_head || known_parent_head != parent_head_opt;
+        let d_off = usize::try_from(domain_control_offset).unwrap_or(usize::MAX);
+        let (domain_controls, has_more_domain_controls) = self.node.domain_sync_controls_page(
+            domain,
+            include_parent,
+            include_domain,
+            d_off,
+            MAX_SYNC_CONTROL_PAGE_ITEMS,
+        )?;
+
+        let u_off = usize::try_from(user_control_offset).unwrap_or(usize::MAX);
+        let (user_controls, has_more_user_controls) = self.node.domain_sync_user_controls_page(
+            domain,
+            &[peer.user],
+            u_off,
+            MAX_SYNC_CONTROL_PAGE_ITEMS,
+        )?;
+
+        let can_serve_key_dist = match summary_opt.as_ref().and_then(|s| s.head_key_dist) {
+            Some(node_substrate::HeadKeyDistKind::Inline) => true,
+            Some(node_substrate::HeadKeyDistKind::External) => {
+                if let Some(ref s) = summary_opt {
+                    self.node.has_key_shards_for_phase(domain, s.head).await?
+                } else {
+                    false
                 }
             }
-            if known_domain_head != remote_control_head || known_parent_head != parent_head_opt {
-                all_domain_controls.extend(dom.control_records_topo().into_iter().cloned());
-            }
-        }
-        let d_off = usize::try_from(domain_control_offset)
-            .unwrap_or(all_domain_controls.len())
-            .min(all_domain_controls.len());
-        let d_end = d_off
-            .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
-            .min(all_domain_controls.len());
-        let has_more_domain_controls = d_end < all_domain_controls.len();
-        let domain_controls = all_domain_controls[d_off..d_end].to_vec();
-
-        let essential_uc = self
-            .node
-            .domain_essential_bootstrap_user_controls(domain, &[peer.user])?;
-        let member_uc = self.node.domain_member_user_controls(domain)?;
-        let mut seen_uc: BTreeSet<(UserId, u64)> = BTreeSet::new();
-        let mut all_user_controls = Vec::new();
-        for uc in essential_uc.into_iter().chain(member_uc) {
-            if seen_uc.insert((uc.user, uc.seq)) {
-                all_user_controls.push(uc);
-            }
-        }
-        let u_off = usize::try_from(user_control_offset)
-            .unwrap_or(all_user_controls.len())
-            .min(all_user_controls.len());
-        let u_end = u_off
-            .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
-            .min(all_user_controls.len());
-        let has_more_user_controls = u_end < all_user_controls.len();
-        let user_controls = all_user_controls[u_off..u_end].to_vec();
-
-        let can_serve_key_dist = self
-            .responder_can_serve_head_key_dist(domain, dom_opt.as_ref())
-            .await?;
+            None => false,
+        };
         let phase_secret_envelopes = if is_same_user_device && !domain_controls.is_empty() {
             // Sibling device of the same user pulling historical control pages (e.g. after slim
             // pairing/recovery bootstrap): seal authorized phase secrets for phases on this page.
@@ -597,15 +607,14 @@ impl FabricNode {
                 .collect();
             if domain_control_offset == 0
                 && !can_serve_key_dist
-                && let Some(ref dom) = dom_opt
+                && let Some(ref s) = summary_opt
             {
-                page_phases.extend(dom.tips().iter().copied());
+                page_phases.extend(s.tips.iter().copied());
             }
             self.seal_authorized_phase_secrets(domain, peer, page_phases)?
         } else if domain_control_offset == 0 && !can_serve_key_dist {
-            if let Some(ref dom) = dom_opt {
-                let tip_phases: Vec<DomainControlId> = dom.tips().iter().copied().collect();
-                self.seal_authorized_phase_secrets(domain, peer, tip_phases)?
+            if let Some(ref s) = summary_opt {
+                self.seal_authorized_phase_secrets(domain, peer, s.tips.iter().copied())?
             } else {
                 Vec::new()
             }
@@ -634,72 +643,31 @@ impl FabricNode {
         domain: AccessDomainId,
         local_aoi: &ObjectScope,
     ) -> Result<ObjectScope, FabricError> {
-        let mut all_local_domain_controls = Vec::new();
-        let mut expected_parent_domain = None;
-        let mut known_domain_head = None;
-        let mut known_parent_head = None;
-        if let Some(dom) = self.node.domain_state(domain)? {
-            known_domain_head = Some(domain_frontier_id(&dom));
-            expected_parent_domain = dom.genesis().parent_domain();
-            if let Some(pid) = expected_parent_domain {
-                known_parent_head = self
-                    .node
-                    .domain_state(pid)?
-                    .as_ref()
-                    .map(domain_frontier_id);
-                all_local_domain_controls.extend(self.node.domain_control_records(pid)?);
-            }
-            all_local_domain_controls.extend(dom.control_records_topo().into_iter().cloned());
-        }
-        // Order essential control-chain UCRs (signers, owners, self) ahead of passive member UCRs
-        // and pair domain controls with user controls on every push_only page so newly onboarded
-        // peers deliver membership proof on the earliest possible round-trips.
-        let essential_uc = self
-            .node
-            .domain_essential_bootstrap_user_controls(domain, &[])?;
-        let all_member_uc = self.node.domain_member_user_controls(domain)?;
-        let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
-        let mut all_local_user_controls = Vec::with_capacity(all_member_uc.len());
-        for uc in essential_uc.into_iter().chain(all_member_uc) {
-            if seen_uc_keys.insert((uc.user, uc.seq)) {
-                all_local_user_controls.push(uc);
-            }
-        }
+        let local_summary = self.node.domain_sync_summary(domain)?;
+        let mut expected_parent_domain = local_summary.as_ref().and_then(|s| s.parent_domain);
+        let known_domain_head = local_summary
+            .as_ref()
+            .and_then(|s| frontier_id_from_tips(&s.tips));
+        let known_parent_head = local_summary
+            .as_ref()
+            .and_then(|s| s.parent_tips.as_deref())
+            .and_then(frontier_id_from_tips);
 
-        let mut u_push_off = 0usize;
-        let mut d_push_off = 0usize;
-        while all_local_user_controls.len().saturating_sub(u_push_off) > MAX_SYNC_CONTROL_PAGE_ITEMS
-            || all_local_domain_controls.len().saturating_sub(d_push_off)
-                > MAX_SYNC_CONTROL_PAGE_ITEMS
-        {
-            let u_end = u_push_off
-                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
-                .min(all_local_user_controls.len());
-            let d_end = d_push_off
-                .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
-                .min(all_local_domain_controls.len());
-            let push_req = PeerLinkReq::SyncControls {
-                domain,
-                aoi: local_aoi.clone(),
-                known_domain_head,
-                known_parent_head,
-                domain_control_offset: 0,
-                user_control_offset: 0,
-                push_only: true,
-                offered_domain_controls: all_local_domain_controls[d_push_off..d_end].to_vec(),
-                offered_user_controls: all_local_user_controls[u_push_off..u_end].to_vec(),
-            };
-            let push_resp = self.stream_rpc(stream, &push_req).await?;
-            if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
-                return Err(FabricError::Unauthorized);
-            }
-            u_push_off = u_end;
-            d_push_off = d_end;
-        }
+        // Pull first with lightweight self UCRs so steady-state & pull-only syncs across
+        // 10,000-member Spaces never blindly push 10,000 already-known controls! If responder
+        // replies `Unauthorized` (newly admitted peer unknown to responder), fall back cleanly
+        // to full bootstrap push pages and retry the pull.
+        let self_ucs = self
+            .node
+            .local_user_opt()
+            .and_then(|u| self.node.user_control_records(u).ok())
+            .unwrap_or_default();
 
         let mut d_pull_off = 0u64;
         let mut u_pull_off = 0u64;
         let mut first_pull = true;
+        let mut pushed_bootstrap = false;
+        let mut remote_head_observed: Option<DomainControlId> = None;
         let mut controls_applied = false;
         let mut secrets_updated = false;
         let mut negotiated_shared_objects = local_aoi.clone();
@@ -708,14 +676,11 @@ impl FabricNode {
         let mut staged_phase_envelopes: Vec<(DomainControlId, HpkeBox)> = Vec::new();
 
         for page_idx in 0..MAX_CONTROL_SYNC_PAGES {
-            let (offered_dc, offered_uc) = if first_pull {
-                first_pull = false;
-                (
-                    all_local_domain_controls[d_push_off..].to_vec(),
-                    all_local_user_controls[u_push_off..].to_vec(),
-                )
+            let offered_uc = if first_pull && !pushed_bootstrap {
+                let take = self_ucs.len().min(MAX_SYNC_CONTROL_PAGE_ITEMS);
+                self_ucs[..take].to_vec()
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             let req = PeerLinkReq::SyncControls {
                 domain,
@@ -725,10 +690,64 @@ impl FabricNode {
                 domain_control_offset: d_pull_off,
                 user_control_offset: u_pull_off,
                 push_only: false,
-                offered_domain_controls: offered_dc,
+                offered_domain_controls: Vec::new(),
                 offered_user_controls: offered_uc,
             };
             let resp = self.stream_rpc(stream, &req).await?;
+            if matches!(resp, PeerLinkResp::Unauthorized)
+                && first_pull
+                && !pushed_bootstrap
+                && local_summary.is_some()
+            {
+                // Newly admitted peer pushing full membership proof to a peer that hasn't yet
+                // observed its admission control chain.
+                pushed_bootstrap = true;
+                let mut all_local_dcs = Vec::new();
+                if let Some(pid) = expected_parent_domain {
+                    all_local_dcs.extend(self.node.domain_control_records(pid)?);
+                }
+                all_local_dcs.extend(self.node.domain_control_records(domain)?);
+                let essential_uc = self
+                    .node
+                    .domain_essential_bootstrap_user_controls(domain, &[])?;
+                let all_member_uc = self.node.domain_member_user_controls(domain)?;
+                let mut seen_uc_keys: BTreeSet<(UserId, u64)> = BTreeSet::new();
+                let mut all_local_ucs = Vec::with_capacity(all_member_uc.len());
+                for uc in essential_uc.into_iter().chain(all_member_uc) {
+                    if seen_uc_keys.insert((uc.user, uc.seq)) {
+                        all_local_ucs.push(uc);
+                    }
+                }
+                let mut u_off = 0usize;
+                let mut d_off = 0usize;
+                while u_off < all_local_ucs.len() || d_off < all_local_dcs.len() {
+                    let u_end = u_off
+                        .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                        .min(all_local_ucs.len());
+                    let d_end = d_off
+                        .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                        .min(all_local_dcs.len());
+                    let push_req = PeerLinkReq::SyncControls {
+                        domain,
+                        aoi: local_aoi.clone(),
+                        known_domain_head,
+                        known_parent_head,
+                        domain_control_offset: 0,
+                        user_control_offset: 0,
+                        push_only: true,
+                        offered_domain_controls: all_local_dcs[d_off..d_end].to_vec(),
+                        offered_user_controls: all_local_ucs[u_off..u_end].to_vec(),
+                    };
+                    let push_resp = self.stream_rpc(stream, &push_req).await?;
+                    if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
+                        return Err(FabricError::Unauthorized);
+                    }
+                    u_off = u_end;
+                    d_off = d_end;
+                }
+                continue;
+            }
+            first_pull = false;
             let PeerLinkResp::SyncControls(ctrl_payload) = resp else {
                 return Err(FabricError::Unauthorized);
             };
@@ -737,12 +756,15 @@ impl FabricNode {
                 has_more_user_controls,
                 domain_controls,
                 has_more_domain_controls,
-                remote_control_head: _,
+                remote_control_head,
                 shared_objects,
                 remote_aoi_version: _,
                 phase_secret_envelopes,
             } = *ctrl_payload;
 
+            if remote_head_observed.is_none() {
+                remote_head_observed = remote_control_head;
+            }
             negotiated_shared_objects = shared_objects;
             let pulled_u = user_controls.len() as u64;
             let pulled_d = domain_controls.len() as u64;
@@ -768,102 +790,227 @@ impl FabricNode {
             }
         }
 
-        let mut allowed_pull_users: BTreeSet<UserId> = BTreeSet::new();
-        allowed_pull_users.insert(verified.peer().user);
-        if let Some(dom) = self.node.domain_state(domain)? {
-            allowed_pull_users.insert(dom.genesis().founder);
-            allowed_pull_users.insert(dom.current_owner());
-            for &u in dom.members().keys() {
-                allowed_pull_users.insert(u);
+        // Push ONLY the exact delta controls & UCRs that responder didn't already report!
+        if !pushed_bootstrap && local_summary.is_some() {
+            let remote_dcs: BTreeSet<DomainControlId> = staged_domain_controls
+                .iter()
+                .map(DomainControlRecordV1::control_id)
+                .collect();
+            let remote_ucs: BTreeSet<(UserId, u64)> = staged_user_controls
+                .iter()
+                .map(|uc| (uc.user, uc.seq))
+                .collect();
+
+            let mut delta_dcs = Vec::new();
+            if known_domain_head != remote_head_observed {
+                if let Some(pid) = expected_parent_domain {
+                    for dc in self.node.domain_control_records(pid)? {
+                        if !remote_dcs.contains(&dc.control_id()) {
+                            delta_dcs.push(dc);
+                        }
+                    }
+                }
+                for dc in self.node.domain_control_records(domain)? {
+                    if !remote_dcs.contains(&dc.control_id()) {
+                        delta_dcs.push(dc);
+                    }
+                }
+            }
+            let mut delta_ucs = Vec::new();
+            let mut seen_delta_uc = BTreeSet::new();
+            for uc in self
+                .node
+                .domain_essential_bootstrap_user_controls(domain, &[])?
+                .into_iter()
+                .chain(self.node.domain_member_user_controls(domain)?)
+            {
+                let key = (uc.user, uc.seq);
+                if !remote_ucs.contains(&key) && seen_delta_uc.insert(key) {
+                    delta_ucs.push(uc);
+                }
+            }
+            let mut u_off = 0usize;
+            let mut d_off = 0usize;
+            while u_off < delta_ucs.len() || d_off < delta_dcs.len() {
+                let u_end = u_off
+                    .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .min(delta_ucs.len());
+                let d_end = d_off
+                    .saturating_add(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .min(delta_dcs.len());
+                let push_req = PeerLinkReq::SyncControls {
+                    domain,
+                    aoi: local_aoi.clone(),
+                    known_domain_head,
+                    known_parent_head,
+                    domain_control_offset: 0,
+                    user_control_offset: 0,
+                    push_only: true,
+                    offered_domain_controls: delta_dcs[d_off..d_end].to_vec(),
+                    offered_user_controls: delta_ucs[u_off..u_end].to_vec(),
+                };
+                let push_resp = self.stream_rpc(stream, &push_req).await?;
+                if !matches!(push_resp, PeerLinkResp::SyncControls(_)) {
+                    return Err(FabricError::Unauthorized);
+                }
+                u_off = u_end;
+                d_off = d_end;
             }
         }
-        if let Some(pid) = expected_parent_domain
-            && let Some(pdom) = self.node.domain_state(pid)?
-        {
-            allowed_pull_users.insert(pdom.genesis().founder);
-            allowed_pull_users.insert(pdom.current_owner());
-        }
-        let (accepted_dc_users, certified_prefix_ids) =
-            self.node.preview_accepted_control_sync_users(
+
+        let all_pulled_ucs_known = staged_user_controls.is_empty()
+            || self.node.has_all_user_controls(&staged_user_controls)?;
+        let all_pulled_dcs_known = staged_domain_controls.is_empty()
+            || self.node.has_all_domain_controls(
                 domain,
                 expected_parent_domain,
-                &staged_user_controls,
                 &staged_domain_controls,
             )?;
-        allowed_pull_users.extend(accepted_dc_users);
-        for uc in staged_user_controls {
-            if !allowed_pull_users.contains(&uc.user) {
-                continue;
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort intake of verified domain-relevant user controls"
-            )]
-            let _ = self.node.apply_user_control(uc).await;
-        }
 
         let mut external_key_fetches: Vec<ExternalKeyFetchTask> = Vec::new();
         let local_dev_opt = self.node.local_device().ok();
-        for dc in staged_domain_controls {
-            let dc_domain = dc.domain;
-            if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
-                continue;
-            }
-            let dc_cid = dc.control_id();
-            let dc_parents_digest = dc.parents_digest();
-            let dc_epoch = dc.owner_epoch;
-            let dc_commit = dc.phase_secret_commit;
-            let dc_key_dist = dc.key_distribution.clone();
-            let dc_grant_op = match &dc.op {
-                DomainControlOp::GrantPhaseAccess {
-                    target_phase,
-                    recipient,
-                    envelope,
-                } => Some((*target_phase, *recipient, envelope.clone())),
-                _ => None,
-            };
-            let replay_prefix = certified_prefix_ids.contains(&dc_cid);
-            if let Ok(head) = self
-                .node
-                .apply_domain_control_with_fabric_ops_mode(dc, Vec::new(), replay_prefix)
-                .await
-            {
-                controls_applied = true;
-                if expected_parent_domain.is_none() && dc_domain == domain {
-                    expected_parent_domain = self
+
+        if !all_pulled_ucs_known || !all_pulled_dcs_known {
+            let mut allowed_pull_users =
+                self.node
+                    .domain_allowed_uc_users(domain, verified.peer().user, true)?;
+            let (accepted_dc_users, certified_prefix_ids) =
+                if !all_pulled_dcs_known && !staged_domain_controls.is_empty() {
+                    self.node.preview_accepted_control_sync_users(
+                        domain,
+                        expected_parent_domain,
+                        &staged_user_controls,
+                        &staged_domain_controls,
+                    )?
+                } else {
+                    (BTreeSet::new(), BTreeSet::new())
+                };
+            allowed_pull_users.extend(accepted_dc_users);
+            if !all_pulled_ucs_known {
+                let filtered_user_controls: Vec<_> = staged_user_controls
+                    .into_iter()
+                    .filter(|uc| allowed_pull_users.contains(&uc.user))
+                    .collect();
+                if !filtered_user_controls.is_empty() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort batched intake of verified domain-relevant user controls"
+                    )]
+                    let _ = self
                         .node
-                        .domain_state(domain)?
-                        .and_then(|d| d.genesis().parent_domain());
+                        .apply_user_controls_batch(filtered_user_controls)
+                        .await;
                 }
-                if dc_domain == domain
-                    && let Some(ref local_dev) = local_dev_opt
-                {
-                    let grant_ref = dc_grant_op.as_ref().map(|(tp, rec, env)| (*tp, *rec, env));
-                    if self
-                        .extract_secrets_from_control(
-                            local_dev,
-                            domain,
-                            head,
-                            dc_parents_digest,
-                            dc_epoch,
-                            dc_commit,
-                            dc_key_dist.as_deref(),
-                            grant_ref,
-                            Some(&mut external_key_fetches),
-                        )
-                        .await?
+            }
+
+            if !all_pulled_dcs_known {
+                // Group staged domain controls into contiguous same-domain runs so large control-chain
+                // syncs commit in $O(1)$ durable ACID batches instead of $O(N)$ per-record fsyncs.
+                let mut grouped_runs: Vec<(AccessDomainId, Vec<(DomainControlRecordV1, bool)>)> =
+                    Vec::new();
+                for dc in staged_domain_controls {
+                    let dc_domain = dc.domain;
+                    if dc_domain != domain && Some(dc_domain) != expected_parent_domain {
+                        continue;
+                    }
+                    let replay_prefix = certified_prefix_ids.contains(&dc.control_id());
+                    if let Some((last_dom, run)) = grouped_runs.last_mut()
+                        && *last_dom == dc_domain
                     {
-                        secrets_updated = true;
+                        run.push((dc, replay_prefix));
+                    } else {
+                        grouped_runs.push((dc_domain, vec![(dc, replay_prefix)]));
                     }
                 }
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "watch channel may have no subscribers"
-                )]
-                let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
-                    domain: dc_domain,
-                    head,
-                });
+
+                for (run_domain, run_records) in grouped_runs {
+                    let secret_candidates: Vec<_> =
+                        if run_domain == domain && local_dev_opt.is_some() {
+                            run_records
+                                .iter()
+                                .filter(|(dc, _)| {
+                                    dc.key_distribution.is_some()
+                                        || matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
+                                })
+                                .map(|(dc, _)| {
+                                    let grant_op = match &dc.op {
+                                        DomainControlOp::GrantPhaseAccess {
+                                            target_phase,
+                                            recipient,
+                                            envelope,
+                                        } => Some((*target_phase, *recipient, envelope.clone())),
+                                        _ => None,
+                                    };
+                                    (
+                                        dc.control_id(),
+                                        dc.parents_digest(),
+                                        dc.owner_epoch,
+                                        dc.phase_secret_commit,
+                                        dc.key_distribution.clone(),
+                                        grant_op,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    if let Ok(applied_ids) = self
+                        .node
+                        .apply_domain_controls_best_effort_batch(run_domain, run_records)
+                        .await
+                        && !applied_ids.is_empty()
+                    {
+                        controls_applied = true;
+                        if expected_parent_domain.is_none() && run_domain == domain {
+                            expected_parent_domain = self
+                                .node
+                                .domain_sync_summary(domain)?
+                                .and_then(|s| s.parent_domain);
+                        }
+                        if run_domain == domain
+                            && let Some(ref local_dev) = local_dev_opt
+                        {
+                            let applied_set: BTreeSet<DomainControlId> =
+                                applied_ids.iter().copied().collect();
+                            for (cid, parents_digest, epoch, commit, key_dist, grant_op) in
+                                secret_candidates
+                            {
+                                if !applied_set.contains(&cid) {
+                                    continue;
+                                }
+                                let grant_ref =
+                                    grant_op.as_ref().map(|(tp, rec, env)| (*tp, *rec, env));
+                                if self
+                                    .extract_secrets_from_control(
+                                        local_dev,
+                                        domain,
+                                        cid,
+                                        parents_digest,
+                                        epoch,
+                                        commit,
+                                        key_dist.as_deref(),
+                                        grant_ref,
+                                        Some(&mut external_key_fetches),
+                                    )
+                                    .await?
+                                {
+                                    secrets_updated = true;
+                                }
+                            }
+                        }
+                        if let Some(&last_head) = applied_ids.last() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "watch channel may have no subscribers"
+                            )]
+                            let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                                domain: run_domain,
+                                head: last_head,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -914,6 +1061,11 @@ impl FabricNode {
             let local_dcs = self.node.domain_control_records(domain)?;
             let mut catchup_external = Vec::new();
             for dc in &local_dcs {
+                if dc.key_distribution.is_none()
+                    && !matches!(dc.op, DomainControlOp::GrantPhaseAccess { .. })
+                {
+                    continue;
+                }
                 let phase_id = dc.control_id();
                 let grant_ref = match &dc.op {
                     DomainControlOp::GrantPhaseAccess {

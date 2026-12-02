@@ -810,7 +810,7 @@ impl LocalNode {
         for entry in &guard.local_works {
             let dom = entry.record.context.domain;
             let phase = entry.record.context.policy_phase;
-            let Some(secret) = guard.phase_secrets.get(&(dom, phase)) else {
+            let Some(secret) = guard.resolve_phase_secret(dom, phase) else {
                 return Ok(None);
             };
             let Ok(pt) = entry.record.open_plaintext(secret) else {

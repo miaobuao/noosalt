@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -69,8 +70,13 @@ const DNS_SSRF_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(target_arch = "wasm32"))]
 /// Bounded concurrency for background DNS SSRF checks on untrusted peer relay URL hints.
 const MAX_CONCURRENT_DNS_CHECKS: usize = 16;
-/// Bounded channel capacity for inbound raw streams and mesh events.
+/// Bounded channel capacity for inbound raw streams.
 const CHANNEL_CAPACITY: usize = 512;
+/// Bounded shared channel capacity for mesh events across all joined topics.
+const MESH_CHANNEL_CAPACITY: usize = 2048;
+/// Per-topic queued `MeshEvent::Message` budget in the shared mesh channel so one high-volume
+/// Space cannot monopolize the queue and starve hundreds of other online Spaces.
+const MAX_QUEUED_EVENTS_PER_TOPIC: usize = 64;
 
 /// Zeroized-on-drop, redacted-in-Debug 32-byte iroh endpoint secret key seed.
 #[derive(Clone)]
@@ -194,6 +200,42 @@ impl IrohDriverConfig {
     }
 }
 
+/// Envelope pairing a `MeshEvent` with an optional per-topic queued-event counter that
+/// decrements automatically when dequeued or dropped.
+struct QueuedMeshEvent {
+    event: Option<MeshEvent>,
+    topic_queued: Option<Arc<AtomicUsize>>,
+}
+
+impl QueuedMeshEvent {
+    fn new_counted(event: MeshEvent, topic_queued: &Arc<AtomicUsize>) -> Self {
+        topic_queued.fetch_add(1, Ordering::Relaxed);
+        Self {
+            event: Some(event),
+            topic_queued: Some(Arc::clone(topic_queued)),
+        }
+    }
+
+    fn new_uncounted(event: MeshEvent) -> Self {
+        Self {
+            event: Some(event),
+            topic_queued: None,
+        }
+    }
+
+    fn into_event(mut self) -> Option<MeshEvent> {
+        self.event.take()
+    }
+}
+
+impl Drop for QueuedMeshEvent {
+    fn drop(&mut self) {
+        if let Some(counter) = self.topic_queued.take() {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct ActiveTopic {
     sender: GossipSender,
     _forwarder: AbortOnDropHandle<()>,
@@ -210,7 +252,7 @@ struct RunningDriverState {
     outbound_conns: BTreeMap<(EndpointId, AlpnId), Connection>,
     inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     gossip_inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
-    mesh_tx: mpsc::Sender<MeshEvent>,
+    mesh_tx: mpsc::Sender<QueuedMeshEvent>,
 }
 
 impl RunningDriverState {
@@ -241,7 +283,7 @@ pub struct IrohNetDriver {
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
     topic_gate: AsyncMutex<()>,
-    mesh_rx: AsyncMutex<mpsc::Receiver<MeshEvent>>,
+    mesh_rx: AsyncMutex<mpsc::Receiver<QueuedMeshEvent>>,
     inbound_rx: AsyncMutex<mpsc::Receiver<InboundRawStream>>,
     #[cfg(not(target_arch = "wasm32"))]
     dns_check_sem: Arc<Semaphore>,
@@ -329,7 +371,7 @@ impl IrohNetDriver {
             .spawn(endpoint.clone());
 
         let local_id = EndpointId::from_bytes(*endpoint.id().as_bytes());
-        let (mesh_tx, mesh_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (mesh_tx, mesh_rx) = mpsc::channel(MESH_CHANNEL_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let state = Arc::new(Mutex::new(DriverState::Running(RunningDriverState {
             topics: BTreeMap::new(),
@@ -716,7 +758,7 @@ impl RawNetPort for IrohNetDriver {
     fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
         Box::pin(async move {
             let mut rx = self.mesh_rx.lock().await;
-            rx.recv().await
+            rx.recv().await.and_then(QueuedMeshEvent::into_event)
         })
     }
 
@@ -808,29 +850,63 @@ impl RawNetPort for IrohNetDriver {
 fn spawn_topic_forwarder(
     topic: TopicId,
     mut receiver: GossipReceiver,
-    tx: mpsc::Sender<MeshEvent>,
+    tx: mpsc::Sender<QueuedMeshEvent>,
 ) -> AbortOnDropHandle<()> {
+    let topic_queued = Arc::new(AtomicUsize::new(0));
     AbortOnDropHandle::new(spawn(async move {
+        let mut lagged_pending = false;
         while let Some(item) = receiver.next().await {
-            let event = match item {
-                Ok(GossipEvent::Received(msg)) => MeshEvent::Message {
-                    topic,
-                    from: EndpointId::from_bytes(*msg.delivered_from.as_bytes()),
-                    frame: msg.content,
-                },
-                Ok(GossipEvent::NeighborUp(peer)) => MeshEvent::NeighborUp {
-                    topic,
-                    peer: EndpointId::from_bytes(*peer.as_bytes()),
-                },
-                Ok(GossipEvent::NeighborDown(peer)) => MeshEvent::NeighborDown {
-                    topic,
-                    peer: EndpointId::from_bytes(*peer.as_bytes()),
-                },
-                Ok(GossipEvent::Lagged) => MeshEvent::Lagged { topic },
+            let (event, is_message) = match item {
+                Ok(GossipEvent::Received(msg)) => (
+                    MeshEvent::Message {
+                        topic,
+                        from: EndpointId::from_bytes(*msg.delivered_from.as_bytes()),
+                        frame: msg.content,
+                    },
+                    true,
+                ),
+                Ok(GossipEvent::NeighborUp(peer)) => (
+                    MeshEvent::NeighborUp {
+                        topic,
+                        peer: EndpointId::from_bytes(*peer.as_bytes()),
+                    },
+                    false,
+                ),
+                Ok(GossipEvent::NeighborDown(peer)) => (
+                    MeshEvent::NeighborDown {
+                        topic,
+                        peer: EndpointId::from_bytes(*peer.as_bytes()),
+                    },
+                    false,
+                ),
+                Ok(GossipEvent::Lagged) => (MeshEvent::Lagged { topic }, false),
                 Ok(_) => continue,
                 Err(_) => break,
             };
-            if tx.send(event).await.is_err() {
+            if is_message {
+                if topic_queued.load(Ordering::Relaxed) >= MAX_QUEUED_EVENTS_PER_TOPIC {
+                    lagged_pending = true;
+                    continue;
+                }
+                if lagged_pending {
+                    match tx.try_send(QueuedMeshEvent::new_uncounted(MeshEvent::Lagged { topic })) {
+                        Ok(()) => lagged_pending = false,
+                        Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                match tx.try_send(QueuedMeshEvent::new_counted(event, &topic_queued)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        lagged_pending = true;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            } else if tx
+                .send(QueuedMeshEvent::new_uncounted(event))
+                .await
+                .is_err()
+            {
                 break;
             }
         }

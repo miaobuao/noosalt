@@ -362,7 +362,7 @@ impl LocalNode {
             .get(&domain)
             .ok_or(KernelError::UnknownDomain)?;
         for cid in dom.control_ids_topo().into_iter().rev() {
-            if let Some(secret) = guard.phase_secrets.get(&(domain, cid)) {
+            if let Some(secret) = guard.resolve_phase_secret(domain, cid) {
                 return Ok((
                     cid,
                     DomainIndexKey::derive_from_phase_secret(domain, secret),
@@ -509,7 +509,9 @@ impl LocalNode {
                         batch_dedup
                             .get(&(index_phase, fp))
                             .or_else(|| active.staged_dedup.get(&(index_phase, fp)))
-                            .or_else(|| unlocked.dedup_index.get(&(active.domain, index_phase, fp)))
+                            .or_else(|| {
+                                unlocked.dedup_index.peek(&(active.domain, index_phase, fp))
+                            })
                             .cloned()
                     },
                     dek,
@@ -724,7 +726,9 @@ impl LocalNode {
                         active
                             .staged_dedup
                             .get(&(index_phase, fp))
-                            .or_else(|| unlocked.dedup_index.get(&(active.domain, index_phase, fp)))
+                            .or_else(|| {
+                                unlocked.dedup_index.peek(&(active.domain, index_phase, fp))
+                            })
                             .cloned()
                     },
                     dek,
@@ -863,6 +867,113 @@ impl LocalNode {
         Ok((blob_ref, committed_lease))
     }
 
+    /// Traverses ONLY the `ManifestBranch` nodes and leaf `ChunkDescriptor`s intersecting
+    /// `[offset, offset + len)`, returning the exact missing `BlobChunkId`s needed to advance
+    /// range-selective reading by one Merkle level (or complete all intersecting leaf chunks).
+    pub async fn missing_blob_range_chunks(
+        &self,
+        blob: &BlobRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<BlobChunkId>, NodeError> {
+        if !self.is_unlocked() {
+            return Err(NodeError::Locked);
+        }
+        blob.validate()?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(KernelError::InvalidBlobRange)?;
+        if end > blob.total_logical_length() || len > MAX_READ_BLOB_RANGE_BYTES {
+            return Err(KernelError::InvalidBlobRange.into());
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut missing_branches = BTreeSet::new();
+        let mut candidate_leaves = Vec::new();
+        let mut planned_chunks: usize = 0;
+
+        let mut collect_leaf =
+            |leaf_start: u64, chunks: &[ChunkDescriptor]| -> Result<(), NodeError> {
+                let mut cursor = leaf_start;
+                for chunk in chunks {
+                    let chunk_start = cursor;
+                    let chunk_end = chunk_start
+                        .checked_add(chunk.logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    cursor = chunk_end;
+
+                    if chunk_start >= end {
+                        break;
+                    }
+                    let overlap_start = chunk_start.max(offset);
+                    let overlap_end = chunk_end.min(end);
+                    if overlap_start < overlap_end {
+                        if planned_chunks >= MAX_READ_BLOB_PLAN_CHUNKS {
+                            return Err(KernelError::QuotaExceeded.into());
+                        }
+                        planned_chunks = planned_chunks.saturating_add(1);
+                        candidate_leaves.push(chunk.chunk_id());
+                    }
+                }
+                Ok(())
+            };
+
+        match blob.manifest() {
+            BlobManifestV1::Inline(chunks) => {
+                collect_leaf(0, chunks)?;
+            }
+            BlobManifestV1::Tree(root) => {
+                let mut stack: Vec<(u64, ManifestBranchRef)> = vec![(0, (**root).clone())];
+                let mut branch_visits: usize = 0;
+                while let Some((node_start, branch_ref)) = stack.pop() {
+                    let node_end = node_start
+                        .checked_add(branch_ref.subtree_logical_length())
+                        .ok_or(KernelError::InvalidBlobRange)?;
+                    if node_start >= end || node_end <= offset {
+                        continue;
+                    }
+                    branch_visits = branch_visits.saturating_add(1);
+                    if branch_visits > MAX_READ_BLOB_BRANCH_VISITS {
+                        return Err(KernelError::QuotaExceeded.into());
+                    }
+                    let Some(raw) = self.store.get_blob_chunk(branch_ref.chunk_id()).await? else {
+                        missing_branches.insert(branch_ref.chunk_id());
+                        continue;
+                    };
+                    let obj =
+                        CipherObjectV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
+                    let node = open_manifest_branch(blob.domain(), &branch_ref, &obj)?;
+                    match node {
+                        ManifestBranchNodeV1::Leaf(chunks) => {
+                            collect_leaf(node_start, &chunks)?;
+                        }
+                        ManifestBranchNodeV1::Internal(children) => {
+                            let rev_spans =
+                                replica_kernel::blob::plan_internal_branch_children_reverse(
+                                    node_start, offset, end, &children,
+                                )?;
+                            for (c_start, idx) in rev_spans {
+                                stack.push((c_start, children[idx].clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !candidate_leaves.is_empty() {
+            let present = self.store.has_blob_chunks(&candidate_leaves).await?;
+            for cid in candidate_leaves {
+                if !present.contains(&cid) {
+                    missing_branches.insert(cid);
+                }
+            }
+        }
+        Ok(missing_branches.into_iter().collect())
+    }
+
     pub async fn read_blob_range(
         &self,
         blob: &BlobRef,
@@ -965,7 +1076,7 @@ impl LocalNode {
             let _ = guard.unlocked()?;
             let mut map = BTreeMap::new();
             for phase in needed_phases {
-                if let Some(secret) = guard.phase_secrets.get(&(blob.domain(), phase)) {
+                if let Some(secret) = guard.resolve_phase_secret(blob.domain(), phase) {
                     map.insert(
                         phase,
                         DomainIndexKey::derive_from_phase_secret(blob.domain(), secret),

@@ -439,6 +439,18 @@ impl LocalNode {
         Ok(guard.domains.keys().copied().collect())
     }
 
+    /// Returns every joined domain paired with its optional parent domain without cloning `DomainState`.
+    pub fn domain_parent_map(
+        &self,
+    ) -> Result<BTreeMap<AccessDomainId, Option<AccessDomainId>>, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .domains
+            .iter()
+            .map(|(&dom, st)| (dom, st.genesis().parent_domain()))
+            .collect())
+    }
+
     pub fn domain_control_records(
         &self,
         domain: AccessDomainId,
@@ -458,7 +470,7 @@ impl LocalNode {
     ) -> Result<Option<PhaseSecret>, NodeError> {
         let guard = self.lock_inner()?;
         let _ = guard.unlocked()?;
-        Ok(guard.phase_secrets.get(&(domain, phase)).cloned())
+        Ok(guard.resolve_phase_secret(domain, phase).cloned())
     }
 
     pub fn domain_all_phase_secrets(
@@ -617,6 +629,202 @@ impl LocalNode {
             }
         }
         Ok(out)
+    }
+
+    /// Paginated slice of `(parent_domain_controls? ++ domain_controls?)` cloning ONLY the
+    /// requested page `[offset..offset + limit)` without cloning the full control chain on every page.
+    pub fn domain_sync_controls_page(
+        &self,
+        domain: AccessDomainId,
+        include_parent: bool,
+        include_domain: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<DomainControlRecordV1>, bool), NodeError> {
+        if !include_parent && !include_domain {
+            return Ok((Vec::new(), false));
+        }
+        let guard = self.lock_inner()?;
+        let _ = guard.unlocked()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok((Vec::new(), false));
+        };
+        let parent_refs: Vec<&DomainControlRecordV1> = if include_parent {
+            guard
+                .parent_domain_of(dom)
+                .map(DomainState::control_records_topo)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let dom_refs: Vec<&DomainControlRecordV1> = if include_domain {
+            dom.control_records_topo()
+        } else {
+            Vec::new()
+        };
+        let total = parent_refs.len().saturating_add(dom_refs.len());
+        if offset >= total || limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let has_more = end < total;
+        let mut page = Vec::with_capacity(end - offset);
+        for rec in parent_refs
+            .into_iter()
+            .chain(dom_refs)
+            .skip(offset)
+            .take(limit)
+        {
+            page.push(rec.clone());
+        }
+        Ok((page, has_more))
+    }
+
+    /// Paginated slice of `(essential_bootstrap_uc ++ remaining_member_uc)` cloning ONLY the
+    /// requested page `[offset..offset + limit)` so 10,000-member syncs avoid $O(P \cdot N)$ clones.
+    pub fn domain_sync_user_controls_page(
+        &self,
+        domain: AccessDomainId,
+        extra_essential_users: &[UserId],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<UserControlRecordV1>, bool), NodeError> {
+        let guard = self.lock_inner()?;
+        let unlocked = guard.unlocked()?;
+        let mut essential_users = BTreeSet::new();
+        essential_users.insert(unlocked.local_device.user_id());
+        for &u in extra_essential_users {
+            essential_users.insert(u);
+        }
+        let mut member_users = BTreeSet::new();
+        if let Some(dom) = guard.domains.get(&domain) {
+            Self::collect_domain_control_chain_users(dom, &mut essential_users);
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                Self::collect_domain_control_chain_users(pdom, &mut essential_users);
+            }
+            for &u in dom.members().keys() {
+                if !essential_users.contains(&u) {
+                    member_users.insert(u);
+                }
+            }
+        }
+        let mut skipped = 0usize;
+        let mut page = Vec::with_capacity(limit);
+        let mut has_more = false;
+        for u in essential_users.into_iter().chain(member_users) {
+            let Some(st) = guard.users.get(&u) else {
+                continue;
+            };
+            let recs = st.records();
+            if skipped.saturating_add(recs.len()) <= offset {
+                skipped = skipped.saturating_add(recs.len());
+                continue;
+            }
+            let start_in_user = offset.saturating_sub(skipped);
+            skipped = offset;
+            for rec in &recs[start_in_user..] {
+                if page.len() < limit {
+                    page.push(rec.clone());
+                } else {
+                    has_more = true;
+                    return Ok((page, has_more));
+                }
+            }
+        }
+        Ok((page, has_more))
+    }
+
+    /// Returns whether every offered `(user, seq)` UCR is already stored identically locally.
+    pub fn has_all_user_controls(
+        &self,
+        records: &[UserControlRecordV1],
+    ) -> Result<bool, NodeError> {
+        let guard = self.lock_inner()?;
+        Ok(records.iter().all(|r| {
+            guard.users.get(&r.user).is_some_and(|st| {
+                st.records()
+                    .get(usize::try_from(r.seq).unwrap_or(usize::MAX))
+                    .is_some_and(|existing| existing == r)
+            })
+        }))
+    }
+
+    /// Returns whether every offered domain control for `domain` / `parent_domain` is already stored locally.
+    pub fn has_all_domain_controls(
+        &self,
+        domain: AccessDomainId,
+        parent_domain: Option<AccessDomainId>,
+        records: &[DomainControlRecordV1],
+    ) -> Result<bool, NodeError> {
+        let guard = self.lock_inner()?;
+        let dom = guard.domains.get(&domain);
+        let pdom = parent_domain.and_then(|pid| guard.domains.get(&pid));
+        Ok(records.iter().all(|r| {
+            if r.domain == domain {
+                dom.is_some_and(|d| d.has_control(r.control_id()))
+            } else if Some(r.domain) == parent_domain {
+                pdom.is_some_and(|d| d.has_control(r.control_id()))
+            } else {
+                true
+            }
+        }))
+    }
+
+    /// Lightweight zero-clone metadata snapshot of a domain's control frontier for hot sync paths.
+    pub fn domain_sync_summary(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Option<DomainSyncSummary>, NodeError> {
+        let guard = self.lock_inner()?;
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(None);
+        };
+        let parent_domain = dom.genesis().parent_domain();
+        let parent_tips = parent_domain
+            .and_then(|pid| guard.domains.get(&pid))
+            .map(|p| p.tips().iter().copied().collect());
+        let head = dom.head();
+        let head_key_dist = dom
+            .control_record_by_id(head)
+            .and_then(|dc| dc.key_distribution.as_deref())
+            .map(|kd| match kd {
+                replica_kernel::KeyDistributionPayloadV1::Inline { .. } => HeadKeyDistKind::Inline,
+                replica_kernel::KeyDistributionPayloadV1::External { .. } => {
+                    HeadKeyDistKind::External
+                }
+            });
+        Ok(Some(DomainSyncSummary {
+            parent_domain,
+            head,
+            tips: dom.tips().iter().copied().collect(),
+            parent_tips,
+            head_key_dist,
+        }))
+    }
+
+    /// Collects the set of allowed UCR owners (`peer_user` plus current domain/parent members &
+    /// founders/owners) without cloning the full `DomainState` DAG.
+    pub fn domain_allowed_uc_users(
+        &self,
+        domain: AccessDomainId,
+        peer_user: UserId,
+        include_members: bool,
+    ) -> Result<BTreeSet<UserId>, NodeError> {
+        let guard = self.lock_inner()?;
+        let mut allowed = BTreeSet::new();
+        allowed.insert(peer_user);
+        if include_members && let Some(dom) = guard.domains.get(&domain) {
+            allowed.insert(dom.genesis().founder);
+            allowed.insert(dom.current_owner());
+            for &u in dom.members().keys() {
+                allowed.insert(u);
+            }
+            if let Some(pdom) = guard.parent_domain_of(dom) {
+                allowed.insert(pdom.genesis().founder);
+                allowed.insert(pdom.current_owner());
+            }
+        }
+        Ok(allowed)
     }
 
     pub fn active_domain_recipient_devices(
@@ -918,8 +1126,7 @@ impl LocalNode {
             let guard = self.lock_inner()?;
             let _ = guard.unlocked()?;
             guard
-                .phase_secrets
-                .get(&(domain, row.signed.context.policy_phase))
+                .resolve_phase_secret(domain, row.signed.context.policy_phase)
                 .cloned()
                 .ok_or(KernelError::MissingPhaseSecret)?
         };
@@ -937,7 +1144,7 @@ impl LocalNode {
         domain: AccessDomainId,
         object: ObjectId,
     ) -> Result<Vec<AdmittedObjectRecord>, NodeError> {
-        let (store_id, master_key, phase_secrets) = {
+        let (store_id, master_key, mut phase_secrets) = {
             let guard = self.lock_inner()?;
             let mk = guard.unlocked()?.master_key.clone();
             let start = (domain, DomainControlId::from_bytes([0u8; 32]));
@@ -967,9 +1174,16 @@ impl LocalNode {
             let rid = RecordId::from_bytes(rid_bytes);
             let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
             row.verify_authenticated(&master_key, &store_id, domain, object, rid)?;
-            let secret = phase_secrets
-                .get(&row.signed.context.policy_phase)
-                .ok_or(KernelError::MissingPhaseSecret)?;
+            let phase = row.signed.context.policy_phase;
+            let secret = match phase_secrets.get(&phase) {
+                Some(sec) => sec,
+                None => {
+                    let resolved = self
+                        .domain_phase_secret(domain, phase)?
+                        .ok_or(KernelError::MissingPhaseSecret)?;
+                    phase_secrets.entry(phase).or_insert(resolved)
+                }
+            };
             let pt = row.signed.open_plaintext(secret)?;
             out.push(AdmittedObjectRecord {
                 record_id: rid,
@@ -987,7 +1201,7 @@ impl LocalNode {
         &self,
         query: ObjectRecordQuery,
     ) -> Result<AdmittedObjectRecordPage, NodeError> {
-        let (snapshot_rev, store_id, master_key, phase_secrets) = {
+        let (snapshot_rev, store_id, master_key, mut phase_secrets) = {
             let guard = self.lock_inner()?;
             let mk = guard.unlocked()?.master_key.clone();
             let start = (query.domain, DomainControlId::from_bytes([0u8; 32]));
@@ -1056,9 +1270,16 @@ impl LocalNode {
                     "record height index causal_height mismatch".into(),
                 )));
             }
-            let secret = phase_secrets
-                .get(&row.signed.context.policy_phase)
-                .ok_or(KernelError::MissingPhaseSecret)?;
+            let phase = row.signed.context.policy_phase;
+            let secret = match phase_secrets.get(&phase) {
+                Some(sec) => sec,
+                None => {
+                    let resolved = self
+                        .domain_phase_secret(query.domain, phase)?
+                        .ok_or(KernelError::MissingPhaseSecret)?;
+                    phase_secrets.entry(phase).or_insert(resolved)
+                }
+            };
             let pt = row.signed.open_plaintext(secret)?;
             items.push(AdmittedObjectRecord {
                 record_id: rid,
@@ -1373,11 +1594,80 @@ impl LocalNode {
         }
         Ok(Some(closure))
     }
+}
 
+/// Maximum logical size of an inline blob eagerly fetched during background gossip or
+/// `StorageClass::Intermittent` / `Ephemeral` sync (`4 MiB`). Larger blobs remain lazy/on-demand
+/// (fetching at most a `Tree` root branch header) until read via range-selective pull.
+pub const EAGER_INLINE_BLOB_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Kind of key distribution payload carried on a domain's current head control record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeadKeyDistKind {
+    Inline,
+    External,
+}
+
+/// Zero-clone control frontier metadata snapshot used by high-scale control sync pagination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainSyncSummary {
+    pub parent_domain: Option<AccessDomainId>,
+    pub head: DomainControlId,
+    pub tips: Vec<DomainControlId>,
+    pub parent_tips: Option<Vec<DomainControlId>>,
+    pub head_key_dist: Option<HeadKeyDistKind>,
+}
+
+/// Controls whether domain blob-closure scanning expands multi-level Merkle B-tree manifests
+/// and large inline blobs or only collects small inline blob chunks (`<= EAGER_INLINE_BLOB_MAX_BYTES`)
+/// and tree root branch headers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlobSyncMode {
+    /// Recursively expand `BlobManifestV1::Tree` branches and collect every missing leaf chunk
+    /// across all blobs regardless of size.
+    FullClosure,
+    /// Collect only small inline blobs (`<= EAGER_INLINE_BLOB_MAX_BYTES`) and the single root
+    /// `ManifestBranch` header of `Tree` blobs; large blobs pull range-selectively on read.
+    SmallInlineAndRootsOnly,
+}
+
+impl BlobSyncMode {
+    /// Selects immediate chunk IDs to eagerly prefetch for `blob` under this sync mode.
+    pub fn eager_chunk_ids(self, blob: &replica_kernel::BlobRef) -> Vec<BlobChunkId> {
+        match self {
+            Self::FullClosure => blob.chunk_ids(),
+            Self::SmallInlineAndRootsOnly => {
+                if let Some(root) = blob.tree_root() {
+                    vec![root.chunk_id()]
+                } else if blob.total_logical_length() <= EAGER_INLINE_BLOB_MAX_BYTES {
+                    blob.chunk_ids()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+impl LocalNode {
     pub async fn missing_blob_chunks_for_domain(
         &self,
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
+        self.missing_blob_chunks_for_domain_with_mode(
+            domain,
+            scope_objects,
+            BlobSyncMode::FullClosure,
+        )
+        .await
+    }
+
+    pub async fn missing_blob_chunks_for_domain_with_mode(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+        mode: BlobSyncMode,
     ) -> Result<BTreeSet<BlobChunkId>, NodeError> {
         let obj_ids = self
             .resolve_domain_object_ids_in_scope(domain, scope_objects)
@@ -1385,14 +1675,21 @@ impl LocalNode {
         let mut immediate_ids = BTreeSet::new();
         let mut roots = Vec::new();
         let mut seen_roots = BTreeSet::new();
+        let max_inline = match mode {
+            BlobSyncMode::FullClosure => None,
+            BlobSyncMode::SmallInlineAndRootsOnly => Some(EAGER_INLINE_BLOB_MAX_BYTES),
+        };
         for oid in obj_ids {
-            if let Some((live_chunks, live_roots, _)) =
-                self.load_object_live_refs_for_gc(domain, oid).await?
+            if let Some((live_chunks, live_roots, _)) = self
+                .load_object_live_refs_filtered(domain, oid, max_inline)
+                .await?
             {
                 immediate_ids.extend(live_chunks);
-                for root in live_roots {
-                    if seen_roots.insert(root.chunk_id()) {
-                        roots.push(root);
+                if mode == BlobSyncMode::FullClosure {
+                    for root in live_roots {
+                        if seen_roots.insert(root.chunk_id()) {
+                            roots.push(root);
+                        }
                     }
                 }
             }
@@ -1407,6 +1704,10 @@ impl LocalNode {
                     missing.insert(cid);
                 }
             }
+        }
+
+        if mode == BlobSyncMode::SmallInlineAndRootsOnly {
+            return Ok(missing);
         }
 
         let mut stack = roots;

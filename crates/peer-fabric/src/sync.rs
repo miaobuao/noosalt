@@ -670,9 +670,18 @@ impl FabricNode {
                 .await?;
         }
 
-        // Recursive Merkle B-tree Blob Closure + FinalizeSync DurableAckV1
+        // Recursive Merkle B-tree Blob Closure for full replicas; inline + tree-root-only
+        // backfill for intermittent/ephemeral peers (tree data chunks pull on demand on read).
         let blob_scope = rbsr_scope.as_subset();
-        self.fetch_blob_closure_from_peer(peer, domain, blob_scope)
+        let blob_mode = match self.caps.storage_class {
+            StorageClass::Durable | StorageClass::AlwaysOn => {
+                node_substrate::BlobSyncMode::FullClosure
+            }
+            StorageClass::Intermittent | StorageClass::Ephemeral => {
+                node_substrate::BlobSyncMode::SmallInlineAndRootsOnly
+            }
+        };
+        self.fetch_blob_closure_from_peer_with_mode(peer, domain, blob_scope, blob_mode)
             .await?;
 
         let fin_resp = self

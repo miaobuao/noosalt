@@ -126,6 +126,8 @@ const MAC_OBJECT_GENESIS: &[u8] = b"spacekernel/substrate/object-genesis-mac/v1"
 const MAC_OBJECT_TIP: &[u8] = b"spacekernel/substrate/object-tip-mac/v1";
 
 pub(crate) const MAX_COALESCED_ADMIT_BATCH: usize = 64;
+/// Bounded LRU capacity for per-node cross-Space chunk deduplication index.
+pub(crate) const MAX_CACHED_DEDUP_ENTRIES: usize = 8_192;
 
 /// Bounded LRU read cache policy for `LocalNode` (zero impact on durability or object capacity).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,6 +172,10 @@ impl<K: Ord + Copy, V> BoundedLruCache<K, V> {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+    }
+
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, v)| v)
     }
 
     pub fn get(&mut self, key: &K) -> Option<&V> {
