@@ -17,15 +17,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
-    BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, GrantableRole, GroupId, HistorySealV1,
-    InlinePayload, MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD, MemoryReplica,
-    ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret, RecordAdmissionState,
-    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionRef, Role,
-    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
-    seal_sharded_key_distribution,
+    BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, DagPolicy,
+    DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainTopology, GrantableRole, GroupId, HistorySealV1, InlinePayload, MAX_INLINE_SEAL_RECORDS,
+    MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId,
+    ObjectNonce, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RetentionRef, Role, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
+    derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
 #[expect(
@@ -74,15 +73,14 @@ fn sign_rotating_control(
     )
 }
 
-fn make_blob(domain: AccessDomainId, phase: DomainControlId, tag: u8) -> (BlobRef, BlobChunkId) {
+fn make_blob(domain: AccessDomainId, tag: u8) -> (BlobRef, BlobChunkId) {
     let chunk_id = BlobChunkId::from_bytes([tag; 32]);
     let desc = ChunkDescriptor::new(
         chunk_id,
         domain,
         ChunkEncoding::none(ChunkLogicalLen::try_from_u32(64).expect("len")),
         ChunkKey::from_bytes([tag.wrapping_add(1); 32]),
-        ChunkFingerprint::from_bytes([tag.wrapping_add(2); 32]),
-        phase,
+        replica_kernel::ContentHash::from_bytes([tag.wrapping_add(2); 32]),
     );
     let blob = BlobRef::new(domain, vec![desc]).expect("blob ref");
     (blob, chunk_id)
@@ -294,12 +292,12 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
     };
     let dir_oid = dir_spec.derive_object_id(dom_id);
 
-    let (blob_gen, _cid_gen) = make_blob(dom_id, phase0, 0xA1);
-    let (blob_o1, cid_o1) = make_blob(dom_id, phase0, 0xA2);
-    let (blob_u1, _cid_u1) = make_blob(dom_id, phase0, 0xA3);
-    let (blob_u2, _cid_u2) = make_blob(dom_id, phase0, 0xA4);
-    let (blob_k1_old, _cid_k1_old) = make_blob(dom_id, phase0, 0xA5);
-    let (blob_k2, cid_k2) = make_blob(dom_id, phase0, 0xA6);
+    let (blob_gen, _cid_gen) = make_blob(dom_id, 0xA1);
+    let (blob_o1, cid_o1) = make_blob(dom_id, 0xA2);
+    let (blob_u1, _cid_u1) = make_blob(dom_id, 0xA3);
+    let (blob_u2, _cid_u2) = make_blob(dom_id, 0xA4);
+    let (blob_k1_old, _cid_k1_old) = make_blob(dom_id, 0xA5);
+    let (blob_k2, cid_k2) = make_blob(dom_id, 0xA6);
 
     let file_ext = RecordPayloadV1::External(blob_gen.clone());
     let file_spec = ObjectGenesisV1 {

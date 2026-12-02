@@ -17,13 +17,13 @@ use node_substrate::hal::{EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
-    BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, CipherHeaderV1, CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainTopology,
-    EndpointId, GcStepOutcome, KernelError, LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError,
-    ObjectFlags, ObjectGenesisV1, ObjectLease, ObjectNonce, PhaseSecret, RecordContextV1, RecordId,
-    RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, RetentionRef, SignedRecordV1,
-    StorageEpoch, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen, CipherHeaderV1,
+    CipherKind, CipherObjectV1, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
+    DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError,
+    LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease,
+    ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RetentionPinRequest, RetentionRef, SignedRecordV1, StorageEpoch, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 
 /// Deterministic synchronous executor for `LocalNode` futures (which only use in-memory
@@ -138,8 +138,7 @@ fn make_external_genesis_record(h: &TestHarness, tag: u8) -> (SignedRecordV1, Bl
         h.dom_id,
         ChunkEncoding::none(ChunkLogicalLen::try_from_u32(64).expect("len")),
         ChunkKey::from_bytes([tag.wrapping_add(10); 32]),
-        ChunkFingerprint::from_bytes([tag.wrapping_add(20); 32]),
-        h.phase0,
+        node_substrate::ContentHash::from_bytes([tag.wrapping_add(20); 32]),
     );
     let blob = BlobRef::new(h.dom_id, vec![desc]).expect("blob");
     let payload = RecordPayloadV1::External(blob.clone());

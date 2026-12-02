@@ -21,7 +21,7 @@
 //!      `shards_root` -> Device 2 syncs and decrypts existing phase records.
 //!    - Retired-device & unauthorized-membership rejection: retiring Device 2 blocks
 //!      `grant_phase_access_to_device` (`DeviceRetired`), and direct Kernel injection of
-//!      `GrantPhaseAccess` targeting a non-member, late-joining member, or never-authorized device
+//!      `GrantPhaseAccess` targeting a non-member, removed member, or never-authorized device
 //!      fails closed (`Unauthorized` / `DeviceRetired`).
 //! 3. `invitation_claim_large_domain_uses_lazy_essential_bootstrap_controls`:
 //!    - Domain with 160 passive members -> Zoe claims a live invitation over `INVITATION_ALPN` ->
@@ -1472,7 +1472,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         KernelError::ContentRootMismatch
     );
 
-    // 2. Owner-initiated directional push sync + Late-Joiner GrantPhaseAccess rejection +
+    // 2. Owner-initiated directional push sync + unified domain history GrantPhaseAccess +
     //    TransferOwnership / ManagedChild lazy bootstrap!
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(0x79, 1_700_000_000_000));
@@ -1661,9 +1661,10 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         "Bob must recover External phase secret via catch-up FetchKeyShard even after Owner pushed controls first!"
     );
 
-    // 3. Late-joiner GrantPhaseAccess isolation:
-    //    Add Carol AFTER `rot_phase`, then attempt forged `GrantPhaseAccess { target_phase: rot_phase, recipient: carol_d }`
-    //    -> MUST be rejected with `KernelError::Unauthorized` (Carol IS a current member, but was NOT a member at `rot_phase`!)
+    // 3. Unified domain history GrantPhaseAccess:
+    //    - Adding Carol AFTER `rot_phase` makes Carol a current active member -> Owner CAN grant
+    //      Carol access to historical `rot_phase` via `GrantPhaseAccess`.
+    //    - A non-member (Zoe before joining) MUST still be rejected with `KernelError::Unauthorized`.
     alice_fab
         .apply_domain_control(
             live_dom,
@@ -1692,7 +1693,7 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
     )
     .expect("seal late env");
     let (parents, depth) = st_now.next_parents_and_depth();
-    let forged_late_dc = DomainControlRecordV1::sign(
+    let valid_late_dc = DomainControlRecordV1::sign(
         live_dom,
         parents,
         depth,
@@ -1705,16 +1706,58 @@ async fn sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_boo
         },
         &alice_d,
     );
-    let late_err = alice_node
-        .apply_domain_control(forged_late_dc)
+    alice_node
+        .apply_domain_control(valid_late_dc)
         .await
-        .expect_err("forged GrantPhaseAccess to historical phase for late joiner MUST fail!");
+        .expect("active member Carol MUST be allowed historical GrantPhaseAccess");
+    // Non-member Zoe (not yet admitted) MUST still be rejected fail-closed!
+    for uc in zoe_node
+        .user_control_records(zoe_u.user_id())
+        .expect("zoe uc")
+    {
+        alice_node
+            .apply_user_control(uc)
+            .await
+            .expect("a apply zoe");
+    }
+    let zoe_dev = zoe_node.local_device().expect("zoe dev");
+    let st_after_carol = alice_node
+        .domain_state(live_dom)
+        .expect("st")
+        .expect("some");
+    let zoe_env = seal_grant_phase_access_envelope(
+        live_dom,
+        rot_phase,
+        zoe_dev.device_ref(),
+        &zoe_dev.hpke_public_key(),
+        &rot_secret,
+        [0xAB; 32],
+    )
+    .expect("seal zoe env");
+    let (parents2, depth2) = st_after_carol.next_parents_and_depth();
+    let forged_outsider_dc = DomainControlRecordV1::sign(
+        live_dom,
+        parents2,
+        depth2,
+        st_after_carol.owner_epoch(),
+        None,
+        DomainControlOp::GrantPhaseAccess {
+            target_phase: rot_phase,
+            recipient: zoe_dev.device_ref(),
+            envelope: zoe_env,
+        },
+        &alice_d,
+    );
+    let outsider_err = alice_node
+        .apply_domain_control(forged_outsider_dc)
+        .await
+        .expect_err("GrantPhaseAccess targeting non-member MUST fail!");
     assert!(
         matches!(
-            late_err,
+            outsider_err,
             node_substrate::NodeError::Kernel(KernelError::Unauthorized)
         ),
-        "expected Unauthorized for late-joiner historical GrantPhaseAccess, got {late_err:?}"
+        "expected Unauthorized for non-member GrantPhaseAccess, got {outsider_err:?}"
     );
 
     // 4. Transferred owner + managed child lazy bootstrap:

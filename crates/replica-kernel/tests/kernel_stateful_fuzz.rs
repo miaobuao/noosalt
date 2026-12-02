@@ -13,16 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, Argon2idParams, BaseWritePolicy, BlobChunkId,
-    BlobRef, BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX,
-    EncryptedRecoveryCard, GrantableRole, HistorySealV1, IdentityProfileId,
-    MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags,
-    ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret, RecordAdmissionState,
-    RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecoveryCard, RetentionRef,
-    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
-    seal_sharded_key_distribution,
+    BlobRef, BoundedCanonicalSet, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen,
+    DagPolicy, DeviceIdentity, DomainControlOp, DomainControlRecordV1, DomainGenesisV1,
+    DomainTopology, ENCRYPTED_CARD_ARMOR_PREFIX, EncryptedRecoveryCard, GrantableRole,
+    HistorySealV1, IdentityProfileId, MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD,
+    MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret,
+    RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RecoveryCard, RetentionRef, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
+    derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
 struct SplitMix64(u64);
@@ -148,12 +147,7 @@ fn recovery_card_armor_and_binary_fuzz_and_bit_flip_sweep() {
     }
 }
 
-fn make_chunk_blob(
-    dom: AccessDomainId,
-    phase: DomainControlId,
-    tag: u64,
-    zstd: bool,
-) -> (BlobRef, BlobChunkId) {
+fn make_chunk_blob(dom: AccessDomainId, tag: u64, zstd: bool) -> (BlobRef, BlobChunkId) {
     let mut cid_bytes = [0u8; 32];
     cid_bytes[..8].copy_from_slice(&tag.to_le_bytes());
     cid_bytes[8] = u8::from(zstd);
@@ -169,8 +163,7 @@ fn make_chunk_blob(
         dom,
         enc,
         ChunkKey::from_bytes([0x22; 32]),
-        ChunkFingerprint::from_bytes([0x33; 32]),
-        phase,
+        replica_kernel::ContentHash::from_bytes([0x33; 32]),
     );
     (BlobRef::new(dom, vec![desc]).expect("blob"), cid)
 }
@@ -288,7 +281,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
 
                     let (initial_payload, refs) = if !is_subkey && rng.next_usize(2) == 1 {
                         let zstd = !no_comp && rng.next_usize(2) == 1;
-                        let (blob, cid) = make_chunk_blob(dom_id, current_phase, next_tag, zstd);
+                        let (blob, cid) = make_chunk_blob(dom_id, next_tag, zstd);
                         stored_chunks.insert(cid);
                         (
                             Some(RecordPayloadV1::External(blob.clone())),
@@ -433,7 +426,7 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     };
 
                     let zstd = rng.next_usize(2) == 1;
-                    let (blob, cid) = make_chunk_blob(dom_id, current_phase, next_tag, zstd);
+                    let (blob, cid) = make_chunk_blob(dom_id, next_tag, zstd);
                     stored_chunks.insert(cid);
                     let pt = RecordPlaintextV1::append(
                         StorageEpoch(1),

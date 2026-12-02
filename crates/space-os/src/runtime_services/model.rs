@@ -299,7 +299,6 @@ pub struct PendingInvitationInfo {
     pub space_hex: Option<String>,
     pub hint_space_name: Option<String>,
     pub role: GrantableRoleKind,
-    pub include_history: bool,
     pub phase: InvitationPhaseKind,
     pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter_hex: String,

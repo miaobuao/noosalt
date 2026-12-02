@@ -147,7 +147,6 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
         pt[8191] = i ^ 0x5A;
         let sealed = seal_chunk(
             &index,
-            phase_id,
             &pt,
             BlobCompressionPolicy::Auto(BlobCompressionPreset::Fast),
             |_| None,
@@ -560,7 +559,6 @@ async fn range_selective_on_demand_merkle_btree_pull_fetches_only_intersecting_p
         pt[8191] = i ^ 0xA5;
         let sealed = seal_chunk(
             &index,
-            phase_id,
             &pt,
             BlobCompressionPolicy::Off,
             |_| None,
@@ -807,7 +805,6 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
     let inline_bytes = b"chat-thumbnail-inline-blob".to_vec();
     let inline_sealed = seal_chunk(
         &index,
-        phase_id,
         &inline_bytes,
         BlobCompressionPolicy::Off,
         |_| None,
@@ -871,7 +868,6 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
         let pt = vec![i.wrapping_mul(31).wrapping_add(11); 8192];
         let sealed = seal_chunk(
             &index,
-            phase_id,
             &pt,
             BlobCompressionPolicy::Off,
             |_| None,

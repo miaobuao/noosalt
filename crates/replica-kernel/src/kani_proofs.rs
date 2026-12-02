@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use protocol_core::{
     AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1,
-    ChunkFingerprint, ChunkLogicalLen, CoreError, DomainControlId, DomainIndexKey, GroupId,
-    ObjectNonce, SymmetricKey, WireValue,
+    ChunkLogicalLen, ContentHash, CoreError, GroupId, ObjectNonce, SymmetricKey, WireValue,
 };
 use zeroize::Zeroizing;
 
@@ -193,8 +192,7 @@ fn blob_ref_header_binding_and_range_overlap_safety() {
         desc_domain,
         encoding,
         ChunkKey::from_bytes([5; 32]),
-        ChunkFingerprint::from_bytes([6; 32]),
-        DomainControlId::from_bytes([7; 32]),
+        ContentHash::from_bytes([6; 32]),
     );
 
     if verify_chunk_header_binding(index_domain, &descriptor, &header, ciphertext_len).is_ok() {
@@ -280,7 +278,7 @@ fn recovery_hint_and_scheme_safety() {
 }
 
 /// 5. Proves `SealChunkCoord` bounds, RBAC `evaluate_base_write_policy` fail-closed isolation,
-/// and `is_dedup_candidate_allowed` cross-domain / cross-phase / `Off`-compression isolation.
+/// and `is_dedup_candidate_allowed` cross-domain / plaintext-hash / `Off`-compression isolation.
 #[kani::proof]
 #[kani::unwind(34)]
 fn seal_coord_rbac_and_dedup_isolation_invariants() {
@@ -335,11 +333,9 @@ fn seal_coord_rbac_and_dedup_isolation_invariants() {
         assert!(!allowed);
     }
 
-    // Dedup isolation across domain, phase, logical length, and `Off` compression policy.
+    // Dedup isolation across domain, logical length, and `Off` compression policy.
     let idx_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
     let desc_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
-    let idx_phase = DomainControlId::from_bytes([kani::any::<u8>(); 32]);
-    let desc_phase = DomainControlId::from_bytes([kani::any::<u8>(); 32]);
     let req_raw: u32 = kani::any();
     let desc_raw: u32 = kani::any();
     let (Ok(req_len), Ok(desc_len)) = (
@@ -358,23 +354,25 @@ fn seal_coord_rbac_and_dedup_isolation_invariants() {
             logical_length: desc_len,
         }
     };
+    let req_hash_tag: u8 = kani::any();
+    let existing_hash_tag: u8 = kani::any();
+    let req_hash = ContentHash::from_bytes([req_hash_tag; 32]);
     let existing = ChunkDescriptor::new(
         BlobChunkId::from_bytes([1; 32]),
         desc_dom,
         desc_enc,
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([3; 32]),
-        desc_phase,
+        ContentHash::from_bytes([existing_hash_tag; 32]),
     );
     let comp_policy = if kani::any::<bool>() {
         BlobCompressionPolicy::Off
     } else {
         BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced)
     };
-    if is_dedup_candidate_allowed(comp_policy, idx_dom, idx_phase, req_len, &existing) {
+    if is_dedup_candidate_allowed(comp_policy, idx_dom, req_len, req_hash, &existing) {
         assert_eq!(existing.domain_id(), idx_dom);
-        assert_eq!(existing.index_phase(), idx_phase);
         assert_eq!(existing.logical_len(), req_len);
+        assert_eq!(existing.plaintext_hash(), req_hash);
         if matches!(comp_policy, BlobCompressionPolicy::Off) {
             assert_eq!(existing.compression(), BlobCompressionV1::None);
         }
@@ -387,7 +385,6 @@ fn seal_coord_rbac_and_dedup_isolation_invariants() {
 #[kani::unwind(6)]
 fn no_compression_flag_rejects_any_zstd_chunk() {
     let dom = AccessDomainId::from_bytes([1; 32]);
-    let phase = DomainControlId::from_bytes([2; 32]);
     let Ok(len) = ChunkLogicalLen::try_from_u32(64) else {
         return;
     };
@@ -407,16 +404,14 @@ fn no_compression_flag_rejects_any_zstd_chunk() {
         dom,
         enc,
         ChunkKey::from_bytes([4; 32]),
-        ChunkFingerprint::from_bytes([5; 32]),
-        phase,
+        ContentHash::from_bytes([5; 32]),
     );
     let desc2 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([3; 32]),
         dom,
         enc,
         ChunkKey::from_bytes([4; 32]),
-        ChunkFingerprint::from_bytes([5; 32]),
-        phase,
+        ContentHash::from_bytes([5; 32]),
     );
     let (Ok(b1), Ok(b2)) = (
         BlobRef::new(dom, vec![desc1]),
@@ -538,11 +533,7 @@ fn symbolic_decompress_blob_chunk_exact_owned(
     dead_code,
     reason = "invoked via #[kani::stub] during Kani verification"
 )]
-fn symbolic_index_verify(
-    _index: &DomainIndexKey,
-    _plaintext: &[u8],
-    _expected: ChunkFingerprint,
-) -> bool {
+fn symbolic_verify_chunk_plaintext_hash(_plaintext: &[u8], _expected: ContentHash) -> bool {
     let ok = kani::any::<bool>();
     FINGERPRINT_SUCCEEDED.store(ok, Ordering::SeqCst);
     ok
@@ -551,7 +542,7 @@ fn symbolic_index_verify(
 /// 7. Dolev-Yao end-to-end proof over REAL production `open_chunk`:
 /// Proves that `decompress_blob_chunk_exact_owned` is MATHEMATICALLY UNREACHABLE unless
 /// Step 1 (header/domain/kind/length/chunk_id binding) AND Step 2 (AEAD authentication)
-/// BOTH succeed; and that `Ok(plaintext)` guarantees exact `logical_length` and fingerprint verification.
+/// BOTH succeed; and that `Ok(plaintext)` guarantees exact `logical_length` and plaintext hash verification.
 #[kani::proof]
 #[kani::unwind(6)]
 #[kani::stub(CipherObjectV1::id, symbolic_cipher_object_id)]
@@ -561,7 +552,10 @@ fn symbolic_index_verify(
     protocol_core::decompress_blob_chunk_exact_owned,
     symbolic_decompress_blob_chunk_exact_owned
 )]
-#[kani::stub(DomainIndexKey::verify, symbolic_index_verify)]
+#[kani::stub(
+    crate::blob::verify_chunk_plaintext_hash,
+    symbolic_verify_chunk_plaintext_hash
+)]
 fn open_chunk_five_step_fail_closed_aead_before_decompress() {
     AEAD_SUCCEEDED.store(false, Ordering::SeqCst);
     DECOMPRESS_REACHED.store(false, Ordering::SeqCst);
@@ -570,7 +564,6 @@ fn open_chunk_five_step_fail_closed_aead_before_decompress() {
     let idx_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
     let desc_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
     let hdr_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
-    let index = DomainIndexKey::from_raw_for_kani(idx_dom, [1; 32]);
 
     let logical_raw: u32 = kani::any();
     kani::assume(logical_raw >= 1 && logical_raw <= 2);
@@ -596,8 +589,7 @@ fn open_chunk_five_step_fail_closed_aead_before_decompress() {
         desc_dom,
         enc,
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([3; 32]),
-        DomainControlId::from_bytes([4; 32]),
+        ContentHash::from_bytes([3; 32]),
     );
 
     let hdr_kind = if kani::any::<bool>() {
@@ -621,7 +613,7 @@ fn open_chunk_five_step_fail_closed_aead_before_decompress() {
         return;
     };
 
-    match open_chunk(&index, &descriptor, &object) {
+    match open_chunk(idx_dom, &descriptor, &object) {
         Ok(plain) => {
             assert_eq!(hdr_kind, CipherKind::DataChunk);
             assert_eq!(idx_dom, desc_dom);
@@ -646,11 +638,11 @@ fn open_chunk_five_step_fail_closed_aead_before_decompress() {
     reason = "invoked via #[kani::stub] during Kani verification"
 )]
 fn symbolic_open_chunk(
-    index: &DomainIndexKey,
+    expected_domain: AccessDomainId,
     descriptor: &ChunkDescriptor,
     _object: &CipherObjectV1,
 ) -> Result<Zeroizing<Vec<u8>>, KernelError> {
-    assert_eq!(index.domain(), descriptor.domain_id());
+    assert_eq!(expected_domain, descriptor.domain_id());
     let tag = descriptor.chunk_id().as_bytes()[0];
     if kani::any::<bool>() {
         Ok(Zeroizing::new(vec![tag, tag]))
@@ -660,16 +652,13 @@ fn symbolic_open_chunk(
 }
 
 /// 8. Dolev-Yao compositional proof over REAL production `read_blob_range`:
-/// Over the ENTIRE $2^{64} \times 2^{64}$ `(offset, len)` space and a multi-chunk `BlobRef`
-/// spanning two distinct phases (`p1`, `p2`), proves zero panic/overflow, fail-closed out-of-bounds
-/// rejection, exact output length `== len`, and exact per-chunk `index_phase` routing.
+/// Over the ENTIRE $2^{64} \times 2^{64}$ `(offset, len)` space and a multi-chunk `BlobRef`,
+/// proves zero panic/overflow, fail-closed out-of-bounds rejection, and exact output length `== len`.
 #[kani::proof]
 #[kani::unwind(3)]
 #[kani::stub(crate::blob::open_chunk, symbolic_open_chunk)]
-fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
+fn read_blob_range_multi_chunk_conservation_and_domain_isolation() {
     let dom = AccessDomainId::from_bytes([7; 32]);
-    let p1 = DomainControlId::from_bytes([1; 32]);
-    let p2 = DomainControlId::from_bytes([2; 32]);
     let (Ok(cl1), Ok(cl2)) = (
         ChunkLogicalLen::try_from_u32(2),
         ChunkLogicalLen::try_from_u32(2),
@@ -683,8 +672,7 @@ fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
             logical_length: cl1,
         },
         ChunkKey::from_bytes([1; 32]),
-        ChunkFingerprint::from_bytes([1; 32]),
-        p1,
+        ContentHash::from_bytes([1; 32]),
     );
     let d2 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([0x22; 32]),
@@ -693,8 +681,7 @@ fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
             logical_length: cl2,
         },
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([2; 32]),
-        p2,
+        ContentHash::from_bytes([2; 32]),
     );
     let Ok(blob) = BlobRef::new(dom, vec![d1, d2]) else {
         return;
@@ -713,42 +700,25 @@ fn read_blob_range_multi_chunk_conservation_and_phase_isolation() {
 
     // Partition the full 2^64 x 2^64 `(offset, len)` domain into two exhaustive complementary branches:
     // 1. Out-of-bounds / overflowing `(offset, len)` MUST fail closed with `InvalidBlobRange` before
-    //    touching any chunk store or phase key.
+    //    touching any chunk store.
     let oob_offset: u64 = kani::any();
     let oob_len: u64 = kani::any();
     if oob_offset
         .checked_add(oob_len)
         .is_none_or(|e| e > blob.total_logical_length())
     {
-        let res = read_blob_range(
-            &blob,
-            oob_offset,
-            oob_len,
-            |_phase| unreachable!("OOB range must fail before phase lookup"),
-            |_cid| unreachable!("OOB range must fail before chunk fetch"),
-        );
+        let res = read_blob_range(&blob, oob_offset, oob_len, |_cid| {
+            unreachable!("OOB range must fail before chunk fetch")
+        });
         assert_eq!(res, Err(KernelError::InvalidBlobRange));
     }
 
-    // 2. Every valid in-bounds `(offset, len)` pair (`offset + len <= 4`) across the 2-chunk,
-    //    2-phase blob MUST either return exact length `== len` or propagate a chunk-open error,
-    //    while routing every fetched chunk strictly to its own `index_phase`.
+    // 2. Every valid in-bounds `(offset, len)` pair (`offset + len <= 4`) across the 2-chunk
+    //    blob MUST either return exact length `== len` or propagate a chunk-open error.
     let offset: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(offset <= 4 && len <= 4 - offset);
-    let res = read_blob_range(
-        &blob,
-        offset,
-        len,
-        |phase| {
-            assert!(phase == p1 || phase == p2);
-            Some(DomainIndexKey::from_raw_for_kani(
-                dom,
-                [phase.as_bytes()[0]; 32],
-            ))
-        },
-        |_cid| Some(dummy_obj.clone()),
-    );
+    let res = read_blob_range(&blob, offset, len, |_cid| Some(dummy_obj.clone()));
     if let Ok(out) = res {
         assert_eq!(out.len() as u64, len);
     }
@@ -776,7 +746,6 @@ fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
         1 => GrantableRole::Editor,
         _ => GrantableRole::Manager,
     };
-    let include_history: bool = kani::any();
     let target_user = UserId::from_bytes([kani::any(); 32]);
     let cap_raw: u32 = kani::any();
     kani::assume((1..=3).contains(&cap_raw));
@@ -792,7 +761,6 @@ fn join_grant_state_machine_cap_audience_and_revocation_invariants() {
         grant_id,
         issuer,
         role,
-        include_history,
         audience,
         expires_at_unix_secs: None,
     };
@@ -1215,8 +1183,7 @@ fn symbolic_decode_manifest_branch_node(
         dom,
         enc,
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([3; 32]),
-        DomainControlId::from_bytes([4; 32]),
+        ContentHash::from_bytes([3; 32]),
     );
     Ok(ManifestBranchNodeV1::Leaf(vec![desc]))
 }
@@ -1329,23 +1296,19 @@ fn symbolic_open_manifest_branch(
     let Ok(cl) = ChunkLogicalLen::try_from_u32(2) else {
         return Err(KernelError::InvalidBlobRange);
     };
-    let p1 = DomainControlId::from_bytes([1; 32]);
-    let p2 = DomainControlId::from_bytes([2; 32]);
     let d1 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([0x11; 32]),
         expected_domain,
         ChunkEncoding::None { logical_length: cl },
         ChunkKey::from_bytes([1; 32]),
-        ChunkFingerprint::from_bytes([1; 32]),
-        p1,
+        ContentHash::from_bytes([1; 32]),
     );
     let d2 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([0x22; 32]),
         expected_domain,
         ChunkEncoding::None { logical_length: cl },
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([2; 32]),
-        p2,
+        ContentHash::from_bytes([2; 32]),
     );
     Ok(ManifestBranchNodeV1::Leaf(vec![d1, d2]))
 }
@@ -1358,7 +1321,6 @@ fn manifest_branch_leaf_summary_conservation() {
     let expected_dom = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
     let dom1 = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
     let dom2 = AccessDomainId::from_bytes([kani::any::<u8>(); 32]);
-    let phase = DomainControlId::from_bytes([1; 32]);
 
     let raw_l1: u32 = kani::any();
     let raw_l2: u32 = kani::any();
@@ -1397,16 +1359,14 @@ fn manifest_branch_leaf_summary_conservation() {
         dom1,
         enc1,
         ChunkKey::from_bytes([2; 32]),
-        ChunkFingerprint::from_bytes([3; 32]),
-        phase,
+        ContentHash::from_bytes([3; 32]),
     );
     let c2 = ChunkDescriptor::new(
         BlobChunkId::from_bytes([4; 32]),
         dom2,
         enc2,
         ChunkKey::from_bytes([5; 32]),
-        ChunkFingerprint::from_bytes([6; 32]),
-        phase,
+        ContentHash::from_bytes([6; 32]),
     );
     let expected_log = c1.logical_length() + c2.logical_length();
     let expected_phys = c1.physical_length() + c2.physical_length();
@@ -1454,13 +1414,9 @@ fn read_blob_range_tree_oob_fail_closed() {
             .checked_add(len)
             .is_none_or(|e| e > blob.total_logical_length()),
     );
-    let res = read_blob_range(
-        &blob,
-        offset,
-        len,
-        |_phase| unreachable!("OOB tree read must fail before phase lookup"),
-        |_cid| unreachable!("OOB tree read must fail before chunk fetch"),
-    );
+    let res = read_blob_range(&blob, offset, len, |_cid| {
+        unreachable!("OOB tree read must fail before chunk fetch")
+    });
     assert_eq!(res, Err(KernelError::InvalidBlobRange));
 }
 
@@ -1541,8 +1497,7 @@ fn plan_internal_branch_children_reverse_order_and_pruning() {
 }
 
 /// Proves REAL production `read_blob_range` on a `BlobManifestV1::Tree` manifest spanning two
-/// distinct phases (`p1`, `p2`): exact byte order preservation (`[0x11, 0x11, 0x22, 0x22]`),
-/// exact output length `== len`, and exact per-chunk phase routing.
+/// chunks: exact byte order preservation (`[0x11, 0x11, 0x22, 0x22]`) and exact output length `== len`.
 #[kani::proof]
 #[kani::unwind(3)]
 #[kani::solver(cadical)]
@@ -1550,8 +1505,6 @@ fn plan_internal_branch_children_reverse_order_and_pruning() {
 #[kani::stub(crate::blob::open_chunk, symbolic_open_chunk)]
 fn read_blob_range_tree_manifest_conservation_and_bounds() {
     let dom = AccessDomainId::from_bytes([7; 32]);
-    let p1 = DomainControlId::from_bytes([1; 32]);
-    let p2 = DomainControlId::from_bytes([2; 32]);
     let Ok(root_ref) = ManifestBranchRef::new(
         BlobChunkId::from_bytes([0x99; 32]),
         dom,
@@ -1582,19 +1535,7 @@ fn read_blob_range_tree_manifest_conservation_and_bounds() {
     let offset: u64 = kani::any();
     let len: u64 = kani::any();
     kani::assume(offset <= 4 && len <= 4 - offset);
-    let res = read_blob_range(
-        &blob,
-        offset,
-        len,
-        |phase| {
-            assert!(phase == p1 || phase == p2);
-            Some(DomainIndexKey::from_raw_for_kani(
-                dom,
-                [phase.as_bytes()[0]; 32],
-            ))
-        },
-        |_cid| Some(dummy_obj.clone()),
-    );
+    let res = read_blob_range(&blob, offset, len, |_cid| Some(dummy_obj.clone()));
     let expected_full = [0x11u8, 0x11, 0x22, 0x22];
     if let Ok(out) = res {
         assert_eq!(out.len() as u64, len);

@@ -19,8 +19,8 @@ use crate::engine::{
 };
 use crate::facade::{FabricDataPlane, FabricEvent};
 use crate::wire::{
-    MAX_SYNC_CONTROL_PAGE_ITEMS, ObjectScope, PeerLinkReq, PeerLinkResp,
-    SyncControlsResponsePayload, VerifiedFabricPeerLink,
+    MAX_SYNC_CONTROL_PAGE_ITEMS, MAX_SYNC_PHASE_SECRET_ENVELOPES, ObjectScope, PeerLinkReq,
+    PeerLinkResp, SyncControlsResponsePayload, VerifiedFabricPeerLink,
 };
 
 /// Canonical frontier identifier for a control DAG: returns the single tip ID when linear, or a
@@ -87,15 +87,32 @@ impl FabricNode {
             Some(pid) => self.node.domain_state(pid)?,
             None => None,
         };
+        if dom.has_unrotated_parent_revocation(parent_state.as_ref()) {
+            return Ok(out);
+        }
+        if dom
+            .effective_role(peer.user, parent_state.as_ref())
+            .is_none()
+        {
+            return Ok(out);
+        }
         let Some(peer_hpke) = self.node.active_device_hpke_key(peer)? else {
             return Ok(out);
         };
         let unique: BTreeSet<DomainControlId> = phases.into_iter().collect();
-        for phase_cid in unique.into_iter().take(64) {
-            let authorized_at_phase = dom
-                .effective_role_at_phase(peer.user, phase_cid, parent_state.as_ref())
-                .is_some();
-            if !authorized_at_phase {
+        let mut seen_commits: BTreeSet<ContentHash> = BTreeSet::new();
+        for phase_cid in unique {
+            if out.len() >= MAX_SYNC_PHASE_SECRET_ENVELOPES {
+                break;
+            }
+            if dom.is_phase_preempted(phase_cid) {
+                continue;
+            }
+            if let Some(commit) = dom
+                .control_record_by_id(phase_cid)
+                .and_then(|dc| dc.phase_secret_commit)
+                && !seen_commits.insert(commit)
+            {
                 continue;
             }
             if let Some(secret) = self.node.domain_phase_secret(domain, phase_cid)? {
@@ -170,7 +187,14 @@ impl FabricNode {
         }
         if let Ok(local_dev) = self.node.local_device() {
             let local_ref = local_dev.device_ref();
+            let dom_opt = self.node.domain_state(domain)?;
             for (phase_cid, hpke_box) in envelopes {
+                if dom_opt
+                    .as_ref()
+                    .is_some_and(|dom| dom.is_phase_preempted(phase_cid))
+                {
+                    continue;
+                }
                 if self.node.domain_phase_secret(domain, phase_cid)?.is_some() {
                     continue;
                 }
@@ -1123,6 +1147,52 @@ impl FabricNode {
                         .await?
                 {
                     secrets_updated = true;
+                }
+            }
+
+            // Pull-driven catch-up for any remaining non-preempted historical phase secrets not
+            // covered by inline/sharded key distribution (e.g. late join, re-admission, child
+            // domain join, or post-directional-push recovery). Zero RPCs when all secrets exist.
+            if self
+                .node
+                .effective_role(domain, local_dev.user_id())?
+                .is_some()
+                && let Some(dom) = self.node.domain_state(domain)?
+            {
+                let mut missing_phases: Vec<DomainControlId> = Vec::new();
+                let mut seen_commits = BTreeSet::new();
+                for dc in dom.control_records_topo() {
+                    let phase_id = dc.control_id();
+                    if dom.is_phase_preempted(phase_id) {
+                        continue;
+                    }
+                    if self.node.domain_phase_secret(domain, phase_id)?.is_some() {
+                        continue;
+                    }
+                    if let Some(commit) = dc.phase_secret_commit
+                        && !seen_commits.insert(commit)
+                    {
+                        continue;
+                    }
+                    missing_phases.push(phase_id);
+                }
+                for chunk in missing_phases
+                    .chunks(MAX_SYNC_CONTROL_PAGE_ITEMS)
+                    .take(MAX_CONTROL_SYNC_PAGES)
+                {
+                    let req = PeerLinkReq::FetchPhaseSecrets {
+                        domain,
+                        phases: chunk.to_vec(),
+                    };
+                    if let Ok(PeerLinkResp::PhaseSecrets {
+                        phase_secret_envelopes,
+                    }) = self.stream_rpc(stream, &req).await
+                        && self
+                            .open_and_register_phase_secrets(domain, phase_secret_envelopes)
+                            .await?
+                    {
+                        secrets_updated = true;
+                    }
                 }
             }
         }

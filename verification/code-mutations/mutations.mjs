@@ -168,6 +168,54 @@ export const CODE_SECURITY_MUTATIONS = [
       'manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc',
     ],
   },
+  {
+    id: 'open-chunk-plaintext-hash-bypass',
+    layer: 'replica-kernel',
+    invariant: 'open_chunk MUST verify committing plaintext_hash over uncompressed plaintext',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if !verify_chunk_plaintext_hash(&plaintext, descriptor.plaintext_hash()) {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::FingerprintMismatch,
+        ));
+    }`,
+    after: `    if false && !verify_chunk_plaintext_hash(&plaintext, descriptor.plaintext_hash()) {
+        return Err(KernelError::Core(
+            protocol_core::CoreError::FingerprintMismatch,
+        ));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'seal_chunk_off_policy_rejects_compressed_dedup_and_enforces_domain_phase_isolation',
+    ],
+  },
+  {
+    id: 'seal-chunk-dedup-plaintext-hash-bypass',
+    layer: 'replica-kernel',
+    invariant: 'is_dedup_candidate_allowed MUST verify existing.plaintext_hash() matches the incoming chunk plaintext hash',
+    file: 'crates/replica-kernel/src/blob.rs',
+    before: `    if existing.domain_id() != index_domain
+        || existing.logical_len() != logical_length
+        || existing.plaintext_hash() != plaintext_hash
+    {
+        return false;
+    }`,
+    after: `    let _ = plaintext_hash;
+    if existing.domain_id() != index_domain || existing.logical_len() != logical_length {
+        return false;
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'replica-kernel',
+      '--locked',
+      '--lib',
+      'seal_chunk_off_policy_rejects_compressed_dedup_and_enforces_domain_phase_isolation',
+    ],
+  },
 
   // ==================== replica-kernel: causal admission & eviction ====================
   {
@@ -611,17 +659,10 @@ export const CODE_SECURITY_MUTATIONS = [
     layer: 'replica-kernel',
     invariant: 'DomainState MUST reject GrantPhaseAccess targeting a currently removed user even for a historical phase',
     file: 'crates/replica-kernel/src/authority.rs',
-    before: `                if role_after_strip(recipient.user).is_none()
-                    || self
-                        .effective_role_at_phase(recipient.user, *target_phase, parent)
-                        .is_none()
-                {
+    before: `                if role_after_strip(recipient.user).is_none() {
                     return Err(KernelError::Unauthorized);
                 }`,
-    after: `                if self
-                    .effective_role_at_phase(recipient.user, *target_phase, parent)
-                    .is_none()
-                {
+    after: `                if false && role_after_strip(recipient.user).is_none() {
                     return Err(KernelError::Unauthorized);
                 }`,
     cargoArgs: [
@@ -632,31 +673,6 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'sharded_key_distribution_scale',
       'sharded_hpke_adversarial_proof_forgery_cross_user_enum_and_retired_device_rejection',
-    ],
-  },
-  {
-    id: 'grant-phase-access-late-joiner-bypass',
-    layer: 'replica-kernel',
-    invariant: 'DomainState MUST reject GrantPhaseAccess targeting a historical phase predating a late-joining member',
-    file: 'crates/replica-kernel/src/authority.rs',
-    before: `                if role_after_strip(recipient.user).is_none()
-                    || self
-                        .effective_role_at_phase(recipient.user, *target_phase, parent)
-                        .is_none()
-                {
-                    return Err(KernelError::Unauthorized);
-                }`,
-    after: `                if role_after_strip(recipient.user).is_none() {
-                    return Err(KernelError::Unauthorized);
-                }`,
-    cargoArgs: [
-      'test',
-      '-p',
-      'peer-fabric',
-      '--locked',
-      '--test',
-      'sharded_key_distribution_scale',
-      'sharded_hpke_directional_push_late_joiner_multi_device_and_takeover_bootstrap',
     ],
   },
   {
@@ -1663,6 +1679,69 @@ export const CODE_SECURITY_MUTATIONS = [
       '--test',
       'rbsr_sync_adversarial',
       'rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz',
+    ],
+  },
+  {
+    id: 'seal-phase-secrets-parent-barrier-bypass',
+    layer: 'peer-fabric',
+    invariant: 'seal_authorized_phase_secrets MUST refuse sealing envelopes while an unrotated parent revocation barrier is active',
+    file: 'crates/peer-fabric/src/control_sync.rs',
+    before: `        if dom.has_unrotated_parent_revocation(parent_state.as_ref()) {
+            return Ok(out);
+        }`,
+    after: `        if false && dom.has_unrotated_parent_revocation(parent_state.as_ref()) {
+            return Ok(out);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'kernel_hardening',
+      'child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_and_preemption',
+    ],
+  },
+  {
+    id: 'seal-phase-secrets-preempted-phase-bypass',
+    layer: 'peer-fabric',
+    invariant: 'seal_authorized_phase_secrets MUST refuse sealing envelopes for preempted phases',
+    file: 'crates/peer-fabric/src/control_sync.rs',
+    before: `            if dom.is_phase_preempted(phase_cid) {
+                continue;
+            }`,
+    after: `            if false && dom.is_phase_preempted(phase_cid) {
+                continue;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'kernel_hardening',
+      'child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_and_preemption',
+    ],
+  },
+  {
+    id: 'invite-child-members-active-role-bypass',
+    layer: 'peer-fabric',
+    invariant: 'invite_child_members MUST skip revoked or non-member users when sending ChildDomainInvite drops',
+    file: 'crates/peer-fabric/src/facade_impl.rs',
+    before: `                if dom.effective_role(member, parent_state.as_ref()).is_none() {
+                    continue;
+                }`,
+    after: `                if false && dom.effective_role(member, parent_state.as_ref()).is_none() {
+                    continue;
+                }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'kernel_hardening',
+      'child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_and_preemption',
     ],
   },
 

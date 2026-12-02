@@ -463,6 +463,13 @@ impl FabricNode {
                     None => Ok(PeerLinkResp::KeyShardNotFound),
                 }
             }
+            PeerLinkReq::FetchPhaseSecrets { domain, phases } => {
+                let phase_secret_envelopes =
+                    self.seal_authorized_phase_secrets(domain, peer, phases)?;
+                Ok(PeerLinkResp::PhaseSecrets {
+                    phase_secret_envelopes,
+                })
+            }
         }
     }
 

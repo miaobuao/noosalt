@@ -1137,7 +1137,6 @@ export interface SpaceGrantInfo {
   spaceHex: string | null;
   issuerHex: string;
   role: GrantableRole;
-  includeHistory: boolean;
   audience: GrantAudience;
   expiresAtUnixSecs: number | null;
   uses: number;

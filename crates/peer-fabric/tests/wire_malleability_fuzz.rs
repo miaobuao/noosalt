@@ -3,18 +3,18 @@
 //! inside standard `cargo nextest` so CI always exercises every wire decoder).
 
 use node_substrate::{
-    AccessDomainId, BlobChunkId, BlobRef, CeremonySecret, ChunkDescriptor, ChunkEncoding,
-    ChunkFingerprint, ChunkKey, ChunkLogicalLen, CipherObjectV1, DeviceId, DeviceRef,
-    DomainBootstrapBundle, DomainControlId, DomainGenesisV1, DomainTopology, EndpointId,
-    GrantAudience, GrantableRole, HandshakeAuth, HandshakeHello, HistorySealV1, HpkeKeyPair,
-    InvitationBundleV1, InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp,
-    JoinGrantSpec, KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1,
-    KeyShardProofLevelV1, KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef,
-    ObjectGenesisV1, ObjectNonce, PairingBundleV1, PairingCeremonyId, PairingOfferV1,
-    PairingWireReq, PairingWireResp, PhaseSecret, RangeFingerprint, RangeNodeDigest,
-    ReconcileBound, ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1, RecordId,
-    RecoveryAssistBundleV1, RecoveryCard, RecoveryWireReq, RecoveryWireResp, RefScope, SpaceId,
-    UserId, derive_parents_digest, derive_phase_secret_commit, seal_manifest_branch,
+    AccessDomainId, BlobChunkId, BlobRef, CeremonySecret, ChunkDescriptor, ChunkEncoding, ChunkKey,
+    ChunkLogicalLen, CipherObjectV1, ContentHash, DeviceId, DeviceRef, DomainBootstrapBundle,
+    DomainControlId, DomainGenesisV1, DomainTopology, EndpointId, GrantAudience, GrantableRole,
+    HandshakeAuth, HandshakeHello, HistorySealV1, HpkeKeyPair, InvitationBundleV1,
+    InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec,
+    KeyDistributionPayloadV1, KeyShardEntryV1, KeyShardInclusionProofV1, KeyShardProofLevelV1,
+    KeyShardV1, LocalWorkEntry, ManifestBranchNodeV1, ManifestBranchRef, ObjectGenesisV1,
+    ObjectNonce, PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq,
+    PairingWireResp, PhaseSecret, RangeFingerprint, RangeNodeDigest, ReconcileBound,
+    ReconcileMessageV1, ReconcileRangePayload, ReconcileRangeV1, RecordId, RecoveryAssistBundleV1,
+    RecoveryCard, RecoveryWireReq, RecoveryWireResp, RefScope, SpaceId, UserId,
+    derive_parents_digest, derive_phase_secret_commit, seal_manifest_branch,
     seal_sharded_key_distribution,
 };
 use peer_fabric::{
@@ -267,8 +267,7 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
             dom,
             ChunkEncoding::none(ChunkLogicalLen::try_from_usize(4096).expect("len")),
             ChunkKey::from_bytes([0x50 + i; 32]),
-            ChunkFingerprint::from_bytes([0x40 + i; 32]),
-            phase,
+            ContentHash::from_bytes([0x40 + i; 32]),
         ));
     }
     let leaf_node = ManifestBranchNodeV1::Leaf(leaf_descs);
@@ -365,11 +364,20 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
         user: recipients[0].0.user,
     };
     mutate_and_check_canonical(&req_fetch_shard, &mut rng);
+    let req_fetch_phase_secrets = PeerLinkReq::FetchPhaseSecrets {
+        domain: dom,
+        phases: vec![phase],
+    };
+    mutate_and_check_canonical(&req_fetch_phase_secrets, &mut rng);
     let resp_key_shard = PeerLinkResp::KeyShard {
         shard: Box::new(shard0.clone()),
         proof: Box::new(proof0.clone()),
     };
     mutate_and_check_canonical(&resp_key_shard, &mut rng);
+    let resp_phase_secrets = PeerLinkResp::PhaseSecrets {
+        phase_secret_envelopes: Vec::new(),
+    };
+    mutate_and_check_canonical(&resp_phase_secrets, &mut rng);
     let resp_reconcile = PeerLinkResp::Reconcile {
         message: Some(rec_msg),
         request_ids: vec![id_1],
@@ -395,7 +403,6 @@ fn structure_aware_large_wire_envelope_mutation_fuzz() {
             grant_id: InvitationId::from_bytes([0x44; 32]),
             issuer: issuer_dev.device_ref(),
             role: GrantableRole::Editor,
-            include_history: true,
             audience: GrantAudience::Targeted(recipients[1].0.user),
             expires_at_unix_secs: Some(1_760_000_000),
         },

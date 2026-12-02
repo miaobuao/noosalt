@@ -404,7 +404,6 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             };
             let sealed = seal_chunk(
                 &index,
-                phase_id,
                 &pt,
                 policy,
                 |_| None,
@@ -774,7 +773,6 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         let tiny_pt = vec![0x42u8; 160];
         let tiny_sealed = seal_chunk(
             &index,
-            phase_id,
             &tiny_pt,
             BlobCompressionPolicy::Off,
             |_| None,
@@ -847,7 +845,6 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             &plan_cap_blob,
             0,
             plan_cap_blob.total_logical_length(),
-            |_| Some(index.clone()),
             |cid| branch_map.get(&cid).cloned(),
         )
         .map(|b| b.len())
@@ -909,7 +906,6 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
             &visit_cap_blob,
             0,
             visit_cap_blob.total_logical_length(),
-            |_| Some(index.clone()),
             |cid| branch_map.get(&cid).cloned(),
         )
         .map(|b| b.len())

@@ -793,6 +793,9 @@ impl FabricDataPlane for FabricNode {
                 .domain_state(child_domain)?
                 .ok_or(KernelError::UnknownDomain)?;
             let parent_state = self.node.domain_state(parent_domain)?;
+            if dom.has_unrotated_parent_revocation(parent_state.as_ref()) {
+                return Err(KernelError::Unauthorized.into());
+            }
             let all_phase_secrets = self.node.domain_all_phase_secrets(child_domain)?;
             if all_phase_secrets.is_empty() {
                 return Err(KernelError::MissingPhaseSecret.into());
@@ -805,33 +808,14 @@ impl FabricDataPlane for FabricNode {
                 .map(|st| st.known_peers.iter().copied().collect())
                 .unwrap_or_default();
             for member in members {
-                let mut member_secrets: BTreeMap<DomainControlId, PhaseSecret> = BTreeMap::new();
-                let mut seen_commits = BTreeSet::new();
-                for dc in &controls {
-                    let cid = dc.control_id();
-                    if dom
-                        .effective_role_at_phase(member, cid, parent_state.as_ref())
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let Some(sec) = self.node.domain_phase_secret(child_domain, cid)? else {
-                        continue;
-                    };
-                    let commit = derive_phase_secret_commit(child_domain, &sec);
-                    if dc.phase_secret_commit == Some(commit) && !seen_commits.insert(commit) {
-                        continue;
-                    }
-                    member_secrets.insert(cid, sec);
-                }
-                if member_secrets.is_empty() {
+                if dom.effective_role(member, parent_state.as_ref()).is_none() {
                     continue;
                 }
                 let payload = UserDropPayloadV1::ChildDomainInvite {
                     child_domain,
                     parent_domain,
                     domain_controls: controls.clone(),
-                    phase_secrets: member_secrets,
+                    phase_secrets: all_phase_secrets.clone(),
                     root_object,
                 };
                 for &custodian in &custodians {
@@ -1222,14 +1206,6 @@ impl FabricNode {
             (Some(p), Some(anchor)) => dom.has_parent_manager_demotion_at(p, anchor),
             _ => false,
         };
-        let admit_without_history = matches!(
-            &op,
-            DomainControlOp::AdmitByGrant { grant_id, .. }
-                if dom
-                    .join_grants()
-                    .get(grant_id)
-                    .is_some_and(|g| !g.spec().include_history)
-        );
 
         let (mut parents, mut depth) = dom.next_parents_and_depth();
         let merging_multiple_tips = parents.len() > 1;
@@ -1270,11 +1246,8 @@ impl FabricNode {
             ),
             _ => (
                 base_owner_epoch,
-                parent_strips_member || admit_without_history || merging_multiple_tips,
-                parent_strips_member
-                    || parent_demotes_manager
-                    || admit_without_history
-                    || merging_multiple_tips,
+                parent_strips_member || merging_multiple_tips,
+                parent_strips_member || parent_demotes_manager || merging_multiple_tips,
             ),
         };
 
@@ -1348,8 +1321,7 @@ impl FabricNode {
             _ => None,
         };
 
-        let pre_rotate = must_rotate_secret || admit_without_history;
-        let (next_secret, rotated) = if pre_rotate {
+        let (next_secret, rotated) = if must_rotate_secret {
             let mut secret_bytes = Zeroizing::new([0u8; 32]);
             self.node.env().fill_random(&mut *secret_bytes);
             (PhaseSecret::from_bytes(*secret_bytes), true)

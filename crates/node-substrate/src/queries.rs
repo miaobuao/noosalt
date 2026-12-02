@@ -473,19 +473,35 @@ impl LocalNode {
         Ok(guard.resolve_phase_secret(domain, phase).cloned())
     }
 
+    /// Returns all locally held non-preempted `PhaseSecret`s for `domain`, deduplicated by
+    /// cryptographic `phase_secret_commit` in deterministic topological control order.
     pub fn domain_all_phase_secrets(
         &self,
         domain: AccessDomainId,
     ) -> Result<BTreeMap<DomainControlId, PhaseSecret>, NodeError> {
         let guard = self.lock_inner()?;
         let _ = guard.unlocked()?;
-        let start = (domain, DomainControlId::from_bytes([0u8; 32]));
-        let end = (domain, DomainControlId::from_bytes([0xFF; 32]));
-        Ok(guard
-            .phase_secrets
-            .range(start..=end)
-            .map(|(&(_, cid), sec)| (cid, sec.clone()))
-            .collect())
+        let Some(dom) = guard.domains.get(&domain) else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        let mut seen_commits = BTreeSet::new();
+        for dc in dom.control_records_topo() {
+            let cid = dc.control_id();
+            if dom.is_phase_preempted(cid) {
+                continue;
+            }
+            let Some(sec) = guard.resolve_phase_secret(domain, cid) else {
+                continue;
+            };
+            if let Some(commit) = dc.phase_secret_commit
+                && !seen_commits.insert(commit)
+            {
+                continue;
+            }
+            out.insert(cid, sec.clone());
+        }
+        Ok(out)
     }
 
     pub fn effective_role(

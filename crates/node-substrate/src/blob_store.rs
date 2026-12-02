@@ -151,7 +151,7 @@ pub(crate) struct ActiveBlobSession {
     pub(crate) policy: BlobCompressionPolicy,
     pub(crate) tail: Vec<u8>,
     pub(crate) manifest: StreamingManifestBuilder,
-    pub(crate) staged_new_chunks: Vec<ChunkDescriptor>,
+    pub(crate) staged_new_chunks: Vec<(DomainControlId, ChunkFingerprint, ChunkDescriptor)>,
     pub(crate) staged_dedup: BTreeMap<(DomainControlId, ChunkFingerprint), ChunkDescriptor>,
     pub(crate) pending_added_logical: u64,
     pub(crate) lease_id: LeaseId,
@@ -466,7 +466,7 @@ impl LocalNode {
         let (index_phase, index) = self.latest_index_key(domain)?;
 
         let mut batch_descs: Vec<ChunkDescriptor> = Vec::new();
-        let mut batch_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut batch_new_writes: Vec<(ChunkDescriptor, ChunkFingerprint, Bytes)> = Vec::new();
         let mut batch_branch_writes: Vec<(BlobChunkId, Bytes)> = Vec::new();
         let mut batch_added_physical: u64 = 0;
         let mut batch_added_logical: u64 = 0;
@@ -502,7 +502,6 @@ impl LocalNode {
 
                 let sealed = seal_chunk(
                     &index,
-                    index_phase,
                     slice,
                     active.policy,
                     |fp| {
@@ -519,7 +518,11 @@ impl LocalNode {
                 )?;
 
                 match sealed {
-                    SealedChunk::Fresh { object, descriptor } => {
+                    SealedChunk::Fresh {
+                        object,
+                        descriptor,
+                        fingerprint,
+                    } => {
                         let raw = Bytes::from(object.to_canonical_bytes());
                         let added_physical = raw.len() as u64;
                         guard.quota.check_additional_bytes(
@@ -528,9 +531,8 @@ impl LocalNode {
                         batch_added_physical = batch_added_physical.saturating_add(added_physical);
                         batch_added_logical =
                             batch_added_logical.saturating_add(descriptor.logical_length());
-                        batch_dedup
-                            .insert((index_phase, descriptor.fingerprint()), descriptor.clone());
-                        batch_new_writes.push((descriptor.clone(), raw));
+                        batch_dedup.insert((index_phase, fingerprint), descriptor.clone());
+                        batch_new_writes.push((descriptor.clone(), fingerprint, raw));
                         batch_descs.push(descriptor);
                     }
                     SealedChunk::Deduplicated { descriptor } => {
@@ -579,7 +581,7 @@ impl LocalNode {
 
         let mut written_ids: Vec<BlobChunkId> = batch_new_writes
             .iter()
-            .map(|(desc, _)| desc.chunk_id())
+            .map(|(desc, _, _)| desc.chunk_id())
             .collect();
         written_ids.extend(batch_branch_writes.iter().map(|(cid, _)| *cid));
         let existing_sizes = if !written_ids.is_empty() {
@@ -590,7 +592,7 @@ impl LocalNode {
         if !written_ids.is_empty() {
             let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = batch_new_writes
                 .iter()
-                .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
+                .map(|(desc, _, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
             chunk_batch.extend(batch_branch_writes.iter().cloned());
             self.put_blob_chunks_guarded(chunk_batch).await?;
@@ -610,12 +612,13 @@ impl LocalNode {
                                 .chain(batch_branch_writes.iter().map(|(cid, _)| *cid)),
                         );
                         let mut seen_written: BTreeMap<BlobChunkId, u64> = existing_sizes;
-                        let mut newly_recorded: Vec<ChunkDescriptor> = Vec::new();
-                        for (desc, raw) in batch_new_writes {
+                        let mut newly_recorded: Vec<(ChunkFingerprint, ChunkDescriptor)> =
+                            Vec::new();
+                        for (desc, fp, raw) in batch_new_writes {
                             let new_len = raw.len() as u64;
                             let prev = seen_written.insert(desc.chunk_id(), new_len);
                             guard.quota.apply_chunk_size_change(prev, Some(new_len));
-                            newly_recorded.push(desc);
+                            newly_recorded.push((fp, desc));
                         }
                         for (cid, raw) in batch_branch_writes {
                             let new_len = raw.len() as u64;
@@ -629,11 +632,9 @@ impl LocalNode {
                             if let Some(updated_manifest) = next_manifest {
                                 active.manifest = updated_manifest;
                             }
-                            for desc in newly_recorded {
-                                active
-                                    .staged_dedup
-                                    .insert((desc.index_phase(), desc.fingerprint()), desc.clone());
-                                active.staged_new_chunks.push(desc);
+                            for (fp, desc) in newly_recorded {
+                                active.staged_dedup.insert((index_phase, fp), desc.clone());
+                                active.staged_new_chunks.push((index_phase, fp, desc));
                             }
                             active.pending_added_logical = active
                                 .pending_added_logical
@@ -701,7 +702,7 @@ impl LocalNode {
         let (index_phase, index) = self.latest_index_key(active.domain)?;
         let splits = split_fastcdc(&active.tail);
 
-        let mut final_new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
+        let mut final_new_writes: Vec<(ChunkDescriptor, ChunkFingerprint, Bytes)> = Vec::new();
         let mut final_branch_writes: Vec<(BlobChunkId, Bytes)> = Vec::new();
         let mut final_tail_descs: Vec<ChunkDescriptor> = Vec::new();
         let mut final_added_physical: u64 = 0;
@@ -719,7 +720,6 @@ impl LocalNode {
 
                 let sealed = seal_chunk(
                     &index,
-                    index_phase,
                     slice,
                     active.policy,
                     |fp| {
@@ -736,7 +736,11 @@ impl LocalNode {
                 )?;
 
                 match sealed {
-                    SealedChunk::Fresh { object, descriptor } => {
+                    SealedChunk::Fresh {
+                        object,
+                        descriptor,
+                        fingerprint,
+                    } => {
                         let raw = Bytes::from(object.to_canonical_bytes());
                         let added_physical = raw.len() as u64;
                         guard.quota.check_additional_bytes(
@@ -747,8 +751,8 @@ impl LocalNode {
                             final_added_logical.saturating_add(descriptor.logical_length());
                         active
                             .staged_dedup
-                            .insert((index_phase, descriptor.fingerprint()), descriptor.clone());
-                        final_new_writes.push((descriptor.clone(), raw));
+                            .insert((index_phase, fingerprint), descriptor.clone());
+                        final_new_writes.push((descriptor.clone(), fingerprint, raw));
                         final_tail_descs.push(descriptor);
                     }
                     SealedChunk::Deduplicated { descriptor } => {
@@ -791,7 +795,7 @@ impl LocalNode {
         self.check_commit_healthy()?;
         let mut final_ids: Vec<BlobChunkId> = final_new_writes
             .iter()
-            .map(|(desc, _)| desc.chunk_id())
+            .map(|(desc, _, _)| desc.chunk_id())
             .collect();
         final_ids.extend(final_branch_writes.iter().map(|(cid, _)| *cid));
         let mut seen_written = if !final_ids.is_empty() {
@@ -802,7 +806,7 @@ impl LocalNode {
         if !final_new_writes.is_empty() || !final_branch_writes.is_empty() {
             let mut chunk_batch: Vec<(BlobChunkId, Bytes)> = final_new_writes
                 .iter()
-                .map(|(desc, raw)| (desc.chunk_id(), raw.clone()))
+                .map(|(desc, _, raw)| (desc.chunk_id(), raw.clone()))
                 .collect();
             chunk_batch.extend(final_branch_writes.iter().cloned());
             self.put_blob_chunks_guarded(chunk_batch).await?;
@@ -811,7 +815,7 @@ impl LocalNode {
         let next_physical_bytes = {
             let guard = self.lock_inner()?;
             let mut total = guard.quota.stats().physical_bytes;
-            for (desc, raw) in &final_new_writes {
+            for (desc, _, raw) in &final_new_writes {
                 let new_len = raw.len() as u64;
                 let prev = seen_written.insert(desc.chunk_id(), new_len);
                 total = update_physical_bytes(total, prev, Some(new_len));
@@ -850,17 +854,15 @@ impl LocalNode {
             guard.quota.add_logical_bytes(total_added_logical);
             guard.quota.set_physical_bytes(next_physical_bytes);
             let unlocked = guard.unlocked_mut()?;
-            for desc in active.staged_new_chunks {
-                unlocked.dedup_index.insert(
-                    (active.domain, desc.index_phase(), desc.fingerprint()),
-                    desc,
-                );
+            for (phase, fp, desc) in active.staged_new_chunks {
+                unlocked
+                    .dedup_index
+                    .insert((active.domain, phase, fp), desc);
             }
-            for (desc, _) in final_new_writes {
-                unlocked.dedup_index.insert(
-                    (active.domain, desc.index_phase(), desc.fingerprint()),
-                    desc,
-                );
+            for (desc, fp, _) in final_new_writes {
+                unlocked
+                    .dedup_index
+                    .insert((active.domain, index_phase, fp), desc);
             }
             lease_guard.disarm().ok_or(NodeError::Locked)?
         };
@@ -994,7 +996,6 @@ impl LocalNode {
             return Ok(Vec::new());
         }
 
-        let mut needed_phases = BTreeSet::new();
         let mut plan: Vec<(ChunkDescriptor, usize, usize)> = Vec::new();
 
         let mut plan_leaf =
@@ -1016,7 +1017,6 @@ impl LocalNode {
                         if plan.len() >= MAX_READ_BLOB_PLAN_CHUNKS {
                             return Err(KernelError::QuotaExceeded.into());
                         }
-                        needed_phases.insert(chunk.index_phase());
                         let rel_start = usize::try_from(overlap_start - chunk_start)
                             .map_err(|_| KernelError::InvalidBlobRange)?;
                         let rel_end = usize::try_from(overlap_end - chunk_start)
@@ -1071,36 +1071,18 @@ impl LocalNode {
             }
         }
 
-        let index_keys: BTreeMap<DomainControlId, DomainIndexKey> = {
-            let guard = self.lock_inner()?;
-            let _ = guard.unlocked()?;
-            let mut map = BTreeMap::new();
-            for phase in needed_phases {
-                if let Some(secret) = guard.resolve_phase_secret(blob.domain(), phase) {
-                    map.insert(
-                        phase,
-                        DomainIndexKey::derive_from_phase_secret(blob.domain(), secret),
-                    );
-                }
-            }
-            map
-        };
-
         let out_cap = usize::try_from(len).map_err(|_| KernelError::InvalidBlobRange)?;
         let mut out = Vec::new();
         out.try_reserve(out_cap)
             .map_err(|_| KernelError::QuotaExceeded)?;
         for (chunk, rel_start, rel_end) in plan {
-            let index = index_keys
-                .get(&chunk.index_phase())
-                .ok_or(KernelError::MissingPhaseSecret)?;
             let bytes = self
                 .store
                 .get_blob_chunk(chunk.chunk_id())
                 .await?
                 .ok_or(KernelError::MissingBlobChunk)?;
             let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
-            let plain = open_chunk(index, &chunk, &obj)?;
+            let plain = open_chunk(blob.domain(), &chunk, &obj)?;
             let slice = plain
                 .get(rel_start..rel_end)
                 .ok_or(KernelError::InvalidBlobRange)?;

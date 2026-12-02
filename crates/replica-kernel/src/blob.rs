@@ -1,15 +1,15 @@
-//! L1 `Blob` primitive with OpenZFS-style `LSIZE / PSIZE` separation, transparent Zstd chunk
-//! compression, `Off` dedup isolation, and 5-step AEAD-before-decompress `open_chunk`.
+//! `Blob` primitive with `LSIZE / PSIZE` separation, transparent Zstd chunk
+//! compression, `Off` dedup isolation, and AEAD-before-decompress `open_chunk`.
 
 use std::fmt;
 use std::num::NonZeroU32;
 
 use protocol_core::{
     AEAD_TAG_BYTES, AccessDomainId, BlobChunkId, BlobCompressionPolicy, BlobCompressionV1,
-    ChunkFingerprint, ChunkLogicalLen, DecodeError, Decoder, DomainControlId, DomainIndexKey,
-    Encoder, MAX_AEAD_CIPHERTEXT_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue,
+    ChunkFingerprint, ChunkLogicalLen, ContentHash, DecodeError, Decoder, DomainIndexKey, Encoder,
+    MAX_AEAD_CIPHERTEXT_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, WireValue,
     aead_decrypt_detached, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact_owned,
-    derive_content_hash_parts,
+    derive_content_hash, derive_content_hash_parts,
 };
 use zeroize::Zeroizing;
 
@@ -333,16 +333,15 @@ impl WireValue for CipherObjectV1 {
 }
 
 /// Private chunk descriptor stored inside encrypted `BlobRef` / `ManifestNode::Leaf`.
-/// Separates `logical_length` (LSIZE) from `encoded_length` (PSIZE), records self-describing codec tag,
-/// and binds `index_phase` so every member with that phase secret derives the identical `DomainIndexKey`.
+/// Separates `logical_length` (LSIZE) from `encoded_length` (PSIZE), records self-describing codec
+/// tag, and commits to uncompressed `plaintext_hash` without coupling reads to any `PhaseSecret`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ChunkDescriptor {
     chunk_id: BlobChunkId,
     domain_id: AccessDomainId,
     encoding: ChunkEncoding,
     key: ChunkKey,
-    fingerprint: ChunkFingerprint,
-    index_phase: DomainControlId,
+    plaintext_hash: ContentHash,
 }
 
 impl ChunkDescriptor {
@@ -351,16 +350,14 @@ impl ChunkDescriptor {
         domain_id: AccessDomainId,
         encoding: ChunkEncoding,
         key: ChunkKey,
-        fingerprint: ChunkFingerprint,
-        index_phase: DomainControlId,
+        plaintext_hash: ContentHash,
     ) -> Self {
         Self {
             chunk_id,
             domain_id,
             encoding,
             key,
-            fingerprint,
-            index_phase,
+            plaintext_hash,
         }
     }
 
@@ -400,12 +397,8 @@ impl ChunkDescriptor {
         &self.key
     }
 
-    pub const fn fingerprint(&self) -> ChunkFingerprint {
-        self.fingerprint
-    }
-
-    pub const fn index_phase(&self) -> DomainControlId {
-        self.index_phase
+    pub const fn plaintext_hash(&self) -> ContentHash {
+        self.plaintext_hash
     }
 
     pub fn validate(&self) -> Result<(), KernelError> {
@@ -416,29 +409,27 @@ impl ChunkDescriptor {
 
 impl WireValue for ChunkDescriptor {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(9);
+        encoder.array(8);
         SchemaVersion.encode(encoder);
         self.chunk_id.encode(encoder);
         self.domain_id.encode(encoder);
         encoder.unsigned(self.encoding.encoded_length());
         encoder.bytes(self.key.expose_secret());
-        self.fingerprint.encode(encoder);
+        self.plaintext_hash.encode(encoder);
         encoder.unsigned(self.encoding.logical_length());
         self.encoding.compression().encode(encoder);
-        self.index_phase.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(9)?;
+        decoder.array(8)?;
         SchemaVersion::decode(decoder)?;
         let chunk_id = BlobChunkId::decode(decoder)?;
         let domain_id = AccessDomainId::decode(decoder)?;
         let encoded_length = decoder.unsigned()?;
         let key_bytes: [u8; 32] = decoder.fixed_bytes()?;
-        let fingerprint = ChunkFingerprint::decode(decoder)?;
+        let plaintext_hash = ContentHash::decode(decoder)?;
         let logical_length = decoder.unsigned()?;
         let compression = BlobCompressionV1::decode(decoder)?;
-        let index_phase = DomainControlId::decode(decoder)?;
         let encoding = ChunkEncoding::from_parts(compression, logical_length, encoded_length)
             .map_err(|_| DecodeError::InvalidValue)?;
         Ok(Self {
@@ -446,8 +437,7 @@ impl WireValue for ChunkDescriptor {
             domain_id,
             encoding,
             key: ChunkKey::from_bytes(key_bytes),
-            fingerprint,
-            index_phase,
+            plaintext_hash,
         })
     }
 }
@@ -933,11 +923,13 @@ impl WireValue for BlobRef {
 }
 
 /// Result of sealing one plaintext chunk: either a freshly encrypted `CipherObjectV1` paired with
-/// its matching `ChunkDescriptor`, or a deduplicated reuse of an existing `ChunkDescriptor`.
+/// its matching `ChunkDescriptor` and write-side dedup `fingerprint`, or a deduplicated reuse of an
+/// existing `ChunkDescriptor`.
 pub enum SealedChunk {
     Fresh {
         object: CipherObjectV1,
         descriptor: ChunkDescriptor,
+        fingerprint: ChunkFingerprint,
     },
     Deduplicated {
         descriptor: ChunkDescriptor,
@@ -957,25 +949,29 @@ impl SealedChunk {
 
     pub fn into_parts(self) -> (Option<CipherObjectV1>, ChunkDescriptor) {
         match self {
-            Self::Fresh { object, descriptor } => (Some(object), descriptor),
+            Self::Fresh {
+                object, descriptor, ..
+            } => (Some(object), descriptor),
             Self::Deduplicated { descriptor } => (None, descriptor),
         }
     }
 }
 
 /// Evaluates whether an existing deduplicated `ChunkDescriptor` may be reused under `policy`,
-/// `index_domain`, `index_phase`, and `logical_length`.
-/// Enforces domain isolation, phase isolation, exact logical length match, and `Off` dedup isolation.
+/// `index_domain`, `logical_length`, and `plaintext_hash`.
+/// Enforces domain isolation, exact logical length and committing plaintext-hash match, and `Off`
+/// dedup isolation. (Phase isolation is enforced by keying the write-side dedup index on
+/// `(domain, phase, fp)`.)
 pub fn is_dedup_candidate_allowed(
     policy: BlobCompressionPolicy,
     index_domain: AccessDomainId,
-    index_phase: DomainControlId,
     logical_length: ChunkLogicalLen,
+    plaintext_hash: ContentHash,
     existing: &ChunkDescriptor,
 ) -> bool {
     if existing.domain_id() != index_domain
-        || existing.index_phase() != index_phase
         || existing.logical_len() != logical_length
+        || existing.plaintext_hash() != plaintext_hash
     {
         return false;
     }
@@ -1037,7 +1033,6 @@ pub fn compute_chunk_overlap(
 /// Seals one FastCDC plaintext chunk with transparent Zstd compression and `Off` dedup isolation.
 pub fn seal_chunk<F>(
     index: &DomainIndexKey,
-    index_phase: DomainControlId,
     plaintext: &[u8],
     policy: BlobCompressionPolicy,
     dedup_lookup: F,
@@ -1049,11 +1044,17 @@ where
 {
     let logical_len = ChunkLogicalLen::try_from_usize(plaintext.len())?;
     let fingerprint = index.fingerprint(plaintext);
+    let plaintext_hash = derive_content_hash(plaintext);
 
-    // Check plaintext fingerprint dedup, enforcing Off compression dedup isolation
-    // AND phase isolation (`existing.index_phase() == index_phase`)!
+    // Check plaintext fingerprint dedup, enforcing domain, logical-length, plaintext-hash, and Off compression isolation.
     if let Some(existing) = dedup_lookup(fingerprint)
-        && is_dedup_candidate_allowed(policy, index.domain(), index_phase, logical_len, &existing)
+        && is_dedup_candidate_allowed(
+            policy,
+            index.domain(),
+            logical_len,
+            plaintext_hash,
+            &existing,
+        )
     {
         return Ok(SealedChunk::Deduplicated {
             descriptor: existing,
@@ -1084,29 +1085,36 @@ where
         index.domain(),
         encoding,
         chunk_key,
-        fingerprint,
-        index_phase,
+        plaintext_hash,
     );
-    Ok(SealedChunk::Fresh { object, descriptor })
+    Ok(SealedChunk::Fresh {
+        object,
+        descriptor,
+        fingerprint,
+    })
 }
 
 pub(crate) fn cipher_header_aad(header: &CipherHeaderV1) -> Vec<u8> {
     header.to_canonical_bytes()
 }
 
-/// 5-step fail-closed chunk read pipeline:
+pub(crate) fn verify_chunk_plaintext_hash(plaintext: &[u8], expected: ContentHash) -> bool {
+    derive_content_hash(plaintext) == expected
+}
+
+/// Fail-closed chunk read pipeline (phase-secret independent):
 /// 1. Binding & header validation;
 /// 2. XChaCha20-Poly1305 AEAD verification & decryption strictly BEFORE `zstd-sys`;
 /// 3. Exact-length `None` or bounded single-frame `Zstd` (`window_log <= 22`, zero trailing bytes);
-/// 4. Keyed BLAKE3 `ChunkFingerprint` verification on uncompressed plaintext.
+/// 4. Unkeyed BLAKE3 `plaintext_hash` verification on uncompressed plaintext.
 pub fn open_chunk(
-    index: &DomainIndexKey,
+    expected_domain: AccessDomainId,
     descriptor: &ChunkDescriptor,
     object: &CipherObjectV1,
 ) -> Result<Zeroizing<Vec<u8>>, KernelError> {
     // Step 1: Header & binding verification strictly BEFORE touching AEAD or zstd-sys
     verify_chunk_header_binding(
-        index.domain(),
+        expected_domain,
         descriptor,
         object.header(),
         object.ciphertext().len(),
@@ -1123,15 +1131,15 @@ pub fn open_chunk(
     let opened =
         aead_decrypt_detached(&sym_key, object.header().nonce(), object.ciphertext(), &aad)?;
 
-    // Step 3/4: Fail-closed bounded single-frame decompression with exact logical_length check
+    // Step 3: Fail-closed bounded single-frame decompression with exact logical_length check
     let plaintext = decompress_blob_chunk_exact_owned(
         descriptor.compression(),
         opened,
         descriptor.logical_len(),
     )?;
 
-    // Step 5: Verify K_index fingerprint over uncompressed plaintext
-    if !index.verify(&plaintext, descriptor.fingerprint()) {
+    // Step 4: Verify committing plaintext hash over uncompressed plaintext
+    if !verify_chunk_plaintext_hash(&plaintext, descriptor.plaintext_hash()) {
         return Err(KernelError::Core(
             protocol_core::CoreError::FingerprintMismatch,
         ));
@@ -1289,16 +1297,14 @@ pub fn plan_internal_branch_children_reverse(
 /// Reads an arbitrary logical byte range `[offset, offset + len)` by traversing ONLY
 /// intersecting Merkle B-tree manifest branches (when `Tree`) and decrypting/decompressing
 /// ONLY intersecting FastCDC data chunks.
-pub fn read_blob_range<F, I>(
+pub fn read_blob_range<F>(
     blob: &BlobRef,
     offset: u64,
     len: u64,
-    mut index_for_phase: I,
     mut fetch_chunk: F,
 ) -> Result<Vec<u8>, KernelError>
 where
     F: FnMut(BlobChunkId) -> Option<CipherObjectV1>,
-    I: FnMut(DomainControlId) -> Option<DomainIndexKey>,
 {
     blob.validate()?;
     let end = offset
@@ -1315,7 +1321,6 @@ where
         out.try_reserve(cap)
             .map_err(|_| KernelError::QuotaExceeded)?;
     }
-    let mut cached_index: Option<(DomainControlId, DomainIndexKey)> = None;
     let mut visited_chunks: usize = 0;
 
     let mut read_leaf_slice =
@@ -1338,21 +1343,8 @@ where
                     if visited_chunks > MAX_READ_BLOB_PLAN_CHUNKS {
                         return Err(KernelError::QuotaExceeded);
                     }
-                    let phase = chunk.index_phase();
-                    let index = match &cached_index {
-                        Some((p, idx)) if *p == phase => idx,
-                        _ => {
-                            let idx =
-                                index_for_phase(phase).ok_or(KernelError::MissingPhaseSecret)?;
-                            cached_index = Some((phase, idx));
-                            match &cached_index {
-                                Some((_, idx)) => idx,
-                                None => return Err(KernelError::MissingPhaseSecret),
-                            }
-                        }
-                    };
                     let obj = fetch(chunk.chunk_id()).ok_or(KernelError::MissingBlobChunk)?;
-                    let plain = open_chunk(index, chunk, &obj)?;
+                    let plain = open_chunk(blob.domain(), chunk, &obj)?;
                     let slice = plain
                         .get(sel_start..sel_end)
                         .ok_or(KernelError::InvalidBlobRange)?;
@@ -1412,8 +1404,6 @@ mod tests {
     fn seal_chunk_off_policy_rejects_compressed_dedup_and_enforces_domain_phase_isolation() {
         let domain = AccessDomainId::from_bytes([0x11; 32]);
         let other_domain = AccessDomainId::from_bytes([0x22; 32]);
-        let phase_a = DomainControlId::from_bytes([0xAA; 32]);
-        let phase_b = DomainControlId::from_bytes([0xBB; 32]);
         let phase_secret = PhaseSecret::from_bytes([0x55; 32]);
         let index = DomainIndexKey::derive_from_phase_secret(domain, &phase_secret);
         let plaintext = vec![b'A'; 4096];
@@ -1421,7 +1411,6 @@ mod tests {
 
         let compressed = seal_chunk(
             &index,
-            phase_a,
             &plaintext,
             BlobCompressionPolicy::default(),
             |_| None,
@@ -1437,16 +1426,16 @@ mod tests {
         assert!(format!("{:?}", compressed.descriptor()).contains("[REDACTED]"));
 
         // Policy::Off MUST NOT reuse an existing Zstd-compressed chunk!
+        let pt_hash = derive_content_hash(&plaintext);
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::Off,
             domain,
-            phase_a,
             pt_len,
+            pt_hash,
             compressed.descriptor(),
         ));
         let off_sealed = seal_chunk(
             &index,
-            phase_a,
             &plaintext,
             BlobCompressionPolicy::Off,
             |_| Some(compressed.descriptor().clone()),
@@ -1460,43 +1449,62 @@ mod tests {
             BlobCompressionV1::None
         );
 
-        // Policy::Off MAY reuse an uncompressed chunk in the SAME domain & phase,
-        // but NEVER across different domains or phases.
+        // Policy::Off MAY reuse an uncompressed chunk in the SAME domain with matching plaintext_hash,
+        // NEVER across different domains, and NEVER on a mismatched plaintext_hash.
         assert!(is_dedup_candidate_allowed(
             BlobCompressionPolicy::Off,
             domain,
-            phase_a,
             pt_len,
+            pt_hash,
             off_sealed.descriptor(),
         ));
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::default(),
             other_domain,
-            phase_a,
             pt_len,
+            pt_hash,
             off_sealed.descriptor(),
         ));
         assert!(!is_dedup_candidate_allowed(
             BlobCompressionPolicy::default(),
             domain,
-            phase_b,
             pt_len,
+            ContentHash::from_bytes([0xEE; 32]),
             off_sealed.descriptor(),
         ));
+
+        // Reading succeeds with only the chunk descriptor + expected domain (no PhaseSecret needed),
+        // and rejects tampered plaintext_hash.
+        let (Some(obj), desc) = compressed.into_parts() else {
+            panic!("expected fresh chunk");
+        };
+        let opened = open_chunk(domain, &desc, &obj).expect("open chunk");
+        assert_eq!(opened.as_slice(), plaintext.as_slice());
+        let bad_desc = ChunkDescriptor::new(
+            desc.chunk_id(),
+            desc.domain_id(),
+            desc.encoding(),
+            desc.key().clone(),
+            ContentHash::from_bytes([0xFF; 32]),
+        );
+        assert_eq!(
+            open_chunk(domain, &bad_desc, &obj),
+            Err(KernelError::Core(
+                protocol_core::CoreError::FingerprintMismatch
+            ))
+        );
     }
 
     #[test]
     fn open_chunk_header_binding_and_overlap_fail_closed() {
         let domain = AccessDomainId::from_bytes([0x11; 32]);
-        let phase = DomainControlId::from_bytes([0xAA; 32]);
         let len64 = ChunkLogicalLen::try_from_u32(64).unwrap();
         let desc = ChunkDescriptor::new(
             BlobChunkId::from_bytes([1; 32]),
             domain,
             ChunkEncoding::none(len64),
             ChunkKey::from_bytes([2; 32]),
-            ChunkFingerprint::from_bytes([3; 32]),
-            phase,
+            ContentHash::from_bytes([3; 32]),
         );
         let header = CipherHeaderV1::new(
             CipherKind::DataChunk,
