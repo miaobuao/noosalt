@@ -486,6 +486,17 @@ impl VfsWatchRegistry {
                                 && refreshed.object_ids() != w.anchor.object_ids()
                             {
                                 did_match = true;
+                                if let VfsAnchorTarget::SpaceObject {
+                                    domain: d,
+                                    ref siblings,
+                                    kind: NodeKind::Dir,
+                                    ..
+                                } = refreshed.target
+                                {
+                                    let _ = self
+                                        .seed_dir_subtree(fabric, d, siblings, w.recursive)
+                                        .await;
+                                }
                                 if let Ok(mut guard) = self.watches.lock()
                                     && let Some(slot) = guard.get_mut(&w.watch_id)
                                     && slot.anchor.mount_point == refreshed.mount_point
