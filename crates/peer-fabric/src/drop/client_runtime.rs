@@ -27,6 +27,46 @@ enum UserPayloadApplyOutcome {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DomainControlDropRejection {
+    PendingDependency,
+    Rejected,
+}
+
+/// Exhaustively distinguishes deterministic kernel protocol rejections (which advance the Drop
+/// cursor or retire pending entries to avoid head-of-line poison-pill stalls) from transient or
+/// fatal node/storage errors (which MUST propagate without advancing the cursor or dropping items).
+fn classify_domain_control_node_error(
+    err: NodeError,
+) -> Result<DomainControlDropRejection, crate::engine::FabricError> {
+    match err {
+        NodeError::Kernel(
+            node_substrate::KernelError::UnknownDomain
+            | node_substrate::KernelError::InvalidControlChain
+            | node_substrate::KernelError::MissingParentControlAnchor,
+        ) => Ok(DomainControlDropRejection::PendingDependency),
+        NodeError::Kernel(_) => Ok(DomainControlDropRejection::Rejected),
+        err @ (NodeError::Hal(_)
+        | NodeError::Locked
+        | NodeError::SessionNotFound
+        | NodeError::QuotaExceeded
+        | NodeError::IndeterminateCommit(_)) => Err(err.into()),
+    }
+}
+
+/// Exhaustively distinguishes deterministic forged/invalid phase secrets from transient or fatal
+/// node/storage errors during `register_phase_secret`.
+fn classify_phase_secret_node_error(err: NodeError) -> Result<(), crate::engine::FabricError> {
+    match err {
+        NodeError::Kernel(_) => Ok(()),
+        err @ (NodeError::Hal(_)
+        | NodeError::Locked
+        | NodeError::SessionNotFound
+        | NodeError::QuotaExceeded
+        | NodeError::IndeterminateCommit(_)) => Err(err.into()),
+    }
+}
+
 impl crate::engine::FabricNode {
     /// Client `Drop(Put)` to one custodian over authenticated `PeerLink`.
     /// Verifies `verified.caps().storage_class != Ephemeral`, `DurableAckV1` signer (`ack_node ==
@@ -492,15 +532,14 @@ impl crate::engine::FabricNode {
                     user_env.uploader.user,
                 ) {
                     Ok(role) => role,
-                    Err(NodeError::Kernel(
-                        node_substrate::KernelError::UnknownDomain
-                        | node_substrate::KernelError::InvalidControlChain
-                        | node_substrate::KernelError::MissingParentControlAnchor,
-                    )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
-                    Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                        return Err(err.into());
-                    }
-                    Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                    Err(err) => match classify_domain_control_node_error(err)? {
+                        DomainControlDropRejection::PendingDependency => {
+                            return Ok(UserPayloadApplyOutcome::PendingDependency);
+                        }
+                        DomainControlDropRejection::Rejected => {
+                            return Ok(UserPayloadApplyOutcome::Rejected);
+                        }
+                    },
                 };
                 if !preview_role.is_some_and(Role::is_manager_or_owner) {
                     return Ok(UserPayloadApplyOutcome::Rejected);
@@ -522,15 +561,14 @@ impl crate::engine::FabricNode {
                                 },
                             );
                         }
-                        Err(NodeError::Kernel(
-                            node_substrate::KernelError::UnknownDomain
-                            | node_substrate::KernelError::InvalidControlChain
-                            | node_substrate::KernelError::MissingParentControlAnchor,
-                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
-                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                            return Err(err.into());
-                        }
-                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                        Err(err) => match classify_domain_control_node_error(err)? {
+                            DomainControlDropRejection::PendingDependency => {
+                                return Ok(UserPayloadApplyOutcome::PendingDependency);
+                            }
+                            DomainControlDropRejection::Rejected => {
+                                return Ok(UserPayloadApplyOutcome::Rejected);
+                            }
+                        },
                     }
                 }
 
@@ -558,12 +596,12 @@ impl crate::engine::FabricNode {
                         // Write-once immutability: never overwrite an already-registered PhaseSecret!
                         continue;
                     }
-                    if self
+                    if let Err(err) = self
                         .node
                         .register_phase_secret(*child_domain, cid, sec.clone())
                         .await
-                        .is_err()
                     {
+                        classify_phase_secret_node_error(err)?;
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
                 }
@@ -650,15 +688,14 @@ impl crate::engine::FabricNode {
                         user_env.uploader.user,
                     ) {
                         Ok(role) => role,
-                        Err(NodeError::Kernel(
-                            node_substrate::KernelError::UnknownDomain
-                            | node_substrate::KernelError::InvalidControlChain
-                            | node_substrate::KernelError::MissingParentControlAnchor,
-                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
-                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                            return Err(err.into());
-                        }
-                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                        Err(err) => match classify_domain_control_node_error(err)? {
+                            DomainControlDropRejection::PendingDependency => {
+                                return Ok(UserPayloadApplyOutcome::PendingDependency);
+                            }
+                            DomainControlDropRejection::Rejected => {
+                                return Ok(UserPayloadApplyOutcome::Rejected);
+                            }
+                        },
                     };
                     if preview_role != Some(Role::Owner) {
                         return Ok(UserPayloadApplyOutcome::Rejected);
@@ -686,15 +723,14 @@ impl crate::engine::FabricNode {
                                 },
                             );
                         }
-                        Err(NodeError::Kernel(
-                            node_substrate::KernelError::UnknownDomain
-                            | node_substrate::KernelError::InvalidControlChain
-                            | node_substrate::KernelError::MissingParentControlAnchor,
-                        )) => return Ok(UserPayloadApplyOutcome::PendingDependency),
-                        Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                            return Err(err.into());
-                        }
-                        Err(_) => return Ok(UserPayloadApplyOutcome::Rejected),
+                        Err(err) => match classify_domain_control_node_error(err)? {
+                            DomainControlDropRejection::PendingDependency => {
+                                return Ok(UserPayloadApplyOutcome::PendingDependency);
+                            }
+                            DomainControlDropRejection::Rejected => {
+                                return Ok(UserPayloadApplyOutcome::Rejected);
+                            }
+                        },
                     }
                 }
 
@@ -727,13 +763,12 @@ impl crate::engine::FabricNode {
                     if self.node.domain_phase_secret(*domain, cid)?.is_some() {
                         continue;
                     }
-                    // L1 verifies cryptographic `phase_secret_commit`; reject forged secrets cleanly.
-                    if self
+                    if let Err(err) = self
                         .node
                         .register_phase_secret(*domain, cid, sec.clone())
                         .await
-                        .is_err()
                     {
+                        classify_phase_secret_node_error(err)?;
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
                     made_progress = true;
@@ -937,46 +972,38 @@ impl crate::engine::FabricNode {
                                     head,
                                 });
                     }
-                    Err(NodeError::Kernel(
-                        node_substrate::KernelError::UnknownDomain
-                        | node_substrate::KernelError::InvalidControlChain
-                        | node_substrate::KernelError::MissingParentControlAnchor,
-                    )) => {
-                        if !has_pending_capacity {
-                            return Err(crate::engine::FabricError::Transport(
-                                "pending dependency queue full".into(),
-                            ));
-                        }
-                        let pending_entry = DropPendingEntry {
-                            item_id,
-                            bucket,
-                            envelope: DropEnvelopeV1::DomainControl(dc),
-                        };
-                        let ops = vec![
-                            cursor_op,
-                            FabricKvOp::Put {
-                                bucket: FabricBucket::PendingDeps as u8,
-                                key: item_id.as_bytes().to_vec(),
-                                value: Bytes::from(pending_entry.to_canonical_bytes()),
-                            },
-                        ];
-                        self.node.fabric_kv().commit(ops).await?;
-                        if let Ok(mut st) = self.drop.lock() {
+                    Err(err) => match classify_domain_control_node_error(err)? {
+                        DomainControlDropRejection::PendingDependency => {
+                            if !has_pending_capacity {
+                                return Err(crate::engine::FabricError::Transport(
+                                    "pending dependency queue full".into(),
+                                ));
+                            }
+                            let pending_entry = DropPendingEntry {
+                                item_id,
+                                bucket,
+                                envelope: DropEnvelopeV1::DomainControl(dc),
+                            };
+                            let ops = vec![
+                                cursor_op,
+                                FabricKvOp::Put {
+                                    bucket: FabricBucket::PendingDeps as u8,
+                                    key: item_id.as_bytes().to_vec(),
+                                    value: Bytes::from(pending_entry.to_canonical_bytes()),
+                                },
+                            ];
+                            self.node.fabric_kv().commit(ops).await?;
+                            let mut st = self.lock_drop()?;
                             st.cursors.insert((custodian, bucket), next_cursor);
                             st.pending_deps.insert(item_id, pending_entry);
                         }
-                    }
-                    Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                        // Transient storage/lock error: NEVER advance cursor or drop item!
-                        return Err(err.into());
-                    }
-                    Err(_) => {
-                        // Deterministically invalid control record -> advance cursor without HOL stall.
-                        self.node.fabric_kv().commit(vec![cursor_op]).await?;
-                        if let Ok(mut st) = self.drop.lock() {
+                        DomainControlDropRejection::Rejected => {
+                            // Deterministically invalid control record -> advance cursor without HOL stall.
+                            self.node.fabric_kv().commit(vec![cursor_op]).await?;
+                            let mut st = self.lock_drop()?;
                             st.cursors.insert((custodian, bucket), next_cursor);
                         }
-                    }
+                    },
                 }
             }
             DropEnvelopeV1::UserPayload(user_env) => {
@@ -1163,21 +1190,14 @@ impl crate::engine::FabricNode {
                                     },
                                 );
                             }
-                            Err(NodeError::Kernel(
-                                node_substrate::KernelError::UnknownDomain
-                                | node_substrate::KernelError::InvalidControlChain
-                                | node_substrate::KernelError::MissingParentControlAnchor,
-                            )) => {}
-                            Err(err @ (NodeError::Hal(_) | NodeError::Locked)) => {
-                                return Err(err.into());
-                            }
-                            Err(_) => {
-                                self.node.fabric_kv().commit(vec![del_op]).await?;
-                                if let Ok(mut st) = self.drop.lock() {
-                                    st.pending_deps.remove(&entry.item_id);
+                            Err(err) => match classify_domain_control_node_error(err)? {
+                                DomainControlDropRejection::PendingDependency => {}
+                                DomainControlDropRejection::Rejected => {
+                                    self.node.fabric_kv().commit(vec![del_op]).await?;
+                                    self.lock_drop()?.pending_deps.remove(&entry.item_id);
+                                    progressed = true;
                                 }
-                                progressed = true;
-                            }
+                            },
                         }
                     }
                     DropEnvelopeV1::UserPayload(user_env) => {
@@ -1468,4 +1488,65 @@ impl crate::engine::FabricNode {
     }
 
     // ==================== Separated `OfflineDeliveryObligation` ====================
+}
+
+#[cfg(test)]
+mod error_classification_tests {
+    use node_substrate::{HalError, KernelError, NodeError};
+
+    use super::{
+        DomainControlDropRejection, classify_domain_control_node_error,
+        classify_phase_secret_node_error,
+    };
+
+    #[test]
+    fn drop_error_classifiers_distinguish_kernel_rejections_from_transient_node_errors() {
+        for pending in [
+            KernelError::UnknownDomain,
+            KernelError::InvalidControlChain,
+            KernelError::MissingParentControlAnchor,
+        ] {
+            assert_eq!(
+                classify_domain_control_node_error(NodeError::Kernel(pending))
+                    .expect("pending dependency"),
+                DomainControlDropRejection::PendingDependency
+            );
+        }
+
+        // Deterministic protocol rejections still advance cursor (anti-poison-pill).
+        for rejected in [
+            KernelError::Unauthorized,
+            KernelError::DeviceRetired,
+            KernelError::ClosedPhase,
+        ] {
+            assert_eq!(
+                classify_domain_control_node_error(NodeError::Kernel(rejected))
+                    .expect("deterministic reject"),
+                DomainControlDropRejection::Rejected
+            );
+            assert!(
+                classify_phase_secret_node_error(NodeError::Kernel(rejected)).is_ok(),
+                "deterministic kernel rejection must be classified as Rejected"
+            );
+        }
+
+        // Transient/fatal node/storage errors MUST propagate without advancing DropCursor.
+        for transient in [
+            NodeError::Hal(HalError::Busy("locked".into())),
+            NodeError::Hal(HalError::DiskFull("full".into())),
+            NodeError::Locked,
+            NodeError::QuotaExceeded,
+            NodeError::IndeterminateCommit("flush failed".into()),
+            NodeError::SessionNotFound,
+        ] {
+            assert!(
+                classify_domain_control_node_error(transient.clone()).is_err(),
+                "transient error {transient:?} must propagate from domain control intake"
+            );
+            assert!(
+                classify_phase_secret_node_error(transient.clone()).is_err(),
+                "transient error {transient:?} must propagate from phase secret registration"
+            );
+        }
+    }
 }

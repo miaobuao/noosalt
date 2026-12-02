@@ -376,6 +376,29 @@ impl SpaceMetaObjectTracker {
     }
 }
 
+fn drain_broadcast_batch<T: Clone>(
+    rx: &mut tokio::sync::broadcast::Receiver<T>,
+    first: T,
+    max_items: usize,
+) -> (Vec<T>, bool) {
+    let mut batch = vec![first];
+    let mut lagged = false;
+    while batch.len() < max_items {
+        match rx.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                lagged = true;
+                break;
+            }
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    (batch, lagged)
+}
+
 pub fn subscribe_events(
     node_id: u64,
     _cursor: u64,
@@ -411,20 +434,15 @@ pub fn subscribe_events(
             match next {
                 NextPoll::Closed => break,
                 NextPoll::Directive(Ok(first)) => {
-                    let mut service_directives = vec![first];
-                    while service_directives.len() < 64 {
-                        match directive_rx.try_recv() {
-                            Ok(d) => service_directives.push(d),
-                            Err(_) => break,
-                        }
-                    }
+                    let (service_directives, lagged) =
+                        drain_broadcast_batch(&mut directive_rx, first, 64);
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives,
                         vfs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
-                        lagged: false,
+                        lagged,
                         fault: None,
                     };
                     if !on_batch(batch) {
@@ -432,26 +450,31 @@ pub fn subscribe_events(
                     }
                 }
                 NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    continue;
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        vfs_watch_events: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
                 }
                 NextPoll::Directive(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     break;
                 }
                 NextPoll::Local(Ok(first)) => {
-                    let mut service_events = vec![first];
-                    while service_events.len() < 128 {
-                        match local_rx.try_recv() {
-                            Ok(ev) => service_events.push(ev),
-                            Err(_) => break,
-                        }
-                    }
+                    let (service_events, lagged) = drain_broadcast_batch(&mut local_rx, first, 128);
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events,
                         service_directives: Vec::new(),
                         vfs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
-                        lagged: false,
+                        lagged,
                         fault: None,
                     };
                     if !on_batch(batch) {
@@ -459,24 +482,32 @@ pub fn subscribe_events(
                     }
                 }
                 NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    continue;
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        service_directives: Vec::new(),
+                        vfs_watch_events: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
                 }
                 NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                 NextPoll::Fabric(Ok(first)) => {
-                    let mut raw_events = vec![first];
-                    while raw_events.len() < 128 {
-                        match fabric_rx.try_recv() {
-                            Ok(ev) => raw_events.push(ev),
-                            Err(_) => break,
-                        }
-                    }
+                    let (raw_events, fabric_lagged) =
+                        drain_broadcast_batch(&mut fabric_rx, first, 128);
                     let mut watch_events = Vec::new();
                     let mut service_events = Vec::new();
                     let mut vfs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
                     let mut vfs_watch_events = Vec::new();
                     let mut vfs_trigger_domains = BTreeSet::new();
                     for fev in &raw_events {
-                        let cur = cursor_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let cur = cursor_counter
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1);
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
                         }
@@ -557,7 +588,13 @@ pub fn subscribe_events(
                             }
                         }
                     }
-                    if watch_events.is_empty()
+                    if fabric_lagged {
+                        space_meta_tracker.tracked.clear();
+                        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                        vfs_watch_events.extend(vfs_watches.emit_lagged_for_all_valid(&pm));
+                    }
+                    if !fabric_lagged
+                        && watch_events.is_empty()
                         && service_events.is_empty()
                         && vfs_watch_events.is_empty()
                     {
@@ -569,7 +606,7 @@ pub fn subscribe_events(
                         service_directives: Vec::new(),
                         vfs_watch_events,
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
-                        lagged: false,
+                        lagged: fabric_lagged,
                         fault: None,
                     };
                     if !on_batch(batch) {
@@ -606,4 +643,27 @@ pub fn subscribe_events(
         n0_future::task::spawn(task_fut);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_broadcast_batch;
+
+    #[test]
+    fn drain_broadcast_batch_reports_mid_batch_lag_without_swallowing() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<u32>(2);
+        tx.send(1).expect("send 1");
+        let first = rx.try_recv().expect("recv 1");
+        // Overflow ring buffer of capacity 2 while receiver is mid-drain.
+        tx.send(2).expect("send 2");
+        tx.send(3).expect("send 3");
+        tx.send(4).expect("send 4");
+
+        let (batch, lagged) = drain_broadcast_batch(&mut rx, first, 128);
+        assert_eq!(batch, vec![1]);
+        assert!(
+            lagged,
+            "mid-batch TryRecvError::Lagged must be surfaced rather than swallowed"
+        );
+    }
 }

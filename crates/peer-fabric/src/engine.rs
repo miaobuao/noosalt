@@ -930,9 +930,12 @@ impl FabricNode {
                 .await?
                 .into_parts();
             for (_, val) in entries {
-                if let Ok(entry) = SyncObligationEntry::from_canonical_bytes(&val) {
-                    st.obligations.insert(entry.record_id, entry);
-                }
+                let entry = SyncObligationEntry::from_canonical_bytes(&val).map_err(|e| {
+                    FabricError::Node(NodeError::Hal(HalError::Corrupt(format!(
+                        "corrupt sync obligation row during boot: {e:?}"
+                    ))))
+                })?;
+                st.obligations.insert(entry.record_id, entry);
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -1008,9 +1011,12 @@ impl FabricNode {
                 .await?
                 .into_parts();
             for (_, val) in entries {
-                if let Ok(entry) = SyncObligationEntry::from_canonical_bytes(&val) {
-                    recovered_obligations.insert(entry.record_id, entry);
-                }
+                let entry = SyncObligationEntry::from_canonical_bytes(&val).map_err(|e| {
+                    FabricError::Node(NodeError::Hal(HalError::Corrupt(format!(
+                        "corrupt sync obligation row during store recovery: {e:?}"
+                    ))))
+                })?;
+                recovered_obligations.insert(entry.record_id, entry);
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -1018,7 +1024,8 @@ impl FabricNode {
             }
         }
 
-        let stale_leases = if let Ok(mut st) = self.state.lock() {
+        let stale_leases = {
+            let mut st = self.lock_state()?;
             let mut leases: Vec<LeaseId> = st
                 .pending_blob_leases
                 .values()
@@ -1030,8 +1037,6 @@ impl FabricNode {
             st.converged_shared.clear();
             st.obligations = recovered_obligations;
             leases
-        } else {
-            Vec::new()
         };
         for lid in stale_leases {
             #[expect(
@@ -1055,28 +1060,51 @@ impl FabricNode {
             .unwrap_or_default()
     }
 
-    pub(crate) fn domain_control_gate(&self, domain: AccessDomainId) -> Arc<AsyncRwLock<()>> {
-        self.domain_control_gates
-            .lock()
-            .map(|mut map| {
-                Arc::clone(
-                    map.entry(domain)
-                        .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
-                )
-            })
-            .unwrap_or_else(|_| Arc::new(AsyncRwLock::new(())))
+    pub(crate) fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, FabricRuntimeState>, FabricError> {
+        self.state.lock().map_err(|_| {
+            FabricError::Node(NodeError::Hal(HalError::Store(
+                "fabric state lock poisoned".into(),
+            )))
+        })
     }
 
-    fn peer_dial_lock(&self, peer: EndpointId) -> Arc<AsyncMutex<()>> {
-        self.peer_dial_locks
-            .lock()
-            .map(|mut map| {
-                Arc::clone(
-                    map.entry(peer)
-                        .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-                )
-            })
-            .unwrap_or_else(|_| Arc::new(AsyncMutex::new(())))
+    pub(crate) fn lock_drop(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, DropSubsystemState>, FabricError> {
+        self.drop.lock().map_err(|_| {
+            FabricError::Node(NodeError::Hal(HalError::Store(
+                "drop subsystem lock poisoned".into(),
+            )))
+        })
+    }
+
+    pub(crate) fn domain_control_gate(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Arc<AsyncRwLock<()>>, FabricError> {
+        let mut map = self.domain_control_gates.lock().map_err(|_| {
+            FabricError::Node(NodeError::Hal(HalError::Store(
+                "domain control gate map lock poisoned".into(),
+            )))
+        })?;
+        Ok(Arc::clone(
+            map.entry(domain)
+                .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+        ))
+    }
+
+    fn peer_dial_lock(&self, peer: EndpointId) -> Result<Arc<AsyncMutex<()>>, FabricError> {
+        let mut map = self.peer_dial_locks.lock().map_err(|_| {
+            FabricError::Node(NodeError::Hal(HalError::Store(
+                "peer dial lock map poisoned".into(),
+            )))
+        })?;
+        Ok(Arc::clone(
+            map.entry(peer)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        ))
     }
 
     pub(crate) fn weak_self(&self) -> Weak<Self> {
@@ -2220,7 +2248,7 @@ impl FabricNode {
             return Ok(existing);
         }
 
-        let dial_lock = self.peer_dial_lock(peer);
+        let dial_lock = self.peer_dial_lock(peer)?;
         let _dial_guard = dial_lock.lock().await;
 
         // Re-check after acquiring the per-peer dial mutex.
@@ -2572,6 +2600,91 @@ mod tests {
         };
         assert!(matches!(
             missing_err,
+            FabricError::Node(NodeError::Hal(HalError::Corrupt(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn boot_and_lock_helpers_fail_closed_on_corrupt_drop_rows_and_poisoned_gates() {
+        use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub};
+
+        let hub = InMemoryNetHub::new();
+        let env = Arc::new(DeterministicEnv::new(3, 1_700_000_000_000));
+        let store = Arc::new(InMemoryRawStore::new());
+        let key_port = Arc::new(InMemoryKey::from_seed([0x61; 32]));
+        let ep = EndpointId::from_bytes([0x62; 32]);
+
+        let local = LocalNode::open_store(
+            hub.register_endpoint(ep),
+            Arc::clone(&store) as Arc<dyn RawStorePort>,
+            Arc::clone(&key_port) as Arc<dyn KeyPort>,
+            Arc::clone(&env) as Arc<dyn EnvPort>,
+        )
+        .await
+        .expect("open local");
+
+        let fab = FabricNode::boot(Arc::clone(&local), PeerCaps::default())
+            .await
+            .expect("fresh fabric boot");
+
+        // Poison domain_control_gates and peer_dial_locks -> MUST fail closed, never mint unshared locks.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = fab.domain_control_gates.lock().expect("lock");
+            panic!("poison domain_control_gates");
+        }));
+        assert!(matches!(
+            fab.domain_control_gate(AccessDomainId::from_bytes([0x11; 32])),
+            Err(FabricError::Node(NodeError::Hal(HalError::Store(_))))
+        ));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = fab.peer_dial_locks.lock().expect("lock");
+            panic!("poison peer_dial_locks");
+        }));
+        assert!(matches!(
+            fab.peer_dial_lock(EndpointId::from_bytes([0x22; 32])),
+            Err(FabricError::Node(NodeError::Hal(HalError::Store(_))))
+        ));
+        drop(fab);
+
+        // Corrupt DropSeq row must fail closed on boot instead of resetting sequence to 1.
+        store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: KvNamespace::Fabric(FabricBucket::DropSeq as u8),
+                key: vec![0xAA; 64],
+                value: Bytes::from_static(b"not-a-valid-seq"),
+            }])
+            .await
+            .expect("seed corrupt DropSeq");
+        let drop_seq_err = match FabricNode::boot(Arc::clone(&local), PeerCaps::default()).await {
+            Ok(_) => panic!("corrupt DropSeq row must fail closed on boot"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            drop_seq_err,
+            FabricError::Node(NodeError::Hal(HalError::Corrupt(_)))
+        ));
+
+        // Remove corrupt DropSeq and inject corrupt Obligations row -> boot must also fail closed.
+        store
+            .commit_batch(vec![
+                KvWriteOp::Delete {
+                    ns: KvNamespace::Fabric(FabricBucket::DropSeq as u8),
+                    key: vec![0xAA; 64],
+                },
+                KvWriteOp::Put {
+                    ns: KvNamespace::Fabric(FabricBucket::Obligations as u8),
+                    key: vec![0xBB; 32],
+                    value: Bytes::from_static(b"corrupt-obligation-cbor"),
+                },
+            ])
+            .await
+            .expect("seed corrupt obligation");
+        let obl_err = match FabricNode::boot(Arc::clone(&local), PeerCaps::default()).await {
+            Ok(_) => panic!("corrupt Obligations row must fail closed on boot"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            obl_err,
             FabricError::Node(NodeError::Hal(HalError::Corrupt(_)))
         ));
     }

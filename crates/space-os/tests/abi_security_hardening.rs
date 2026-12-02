@@ -6110,3 +6110,256 @@ async fn hot_revocation_reconciles_child_domains_open_handles_and_http_endpoints
     let _ = (alice.endpoint, &alice.local, &alice.fabric);
     let _ = (bob.endpoint, &bob.local, &bob.fabric);
 }
+
+#[tokio::test]
+async fn host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_errors() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(109, 1_760_000_000_000));
+    let alice = boot_harness(&hub, Arc::clone(&env), 0xC1, 0xC2, 0xC3).await;
+
+    let personal = SpaceId::personal(alice.user.user_id());
+    let _ = init_space(&alice, personal, "Personal", vec![], [0x70; 32])
+        .await
+        .expect("init personal");
+    let space = SpaceId::from_bytes([0x71; 32]);
+    let _ = init_space(&alice, space, "Fault Space", vec![], [0x72; 32])
+        .await
+        .expect("init space");
+    let space_hex = hex::encode(space.as_bytes());
+    let backend = SpaceVfsBackend::for_space(Arc::clone(&alice.facade), space);
+
+    write_space_app(
+        &backend,
+        "org.test.assetwriter",
+        &serde_json::json!({
+            "name": "org.test.assetwriter",
+            "version": "1.0.0",
+            "spaceApp": {
+                "schemaVersion": 1,
+                "displayName": { "en": "AssetWriter" },
+                "icon": "assets/icon.webp",
+                "entry": "index.html",
+                "capabilities": [{
+                    "id": CAP_SRV_CONNECT,
+                    "arguments": {
+                        "contracts": [
+                            KernelContract::HostAssetsRead.as_str(),
+                            KernelContract::HostAssetsWrite.as_str()
+                        ]
+                    },
+                    "reason": { "en": "Manage host assets" }
+                }]
+            }
+        }),
+        &[("index.html", b"<html>writer</html>")],
+    )
+    .await;
+
+    alice
+        .pm
+        .install_from_source(
+            Some(space),
+            "org.test.assetwriter",
+            vec![
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
+            ],
+            vec![],
+            1_000,
+        )
+        .await
+        .expect("install assetwriter");
+
+    let workbench = alice
+        .pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("spawn workbench");
+    let (writer_app, _) = alice
+        .pm
+        .spawn_instance(
+            workbench.pid,
+            Some(&space_hex),
+            "org.test.assetwriter",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn writer");
+    let writer_pid = writer_app.expect("writer").pid;
+
+    // 1. Seed revision 1 active host asset.
+    let rev1_bytes = b"\x89PNG\r\n\x1a\nLIVE_REV1_BACKDROP";
+    let meta1 = set_host_asset_bytes(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid,
+        SLOT_WORKBENCH_BACKDROP,
+        "rev1.png",
+        rev1_bytes,
+    )
+    .await
+    .expect("seed rev1");
+    assert_eq!(meta1.revision, 1);
+
+    // 2. Version-too-new metadata MUST block clear_host_asset AND set_host_asset_bytes fail-closed.
+    let meta_kv_key = format!("spacekernel/host-asset-v1:meta:{SLOT_WORKBENCH_BACKDROP}");
+    let future_json = br#"{"schema_version":99,"revision":9}"#;
+    alice
+        .facade
+        .local_kv_put(meta_kv_key.as_bytes(), future_json)
+        .await
+        .expect("seed future version meta");
+    let ver_clear = clear_host_asset(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect_err("clear_host_asset must fail closed on StorageVersionTooNew");
+    assert_eq!(ver_clear.code, ClientErrorCode::StorageVersionTooNew);
+    assert_eq!(
+        alice
+            .facade
+            .local_kv_get(meta_kv_key.as_bytes())
+            .await
+            .expect("get future meta")
+            .as_deref(),
+        Some(future_json.as_slice()),
+        "future-version metadata must not be deleted"
+    );
+
+    // 3. Corrupt JSON metadata fails closed on read, while clear_host_asset still heals the slot.
+    alice
+        .facade
+        .local_kv_put(meta_kv_key.as_bytes(), b"{not-valid-json")
+        .await
+        .expect("seed corrupt json meta");
+    let corrupt_get = get_host_asset_meta(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect_err("get_host_asset_meta must reject corrupt JSON");
+    assert_eq!(corrupt_get.code, ClientErrorCode::StorageCorrupt);
+    clear_host_asset(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect("clear_host_asset heals corrupt JSON meta");
+    assert!(
+        get_host_asset_meta(
+            alice.facade.as_ref(),
+            &alice.pm,
+            writer_pid,
+            SLOT_WORKBENCH_BACKDROP,
+        )
+        .await
+        .expect("get after clear")
+        .is_none()
+    );
+
+    // 4. Uninstalling a package when grant store purge fails (e.g. VersionTooNew on /grants/v1.json)
+    //    MUST propagate the grant-purge error AND still terminate running processes for the package.
+    let local_fs = LocalFsBackend::for_user_local(Arc::clone(&alice.facade));
+    let _ = local_fs
+        .mkdir(&VfsPath::parse("/grants").expect("grants dir"))
+        .await;
+    local_fs
+        .write(
+            &VfsPath::parse("/grants/v1.json").expect("grants path"),
+            br#"{"schema_version":99,"subjects":{}}"#,
+        )
+        .await
+        .expect("seed future-version grants store");
+    let uninstall_err = alice
+        .pm
+        .uninstall_package(Some(space), "org.test.assetwriter")
+        .await
+        .expect_err("uninstall_package must propagate grant purge error instead of swallowing it");
+    assert!(
+        matches!(uninstall_err, VfsError::VersionTooNew { .. }),
+        "unexpected uninstall error: {uninstall_err:?}"
+    );
+    assert!(
+        alice.pm.process(writer_pid).is_err(),
+        "running process of uninstalled package must still be terminated even if grant purge fails"
+    );
+
+    // 5. Re-install assetwriter, re-seed revision 1, then lock node: both set_host_asset_bytes
+    //    and clear_host_asset MUST fail closed immediately with PermissionDenied from load_meta
+    //    (never swallowing load_meta errors into next_rev = 1).
+    local_fs
+        .remove(&VfsPath::parse("/grants/v1.json").expect("grants path"))
+        .await
+        .expect("reset grants store");
+    alice
+        .pm
+        .install_from_source(
+            Some(space),
+            "org.test.assetwriter",
+            vec![
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsRead).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::HostAssetsWrite).to_key(),
+            ],
+            vec![],
+            2_000,
+        )
+        .await
+        .expect("reinstall assetwriter");
+    let (writer_app2, _) = alice
+        .pm
+        .spawn_instance(
+            workbench.pid,
+            Some(&space_hex),
+            "org.test.assetwriter",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("spawn writer2");
+    let writer_pid2 = writer_app2.expect("writer2").pid;
+    let reseeded = set_host_asset_bytes(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid2,
+        SLOT_WORKBENCH_BACKDROP,
+        "rev1.png",
+        rev1_bytes,
+    )
+    .await
+    .expect("reseed rev1");
+    assert_eq!(reseeded.revision, 1);
+
+    alice.local.lock().await.expect("lock node");
+    let locked_set = set_host_asset_bytes(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid2,
+        SLOT_WORKBENCH_BACKDROP,
+        "rev2.png",
+        b"\x89PNG\r\n\x1a\nLOCKED_ATTEMPT",
+    )
+    .await
+    .expect_err("set_host_asset_bytes must fail closed while locked");
+    assert_eq!(locked_set.code, ClientErrorCode::PermissionDenied);
+    let locked_clear = clear_host_asset(
+        alice.facade.as_ref(),
+        &alice.pm,
+        writer_pid2,
+        SLOT_WORKBENCH_BACKDROP,
+    )
+    .await
+    .expect_err("clear_host_asset must fail closed while locked");
+    assert_eq!(locked_clear.code, ClientErrorCode::PermissionDenied);
+}

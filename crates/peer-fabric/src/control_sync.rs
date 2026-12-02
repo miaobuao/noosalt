@@ -434,13 +434,9 @@ impl FabricNode {
                     })
                     .collect();
                 if !filtered_ucs.is_empty() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort sync intake of scoped peer user controls"
-                    )]
-                    let _ = self.node.apply_user_controls_batch(filtered_ucs).await;
+                    let _ = self.node.apply_user_controls_batch(filtered_ucs).await?;
                     for dev in retired_candidates {
-                        if !self.node.is_device_active(dev).unwrap_or(true) {
+                        if !self.node.is_device_active(dev)? {
                             self.enforce_retired_device_teardown(dev).await;
                         }
                     }
@@ -962,16 +958,12 @@ impl FabricNode {
                     })
                     .collect();
                 if !filtered_user_controls.is_empty() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort batched intake of verified domain-relevant user controls"
-                    )]
                     let _ = self
                         .node
                         .apply_user_controls_batch(filtered_user_controls)
-                        .await;
+                        .await?;
                     for dev in retired_candidates {
-                        if !self.node.is_device_active(dev).unwrap_or(true) {
+                        if !self.node.is_device_active(dev)? {
                             self.enforce_retired_device_teardown(dev).await;
                         }
                     }

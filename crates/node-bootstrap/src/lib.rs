@@ -275,8 +275,9 @@ impl PlatformRuntimeDriver for BootstrapPlatformDriver {
         kf: Option<&'a str>,
     ) -> FabricFuture<'a, Result<(), ClientError>> {
         Box::pin(async move {
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort wipe")]
-            let _ = kh::wipe_platform_key_port(d, kf).await;
+            kh::wipe_platform_key_port(d, kf)
+                .await
+                .map_err(herr("wipe key"))?;
             st::destroy_namespace(d).await.map_err(herr("destroy"))
         })
     }
@@ -287,4 +288,57 @@ pub fn ensure_platform_driver_registered() {
 }
 pub fn embedded_sys_apps_available() -> bool {
     !sys_apps::system_app_index().is_empty()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod purge_tests {
+    use space_os::runtime_services::PlatformRuntimeDriver;
+
+    use super::BootstrapPlatformDriver;
+
+    #[tokio::test]
+    async fn purge_account_storage_propagates_key_wipe_failure_without_destroying_data_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "sk-purge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let data_dir = base.join("acct");
+        let sentinel = data_dir.join("sentinel.txt");
+        let bogus_key_dir = base.join("key_is_a_directory");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+        std::fs::write(&sentinel, b"must survive failed wipe").expect("write sentinel");
+        std::fs::create_dir_all(&bogus_key_dir).expect("mkdir bogus key dir");
+
+        let driver = BootstrapPlatformDriver;
+        let data_str = data_dir.to_string_lossy().into_owned();
+        let bogus_str = bogus_key_dir.to_string_lossy().into_owned();
+
+        // Passing a directory as explicit key_file makes key wipe fail deterministically.
+        let err = driver
+            .purge_account_storage(&data_str, Some(&bogus_str))
+            .await
+            .expect_err("key wipe failure must propagate from purge_account_storage");
+        assert!(
+            err.message.contains("wipe key"),
+            "unexpected error message: {}",
+            err.message
+        );
+        assert!(
+            sentinel.exists(),
+            "data_dir must remain intact when key wipe fails so purge can be retried"
+        );
+
+        // Missing explicit key_file succeeds cleanly and destroys data_dir.
+        let missing_key = base.join("nonexistent.key").to_string_lossy().into_owned();
+        driver
+            .purge_account_storage(&data_str, Some(&missing_key))
+            .await
+            .expect("missing key file purge succeeds");
+        assert!(!data_dir.exists(), "data_dir must be removed after purge");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

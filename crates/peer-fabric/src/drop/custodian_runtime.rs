@@ -48,9 +48,14 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (_, val) in entries {
-                if let Ok(meta) = DropStoredMeta::from_canonical_bytes(&val) {
-                    stored_items.insert((meta.parent_domain, meta.bucket, meta.seq), meta);
-                }
+                let meta = DropStoredMeta::from_canonical_bytes(&val).map_err(|e| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropItems row during boot: {e:?}"
+                        )),
+                    ))
+                })?;
+                stored_items.insert((meta.parent_domain, meta.bucket, meta.seq), meta);
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -72,19 +77,38 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (k, val) in entries {
-                if k.len() == 64
-                    && let Ok(parent_arr) = <[u8; 32]>::try_from(&k[..32])
-                    && let Ok(bucket_arr) = <[u8; 32]>::try_from(&k[32..])
-                    && let Ok(seq) = decode_seq_u64(&val)
-                {
-                    next_seq.insert(
-                        (
-                            AccessDomainId::from_bytes(parent_arr),
-                            DropBucketId::from_bytes(bucket_arr),
-                        ),
-                        seq,
-                    );
+                if k.len() != 64 {
+                    return Err(crate::engine::FabricError::Node(
+                        node_substrate::NodeError::Hal(node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropSeq key length {} during boot",
+                            k.len()
+                        ))),
+                    ));
                 }
+                let parent_arr = <[u8; 32]>::try_from(&k[..32]).map_err(|_| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt("corrupt DropSeq parent key".into()),
+                    ))
+                })?;
+                let bucket_arr = <[u8; 32]>::try_from(&k[32..]).map_err(|_| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt("corrupt DropSeq bucket key".into()),
+                    ))
+                })?;
+                let seq = decode_seq_u64(&val).map_err(|e| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropSeq value during boot: {e:?}"
+                        )),
+                    ))
+                })?;
+                next_seq.insert(
+                    (
+                        AccessDomainId::from_bytes(parent_arr),
+                        DropBucketId::from_bytes(bucket_arr),
+                    ),
+                    seq,
+                );
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -106,16 +130,37 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (k, val) in entries {
-                if k.len() == 64
-                    && let Ok(ep) = <[u8; 32]>::try_from(&k[..32])
-                    && let Ok(b) = <[u8; 32]>::try_from(&k[32..])
-                    && let Ok(st) = DropCursorState::from_canonical_bytes(&val)
-                {
-                    cursors.insert(
-                        (EndpointId::from_bytes(ep), DropBucketId::from_bytes(b)),
-                        st,
-                    );
+                if k.len() != 64 {
+                    return Err(crate::engine::FabricError::Node(
+                        node_substrate::NodeError::Hal(node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropCursors key length {} during boot",
+                            k.len()
+                        ))),
+                    ));
                 }
+                let ep = <[u8; 32]>::try_from(&k[..32]).map_err(|_| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(
+                            "corrupt DropCursors custodian key".into(),
+                        ),
+                    ))
+                })?;
+                let b = <[u8; 32]>::try_from(&k[32..]).map_err(|_| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt("corrupt DropCursors bucket key".into()),
+                    ))
+                })?;
+                let st = DropCursorState::from_canonical_bytes(&val).map_err(|e| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropCursors value during boot: {e:?}"
+                        )),
+                    ))
+                })?;
+                cursors.insert(
+                    (EndpointId::from_bytes(ep), DropBucketId::from_bytes(b)),
+                    st,
+                );
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -137,9 +182,14 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (_, val) in entries {
-                if let Ok(entry) = DropPendingEntry::from_canonical_bytes(&val) {
-                    pending_deps.insert(entry.item_id, entry);
-                }
+                let entry = DropPendingEntry::from_canonical_bytes(&val).map_err(|e| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt PendingDeps row during boot: {e:?}"
+                        )),
+                    ))
+                })?;
+                pending_deps.insert(entry.item_id, entry);
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -162,44 +212,50 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (_, val) in entries {
-                if let Ok(mut obl) = OfflineDeliveryObligation::from_canonical_bytes(&val) {
-                    let prev_state = obl.state.clone();
-                    match &obl.state {
-                        OfflineDeliveryState::CustodianCovered { .. } => {
-                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
-                            if surviving.len() < usize::from(obl.required_custodians.get()) {
-                                obl.state = OfflineDeliveryState::DeliveryWindowExpired {
-                                    partial_coverages: surviving,
-                                };
-                            } else {
-                                obl.state = OfflineDeliveryState::CustodianCovered {
-                                    coverages: surviving,
-                                };
-                            }
-                        }
-                        OfflineDeliveryState::Pending { .. } => {
-                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
-                            obl.state = OfflineDeliveryState::Pending {
-                                partial_coverages: surviving,
-                            };
-                        }
-                        OfflineDeliveryState::DeliveryWindowExpired { .. } => {
-                            let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                let mut obl =
+                    OfflineDeliveryObligation::from_canonical_bytes(&val).map_err(|e| {
+                        crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                            node_substrate::HalError::Corrupt(format!(
+                                "corrupt OfflineObl row during boot: {e:?}"
+                            )),
+                        ))
+                    })?;
+                let prev_state = obl.state.clone();
+                match &obl.state {
+                    OfflineDeliveryState::CustodianCovered { .. } => {
+                        let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                        if surviving.len() < usize::from(obl.required_custodians.get()) {
                             obl.state = OfflineDeliveryState::DeliveryWindowExpired {
                                 partial_coverages: surviving,
                             };
+                        } else {
+                            obl.state = OfflineDeliveryState::CustodianCovered {
+                                coverages: surviving,
+                            };
                         }
-                        OfflineDeliveryState::RecipientDelivered => {}
                     }
-                    if obl.state != prev_state {
-                        reanchor_ops.push(FabricKvOp::Put {
-                            bucket: FabricBucket::OfflineObl as u8,
-                            key: obl.obligation_id.as_bytes().to_vec(),
-                            value: Bytes::from(obl.to_canonical_bytes()),
-                        });
+                    OfflineDeliveryState::Pending { .. } => {
+                        let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                        obl.state = OfflineDeliveryState::Pending {
+                            partial_coverages: surviving,
+                        };
                     }
-                    offline_obligations.insert(obl.obligation_id, obl);
+                    OfflineDeliveryState::DeliveryWindowExpired { .. } => {
+                        let surviving = obl.active_coverages_reanchored(boot_epoch, boot_mono);
+                        obl.state = OfflineDeliveryState::DeliveryWindowExpired {
+                            partial_coverages: surviving,
+                        };
+                    }
+                    OfflineDeliveryState::RecipientDelivered => {}
                 }
+                if obl.state != prev_state {
+                    reanchor_ops.push(FabricKvOp::Put {
+                        bucket: FabricBucket::OfflineObl as u8,
+                        key: obl.obligation_id.as_bytes().to_vec(),
+                        value: Bytes::from(obl.to_canonical_bytes()),
+                    });
+                }
+                offline_obligations.insert(obl.obligation_id, obl);
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -224,9 +280,15 @@ impl crate::engine::FabricNode {
                 .await?
                 .into_parts();
             for (k, _) in entries {
-                if let Ok(raw) = <[u8; 32]>::try_from(k.as_slice()) {
-                    pending_gap_sync_domains.insert(AccessDomainId::from_bytes(raw));
-                }
+                let raw = <[u8; 32]>::try_from(k.as_slice()).map_err(|_| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropGapSync key length {} during boot",
+                            k.len()
+                        )),
+                    ))
+                })?;
+                pending_gap_sync_domains.insert(AccessDomainId::from_bytes(raw));
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -234,7 +296,8 @@ impl crate::engine::FabricNode {
             }
         }
 
-        if let Ok(mut drop_st) = self.drop.lock() {
+        {
+            let mut drop_st = self.lock_drop()?;
             if let Some(custodian) = drop_st.custodian.as_mut() {
                 custodian.stored_items = stored_items;
                 custodian.next_seq = next_seq;

@@ -191,7 +191,7 @@ impl FabricNode {
         parents: BoundedCanonicalSet<RecordId, { MAX_MERGEABLE_PARENTS as usize }>,
         plaintext: RecordPlaintextV1,
     ) -> Result<RecordId, FabricError> {
-        let phase_gate = self.domain_control_gate(domain);
+        let phase_gate = self.domain_control_gate(domain)?;
         let phase_read = phase_gate.read().await;
         let dom = self
             .node

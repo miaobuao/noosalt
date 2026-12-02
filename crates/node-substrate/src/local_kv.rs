@@ -59,10 +59,15 @@ impl FabricKv {
     }
 
     pub async fn commit(&self, ops: Vec<FabricKvOp>) -> Result<(), NodeError> {
-        if let Ok(guard) = self.commit_latch.lock()
-            && let Some(reason) = guard.as_ref()
         {
-            return Err(NodeError::IndeterminateCommit(reason.clone()));
+            let guard = self.commit_latch.lock().map_err(|_| {
+                NodeError::Hal(crate::hal::HalError::Store(
+                    "commit latch poisoned".to_owned(),
+                ))
+            })?;
+            if let Some(reason) = guard.as_ref() {
+                return Err(NodeError::IndeterminateCommit(reason.clone()));
+            }
         }
         let kv_ops = ops.into_iter().map(FabricKvOp::into_kv_op).collect();
         if let Err(err) = self.store.commit_batch(kv_ops).await {
@@ -172,5 +177,56 @@ impl LocalNode {
         }])
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::hal::HalError;
+    use crate::mem_hal::InMemoryRawStore;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("in-memory future unexpectedly returned Pending"),
+        }
+    }
+
+    #[test]
+    fn fabric_kv_commit_fails_closed_when_commit_latch_is_poisoned() {
+        let store = Arc::new(InMemoryRawStore::new());
+        let latch = Arc::new(Mutex::new(None::<String>));
+        let poison_latch = Arc::clone(&latch);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_latch.lock().expect("lock before panic");
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(latch.is_poisoned());
+
+        let kv = FabricKv {
+            store: Arc::clone(&store) as Arc<dyn RawStorePort>,
+            commit_latch: latch,
+        };
+        let err = block_on(kv.commit(vec![FabricKvOp::Put {
+            bucket: 7,
+            key: b"k".to_vec(),
+            value: Bytes::from_static(b"v"),
+        }]))
+        .expect_err("poisoned commit latch must fail closed");
+        assert!(matches!(err, NodeError::Hal(HalError::Store(_))));
+        assert!(
+            block_on(store.get(KvNamespace::Fabric(7), b"k"))
+                .expect("read store")
+                .is_none(),
+            "poisoned latch must prevent writing to underlying store"
+        );
     }
 }
