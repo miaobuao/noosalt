@@ -333,7 +333,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          HOST_TRIPLE="$(rustc +nightly -vV | awk '/^host:/ {print $2}')"
           for target in fuzz_wire_decode fuzz_rbsr_adversarial fuzz_svg_manifest fuzz_vfs_shell; do
-            echo "=== Fuzzing ${target} (15s, 1024 MiB RSS cap) ==="
-            cargo +nightly fuzz run "${target}" -- -max_total_time=15 -rss_limit_mb=1024
+            echo "=== Fuzzing ${target} on ${HOST_TRIPLE} (15s, 1024 MiB RSS cap) ==="
+            cargo +nightly fuzz run --target "${HOST_TRIPLE}" "${target}" -- -max_total_time=15 -rss_limit_mb=1024
           done

@@ -315,8 +315,10 @@ export async function createSpaceAndSaveFile(page, spaceName, fileName, content)
   const editorFrame = page
     .frameLocator('iframe[data-role="window"][data-app-id="sys.text-editor"]:not([inert])')
     .first();
+  await editorFrame.locator("#tabHistoryBtn:not([disabled])").waitFor({ state: "visible", timeout: 25000 });
   await fillCodeEditor(page, editorFrame, content);
-  const saveBtn = editorFrame.locator("#saveBtn");
+  const saveBtn = editorFrame.locator("#saveBtn:not([disabled])");
+  await saveBtn.waitFor({ state: "visible", timeout: 20000 });
   await saveBtn.click();
   await editorFrame.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
   const byteLen = Buffer.byteLength(content, "utf8");
