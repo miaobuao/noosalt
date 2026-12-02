@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use peer_fabric::{
-    EphemeralMessage, EphemeralPayload, EphemeralTarget, FabricDataPlane, FabricEvent,
-    GrantableRole,
+    EphemeralMessage, EphemeralPayload, EphemeralTarget, FabricCeremonies, FabricDataPlane,
+    FabricEvent, GrantableRole, SpaceId,
 };
 use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
 use super::pubsub_builtin::handle_pubsub_call;
+use super::stream_builtin::handle_stream_call;
 use super::wire::*;
 use super::*;
 use crate::runtime_services::error::ClientErrorCode;
@@ -23,6 +24,7 @@ use crate::runtime_services::model::{
 };
 use crate::runtime_services::process::ProcessManager;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::vfs_watch::VfsWatchRegistry;
 const PKG_WORKBENCH: &str = "sys.workbench";
 use crate::runtime_services::process::TargetKind;
 use crate::runtime_services::sys_tree::SysTree;
@@ -32,21 +34,152 @@ use node_substrate::{
     DeviceIdentity, EndpointId, LocalNode, UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{DeviceRef, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
-use space_vfs::{MemoryBackend, VfsBackend, VfsWritePolicy};
+use space_vfs::{MemoryBackend, VfsBackend, VfsPath, VfsWritePolicy};
 use std::num::NonZeroU32;
 
-/// A5: Watch-only PIDs (`CAP_PUBSUB_WATCH` without `CAP_PUBSUB_EPHEMERAL`) MUST be rejected on
-/// `pubsub.subscribe` and NEVER receive `EphemeralReceived`. Domain-wide unbound subscriptions
-/// with `CAP_PUBSUB_EPHEMERAL` MUST receive domain-wide `Presence` (`object: None`) ONLY and
-/// NEVER `EditDelta` or object-bound payloads; object-bound subscriptions MUST stop receiving
-/// immediately once the mount is revoked (epoch bumps).
 const TEST_ICON_WEBP: &[u8] = &[
     82, 73, 70, 70, 30, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 17, 0, 0, 0, 47, 1, 64, 0, 0, 7,
     208, 162, 198, 84, 186, 255, 129, 136, 232, 127, 0, 0,
 ];
 
+async fn make_workbench_pm(facade: &Arc<dyn FabricDataPlane>) -> Arc<ProcessManager> {
+    let sys_mem = Arc::new(MemoryBackend::new());
+    sys_mem
+        .mkdir(&VfsPath::parse("/apps").expect("p"))
+        .await
+        .expect("mkdir");
+    sys_mem
+        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
+        .await
+        .expect("mkdir");
+    sys_mem
+        .write(
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
+            serde_json::json!({
+                "name": PKG_WORKBENCH,
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": "Workbench" },
+                    "icon": "assets/icon.webp",
+                    "entry": "index.html",
+                    "provides": [CONTRACT_SURFACE_WM],
+                    "capabilities": [
+                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workbench surfaces" } }
+                    ]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("workbench manifest");
+    sys_mem
+        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
+        .await
+        .expect("mkdir assets");
+    sys_mem
+        .write(
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
+            TEST_ICON_WEBP,
+        )
+        .await
+        .expect("workbench icon");
+    sys_mem
+        .write(
+            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
+            b"<html>workbench</html>",
+        )
+        .await
+        .expect("workbench html");
+    Arc::new(ProcessManager::with_sys_tree(
+        Arc::clone(facade),
+        Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
+    ))
+}
+
+async fn install_test_app(
+    pm: &ProcessManager,
+    space_backend: &SpaceVfsBackend,
+    space: SpaceId,
+    app_id: &str,
+    contracts: &[KernelContract],
+    mounts: &[(&str, &str)],
+) {
+    let root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
+    space_backend
+        .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
+        .await
+        .expect("mkdir app");
+    space_backend
+        .mkdir_with_policy(
+            &root.join_segment("assets").expect("p"),
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("mkdir assets");
+    space_backend
+        .write(
+            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
+            TEST_ICON_WEBP,
+        )
+        .await
+        .expect("write icon");
+    let mut cap_specs: Vec<serde_json::Value> = contracts
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": CAP_SRV_CONNECT,
+                "arguments": { "contracts": [c.as_str()] },
+                "reason": { "en": "Test contract" }
+            })
+        })
+        .collect();
+    let mut approved_caps: Vec<String> = contracts
+        .iter()
+        .map(|c| GrantedCapability::kernel_srv(*c).to_key())
+        .collect();
+    for (path, mode) in mounts {
+        cap_specs.push(serde_json::json!({
+            "id": CAP_VFS_MOUNT,
+            "arguments": { "path": path, "mode": mode },
+            "reason": { "en": "Test mount" }
+        }));
+        approved_caps.push(format!("vfs:mount:{mode}:{path}"));
+    }
+    space_backend
+        .write(
+            &root.join_segment("package.json").expect("p"),
+            serde_json::json!({
+                "name": app_id,
+                "version": "1.0.0",
+                "spaceApp": {
+                    "schemaVersion": 1,
+                    "displayName": { "en": app_id },
+                    "icon": "assets/icon.webp",
+                    "entry": "index.html",
+                    "capabilities": cap_specs
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("write manifest");
+    space_backend
+        .write(
+            &root.join_segment("index.html").expect("p"),
+            b"<html>app</html>",
+        )
+        .await
+        .expect("write html");
+    pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
+        .await
+        .expect("install app");
+}
+
 #[tokio::test]
-async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_binding() {
+async fn path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generation() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(9, 1_760_000_000_000));
     let user = UserIdentity::from_seed([9; 32]);
@@ -97,60 +230,7 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
         .await
         .expect("create space");
 
-    let sys_mem = Arc::new(MemoryBackend::new());
-    sys_mem
-        .mkdir(&VfsPath::parse("/apps").expect("p"))
-        .await
-        .expect("mkdir");
-    sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
-        .await
-        .expect("mkdir");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
-            serde_json::json!({
-                "name": PKG_WORKBENCH,
-                "version": "1.0.0",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "Workbench" },
-                    "icon": "assets/icon.webp",
-                    "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WM],
-                    "capabilities": [
-                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workbench surfaces" } }
-                    ]
-                }
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .await
-        .expect("workbench manifest");
-    sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
-        .await
-        .expect("mkdir assets");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
-            TEST_ICON_WEBP,
-        )
-        .await
-        .expect("workbench icon");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
-            b"<html>workbench</html>",
-        )
-        .await
-        .expect("workbench html");
-    let pm = Arc::new(ProcessManager::with_sys_tree(
-        Arc::clone(&facade),
-        Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
-    ));
-
+    let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
     let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
     space_backend
@@ -165,179 +245,193 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
         .await
         .expect("mkdir docs");
     space_backend
+        .mkdir(&VfsPath::parse("/data/extra").expect("p"))
+        .await
+        .expect("mkdir extra");
+    space_backend
         .write(&VfsPath::parse("/data/docs/note.md").expect("p"), b"hello")
         .await
         .expect("write note");
+    space_backend
+        .write(&VfsPath::parse("/data/extra/doc.md").expect("p"), b"extra")
+        .await
+        .expect("write doc");
     let note_ref = space_backend
         .resolve_object_ref(&VfsPath::parse("/data/docs/note.md").expect("p"))
         .await
         .expect("resolve note");
+    let docs_ref = space_backend
+        .resolve_object_ref(&VfsPath::parse("/data/docs").expect("p"))
+        .await
+        .expect("resolve docs dir");
 
-    for (app_id, contracts) in [
-        ("org.example.watchonly", vec![KernelContract::PubsubWatch]),
-        (
-            "org.example.ephemeral",
-            vec![KernelContract::PubsubEphemeral],
-        ),
-    ] {
-        let root = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
-        space_backend
-            .mkdir_with_policy(&root, VfsWritePolicy::ManagersOnly)
-            .await
-            .expect("mkdir app");
-        space_backend
-            .mkdir_with_policy(
-                &root.join_segment("assets").expect("p"),
-                VfsWritePolicy::ManagersOnly,
-            )
-            .await
-            .expect("mkdir assets");
-        space_backend
-            .write(
-                &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
-                TEST_ICON_WEBP,
-            )
-            .await
-            .expect("write icon");
-        let mut cap_specs: Vec<serde_json::Value> = contracts
-            .iter()
-            .map(|c| serde_json::json!({ "id": CAP_SRV_CONNECT, "arguments": { "contracts": [c.as_str()] } }))
-            .collect();
-        cap_specs.push(serde_json::json!({
-            "id": CAP_VFS_MOUNT,
-            "arguments": {
-                "path": "/data/docs",
-                "mode": "ro"
-            },
-            "reason": { "en": "Read docs" }
-        }));
-        space_backend
-            .write(
-                &root.join_segment("package.json").expect("p"),
-                serde_json::json!({
-                    "name": app_id,
-                    "version": "1.0.0",
-                    "spaceApp": {
-                        "schemaVersion": 1,
-                        "displayName": { "en": app_id },
-                        "icon": "assets/icon.webp",
-                        "entry": "index.html",
-                        "capabilities": cap_specs
-                    }
-                })
-                .to_string()
-                .as_bytes(),
-            )
-            .await
-            .expect("write manifest");
-        space_backend
-            .write(
-                &root.join_segment("index.html").expect("p"),
-                b"<html>app</html>",
-            )
-            .await
-            .expect("write html");
-        let mut approved_caps: Vec<String> = contracts
-            .into_iter()
-            .map(|c| GrantedCapability::kernel_srv(c).to_key())
-            .collect();
-        approved_caps.push("vfs:mount:ro:/data/docs".to_owned());
-        pm.install_from_source(Some(space), app_id, approved_caps, vec![], 1_000)
-            .await
-            .expect("install app");
-    }
+    install_test_app(
+        &pm,
+        &space_backend,
+        space,
+        "org.example.nopubsub",
+        &[],
+        &[("/data/docs", "ro")],
+    )
+    .await;
+    install_test_app(
+        &pm,
+        &space_backend,
+        space,
+        "org.example.pubsub",
+        &[KernelContract::Pubsub],
+        &[("/data/docs", "ro"), ("/data/extra", "rw")],
+    )
+    .await;
 
     let workbench = pm
         .spawn_workbench(TargetKind::SessionGraphical)
         .await
         .expect("workbench");
-    let (watch_proc, _) = pm
+    let no_pubsub_proc = pm
         .spawn_instance(
             workbench.pid,
             Some(&space_hex),
-            "org.example.watchonly",
+            "org.example.nopubsub",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("watch proc");
-    let watch_proc = watch_proc.expect("watch proc launched");
-    let (eph_proc, _) = pm
+        .expect("spawn nopubsub")
+        .0
+        .expect("launched");
+    let pubsub_proc = pm
         .spawn_instance(
             workbench.pid,
             Some(&space_hex),
-            "org.example.ephemeral",
+            "org.example.pubsub",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("ephemeral proc");
-    let eph_proc = eph_proc.expect("ephemeral proc launched");
+        .expect("spawn pubsub")
+        .0
+        .expect("launched");
 
     let bus = Arc::new(ServiceBusState::new());
-    let watch_conn = bus
-        .insert(
-            facade.as_ref(),
-            watch_proc.pid,
-            space,
-            "org.example.watchonly".to_owned(),
-            ServiceKind::Pubsub,
-        )
-        .expect("watch conn");
-    let eph_conn = bus
-        .insert(
-            facade.as_ref(),
-            eph_proc.pid,
-            space,
-            "org.example.ephemeral".to_owned(),
-            ServiceKind::Pubsub,
-        )
-        .expect("eph conn");
+    let denied_conn = bus
+        .insert(facade.as_ref(), no_pubsub_proc.pid, ServiceKind::Pubsub)
+        .expect("conn");
+    let conn = bus
+        .insert(facade.as_ref(), pubsub_proc.pid, ServiceKind::Pubsub)
+        .expect("conn");
 
-    // 1. Watch-only PID calling `subscribe` MUST be rejected with PermissionDenied!
-    let sub_json = serde_json::json!({ "channel": "collab", "domainHex": space_hex }).to_string();
+    let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
+    let docs_vfs_path = format!("/spaces/{space_hex}/data/docs");
+    let extra_vfs_path = format!("/spaces/{space_hex}/data/extra/doc.md");
+
+    // 1. Process without `kernel.pubsub@1` is rejected on subscribe.
     let err = handle_pubsub_call(
         facade.as_ref(),
         &pm,
         &bus,
-        &watch_conn,
+        &denied_conn,
         "subscribe",
-        &sub_json,
+        &serde_json::json!({ "path": note_vfs_path, "channel": "collab" }).to_string(),
         None,
     )
     .await
-    .expect_err("watch-only PID must not subscribe to ephemeral channel");
+    .expect_err("process without kernel.pubsub@1 must be rejected");
     assert_eq!(err.code, ClientErrorCode::PermissionDenied);
 
-    // 2. Ephemeral PID subscribes domain-wide (no `path`).
+    // 2. Subscribe without `path` fails schema validation (no domain-wide wildcard pubsub).
+    let err = handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
+        "subscribe",
+        &serde_json::json!({ "channel": "collab" }).to_string(),
+        None,
+    )
+    .await
+    .expect_err("path-less subscribe must fail");
+    assert_eq!(err.code, ClientErrorCode::InvalidInput);
+
+    // 3. Publish in write mode on a read-only mount is rejected; read mode succeeds.
+    let err = handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
+        "publish",
+        &serde_json::json!({ "path": note_vfs_path, "channel": "collab", "mode": "write" })
+            .to_string(),
+        Some(b"delta".to_vec()),
+    )
+    .await
+    .expect_err("write publish on ro mount must fail");
+    assert_eq!(err.code, ClientErrorCode::ReadOnly);
+
     handle_pubsub_call(
         facade.as_ref(),
         &pm,
         &bus,
-        &eph_conn,
+        &conn,
+        "publish",
+        &serde_json::json!({ "path": note_vfs_path, "channel": "collab", "mode": "read" })
+            .to_string(),
+        Some(b"cursor".to_vec()),
+    )
+    .await
+    .expect("read publish on ro mount succeeds");
+
+    handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
+        "publish",
+        &serde_json::json!({ "path": extra_vfs_path, "channel": "collab", "mode": "write" })
+            .to_string(),
+        Some(b"delta".to_vec()),
+    )
+    .await
+    .expect("write publish on rw mount succeeds");
+
+    // 4. Subscribe to file and directory paths; verify delivery and payload shape.
+    let file_sub_resp = handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
         "subscribe",
-        &sub_json,
+        &serde_json::json!({ "path": note_vfs_path, "channel": "collab" }).to_string(),
         None,
     )
     .await
-    .expect("domain-wide subscribe");
+    .expect("subscribe file");
+    let file_sub_val: Value = serde_json::from_str(&file_sub_resp.result_json).expect("json");
+    let file_sub_id = file_sub_val["subId"].as_str().expect("subId").to_owned();
+
+    let dir_sub_resp = handle_pubsub_call(
+        facade.as_ref(),
+        &pm,
+        &bus,
+        &conn,
+        "subscribe",
+        &serde_json::json!({ "path": docs_vfs_path, "channel": "typing" }).to_string(),
+        None,
+    )
+    .await
+    .expect("subscribe dir");
+    let dir_sub_val: Value = serde_json::from_str(&dir_sub_resp.result_json).expect("json");
+    assert_eq!(dir_sub_val["path"], Value::String(docs_vfs_path.clone()));
 
     let author = DeviceRef {
         user: user.user_id(),
         device: device.device_id(),
     };
-    let presence_domain_wide = FabricEvent::EphemeralReceived(EphemeralMessage {
-        domain: space.default_domain(),
-        channel: EphemeralChannel::new("collab").expect("channel"),
-        target: EphemeralTarget::Presence { object: None },
-        author,
-        payload: EphemeralPayload::new(b"online".to_vec()).expect("payload"),
-    });
-    let edit_delta_object = FabricEvent::EphemeralReceived(EphemeralMessage {
+    let edit_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
         domain: space.default_domain(),
         channel: EphemeralChannel::new("collab").expect("channel"),
         target: EphemeralTarget::EditDelta {
@@ -346,72 +440,94 @@ async fn a5_ephemeral_subscribe_and_dispatch_enforce_capability_and_object_bindi
         author,
         payload: EphemeralPayload::new(b"secret-delta".to_vec()).expect("payload"),
     });
-    let presence_object_scoped = FabricEvent::EphemeralReceived(EphemeralMessage {
+    let dir_presence_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
         domain: space.default_domain(),
-        channel: EphemeralChannel::new("collab").expect("channel"),
+        channel: EphemeralChannel::new("typing").expect("channel"),
         target: EphemeralTarget::Presence {
-            object: Some(note_ref.object),
+            object: Some(docs_ref.object),
         },
         author,
-        payload: EphemeralPayload::new(b"cursor-in-secret-doc".to_vec()).expect("payload"),
+        payload: EphemeralPayload::new(b"typing".to_vec()).expect("payload"),
+    });
+    let domain_wide_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
+        domain: space.default_domain(),
+        channel: EphemeralChannel::new("collab").expect("channel"),
+        target: EphemeralTarget::Presence { object: None },
+        author,
+        payload: EphemeralPayload::new(b"wide".to_vec()).expect("payload"),
     });
 
-    // Domain-wide unbound sub receives domain-wide Presence ONLY!
-    let ev_presence = bus.dispatch_fabric_event(&presence_domain_wide, &pm);
-    assert_eq!(ev_presence.len(), 1);
-    assert_eq!(ev_presence[0].pid, eph_proc.pid);
-
-    // Domain-wide unbound sub receives ZERO EditDelta or object-scoped Presence!
-    assert!(
-        bus.dispatch_fabric_event(&edit_delta_object, &pm)
-            .is_empty(),
-        "unbound subscription must NEVER receive EditDelta"
+    let delivered = bus.dispatch_fabric_event(&edit_ev, &pm);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(
+        delivered[0].binary_payload.as_deref(),
+        Some(b"secret-delta".as_slice())
     );
+    let ev_json: Value = serde_json::from_str(&delivered[0].event_json).expect("json");
+    assert_eq!(ev_json["kind"], "ephemeral");
+    assert_eq!(ev_json["subId"], file_sub_id);
+    assert_eq!(ev_json["path"], note_vfs_path);
+    assert_eq!(ev_json["mode"], "write");
+
+    let dir_delivered = bus.dispatch_fabric_event(&dir_presence_ev, &pm);
+    assert_eq!(dir_delivered.len(), 1);
+    let dir_ev_json: Value = serde_json::from_str(&dir_delivered[0].event_json).expect("json");
+    assert_eq!(dir_ev_json["mode"], "read");
+
     assert!(
-        bus.dispatch_fabric_event(&presence_object_scoped, &pm)
-            .is_empty(),
-        "unbound subscription must NEVER receive object-scoped payload"
+        bus.dispatch_fabric_event(&domain_wide_ev, &pm).is_empty(),
+        "path-anchored subscriptions must never receive object-less domain-wide events"
     );
 
-    // 3. Now subscribe with an explicit readable path `/spaces/<hex>/data/docs/note.md` -> receives EditDelta!
-    let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
-    handle_pubsub_call(
+    // 5. Revoking UNRELATED mount `/data/extra` keeps `/data/docs/note.md` alive WITHOUT pruning
+    //    because each mount tracks its own monotonic MountGeneration!
+    pm.permissions_revoke_self(
+        pubsub_proc.pid,
+        &PermissionTargetInput::Capability {
+            key: "vfs:mount:rw:/data/extra".to_owned(),
+        },
+    )
+    .await
+    .expect("revoke unrelated mount");
+    assert_eq!(
+        bus.dispatch_fabric_event(&edit_ev, &pm).len(),
+        1,
+        "revoking an unrelated mount must not invalidate active per-mount subscriptions"
+    );
+
+    // 6. Unsubscribe by subId halts delivery for that subscription only.
+    let unsub_resp = handle_pubsub_call(
         facade.as_ref(),
         &pm,
         &bus,
-        &eph_conn,
-        "subscribe",
-        &serde_json::json!({ "channel": "collab", "path": note_vfs_path }).to_string(),
+        &conn,
+        "unsubscribe",
+        &serde_json::json!({ "subId": file_sub_id }).to_string(),
         None,
     )
     .await
-    .expect("object-bound subscribe");
+    .expect("unsubscribe");
+    let unsub_val: Value = serde_json::from_str(&unsub_resp.result_json).expect("json");
+    assert_eq!(unsub_val["unsubscribed"], Value::Bool(true));
+    assert!(bus.dispatch_fabric_event(&edit_ev, &pm).is_empty());
 
-    let ev_bound = bus.dispatch_fabric_event(&edit_delta_object, &pm);
-    assert_eq!(ev_bound.len(), 1);
-    assert_eq!(
-        ev_bound[0].binary_payload.as_deref(),
-        Some(b"secret-delta".as_slice())
-    );
-
-    // 4. Revoke `/data/docs` mount capability -> mount revocation epoch bumps -> EditDelta immediately stops!
+    // 7. Revoking `/data/docs` mount IMMEDIATELY halts the still-registered directory subscription!
     pm.permissions_revoke_self(
-        eph_proc.pid,
-        &crate::runtime_services::model::PermissionTargetInput::Capability {
+        pubsub_proc.pid,
+        &PermissionTargetInput::Capability {
             key: "vfs:mount:ro:/data/docs".to_owned(),
         },
     )
     .await
-    .expect("revoke mount capability");
+    .expect("revoke docs mount");
     assert!(
-        bus.dispatch_fabric_event(&edit_delta_object, &pm)
-            .is_empty(),
-        "revoking mount must immediately halt object-bound ephemeral delivery"
+        bus.dispatch_fabric_event(&dir_presence_ev, &pm).is_empty(),
+        "revoking target mount must immediately halt delivery"
     );
 }
 
 #[tokio::test]
-async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch() {
+async fn vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals() {
     let hub = InMemoryNetHub::new();
     let env = Arc::new(DeterministicEnv::new(19, 1_760_000_000_000));
     let user = UserIdentity::from_seed([19; 32]);
@@ -454,7 +570,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
     let _space_handle = os
         .create_space(
             space.default_domain(),
-            "EditDeltaPolicy",
+            "WatchSpace",
             "/space",
             BTreeMap::new(),
             [19; 32],
@@ -462,60 +578,7 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
         .await
         .expect("create space");
 
-    let sys_mem = Arc::new(MemoryBackend::new());
-    sys_mem
-        .mkdir(&VfsPath::parse("/apps").expect("p"))
-        .await
-        .expect("mkdir");
-    sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}")).expect("p"))
-        .await
-        .expect("mkdir");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/package.json")).expect("p"),
-            serde_json::json!({
-                "name": PKG_WORKBENCH,
-                "version": "1.0.0",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "Workbench" },
-                    "icon": "assets/icon.webp",
-                    "entry": "index.html",
-                    "provides": [CONTRACT_SURFACE_WM],
-                    "capabilities": [
-                        { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::Wm.as_str()] }, "reason": { "en": "Manage workbench surfaces" } }
-                    ]
-                }
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .await
-        .expect("workbench manifest");
-    sys_mem
-        .mkdir(&VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets")).expect("p"))
-        .await
-        .expect("mkdir assets");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/assets/icon.webp")).expect("p"),
-            TEST_ICON_WEBP,
-        )
-        .await
-        .expect("workbench icon");
-    sys_mem
-        .write(
-            &VfsPath::parse(&format!("/apps/{PKG_WORKBENCH}/index.html")).expect("p"),
-            b"<html>workbench</html>",
-        )
-        .await
-        .expect("workbench html");
-    let pm = Arc::new(ProcessManager::with_sys_tree(
-        Arc::clone(&facade),
-        Arc::new(SysTree::new(sys_mem, BTreeMap::new())),
-    ));
-
+    let pm = make_workbench_pm(&facade).await;
     let space_hex = hex::encode(space.as_bytes());
     let space_backend = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
     space_backend
@@ -530,308 +593,645 @@ async fn edit_delta_enforces_object_path_write_policy_and_prune_refreshes_epoch(
         .await
         .expect("mkdir docs");
     space_backend
-        .mkdir(&VfsPath::parse("/data/extra").expect("p"))
+        .mkdir(&VfsPath::parse("/data/docs/sub").expect("p"))
         .await
-        .expect("mkdir extra");
+        .expect("mkdir sub");
     space_backend
-        .write(&VfsPath::parse("/data/docs/note.md").expect("p"), b"hello")
+        .mkdir(&VfsPath::parse("/data/secret").expect("p"))
+        .await
+        .expect("mkdir secret");
+    space_backend
+        .write(&VfsPath::parse("/data/docs/note.md").expect("p"), b"v1")
         .await
         .expect("write note");
-    let note_ref = space_backend
-        .resolve_object_ref(&VfsPath::parse("/data/docs/note.md").expect("p"))
+    space_backend
+        .write(&VfsPath::parse("/data/docs/sub/deep.md").expect("p"), b"d1")
         .await
-        .expect("resolve note");
+        .expect("write deep");
+    space_backend
+        .write(&VfsPath::parse("/data/secret/top.md").expect("p"), b"s1")
+        .await
+        .expect("write secret");
 
-    let app_id = "org.example.ephem";
-    let manifest = serde_json::json!({
-        "name": app_id,
-        "version": "1.0.0",
-        "spaceApp": {
-            "schemaVersion": 1,
-            "displayName": { "en": "EphemPolicy" },
-            "icon": "assets/icon.webp",
-            "entry": "index.html",
-            "capabilities": [
-                { "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PubsubEphemeral.as_str()] } },
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/docs", "mode": "rw" }, "reason": { "en": "Edit docs" } },
-                { "id": CAP_VFS_MOUNT, "arguments": { "path": "/data/extra", "mode": "rw" }, "reason": { "en": "Edit extra" } }
-            ]
-        }
-    });
-    let app_dir = VfsPath::parse(&format!("/data/apps/{app_id}")).expect("p");
-    space_backend
-        .mkdir_with_policy(&app_dir, VfsWritePolicy::ManagersOnly)
-        .await
-        .expect("mkdir app");
-    space_backend
-        .mkdir_with_policy(
-            &app_dir.join_segment("assets").expect("p"),
-            VfsWritePolicy::ManagersOnly,
-        )
-        .await
-        .expect("mkdir assets");
-    space_backend
-        .write(
-            &VfsPath::parse(&format!("/data/apps/{app_id}/assets/icon.webp")).expect("p"),
-            TEST_ICON_WEBP,
-        )
-        .await
-        .expect("write icon");
-    space_backend
-        .write(
-            &app_dir.join_segment("package.json").expect("p"),
-            manifest.to_string().as_bytes(),
-        )
-        .await
-        .expect("write manifest");
-    space_backend
-        .write(
-            &app_dir.join_segment("index.html").expect("p"),
-            b"<html></html>",
-        )
-        .await
-        .expect("write html");
-
+    install_test_app(
+        &pm,
+        &space_backend,
+        space,
+        "org.example.watcher",
+        &[],
+        &[("/data/docs", "ro")],
+    )
+    .await;
     let workbench = pm
         .spawn_workbench(TargetKind::SessionGraphical)
         .await
         .expect("workbench");
-    pm.install_from_source(
-        Some(space),
-        app_id,
-        vec![
-            GrantedCapability::kernel_srv(KernelContract::PubsubEphemeral).to_key(),
-            "vfs:mount:rw:/data/docs".to_owned(),
-            "vfs:mount:rw:/data/extra".to_owned(),
-        ],
-        vec![],
-        1_000,
-    )
-    .await
-    .expect("install app");
-    let (proc_launched, _) = pm
+    let watcher_proc = pm
         .spawn_instance(
             workbench.pid,
             Some(&space_hex),
-            app_id,
+            "org.example.watcher",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("spawn app");
-    let proc_launched = proc_launched.expect("app launched");
+        .expect("spawn watcher")
+        .0
+        .expect("launched");
 
-    let bus = Arc::new(ServiceBusState::new());
-    let conn = bus
-        .insert(
-            facade.as_ref(),
-            proc_launched.pid,
-            space,
-            app_id.to_owned(),
-            ServiceKind::Pubsub,
+    let watches = VfsWatchRegistry::new();
+    let watcher_ref = pm.process(watcher_proc.pid).expect("watcher proc");
+
+    // 1. Watching an unmounted path is denied.
+    let err = watches
+        .register_watch(
+            &facade,
+            &watcher_ref,
+            &VfsPath::parse(&format!("/spaces/{space_hex}/data/secret/top.md")).expect("p"),
+            false,
         )
-        .expect("conn");
-
-    // 1. Unbound EditDelta publish (no `path`) MUST be rejected!
-    let err = handle_pubsub_call(
-        facade.as_ref(),
-        &pm,
-        &bus,
-        &conn,
-        "publish",
-        &serde_json::json!({ "channel": "collab", "class": "EditDelta", "domainHex": space_hex })
-            .to_string(),
-        Some(b"delta".to_vec()),
-    )
-    .await
-    .expect_err("unbound EditDelta publish must be rejected");
-    assert_eq!(err.code, ClientErrorCode::PermissionDenied);
-
-    // 2. Object-bound EditDelta publish on writable /spaces/<hex>/data/docs/note.md succeeds.
-    let note_vfs_path = format!("/spaces/{space_hex}/data/docs/note.md");
-    handle_pubsub_call(
-        facade.as_ref(),
-        &pm,
-        &bus,
-        &conn,
-        "publish",
-        &serde_json::json!({ "channel": "collab", "class": "EditDelta", "path": note_vfs_path })
-            .to_string(),
-        Some(b"delta".to_vec()),
-    )
-    .await
-    .expect("bound EditDelta publish on writable object succeeds");
-
-    // 3. Subscribe to `/spaces/<hex>/data/docs/note.md`, revoke UNRELATED mount `/data/extra` (bumps revocation epoch),
-    //    call `prune_for_pid`, and verify `/data/docs/note.md` subscription survives with refreshed epoch!
-    handle_pubsub_call(
-        facade.as_ref(),
-        &pm,
-        &bus,
-        &conn,
-        "subscribe",
-        &serde_json::json!({ "channel": "collab", "path": note_vfs_path }).to_string(),
-        None,
-    )
-    .await
-    .expect("subscribe note");
-
-    pm.permissions_revoke_self(
-        proc_launched.pid,
-        &crate::runtime_services::model::PermissionTargetInput::Capability {
-            key: "vfs:mount:rw:/data/extra".to_owned(),
-        },
-    )
-    .await
-    .expect("revoke unrelated /data/extra mount");
-    bus.prune_for_pid(proc_launched.pid, &pm);
-
-    let edit_ev = FabricEvent::EphemeralReceived(EphemeralMessage {
-        domain: space.default_domain(),
-        channel: EphemeralChannel::new("collab").expect("channel"),
-        target: EphemeralTarget::EditDelta {
-            object: note_ref.object,
-        },
-        author: DeviceRef {
-            user: user.user_id(),
-            device: device.device_id(),
-        },
-        payload: EphemeralPayload::new(b"still-alive".to_vec()).expect("payload"),
-    });
-    let delivered = bus.dispatch_fabric_event(&edit_ev, &pm);
-    assert_eq!(
-        delivered.len(),
-        1,
-        "prune_for_pid must refresh mount_revocation_epoch for still-valid bindings"
-    );
-    assert_eq!(
-        delivered[0].binary_payload.as_deref(),
-        Some(b"still-alive".as_slice())
-    );
-
-    // 4. Revoke `/data/docs` too (now ZERO parent mounts remain) ->
-    //    explicit `pubsub.watch({ includeParent: true })` MUST be rejected with PermissionDenied,
-    //    default `watch({})` sets `includeParent: false`, and parent RecordAccepted is NOT delivered!
-    pm.permissions_revoke_self(
-        proc_launched.pid,
-        &crate::runtime_services::model::PermissionTargetInput::Capability {
-            key: "vfs:mount:rw:/data/docs".to_owned(),
-        },
-    )
-    .await
-    .expect("revoke /data/docs mount");
-
-    let app_watch_id = "org.example.watchnomount";
-    let watch_root = VfsPath::parse(&format!("/data/apps/{app_watch_id}")).expect("p");
-    space_backend
-        .mkdir_with_policy(&watch_root, VfsWritePolicy::ManagersOnly)
         .await
-        .expect("mkdir watch app");
+        .expect_err("unmounted path must be denied");
+    assert_eq!(err.code, ClientErrorCode::NotFound);
+
+    // 2. Register file watch, shallow dir watch, recursive dir watch, and lazy non-existent subtree watch.
+    let file_watch = watches
+        .register_watch(
+            &facade,
+            &watcher_ref,
+            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs/note.md")).expect("p"),
+            false,
+        )
+        .await
+        .expect("file watch");
+    let shallow_watch = watches
+        .register_watch(
+            &facade,
+            &watcher_ref,
+            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
+            false,
+        )
+        .await
+        .expect("shallow dir watch");
+    let recursive_watch = watches
+        .register_watch(
+            &facade,
+            &watcher_ref,
+            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs")).expect("p"),
+            true,
+        )
+        .await
+        .expect("recursive dir watch");
+    let lazy_watch = watches
+        .register_watch(
+            &facade,
+            &watcher_ref,
+            &VfsPath::parse(&format!("/spaces/{space_hex}/data/docs/future")).expect("p"),
+            true,
+        )
+        .await
+        .expect("lazy subtree watch");
+
+    let note_ref = space_backend
+        .resolve_object_ref(&VfsPath::parse("/data/docs/note.md").expect("p"))
+        .await
+        .expect("note ref");
+    let deep_ref = space_backend
+        .resolve_object_ref(&VfsPath::parse("/data/docs/sub/deep.md").expect("p"))
+        .await
+        .expect("deep ref");
+    let secret_ref = space_backend
+        .resolve_object_ref(&VfsPath::parse("/data/secret/top.md").expect("p"))
+        .await
+        .expect("secret ref");
+
+    // Secret object triggers ZERO watches.
+    let secret_hits = watches
+        .match_fabric_event(
+            &facade,
+            &pm,
+            &FabricEvent::RecordAccepted {
+                domain: space.default_domain(),
+                object: secret_ref.object,
+                record_id: peer_fabric::RecordId::from_bytes([0x11; 32]),
+            },
+        )
+        .await;
+    assert!(secret_hits.is_empty());
+
+    // Direct child file triggers file + shallow + recursive watches, NOT lazy watch.
+    let note_hits = watches
+        .match_fabric_event(
+            &facade,
+            &pm,
+            &FabricEvent::RecordAccepted {
+                domain: space.default_domain(),
+                object: note_ref.object,
+                record_id: peer_fabric::RecordId::from_bytes([0x12; 32]),
+            },
+        )
+        .await;
+    let note_ids: BTreeSet<String> = note_hits.iter().map(|e| e.watch_id.clone()).collect();
+    assert!(note_ids.contains(&file_watch.watch_id));
+    assert!(note_ids.contains(&shallow_watch.watch_id));
+    assert!(note_ids.contains(&recursive_watch.watch_id));
+    assert!(!note_ids.contains(&lazy_watch.watch_id));
+
+    // Nested grandchild triggers ONLY recursive watch (NOT file or shallow dir watch!).
+    let deep_hits = watches
+        .match_fabric_event(
+            &facade,
+            &pm,
+            &FabricEvent::RecordAccepted {
+                domain: space.default_domain(),
+                object: deep_ref.object,
+                record_id: peer_fabric::RecordId::from_bytes([0x13; 32]),
+            },
+        )
+        .await;
+    let deep_ids: BTreeSet<String> = deep_hits.iter().map(|e| e.watch_id.clone()).collect();
+    assert_eq!(deep_ids.len(), 1);
+    assert!(deep_ids.contains(&recursive_watch.watch_id));
+
+    // Creating `/data/docs/future/new.txt` upgrades the lazy watch on next event!
     space_backend
+        .mkdir(&VfsPath::parse("/data/docs/future").expect("p"))
+        .await
+        .expect("mkdir future");
+    space_backend
+        .write(
+            &VfsPath::parse("/data/docs/future/new.txt").expect("p"),
+            b"ok",
+        )
+        .await
+        .expect("write future file");
+    let future_file_ref = space_backend
+        .resolve_object_ref(&VfsPath::parse("/data/docs/future/new.txt").expect("p"))
+        .await
+        .expect("future ref");
+    let future_hits = watches
+        .match_fabric_event(
+            &facade,
+            &pm,
+            &FabricEvent::RecordAccepted {
+                domain: space.default_domain(),
+                object: future_file_ref.object,
+                record_id: peer_fabric::RecordId::from_bytes([0x14; 32]),
+            },
+        )
+        .await;
+    let future_ids: BTreeSet<String> = future_hits.iter().map(|e| e.watch_id.clone()).collect();
+    assert!(
+        future_ids.contains(&lazy_watch.watch_id),
+        "lazy subtree watch must upgrade once target directory appears"
+    );
+
+    // Honest lagged signal emits `lagged: true` for all valid watches.
+    let lagged = watches.emit_lagged_for_all_valid(&pm);
+    assert_eq!(lagged.len(), 4);
+    assert!(lagged.iter().all(|e| e.lagged));
+
+    // Unwatch removes one watch cleanly.
+    assert!(
+        watches
+            .unwatch(watcher_proc.pid, &file_watch.watch_id)
+            .expect("unwatch")
+    );
+    assert_eq!(watches.emit_lagged_for_all_valid(&pm).len(), 3);
+
+    // Revoking mount immediately suppresses BOTH normal events and lagged signals.
+    pm.permissions_revoke_self(
+        watcher_proc.pid,
+        &PermissionTargetInput::Capability {
+            key: "vfs:mount:ro:/data/docs".to_owned(),
+        },
+    )
+    .await
+    .expect("revoke mount");
+    assert!(
+        watches
+            .match_fabric_event(
+                &facade,
+                &pm,
+                &FabricEvent::RecordAccepted {
+                    domain: space.default_domain(),
+                    object: note_ref.object,
+                    record_id: peer_fabric::RecordId::from_bytes([0x15; 32]),
+                },
+            )
+            .await
+            .is_empty()
+    );
+    assert!(watches.emit_lagged_for_all_valid(&pm).is_empty());
+}
+
+#[tokio::test]
+async fn kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation() {
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(29, 1_760_000_000_000));
+
+    let alice_user = UserIdentity::from_seed([29; 32]);
+    let alice_dev = DeviceIdentity::from_seed(alice_user.user_id(), [129; 32]);
+    let alice_ep = EndpointId::from_bytes([29; 32]);
+    let alice_local = LocalNode::boot_from_store(
+        alice_dev.clone(),
+        hub.register_endpoint(alice_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([209; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot alice");
+    alice_local
+        .apply_user_control(UserControlRecordV1::sign_genesis(
+            &alice_user,
+            UserControlOp::AuthorizeDevice {
+                device: alice_dev.device_id(),
+                hpke_pubkey: alice_dev.hpke_public_key(),
+            },
+        ))
+        .await
+        .expect("auth alice");
+    let alice_fabric = FabricNode::boot(
+        Arc::clone(&alice_local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nonzero"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("alice fabric");
+    let _alice_tasks = alice_fabric.spawn_handlers();
+    let alice_facade: Arc<dyn FabricDataPlane> =
+        Arc::clone(&alice_fabric) as Arc<dyn FabricDataPlane>;
+
+    let bob_user = UserIdentity::from_seed([30; 32]);
+    let bob_dev = DeviceIdentity::from_seed(bob_user.user_id(), [130; 32]);
+    let bob_ep = EndpointId::from_bytes([30; 32]);
+    let bob_local = LocalNode::boot_from_store(
+        bob_dev.clone(),
+        hub.register_endpoint(bob_ep),
+        Arc::new(InMemoryRawStore::new()),
+        Arc::new(InMemoryKey::from_seed([210; 32])),
+        Arc::clone(&env) as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot bob");
+    bob_local
+        .apply_user_control(UserControlRecordV1::sign_genesis(
+            &bob_user,
+            UserControlOp::AuthorizeDevice {
+                device: bob_dev.device_id(),
+                hpke_pubkey: bob_dev.hpke_public_key(),
+            },
+        ))
+        .await
+        .expect("auth bob");
+    let bob_fabric = FabricNode::boot(
+        Arc::clone(&bob_local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nonzero"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("bob fabric");
+    let _bob_tasks = bob_fabric.spawn_handlers();
+    let bob_facade: Arc<dyn FabricDataPlane> = Arc::clone(&bob_fabric) as Arc<dyn FabricDataPlane>;
+
+    // Establish a shared space where Bob is an Editor via real invitation claim + sync.
+    let space = SpaceId::from_bytes([0x77; 32]);
+    let domain = space.default_domain();
+    let alice_os = crate::SpaceOs::new(Arc::clone(&alice_facade));
+    let _space_handle = alice_os
+        .create_space(domain, "StreamSpace", "/space", BTreeMap::new(), [29; 32])
+        .await
+        .expect("create space");
+    let (_, invite_bundle) = alice_fabric
+        .create_invitation(
+            domain,
+            Some(space),
+            GrantableRole::Editor,
+            peer_fabric::GrantAudience::Targeted(bob_user.user_id()),
+            None,
+            Some("StreamSpace".to_owned()),
+        )
+        .await
+        .expect("create bob invite");
+    bob_fabric
+        .claim_invitation(invite_bundle)
+        .await
+        .expect("bob claim invite");
+    bob_fabric
+        .sync_with_peer(alice_ep, domain)
+        .await
+        .expect("bob sync");
+
+    let alice_backend = SpaceVfsBackend::for_space(Arc::clone(&alice_facade), space);
+    alice_backend
         .mkdir_with_policy(
-            &watch_root.join_segment("assets").expect("p"),
+            &VfsPath::parse("/data/apps").expect("p"),
             VfsWritePolicy::ManagersOnly,
         )
         .await
-        .expect("mkdir watch assets");
-    space_backend
+        .expect("mkdir apps");
+    alice_backend
+        .mkdir(&VfsPath::parse("/data/shared").expect("p"))
+        .await
+        .expect("mkdir shared");
+    alice_backend
         .write(
-            &VfsPath::parse(&format!("/data/apps/{app_watch_id}/assets/icon.webp")).expect("p"),
-            TEST_ICON_WEBP,
+            &VfsPath::parse("/data/shared/canvas.bin").expect("p"),
+            b"canvas-v1",
         )
         .await
-        .expect("write icon");
-    space_backend
-        .write(
-            &watch_root.join_segment("package.json").expect("p"),
-            serde_json::json!({
-                "name": app_watch_id,
-                "version": "1.0.0",
-                "spaceApp": {
-                    "schemaVersion": 1,
-                    "displayName": { "en": "WatchNoMount" },
-                    "icon": "assets/icon.webp",
-                    "entry": "index.html",
-                    "capabilities": [{ "id": CAP_SRV_CONNECT, "arguments": { "contracts": [KernelContract::PubsubWatch.as_str()] } }]
-                }
-            })
-            .to_string()
-            .as_bytes(),
+        .expect("write canvas");
+    alice_backend
+        .mkdir_with_policy(
+            &VfsPath::parse("/data/admin").expect("p"),
+            VfsWritePolicy::ManagersOnly,
         )
         .await
-        .expect("write manifest");
-    space_backend
-        .write(
-            &watch_root.join_segment("index.html").expect("p"),
-            b"<html></html>",
+        .expect("mkdir admin");
+    alice_backend
+        .write_with_policy(
+            &VfsPath::parse("/data/admin/policy.bin").expect("p"),
+            b"admin-only",
+            VfsWritePolicy::ManagersOnly,
         )
         .await
-        .expect("write html");
-    pm.install_from_source(
-        Some(space),
-        app_watch_id,
-        vec![GrantedCapability::kernel_srv(KernelContract::PubsubWatch).to_key()],
-        vec![],
-        2_000,
+        .expect("write admin file");
+
+    let alice_pm = make_workbench_pm(&alice_facade).await;
+    let bob_pm = make_workbench_pm(&bob_facade).await;
+    install_test_app(
+        &alice_pm,
+        &alice_backend,
+        space,
+        "org.example.streamer",
+        &[KernelContract::Stream, KernelContract::Pubsub],
+        &[("/data/shared", "rw"), ("/data/admin", "rw")],
     )
-    .await
-    .expect("install watchnomount");
-    let (watch_launched, _) = pm
+    .await;
+    bob_fabric
+        .sync_with_peer(alice_ep, domain)
+        .await
+        .expect("bob sync files & app");
+    bob_pm
+        .install_from_source(
+            Some(space),
+            "org.example.streamer",
+            vec![
+                GrantedCapability::kernel_srv(KernelContract::Stream).to_key(),
+                GrantedCapability::kernel_srv(KernelContract::Pubsub).to_key(),
+                "vfs:mount:rw:/data/shared".to_owned(),
+                "vfs:mount:rw:/data/admin".to_owned(),
+            ],
+            vec![],
+            1_000,
+        )
+        .await
+        .expect("bob install app");
+
+    let space_hex = hex::encode(space.as_bytes());
+    let alice_wb = alice_pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("alice wb");
+    let alice_proc = alice_pm
         .spawn_instance(
-            workbench.pid,
+            alice_wb.pid,
             Some(&space_hex),
-            app_watch_id,
+            "org.example.streamer",
             LaunchOrigin::Launcher,
             None,
             None,
             None,
         )
         .await
-        .expect("spawn watchnomount");
-    let watch_launched = watch_launched.expect("watchnomount launched");
-    let watch_conn = bus
-        .insert(
-            facade.as_ref(),
-            watch_launched.pid,
-            space,
-            app_watch_id.to_owned(),
-            ServiceKind::Pubsub,
+        .expect("alice proc")
+        .0
+        .expect("launched");
+    let bob_wb = bob_pm
+        .spawn_workbench(TargetKind::SessionGraphical)
+        .await
+        .expect("bob wb");
+    let bob_proc = bob_pm
+        .spawn_instance(
+            bob_wb.pid,
+            Some(&space_hex),
+            "org.example.streamer",
+            LaunchOrigin::Launcher,
+            None,
+            None,
+            None,
         )
-        .expect("watch_conn");
+        .await
+        .expect("bob proc")
+        .0
+        .expect("launched");
 
-    let watch_err = handle_pubsub_call(
-        facade.as_ref(),
-        &pm,
-        &bus,
-        &watch_conn,
-        "watch",
-        r#"{"includeParent":true}"#,
+    let alice_bus = Arc::new(ServiceBusState::new());
+    let bob_bus = Arc::new(ServiceBusState::new());
+    let mut alice_events = alice_bus.subscribe_local_events();
+    let mut bob_events = bob_bus.subscribe_local_events();
+
+    let alice_conn = alice_bus
+        .insert(alice_facade.as_ref(), alice_proc.pid, ServiceKind::Stream)
+        .expect("alice stream conn");
+    let bob_conn = bob_bus
+        .insert(bob_facade.as_ref(), bob_proc.pid, ServiceKind::Stream)
+        .expect("bob stream conn");
+    let bob_pubsub_conn = bob_bus
+        .insert(bob_facade.as_ref(), bob_proc.pid, ServiceKind::Pubsub)
+        .expect("bob pubsub conn");
+
+    let canvas_path = format!("/spaces/{space_hex}/data/shared/canvas.bin");
+    let admin_path = format!("/spaces/{space_hex}/data/admin/policy.bin");
+
+    // 1. Editor Bob has RW VFS mount on `/data/admin`, but `policy.bin` is `ManagersOnly` ->
+    //    BOTH `pubsub.publish(mode: "write")` and `stream.open(mode: "write")` MUST fail with PermissionDenied!
+    let pubsub_err = handle_pubsub_call(
+        bob_facade.as_ref(),
+        &bob_pm,
+        &bob_bus,
+        &bob_pubsub_conn,
+        "publish",
+        &serde_json::json!({ "path": admin_path, "channel": "collab", "mode": "write" })
+            .to_string(),
+        Some(b"forged-edit".to_vec()),
+    )
+    .await
+    .expect_err("non-manager Editor must not write-publish to ManagersOnly file");
+    assert_eq!(pubsub_err.code, ClientErrorCode::PermissionDenied);
+    assert!(
+        pubsub_err.message.contains("object write policy"),
+        "service-bus write policy guard must reject before hitting peer-fabric: {}",
+        pubsub_err.message
+    );
+
+    let stream_err = handle_stream_call(
+        bob_facade.as_ref(),
+        &bob_pm,
+        &bob_bus,
+        &bob_conn,
+        "open",
+        &serde_json::json!({
+            "peerEndpointHex": hex::encode(alice_ep.as_bytes()),
+            "path": admin_path,
+            "channel": "sync",
+            "mode": "write"
+        })
+        .to_string(),
         None,
     )
     .await
-    .expect_err("watch(includeParent: true) without parent space mount must fail");
-    assert_eq!(watch_err.code, ClientErrorCode::PermissionDenied);
-
-    let default_watch =
-        handle_pubsub_call(facade.as_ref(), &pm, &bus, &watch_conn, "watch", "{}", None)
-            .await
-            .expect("default watch without includeParent succeeds with includeParent=false");
-    let parsed_resp: Value = serde_json::from_str(&default_watch.result_json).expect("json");
-    assert_eq!(parsed_resp["includeParent"], Value::Bool(false));
-
-    let parent_rec_ev = FabricEvent::RecordAccepted {
-        domain: space.default_domain(),
-        object: note_ref.object,
-        record_id: peer_fabric::RecordId::from_bytes([0xEE; 32]),
-    };
+    .expect_err("non-manager Editor must not open Write stream on ManagersOnly file");
+    assert_eq!(stream_err.code, ClientErrorCode::PermissionDenied);
     assert!(
-        bus.dispatch_fabric_event(&parent_rec_ev, &pm).is_empty(),
-        "PID without parent mounts must NOT receive parent Space RecordAccepted events"
+        stream_err.message.contains("object write policy"),
+        "service-bus write policy guard must reject before dialing peer-fabric: {}",
+        stream_err.message
     );
 
-    let _ = (endpoint, &local, &fabric);
+    // 2. Alice listens on `/data/shared/canvas.bin`; Bob opens a `write` stream and exchanges binary frames!
+    let listen_resp = handle_stream_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &alice_bus,
+        &alice_conn,
+        "listen",
+        &serde_json::json!({ "path": canvas_path, "channel": "sync" }).to_string(),
+        None,
+    )
+    .await
+    .expect("alice listen");
+    let listen_val: Value = serde_json::from_str(&listen_resp.result_json).expect("json");
+    let listener_id = listen_val["listenerId"]
+        .as_str()
+        .expect("listenerId")
+        .to_owned();
+
+    let open_resp = handle_stream_call(
+        bob_facade.as_ref(),
+        &bob_pm,
+        &bob_bus,
+        &bob_conn,
+        "open",
+        &serde_json::json!({
+            "peerEndpointHex": hex::encode(alice_ep.as_bytes()),
+            "path": canvas_path,
+            "channel": "sync",
+            "mode": "write"
+        })
+        .to_string(),
+        None,
+    )
+    .await
+    .expect("bob open stream");
+    let open_val: Value = serde_json::from_str(&open_resp.result_json).expect("json");
+    let bob_stream_id = open_val["streamId"].as_str().expect("streamId").to_owned();
+
+    let incoming_ev = tokio::time::timeout(std::time::Duration::from_secs(3), alice_events.recv())
+        .await
+        .expect("timeout waiting for stream.incoming")
+        .expect("alice event");
+    let incoming_json: Value = serde_json::from_str(&incoming_ev.event_json).expect("json");
+    assert_eq!(incoming_json["kind"], "stream.incoming");
+    assert_eq!(incoming_json["listenerId"], listener_id);
+    assert_eq!(incoming_json["mode"], "write");
+    let alice_stream_id = incoming_json["streamId"]
+        .as_str()
+        .expect("alice streamId")
+        .to_owned();
+
+    // Bob sends binary frame -> Alice receives exact bytes -> Alice acks and replies -> Bob receives!
+    handle_stream_call(
+        bob_facade.as_ref(),
+        &bob_pm,
+        &bob_bus,
+        &bob_conn,
+        "send",
+        &serde_json::json!({ "streamId": bob_stream_id }).to_string(),
+        Some(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+    )
+    .await
+    .expect("bob send");
+
+    let data_ev = tokio::time::timeout(std::time::Duration::from_secs(3), alice_events.recv())
+        .await
+        .expect("timeout waiting for alice data")
+        .expect("alice data ev");
+    let data_json: Value = serde_json::from_str(&data_ev.event_json).expect("json");
+    assert_eq!(data_json["kind"], "stream.data");
+    assert_eq!(data_json["streamId"], alice_stream_id);
+    assert_eq!(
+        data_ev.binary_payload.as_deref(),
+        Some(&[0xDE, 0xAD, 0xBE, 0xEF][..])
+    );
+
+    handle_stream_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &alice_bus,
+        &alice_conn,
+        "ack",
+        &serde_json::json!({ "streamId": alice_stream_id, "frames": 1 }).to_string(),
+        None,
+    )
+    .await
+    .expect("alice ack");
+
+    handle_stream_call(
+        alice_facade.as_ref(),
+        &alice_pm,
+        &alice_bus,
+        &alice_conn,
+        "send",
+        &serde_json::json!({ "streamId": alice_stream_id }).to_string(),
+        Some(b"pong-frame".to_vec()),
+    )
+    .await
+    .expect("alice reply");
+
+    let reply_ev = tokio::time::timeout(std::time::Duration::from_secs(3), bob_events.recv())
+        .await
+        .expect("timeout waiting for bob reply")
+        .expect("bob reply ev");
+    assert_eq!(
+        reply_ev.binary_payload.as_deref(),
+        Some(b"pong-frame".as_slice())
+    );
+
+    // 3. Revoking Bob's `/data/shared` mount + pruning tears down Bob's stream and notifies Alice.
+    bob_pm
+        .permissions_revoke_self(
+            bob_proc.pid,
+            &PermissionTargetInput::Capability {
+                key: "vfs:mount:rw:/data/shared".to_owned(),
+            },
+        )
+        .await
+        .expect("revoke bob mount");
+    let dropped = bob_bus.prune_for_pid(bob_proc.pid, &bob_pm);
+    assert_eq!(
+        dropped.streams.len(),
+        1,
+        "revoked stream handle must be returned for teardown"
+    );
+    release_bus_resources(bob_facade.as_ref(), dropped).await;
+
+    let closed_ev = tokio::time::timeout(std::time::Duration::from_secs(3), alice_events.recv())
+        .await
+        .expect("timeout waiting for stream.closed")
+        .expect("alice closed ev");
+    let closed_json: Value = serde_json::from_str(&closed_ev.event_json).expect("json");
+    assert_eq!(closed_json["kind"], "stream.closed");
+    assert_eq!(closed_json["streamId"], alice_stream_id);
 }
 
 #[tokio::test]
@@ -1124,13 +1524,7 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
     //    but :manage MUST NOT imply :read!
     assert!(pm.ensure_domains_any(manage_only.pid).is_ok());
     let conn_mo = bus
-        .insert(
-            facade.as_ref(),
-            manage_only.pid,
-            space,
-            "org.example.manageonly".to_owned(),
-            ServiceKind::Domains,
-        )
+        .insert(facade.as_ref(), manage_only.pid, ServiceKind::Domains)
         .expect("conn_mo");
 
     assert_eq!(
@@ -1214,22 +1608,10 @@ async fn domains_service_strict_tag_isolation_and_fail_fast_create_child() {
 
     // 2. Alpha creates a child domain; Beta MUST NOT see or mutate it on ANY domains@1 method!
     let conn_alpha = bus
-        .insert(
-            facade.as_ref(),
-            alpha.pid,
-            space,
-            "org.example.appalpha".to_owned(),
-            ServiceKind::Domains,
-        )
+        .insert(facade.as_ref(), alpha.pid, ServiceKind::Domains)
         .expect("conn_alpha");
     let conn_beta = bus
-        .insert(
-            facade.as_ref(),
-            beta.pid,
-            space,
-            "org.example.appbeta".to_owned(),
-            ServiceKind::Domains,
-        )
+        .insert(facade.as_ref(), beta.pid, ServiceKind::Domains)
         .expect("conn_beta");
 
     // Spoofed/unknown `appTag` input must be rejected at deserialization (`deny_unknown_fields`).

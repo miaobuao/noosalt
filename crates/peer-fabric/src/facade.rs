@@ -449,6 +449,13 @@ pub trait FabricDataPlane: Send + Sync {
         })
     }
 
+    fn can_user_edit_object(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        user: UserId,
+    ) -> FabricFuture<'_, Result<bool, FabricError>>;
+
     // ── Blobs ──
     fn begin_blob_write(
         &self,

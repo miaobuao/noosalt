@@ -816,11 +816,7 @@ impl FabricNode {
             }
         };
         let send_res = self
-            .send_frame_timed_ms(
-                stream.as_ref(),
-                Bytes::from(resp.to_canonical_bytes()),
-                crate::engine::PREAMBLE_TIMEOUT_MS,
-            )
+            .send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
             .await;
         if send_res.is_ok()
             && let Some(guard) = delivery_guard.as_mut()
@@ -829,6 +825,7 @@ impl FabricNode {
         }
         drop(delivery_guard);
         send_res?;
+        self.drain_before_conn_close(stream.as_ref()).await;
         stream.close().await;
         Ok(())
     }
@@ -899,6 +896,7 @@ impl FabricNode {
                 .await?;
             }
         }
+        self.drain_before_conn_close(stream.as_ref()).await;
         stream.close().await;
         Ok(())
     }
@@ -1070,6 +1068,7 @@ impl FabricNode {
                     crate::engine::PREAMBLE_TIMEOUT_MS,
                 )
                 .await;
+            self.drain_before_conn_close(stream.as_ref()).await;
             stream.close().await;
             return Ok(());
         };
@@ -1104,6 +1103,7 @@ impl FabricNode {
                     crate::engine::PREAMBLE_TIMEOUT_MS,
                 )
                 .await;
+            self.drain_before_conn_close(stream.as_ref()).await;
             stream.close().await;
             return Ok(());
         }
@@ -1124,6 +1124,7 @@ impl FabricNode {
                     crate::engine::PREAMBLE_TIMEOUT_MS,
                 )
                 .await;
+            self.drain_before_conn_close(stream.as_ref()).await;
             stream.close().await;
             return Ok(());
         }
@@ -1133,17 +1134,10 @@ impl FabricNode {
             nonce,
             existing_user_controls: existing,
         };
-        self.send_frame_timed_ms(
-            stream.as_ref(),
-            Bytes::from(ch.to_canonical_bytes()),
-            crate::engine::PREAMBLE_TIMEOUT_MS,
-        )
-        .await?;
+        self.send_frame_timed(stream.as_ref(), Bytes::from(ch.to_canonical_bytes()))
+            .await?;
 
-        let Some(prove_bytes) = self
-            .recv_frame_timed_ms(stream.as_ref(), crate::engine::PREAMBLE_TIMEOUT_MS)
-            .await?
-        else {
+        let Some(prove_bytes) = self.recv_frame_timed(stream.as_ref()).await? else {
             return Ok(());
         };
         let prove_req =
@@ -1233,6 +1227,7 @@ impl FabricNode {
         };
         self.send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
             .await?;
+        self.drain_before_conn_close(stream.as_ref()).await;
         stream.close().await;
         Ok(())
     }
@@ -1419,13 +1414,21 @@ impl FabricNode {
             };
             let approver_ep = *approver_endpoint;
             let seed_copy = device_seed.clone();
-            if stream
+            let resp_opt = if stream
                 .send_frame(Bytes::from(req.to_canonical_bytes()))
                 .await
                 .is_ok()
                 && let Ok(Some(resp_bytes)) = stream.recv_frame().await
-                && let Ok(resp) = PairingWireResp::from_canonical_bytes(&resp_bytes)
             {
+                PairingWireResp::from_canonical_bytes(&resp_bytes).ok()
+            } else {
+                None
+            };
+            // Close the one-shot ceremony connection immediately so the approver's drain
+            // completes right away and no extra QUIC connection lingers during domain sync.
+            stream.close().await;
+            conn.close().await;
+            if let Some(resp) = resp_opt {
                 let mut changed = false;
                 match resp {
                     PairingWireResp::Pending => {}
@@ -1456,8 +1459,6 @@ impl FabricNode {
                     let _ = self.events_tx.send(FabricEvent::PairingUpdated);
                 }
             }
-            stream.close().await;
-            conn.close().await;
         }
         Ok(Some(entry.snapshot()))
     }
@@ -1689,10 +1690,12 @@ impl FabricNode {
                             }
                         }
                     }
+                    // Close the one-shot ceremony connection immediately once all pages are read
+                    // so the issuer's drain completes right away before we open a Session for sync.
+                    stream.close().await;
+                    conn.close().await;
                     if stream_rejected {
                         phase = InvitationClaimPhase::Rejected;
-                        stream.close().await;
-                        conn.close().await;
                         break;
                     }
                     if got_admitted {
@@ -1705,8 +1708,6 @@ impl FabricNode {
                                 .any(|dc| dc.domain != bundle.invitation.domain)
                         {
                             phase = InvitationClaimPhase::Rejected;
-                            stream.close().await;
-                            conn.close().await;
                             break;
                         }
                         let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
@@ -1717,8 +1718,6 @@ impl FabricNode {
                             &domain_controls,
                         ) else {
                             phase = InvitationClaimPhase::Rejected;
-                            stream.close().await;
-                            conn.close().await;
                             break;
                         };
                         let mut retired_candidates = Vec::new();
@@ -1753,8 +1752,6 @@ impl FabricNode {
                             .is_none()
                         {
                             phase = InvitationClaimPhase::Rejected;
-                            stream.close().await;
-                            conn.close().await;
                             break;
                         }
                         for (cid, sec) in phase_secrets {
@@ -1774,13 +1771,12 @@ impl FabricNode {
                         )]
                         let _ = self.sync_with_peer(target, bundle.invitation.domain).await;
                         phase = InvitationClaimPhase::Admitted;
-                        stream.close().await;
-                        conn.close().await;
                         break;
                     }
+                } else {
+                    stream.close().await;
+                    conn.close().await;
                 }
-                stream.close().await;
-                conn.close().await;
             }
         }
 
@@ -1858,6 +1854,8 @@ impl FabricNode {
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?
         else {
+            stream.close().await;
+            conn.close().await;
             return Err(FabricError::Transport(
                 "recovery stream closed early".into(),
             ));
@@ -1868,6 +1866,7 @@ impl FabricNode {
         } = RecoveryWireResp::from_canonical_bytes(&ch_bytes).map_err(KernelError::from)?
         else {
             stream.close().await;
+            conn.close().await;
             return Err(FabricError::Unauthorized);
         };
 
@@ -1879,6 +1878,7 @@ impl FabricNode {
                 .any(|uc| uc.user != user_identity.user_id())
         {
             stream.close().await;
+            conn.close().await;
             return Err(FabricError::Unauthorized);
         }
         let mut verified_uc_state = UserControlState::default();

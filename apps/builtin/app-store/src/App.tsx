@@ -1,6 +1,7 @@
 import {
   For,
   Show,
+  createEffect,
   createMemo,
   createSignal,
   onCleanup,
@@ -452,9 +453,7 @@ export function App() {
   }
 
   onMount(() => {
-    const offSpace = spacekernel.onSpaceChange(() => {
-      refreshAll().catch(() => {});
-    });
+    const watchAbort = new AbortController();
     const offSpaces = spacekernel.spaces.subscribe((next) => {
       setSpaces(next);
       refreshAll().catch(() => {});
@@ -482,15 +481,45 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
 
     onCleanup(() => {
+      watchAbort.abort();
       window.removeEventListener("keydown", onKeyDown);
-      offSpace();
       offSpaces();
       offPkg();
     });
 
-    spacekernel.ready().then(() => {
+    spacekernel.ready().then((readyMeta) => {
       refreshAll().catch(() => {});
+      const personalHex = (readyMeta?.personalSpaceHex ?? spacekernel.info().personalSpaceHex ?? "").trim();
+      if (personalHex) {
+        void spacekernel.vfs
+          .watch(
+            `/spaces/${personalHex}/data/.config/app-store`,
+            () => {
+              refreshAll().catch(() => {});
+            },
+            { recursive: true, signal: watchAbort.signal },
+          )
+          .catch(() => {});
+      }
     });
+  });
+
+  createEffect(() => {
+    const list = spaces();
+    if (list.length === 0) return;
+    const ac = new AbortController();
+    for (const sp of list) {
+      void spacekernel.vfs
+        .watch(
+          `/spaces/${sp.spaceHex}/data/apps`,
+          () => {
+            refreshAll().catch(() => {});
+          },
+          { recursive: true, signal: ac.signal },
+        )
+        .catch(() => {});
+    }
+    onCleanup(() => ac.abort());
   });
 
   async function handlePublishToSpace(

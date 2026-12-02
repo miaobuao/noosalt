@@ -1348,7 +1348,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
     let backend_a = SpaceVfsBackend::for_space(Arc::clone(&h.facade), space_a);
 
     let pkg_manage_key = GrantedCapability::kernel_srv(KernelContract::PkgManage).to_key();
-    let pubsub_watch_key = GrantedCapability::kernel_srv(KernelContract::PubsubWatch).to_key();
+    let pubsub_key = GrantedCapability::kernel_srv(KernelContract::Pubsub).to_key();
 
     let app_id = "org.example.scope";
     let manifest = serde_json::json!({
@@ -1369,7 +1369,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
                             "id": CAP_SRV_CONNECT,
                             "arguments": {
                                 "contracts": [
-                                    KernelContract::PubsubWatch.as_str(),
+                                    KernelContract::Pubsub.as_str(),
                                     KernelContract::PkgManage.as_str()
                                 ]
                             },
@@ -1392,7 +1392,7 @@ async fn privileged_contract_binding_lock_and_source_hash_verification() {
         h.pm.install_from_source(
             Some(space_a),
             app_id,
-            vec![pubsub_watch_key, pkg_manage_key.clone()],
+            vec![pubsub_key, pkg_manage_key.clone()],
             vec![],
             1_000,
         )

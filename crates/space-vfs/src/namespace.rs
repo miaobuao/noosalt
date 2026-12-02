@@ -40,12 +40,14 @@ struct MountEntry {
     backend: Arc<dyn VfsBackend>,
     writable: bool,
     label: String,
+    generation: u64,
 }
 
 #[derive(Clone)]
 struct OpenHandle {
     path: VfsPath,
     mount_point: VfsPath,
+    mount_generation: u64,
     writable: bool,
 }
 
@@ -67,6 +69,7 @@ pub struct Namespace {
     mounts: RwLock<BTreeMap<VfsPath, MountEntry>>,
     handles: Mutex<BTreeMap<HandleId, OpenHandle>>,
     next_handle: AtomicU64,
+    next_mount_generation: AtomicU64,
     mount_revocation_epoch: AtomicU64,
 }
 
@@ -83,6 +86,7 @@ impl Namespace {
             mounts: RwLock::new(BTreeMap::new()),
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            next_mount_generation: AtomicU64::new(1),
             mount_revocation_epoch: AtomicU64::new(1),
         }
     }
@@ -107,18 +111,23 @@ impl Namespace {
     /// `bind`/`unbind` or `invalidate` calls on the child do not mutate the parent.
     pub fn fork(&self) -> Result<Self, VfsError> {
         self.ensure_valid()?;
+        let mut next_gen = 1u64;
         let snapshot: BTreeMap<VfsPath, MountEntry> = self
             .mounts
             .read()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?
             .iter()
-            .map(|(mp, entry)| (mp.clone(), entry.clone()))
+            .map(|(mp, entry)| {
+                next_gen = next_gen.max(entry.generation.saturating_add(1));
+                (mp.clone(), entry.clone())
+            })
             .collect();
         Ok(Self {
             invalidated: AtomicBool::new(false),
             mounts: RwLock::new(snapshot),
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            next_mount_generation: AtomicU64::new(next_gen),
             mount_revocation_epoch: AtomicU64::new(1),
         })
     }
@@ -173,23 +182,55 @@ impl Namespace {
                             backend: stored,
                             writable: entry.writable,
                             label: entry.label.clone(),
+                            generation: entry.generation,
                         },
                     );
                 }
             }
         }
 
+        let next_gen = scoped
+            .values()
+            .map(|e| e.generation.saturating_add(1))
+            .max()
+            .unwrap_or(1);
         Ok(Self {
             invalidated: AtomicBool::new(false),
             mounts: RwLock::new(scoped),
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            next_mount_generation: AtomicU64::new(next_gen),
             mount_revocation_epoch: AtomicU64::new(1),
         })
     }
 
     pub fn mount_revocation_epoch(&self) -> u64 {
         self.mount_revocation_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Returns `(mount_point, mount_generation, writable)` for the longest-prefix mount currently
+    /// covering `path`, or `None` if the namespace is invalidated or `path` is unmounted.
+    ///
+    /// Because each `bind()` assigns a strictly monotonic per-mount `generation`, mounting an
+    /// unrelated sibling path preserves existing mount generations while unbinding, downgrading,
+    /// replacing, or shadowing a path changes its `(mount_point, generation, writable)` tuple.
+    pub fn mount_generation_at(&self, path: &VfsPath) -> Option<(VfsPath, u64, bool)> {
+        if self.is_invalidated() {
+            return None;
+        }
+        let mounts = self.mounts.read().ok()?;
+        let mut best: Option<(&VfsPath, &MountEntry)> = None;
+        for (mp, entry) in mounts.iter() {
+            if path.strip_prefix(mp).is_some() {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(prev_mp, _)| mp.as_str().len() >= prev_mp.as_str().len());
+                if replace {
+                    best = Some((mp, entry));
+                }
+            }
+        }
+        best.map(|(mp, entry)| (mp.clone(), entry.generation, entry.writable))
     }
 
     fn ensure_valid(&self) -> Result<(), VfsError> {
@@ -217,6 +258,7 @@ impl Namespace {
             .mounts
             .write()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+        let generation = self.next_mount_generation.fetch_add(1, Ordering::SeqCst);
         let replaced = mounts
             .insert(
                 mount_point.clone(),
@@ -224,6 +266,7 @@ impl Namespace {
                     backend: stored_backend,
                     writable,
                     label: label.into(),
+                    generation,
                 },
             )
             .is_some();
@@ -725,27 +768,38 @@ impl Namespace {
         }
     }
 
-    fn resolve_mount_point(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
-        match self.resolve(path)? {
-            ResolvedTarget::Mounted { mount_point, .. } => Ok(mount_point),
-            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+    fn verify_handle_mount(
+        &self,
+        path: &VfsPath,
+        mount_point: &VfsPath,
+        mount_generation: u64,
+        require_writable: bool,
+    ) -> Result<(), VfsError> {
+        let Some((cur_mp, cur_gen, cur_writable)) = self.mount_generation_at(path) else {
+            return Err(VfsError::NotFound);
+        };
+        if &cur_mp != mount_point || cur_gen != mount_generation {
+            return Err(VfsError::NotFound);
         }
+        if require_writable && !cur_writable {
+            return Err(VfsError::ReadOnly);
+        }
+        Ok(())
     }
 
     pub async fn open(&self, path: &VfsPath, writable: bool) -> Result<HandleId, VfsError> {
-        let mount_point = self.resolve_mount_point(path)?;
+        self.ensure_valid()?;
+        let (mount_point, mount_generation, mount_writable) =
+            self.mount_generation_at(path).ok_or(VfsError::NotFound)?;
+        if writable && !mount_writable {
+            return Err(VfsError::ReadOnly);
+        }
         let st = self.stat(path).await?;
         if writable && st.readonly {
             return Err(VfsError::ReadOnly);
         }
-        // Re-verify the mount remained bound at the same mount point across the async stat call.
-        let current_mount = self.resolve_mount_point(path).map_err(|e| match e {
-            VfsError::IsADirectory => VfsError::NotFound,
-            other => other,
-        })?;
-        if current_mount != mount_point {
-            return Err(VfsError::NotFound);
-        }
+        // Re-verify the exact mount generation remained bound across the async stat call.
+        self.verify_handle_mount(path, &mount_point, mount_generation, writable)?;
         let raw_id = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let id = HandleId::new(raw_id)
             .ok_or_else(|| VfsError::Backend("handle id counter exhausted".into()))?;
@@ -758,6 +812,7 @@ impl Namespace {
             OpenHandle {
                 path: path.clone(),
                 mount_point,
+                mount_generation,
                 writable,
             },
         );
@@ -766,17 +821,19 @@ impl Namespace {
 
     pub async fn read_handle(&self, handle: HandleId) -> Result<Vec<u8>, VfsError> {
         self.ensure_valid()?;
-        let (path, mount_point) = {
+        let (path, mount_point, mount_generation) = {
             let handles = self
                 .handles
                 .lock()
                 .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
             let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
-            (entry.path.clone(), entry.mount_point.clone())
+            (
+                entry.path.clone(),
+                entry.mount_point.clone(),
+                entry.mount_generation,
+            )
         };
-        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
-            return Err(VfsError::NotFound);
-        }
+        self.verify_handle_mount(&path, &mount_point, mount_generation, false)?;
         self.read(&path).await
     }
 
@@ -787,23 +844,7 @@ impl Namespace {
         len: u64,
     ) -> Result<VfsReadChunk, VfsError> {
         self.ensure_valid()?;
-        let (path, mount_point) = {
-            let handles = self
-                .handles
-                .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
-            (entry.path.clone(), entry.mount_point.clone())
-        };
-        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
-            return Err(VfsError::NotFound);
-        }
-        self.read_range(&path, offset, len).await
-    }
-
-    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
-        self.ensure_valid()?;
-        let (path, mount_point, writable) = {
+        let (path, mount_point, mount_generation) = {
             let handles = self
                 .handles
                 .lock()
@@ -812,15 +853,32 @@ impl Namespace {
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
+                entry.mount_generation,
+            )
+        };
+        self.verify_handle_mount(&path, &mount_point, mount_generation, false)?;
+        self.read_range(&path, offset, len).await
+    }
+
+    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
+        self.ensure_valid()?;
+        let (path, mount_point, mount_generation, writable) = {
+            let handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+            (
+                entry.path.clone(),
+                entry.mount_point.clone(),
+                entry.mount_generation,
                 entry.writable,
             )
         };
         if !writable {
             return Err(VfsError::ReadOnly);
         }
-        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
-            return Err(VfsError::NotFound);
-        }
+        self.verify_handle_mount(&path, &mount_point, mount_generation, true)?;
         self.write(&path, data).await
     }
 
@@ -831,7 +889,7 @@ impl Namespace {
         expected_version_hex: Option<&str>,
     ) -> Result<Option<String>, VfsError> {
         self.ensure_valid()?;
-        let (path, mount_point, writable) = {
+        let (path, mount_point, mount_generation, writable) = {
             let handles = self
                 .handles
                 .lock()
@@ -840,15 +898,14 @@ impl Namespace {
             (
                 entry.path.clone(),
                 entry.mount_point.clone(),
+                entry.mount_generation,
                 entry.writable,
             )
         };
         if !writable {
             return Err(VfsError::ReadOnly);
         }
-        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
-            return Err(VfsError::NotFound);
-        }
+        self.verify_handle_mount(&path, &mount_point, mount_generation, true)?;
         self.write_cas(&path, data, expected_version_hex).await
     }
 

@@ -218,11 +218,57 @@ enum ResolvedOpenHandle {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EphemeralObjectBinding {
-    pub domain: AccessDomainId,
-    pub object: ObjectId,
-    pub expected_space_path: Option<VfsPath>,
-    pub mount_revocation_epoch: u64,
+pub enum VfsAnchorTarget {
+    /// Concrete Space object (`File`, `Dir`, or `AppendLog`) plus any concurrent offline sibling
+    /// objects sharing the same VFS path.
+    SpaceObject {
+        domain: AccessDomainId,
+        object: ObjectId,
+        siblings: Vec<ObjectId>,
+        kind: crate::projectors::NodeKind,
+    },
+    /// Readable Space mount subtree whose target path does not yet exist or is a pending lazy
+    /// subtree (supported for `vfs.watch`).
+    SpaceSubtree {
+        domain: AccessDomainId,
+        space_path: VfsPath,
+    },
+}
+
+/// Unified VFS path anchor shared by `vfs.watch`, path-anchored `kernel.pubsub@1`, and
+/// `kernel.stream@1`. Bound to a single per-mount `(mount_point, mount_generation)` so unrelated
+/// mount additions never cause false invalidation while unmount, downgrade, replacement, shadowing,
+/// or session invalidation invalidates the anchor immediately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsPathAnchor {
+    pub vfs_path: VfsPath,
+    pub mount_point: VfsPath,
+    pub mount_generation: u64,
+    pub require_writable: bool,
+    pub target: VfsAnchorTarget,
+}
+
+impl VfsPathAnchor {
+    pub const fn domain(&self) -> AccessDomainId {
+        match &self.target {
+            VfsAnchorTarget::SpaceObject { domain, .. }
+            | VfsAnchorTarget::SpaceSubtree { domain, .. } => *domain,
+        }
+    }
+
+    pub const fn primary_object(&self) -> Option<ObjectId> {
+        match &self.target {
+            VfsAnchorTarget::SpaceObject { object, .. } => Some(*object),
+            VfsAnchorTarget::SpaceSubtree { .. } => None,
+        }
+    }
+
+    pub fn object_ids(&self) -> &[ObjectId] {
+        match &self.target {
+            VfsAnchorTarget::SpaceObject { siblings, .. } => siblings.as_slice(),
+            VfsAnchorTarget::SpaceSubtree { .. } => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

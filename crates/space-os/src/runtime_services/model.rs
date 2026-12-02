@@ -513,10 +513,29 @@ pub struct ServiceEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VfsWatchInfo {
+    pub watch_id: String,
+    pub path: String,
+    pub recursive: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VfsWatchEvent {
+    pub pid: u64,
+    pub watch_id: String,
+    pub path: String,
+    pub lagged: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WatchBatch {
     pub events: Vec<WatchEvent>,
     pub service_events: Vec<ServiceEvent>,
     pub service_directives: Vec<ServiceBusDirective>,
+    #[serde(default)]
+    pub vfs_watch_events: Vec<VfsWatchEvent>,
     pub next_cursor: u64,
     pub lagged: bool,
     pub fault: Option<ClientError>,

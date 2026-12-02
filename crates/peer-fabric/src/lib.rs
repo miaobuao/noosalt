@@ -29,7 +29,10 @@ pub mod obligations;
 pub mod sync;
 pub mod wire;
 
-pub use direct::{DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec};
+pub use direct::{
+    DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
+    DirectStreamUnregister,
+};
 
 pub use drop::{
     CustodianCoverage, DEFAULT_DROP_DISK_FLOOR_BYTES, DEFAULT_DROP_TTL_MS, DropBucketId,

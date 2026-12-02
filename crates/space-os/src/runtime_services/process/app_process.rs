@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use peer_fabric::{AccessDomainId, BlobCompressionPolicy, ObjectId, SpaceId};
+use peer_fabric::{AccessDomainId, BlobCompressionPolicy, SpaceId};
 use space_vfs::{
     HandleId, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
     SubtreeBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
@@ -12,9 +12,9 @@ use space_vfs::{
 
 use super::{
     BindFileSource, BindSingleFileParams, BoundOpenFile, BoundOpenSource, BoundSpaceMount,
-    EphemeralObjectBinding, NamespaceReadBridge, OpenTargetInfo, ProcessKind,
-    ProcessStreamingWriteTarget, ResolvedCallerSource, ResolvedOpenHandle,
-    ResolvedSpaceMountWithEpoch,
+    NamespaceReadBridge, OpenTargetInfo, ProcessKind, ProcessStreamingWriteTarget,
+    ResolvedCallerSource, ResolvedOpenHandle, ResolvedSpaceMountWithEpoch, VfsAnchorTarget,
+    VfsPathAnchor,
 };
 use crate::projectors::NodeKind;
 use crate::runtime_services::grants::{HandleGrant, SpaceBinding, SubjectKey};
@@ -293,84 +293,124 @@ impl AppProcess {
             .map(|(backend, path, _)| (backend, path))
     }
 
-    pub async fn resolve_ephemeral_binding(
+    /// Resolves any authorized Space VFS path — mounted Space files/dirs/logs, mounted child
+    /// domains, `/open/<fileHandle>`, or `/open/<dirHandle>[/subpath]` — into a unified
+    /// [`VfsPathAnchor`] bound to its exact per-mount `(mount_point, mount_generation)`.
+    ///
+    /// When `allow_missing_subtree` is `true` (used by `vfs.watch`), paths inside a valid Space
+    /// mount that do not yet exist locally or await lazy subtree sync resolve to
+    /// `VfsAnchorTarget::SpaceSubtree`.
+    pub async fn resolve_path_anchor(
         &self,
         vfs_path: &VfsPath,
         require_writable: bool,
-    ) -> Result<EphemeralObjectBinding, VfsError> {
+        allow_missing_subtree: bool,
+    ) -> Result<VfsPathAnchor, VfsError> {
         if self.namespace.is_invalidated() {
             return Err(VfsError::SessionInvalidated);
         }
+        let (mount_point, mount_generation, mount_writable) = self
+            .namespace
+            .mount_generation_at(vfs_path)
+            .ok_or(VfsError::NotFound)?;
+        if require_writable && !mount_writable {
+            return Err(VfsError::ReadOnly);
+        }
+
+        // 1. Check single-file open handles (`/open/<handle_id>/<name>`, or `/open/<handle_id>` for RO watches).
         {
             let handles = self
                 .open_handles
                 .read()
                 .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
-            let epoch = self.namespace.mount_revocation_epoch();
             for h in handles.iter() {
-                if &h.file_vfs_path == vfs_path {
+                let exact_file = &h.file_vfs_path == vfs_path;
+                let handle_root_watch = !require_writable
+                    && allow_missing_subtree
+                    && h.file_vfs_path.parent().as_ref() == Some(vfs_path);
+                if exact_file || handle_root_watch {
                     if require_writable && !h.target_info.writable {
                         return Err(VfsError::ReadOnly);
                     }
-                    return match &h.source {
-                        BoundOpenSource::Space { resource, .. } => Ok(EphemeralObjectBinding {
-                            domain: resource.domain(),
-                            object: resource.object(),
-                            expected_space_path: None,
-                            mount_revocation_epoch: epoch,
-                        }),
-                        BoundOpenSource::NonSpace => Err(VfsError::PermissionDenied),
+                    let anchor = match &h.source {
+                        BoundOpenSource::Space { resource, .. } => {
+                            let obj = resource.object();
+                            VfsPathAnchor {
+                                vfs_path: vfs_path.clone(),
+                                mount_point,
+                                mount_generation,
+                                require_writable,
+                                target: VfsAnchorTarget::SpaceObject {
+                                    domain: resource.domain(),
+                                    object: obj,
+                                    siblings: vec![obj],
+                                    kind: NodeKind::File,
+                                },
+                            }
+                        }
+                        BoundOpenSource::NonSpace => return Err(VfsError::PermissionDenied),
                     };
+                    if !self.is_anchor_valid(&anchor) {
+                        return Err(VfsError::NotFound);
+                    }
+                    return Ok(anchor);
                 }
             }
         }
-        let (space_backend, space_path, mount_revocation_epoch) =
-            self.resolve_space_mount_with_epoch(vfs_path, require_writable)?;
-        let resolved = space_backend.resolve_object_ref(&space_path).await?;
-        if resolved.kind == NodeKind::Dir {
-            return Err(VfsError::IsADirectory);
+
+        // 2. Resolve any mounted Space path (`/spaces/*`, `/domains/*`, `/open/<dirHandle>/*`).
+        let (space_backend, space_path) = self.resolve_space_mount(vfs_path, require_writable)?;
+        let anchor = match space_backend
+            .resolve_object_refs_with_siblings(&space_path)
+            .await
+        {
+            Ok((primary, siblings)) => VfsPathAnchor {
+                vfs_path: vfs_path.clone(),
+                mount_point,
+                mount_generation,
+                require_writable,
+                target: VfsAnchorTarget::SpaceObject {
+                    domain: primary.domain,
+                    object: primary.object,
+                    siblings,
+                    kind: primary.kind,
+                },
+            },
+            Err(VfsError::NotFound | VfsError::MissingObject) if allow_missing_subtree => {
+                VfsPathAnchor {
+                    vfs_path: vfs_path.clone(),
+                    mount_point,
+                    mount_generation,
+                    require_writable,
+                    target: VfsAnchorTarget::SpaceSubtree {
+                        domain: space_backend.domain(),
+                        space_path,
+                    },
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        if !self.is_anchor_valid(&anchor) {
+            return Err(VfsError::NotFound);
         }
-        Ok(EphemeralObjectBinding {
-            domain: resolved.domain,
-            object: resolved.object,
-            expected_space_path: Some(space_path),
-            mount_revocation_epoch,
-        })
+        Ok(anchor)
     }
 
-    pub fn verify_ephemeral_binding_with_epoch(
-        &self,
-        vfs_path: &VfsPath,
-        expected_space_path: Option<&VfsPath>,
-        expected_domain: AccessDomainId,
-        expected_object: ObjectId,
-    ) -> Option<u64> {
+    /// O(1) per-mount liveness check: returns `true` iff this process's namespace is still valid
+    /// and `anchor.vfs_path` still resolves to the exact same `(mount_point, mount_generation)`
+    /// with sufficient writability.
+    pub fn is_anchor_valid(&self, anchor: &VfsPathAnchor) -> bool {
         if self.namespace.is_invalidated() {
-            return None;
+            return false;
         }
-        match expected_space_path {
-            None => {
-                let handles = self.open_handles.read().ok()?;
-                let epoch = self.namespace.mount_revocation_epoch();
-                handles
-                    .iter()
-                    .any(|h| {
-                        &h.file_vfs_path == vfs_path
-                            && matches!(
-                                &h.source,
-                                BoundOpenSource::Space { resource, .. }
-                                if resource.domain() == expected_domain && resource.object() == expected_object
-                            )
-                    })
-                    .then_some(epoch)
-            }
-            Some(exp_space_path) => self
-                .resolve_space_mount_with_epoch(vfs_path, false)
-                .ok()
-                .and_then(|(sb, cur, epoch)| {
-                    (sb.domain() == expected_domain && &cur == exp_space_path).then_some(epoch)
-                }),
-        }
+        let Some((cur_mp, cur_gen, cur_writable)) =
+            self.namespace.mount_generation_at(&anchor.vfs_path)
+        else {
+            return false;
+        };
+        cur_mp == anchor.mount_point
+            && cur_gen == anchor.mount_generation
+            && (!anchor.require_writable || cur_writable)
     }
 
     pub(super) fn resolve_caller_source(

@@ -27,6 +27,7 @@ pub mod space_meta;
 pub mod storage;
 pub mod streaming;
 pub mod sys_tree;
+pub mod vfs_watch;
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1010,17 +1010,17 @@ impl ProcessManager {
         }
     }
 
-    pub fn ensure_pubsub_watch(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_pubsub(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_kernel_contract(KernelContract::PubsubWatch) {
+        if !proc_ref.has_kernel_contract(KernelContract::Pubsub) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)
     }
 
-    pub fn ensure_pubsub_ephemeral(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+    pub fn ensure_stream(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
         let proc_ref = self.process(pid)?;
-        if !proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral) {
+        if !proc_ref.has_kernel_contract(KernelContract::Stream) {
             return Err(VfsError::PermissionDenied);
         }
         Ok(proc_ref)

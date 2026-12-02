@@ -1293,9 +1293,6 @@ export function App() {
     window.addEventListener("blur", resetDragState);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    const offSpace = spacekernel.onSpaceChange(() => {
-      void refreshVolumesAndPlaces().then(() => refreshDir());
-    });
     const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       setSpaces(nextSpaces);
       void refreshVolumesAndPlaces().then(() => refreshDir());
@@ -1317,7 +1314,6 @@ export function App() {
       clearDismissTimer();
       cancelActiveUpload();
       activeTransferAbort?.abort();
-      offSpace();
       offSpacesList();
       offHost();
       prefsSaver.dispose();
@@ -1334,6 +1330,22 @@ export function App() {
       await refreshVolumesAndPlaces();
       await refreshDir();
     });
+  });
+
+  createEffect(() => {
+    const dir = cwd();
+    if (!dir || (!dir.startsWith("/spaces/") && !dir.startsWith("/open/"))) return;
+    const ac = new AbortController();
+    void spacekernel.vfs
+      .watch(
+        dir,
+        () => {
+          void refreshDir();
+        },
+        { recursive: false, signal: ac.signal },
+      )
+      .catch(() => {});
+    onCleanup(() => ac.abort());
   });
 
   const hasRawEntries = () => entries().length > 0;

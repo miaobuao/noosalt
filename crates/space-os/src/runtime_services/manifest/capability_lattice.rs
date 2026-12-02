@@ -9,7 +9,6 @@ use super::{
     CAP_IO_HTTP, CAP_IO_MEDIA, CAP_IO_SHELL, CAP_SRV_CONNECT, CAP_VFS_LOCAL, CAP_VFS_MOUNT,
 };
 
-const MAX_EVENT_TOPIC_LEN: usize = 128;
 const MAX_PACKAGE_ID_LEN: usize = 128;
 const MAX_CONTRACT_ID_LEN: usize = 128;
 
@@ -195,8 +194,8 @@ pub enum KernelContract {
     DomainsRead,
     DomainsAllRead,
     DomainsGovernance,
-    PubsubWatch,
-    PubsubEphemeral,
+    Pubsub,
+    Stream,
     PkgRead,
     PkgManage,
     SpacesRead,
@@ -222,8 +221,8 @@ impl KernelContract {
         Self::DomainsRead,
         Self::DomainsAllRead,
         Self::DomainsGovernance,
-        Self::PubsubWatch,
-        Self::PubsubEphemeral,
+        Self::Pubsub,
+        Self::Stream,
         Self::PkgRead,
         Self::PkgManage,
         Self::SpacesRead,
@@ -249,8 +248,8 @@ impl KernelContract {
             "kernel.domains.read@1" => Some(Self::DomainsRead),
             "kernel.domains.all.read@1" => Some(Self::DomainsAllRead),
             "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
-            "kernel.pubsub.watch@1" => Some(Self::PubsubWatch),
-            "kernel.pubsub.ephemeral@1" => Some(Self::PubsubEphemeral),
+            "kernel.pubsub@1" => Some(Self::Pubsub),
+            "kernel.stream@1" => Some(Self::Stream),
             "kernel.pkg.read@1" => Some(Self::PkgRead),
             "kernel.pkg.manage@1" => Some(Self::PkgManage),
             "kernel.spaces.read@1" => Some(Self::SpacesRead),
@@ -278,8 +277,8 @@ impl KernelContract {
             Self::DomainsRead => "kernel.domains.read@1",
             Self::DomainsAllRead => "kernel.domains.all.read@1",
             Self::DomainsGovernance => "kernel.domains.governance@1",
-            Self::PubsubWatch => "kernel.pubsub.watch@1",
-            Self::PubsubEphemeral => "kernel.pubsub.ephemeral@1",
+            Self::Pubsub => "kernel.pubsub@1",
+            Self::Stream => "kernel.stream@1",
             Self::PkgRead => "kernel.pkg.read@1",
             Self::PkgManage => "kernel.pkg.manage@1",
             Self::SpacesRead => "kernel.spaces.read@1",
@@ -307,8 +306,8 @@ impl KernelContract {
             Self::DomainsChildrenRead
             | Self::DomainsChildrenManage
             | Self::DomainsRead
-            | Self::PubsubWatch
-            | Self::PubsubEphemeral
+            | Self::Pubsub
+            | Self::Stream
             | Self::PkgRead => CapabilityTier::Tier1,
             Self::DomainsAllRead
             | Self::DomainsGovernance
@@ -818,59 +817,6 @@ pub fn parse_capability_set<'a>(
         parsed.insert(cap);
     }
     Ok(parsed)
-}
-
-pub fn validate_event_topic(topic: &str, allow_wildcard: bool) -> Result<(), VfsError> {
-    let trimmed = topic.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_EVENT_TOPIC_LEN || trimmed != topic {
-        return Err(VfsError::InvalidInput(format!(
-            "invalid event topic '{topic}'"
-        )));
-    }
-    if trimmed == "*" {
-        if allow_wildcard {
-            return Ok(());
-        }
-        return Err(VfsError::InvalidInput(
-            "wildcard '*' is only allowed when subscribing to topics".into(),
-        ));
-    }
-    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
-        return Err(VfsError::InvalidInput(format!(
-            "invalid event topic '{topic}'"
-        )));
-    }
-    let body = match trimmed.strip_suffix(".*") {
-        Some(prefix) => {
-            if !allow_wildcard || prefix.is_empty() {
-                return Err(VfsError::InvalidInput(format!(
-                    "wildcard topic suffix '.*' not allowed here: '{topic}'"
-                )));
-            }
-            prefix
-        }
-        None => trimmed,
-    };
-    if !body
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'/'))
-    {
-        return Err(VfsError::InvalidInput(format!(
-            "invalid characters in event topic '{topic}'"
-        )));
-    }
-    Ok(())
-}
-
-pub fn topic_pattern_matches(pattern: &str, topic: &str) -> bool {
-    if pattern == "*" || pattern == topic {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix(".*") {
-        return topic == prefix
-            || (topic.starts_with(prefix) && topic.as_bytes().get(prefix.len()) == Some(&b'.'));
-    }
-    false
 }
 
 pub fn validate_package_id(id: &str) -> Result<(), VfsError> {

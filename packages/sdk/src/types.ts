@@ -24,8 +24,8 @@ export type KernelContract =
   | "kernel.domains.read@1"
   | "kernel.domains.all.read@1"
   | "kernel.domains.governance@1"
-  | "kernel.pubsub.watch@1"
-  | "kernel.pubsub.ephemeral@1"
+  | "kernel.pubsub@1"
+  | "kernel.stream@1"
   | "kernel.pkg.read@1"
   | "kernel.pkg.manage@1"
   | "kernel.spaces.read@1"
@@ -136,44 +136,51 @@ export interface DomainInviteDeliveryResult {
   deliveryStatus: "Pending" | "CustodianStored" | "Delivered";
 }
 
-export type PubsubWatchEvent =
+export interface VfsWatchOptions extends CallOptions {
+  recursive?: boolean;
+}
+
+export interface VfsWatchEvent {
+  watchId: string;
+  path: string;
+  lagged: boolean;
+}
+
+export type EphemeralMode = "read" | "write";
+
+export interface PubsubEphemeralEvent {
+  kind: "ephemeral";
+  subId: string;
+  path: string;
+  channel: string;
+  mode: EphemeralMode;
+  authorUserHex: string;
+  authorDeviceHex: string;
+  publishedAtMs: number;
+}
+
+export type DirectStreamMode = "read" | "write";
+
+export type StreamEvent =
   | {
-      kind: "recordAccepted";
-      domainHex: string;
-      objectHex: string;
-      recordHex: string;
-      publishedAtMs: number;
-    }
-  | {
-      kind: "domainUpdated";
-      domainHex: string;
-      controlHex: string;
-      publishedAtMs: number;
-    }
-  | {
-      kind: "domainsChanged";
-      parentDomainHex: string;
-      publishedAtMs: number;
-    }
-  | {
-      kind: "ephemeral";
-      domainHex: string;
+      kind: "stream.incoming";
+      listenerId: string;
+      streamId: string;
+      path: string;
       channel: string;
-      class: "Presence" | "EditDelta";
-      path: string | null;
-      objectHex: string | null;
-      authorUserHex: string;
-      authorDeviceHex: string;
-      publishedAtMs: number;
+      mode: DirectStreamMode;
+      peerUserHex: string;
+      peerDeviceHex: string;
+      peerEndpointHex: string;
     }
   | {
-      kind: "topic";
-      topic: string;
-      senderAppId: string;
-      senderPid: number;
-      spaceHex: string;
-      publishedAtMs: number;
-      payload: unknown;
+      kind: "stream.data";
+      streamId: string;
+    }
+  | {
+      kind: "stream.closed";
+      streamId: string;
+      reason: string;
     };
 
 export type BindingScope = "Global" | "Space";
@@ -693,11 +700,6 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
-export interface SpaceChangeEvent {
-  event: "space-changed";
-  seq: number;
-}
-
 export interface PackagesChangeEvent {
   event: "packages-changed";
   seq: number;
@@ -1189,7 +1191,8 @@ export interface ServiceEvent<TData = Record<string, unknown>> {
   raw: TData;
 }
 
-export type PubsubServiceEvent = ServiceEvent<PubsubWatchEvent>;
+export type PubsubServiceEvent = ServiceEvent<PubsubEphemeralEvent>;
+export type StreamServiceEvent = ServiceEvent<StreamEvent>;
 
 export interface DomainsServiceMethods {
   listChildren: {
@@ -1242,52 +1245,62 @@ export interface DomainsServiceMethods {
   };
 }
 
-export type PubsubPublishParams =
-  | { topic: string; payload?: unknown }
-  | {
-      channel: string;
-      class?: "Presence";
-      path?: string;
-      domainHex?: string;
-      payload?: Uint8Array | unknown;
-      payloadJson?: string;
-    }
-  | {
-      channel: string;
-      class: "EditDelta";
-      path: string;
-      payload?: Uint8Array | unknown;
-      payloadJson?: string;
-    };
+export interface PubsubPublishParams {
+  path: string;
+  channel: string;
+  mode?: EphemeralMode;
+  payload?: Uint8Array | unknown;
+  payloadJson?: string;
+}
 
 export interface PubsubServiceMethods {
-  watch: {
-    params?: {
-      includeParent?: boolean;
-      domains?: string[];
-      topics?: string[];
-    };
-    result: {
-      includeParent: boolean;
-      domains: string[];
-      topics: string[];
-    };
-  };
-  unwatch: {
-    params?: Record<string, never>;
-    result: { unwatched: boolean };
-  };
   subscribe: {
-    params: { channel: string; path: string } | { channel: string; domainHex?: string };
-    result: { domainHex: string; channel: string; path: string | null };
+    params: { path: string; channel: string };
+    result: { subId: string; path: string; channel: string };
   };
   unsubscribe: {
-    params?: { channel?: string; domainHex?: string };
-    result: { removed: number };
+    params: { subId: string };
+    result: { unsubscribed: boolean };
   };
   publish: {
     params: PubsubPublishParams;
-    result: { published: boolean } | { delivered: number };
+    result: { published: boolean };
+  };
+}
+
+export interface StreamServiceMethods {
+  listen: {
+    params: { path: string; channel: string };
+    result: { listenerId: string; path: string; channel: string };
+  };
+  open: {
+    params: {
+      peerEndpointHex: string;
+      path: string;
+      channel: string;
+      mode?: DirectStreamMode;
+    };
+    result: {
+      streamId: string;
+      path: string;
+      channel: string;
+      mode: DirectStreamMode;
+      peerUserHex: string;
+      peerDeviceHex: string;
+      peerEndpointHex: string;
+    };
+  };
+  send: {
+    params: { streamId: string; payload?: Uint8Array; bytes?: Uint8Array };
+    result: { sent: boolean };
+  };
+  ack: {
+    params: { streamId: string; frames: number };
+    result: { credited: number };
+  };
+  close: {
+    params: { streamId?: string; listenerId?: string };
+    result: { closed: boolean };
   };
 }
 
@@ -1314,7 +1327,12 @@ export type DomainsServiceConnection = TypedServiceConnection<
 
 export type PubsubServiceConnection = TypedServiceConnection<
   PubsubServiceMethods,
-  PubsubWatchEvent
+  PubsubEphemeralEvent
+>;
+
+export type StreamServiceConnection = TypedServiceConnection<
+  StreamServiceMethods,
+  StreamEvent
 >;
 
 export interface SpaceKernelServiceConnection {
@@ -1518,7 +1536,6 @@ export interface SpaceKernelApi {
   tokensToCss: (tokens: Record<string, string>, env?: Partial<AppEnv>) => string;
   onEnvChange: (fn: (meta: SessionMeta) => void) => () => void;
   onHostUpdate: (fn: (meta: SessionMeta) => void) => () => void;
-  onSpaceChange: (fn: (ev: SpaceChangeEvent) => void) => () => void;
   onOpenTarget: (fn: (target: OpenTarget) => void) => () => void;
   onPackagesChange: (fn: (ev: PackagesChangeEvent) => void) => () => void;
   connect: {
@@ -1532,6 +1549,11 @@ export interface SpaceKernelApi {
       versionRange?: string,
       opts?: CallOptions,
     ): Promise<PubsubServiceConnection>;
+    (
+      serviceId: "sys.stream@1",
+      versionRange?: string,
+      opts?: CallOptions,
+    ): Promise<StreamServiceConnection>;
     (
       serviceId: string,
       versionRange?: string,
@@ -1624,6 +1646,11 @@ export interface SpaceKernelApi {
       opts?: CallOptions,
     ) => Promise<string>;
     readLog: (path: string, opts?: VfsReadLogOptions) => Promise<VfsLogReadPage>;
+    watch: (
+      path: string,
+      onChange: (ev: VfsWatchEvent) => void,
+      opts?: VfsWatchOptions,
+    ) => Promise<() => Promise<void>>;
   };
   sys: {
     open: (

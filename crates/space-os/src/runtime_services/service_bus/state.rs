@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use peer_fabric::{
-    AccessDomainId, EphemeralTarget, FabricDataPlane, FabricEvent, ObjectId, SpaceId, TopicScope,
+    AccessDomainId, DirectStreamHandle, FabricDataPlane, FabricEvent, ObjectId, TopicScope,
 };
 use tokio::sync::broadcast;
 
@@ -12,18 +12,68 @@ use super::wire::{
     format_ephemeral_event_json,
 };
 use super::{
-    DIRECTIVE_CHANNEL_CAPACITY, EphemeralSubScope, LOCAL_EVENT_CHANNEL_CAPACITY,
-    MAX_CONNECTIONS_PER_PID, ServiceBusState, ServiceConnectionEntry, ServiceConnectionState,
+    DIRECTIVE_CHANNEL_CAPACITY, LOCAL_EVENT_CHANNEL_CAPACITY, MAX_CONNECTIONS_PER_PID,
+    ServiceBusState, ServiceConnectionEntry, ServiceConnectionState, StreamConnectionState,
     TeardownActions, UserlandConnectionState,
 };
-use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::manifest::{
-    ContractId, ContractPattern, GrantedCapability, KernelContract, SRV_PUBSUB, SrvGrant, UnitKind,
-    topic_pattern_matches,
+    ContractId, ContractPattern, GrantedCapability, KernelContract, SRV_PUBSUB, SRV_STREAM,
+    SrvGrant, UnitKind,
 };
 use crate::runtime_services::model::{ServiceBusDirective, ServiceCallerIdentity, ServiceEvent};
 use crate::runtime_services::process::{AppProcess, ProcessManager};
+
+/// Fabric-side resources released when service bus connections, subscriptions, or streams are torn down.
+#[derive(Default)]
+pub(crate) struct DroppedBusResources {
+    pub ephemeral_objects: Vec<(AccessDomainId, ObjectId)>,
+    pub streams: Vec<Arc<DirectStreamHandle>>,
+}
+
+impl DroppedBusResources {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.ephemeral_objects.extend(other.ephemeral_objects);
+        self.streams.extend(other.streams);
+    }
+}
+
+pub(crate) async fn release_bus_resources(
+    fabric: &dyn FabricDataPlane,
+    dropped: DroppedBusResources,
+) {
+    for (domain, oid) in dropped.ephemeral_objects {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort refcount release for torn-down ephemeral object subscriptions"
+        )]
+        let _ = fabric
+            .unsubscribe_ephemeral(domain, TopicScope::Object(oid))
+            .await;
+    }
+    for handle in dropped.streams {
+        handle.close().await;
+    }
+}
+
+fn collect_connection_resources(state: &ServiceConnectionState, out: &mut DroppedBusResources) {
+    match state {
+        ServiceConnectionState::Pubsub { ephemeral } => {
+            for sub in ephemeral {
+                let dom = sub.anchor.domain();
+                for &oid in sub.anchor.object_ids() {
+                    out.ephemeral_objects.push((dom, oid));
+                }
+            }
+        }
+        ServiceConnectionState::Stream(st) => {
+            for active in st.streams.values() {
+                out.streams.push(Arc::clone(&active.handle));
+            }
+        }
+        ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
+    }
+}
 
 pub(super) fn stamp_caller_identity(
     pm: &ProcessManager,
@@ -101,34 +151,6 @@ pub(super) fn collect_userland_teardown(
     }
 }
 
-pub(crate) async fn release_ephemeral_object_subs(
-    fabric: &dyn FabricDataPlane,
-    dropped: Vec<(AccessDomainId, ObjectId)>,
-) {
-    for (domain, oid) in dropped {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort refcount release for torn-down ephemeral object subscriptions"
-        )]
-        let _ = fabric
-            .unsubscribe_ephemeral(domain, TopicScope::Object(oid))
-            .await;
-    }
-}
-
-fn collect_pubsub_object_subs(
-    state: &ServiceConnectionState,
-    out: &mut Vec<(AccessDomainId, ObjectId)>,
-) {
-    if let ServiceConnectionState::Pubsub { ephemeral, .. } = state {
-        for sub in ephemeral {
-            if let EphemeralSubScope::ObjectBound { binding, .. } = &sub.scope {
-                out.push((sub.domain, binding.object));
-            }
-        }
-    }
-}
-
 impl ServiceBusState {
     pub(crate) fn new() -> Self {
         let (local_events_tx, _) = broadcast::channel(LOCAL_EVENT_CHANNEL_CAPACITY);
@@ -141,6 +163,17 @@ impl ServiceBusState {
             local_events_tx,
             directives_tx,
         }
+    }
+
+    pub(super) fn next_handle_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn alloc_ephemeral_id(&self, fabric: &dyn FabricDataPlane, prefix: &str) -> String {
+        let mut raw = [0u8; 8];
+        fabric.fill_random(&mut raw);
+        let seq = self.next_handle_seq();
+        format!("{prefix}-{seq}-{}", hex::encode(raw))
     }
 
     pub(crate) fn subscribe_local_events(&self) -> broadcast::Receiver<ServiceEvent> {
@@ -179,15 +212,14 @@ impl ServiceBusState {
 
     /// Immediately tears down any active `/srv` connections on `pids` whose process no longer
     /// holds the required service capability (hot-revocation enforcement).
-    /// Returns any torn-down object-scoped ephemeral subscriptions whose fabric refcounts must be released.
     pub(crate) fn disconnect_revoked_for_pids(
         &self,
         pids: &[u64],
         pm: &ProcessManager,
-    ) -> Vec<(AccessDomainId, ObjectId)> {
-        let mut dropped_objects = Vec::new();
+    ) -> DroppedBusResources {
+        let mut dropped = DroppedBusResources::default();
         if pids.is_empty() {
-            return dropped_objects;
+            return dropped;
         }
         let mut teardown = TeardownActions {
             unmount_provider_handles: Vec::new(),
@@ -209,7 +241,7 @@ impl ServiceBusState {
                             &mut teardown,
                         );
                     }
-                    collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+                    collect_connection_resources(&entry.state, &mut dropped);
                     return false;
                 };
                 match &entry.state {
@@ -222,10 +254,8 @@ impl ServiceBusState {
                         ServiceKind::DomainsGovernance => {
                             proc_ref.has_kernel_contract(KernelContract::DomainsGovernance)
                         }
-                        ServiceKind::Pubsub => {
-                            proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
-                                || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
-                        }
+                        ServiceKind::Pubsub => proc_ref.has_kernel_contract(KernelContract::Pubsub),
+                        ServiceKind::Stream => proc_ref.has_kernel_contract(KernelContract::Stream),
                         ServiceKind::Pkg => {
                             proc_ref.has_kernel_contract(KernelContract::PkgRead)
                                 || proc_ref.has_kernel_contract(KernelContract::PkgManage)
@@ -248,10 +278,16 @@ impl ServiceBusState {
                         }
                     },
                     ServiceConnectionState::Pubsub { .. } => {
-                        let keep = proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
-                            || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral);
+                        let keep = proc_ref.has_kernel_contract(KernelContract::Pubsub);
                         if !keep {
-                            collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+                            collect_connection_resources(&entry.state, &mut dropped);
+                        }
+                        keep
+                    }
+                    ServiceConnectionState::Stream(_) => {
+                        let keep = proc_ref.has_kernel_contract(KernelContract::Stream);
+                        if !keep {
+                            collect_connection_resources(&entry.state, &mut dropped);
                         }
                         keep
                     }
@@ -289,7 +325,7 @@ impl ServiceBusState {
             });
         }
         self.apply_teardown_actions(teardown, Some(pm));
-        dropped_objects
+        dropped
     }
 
     pub(crate) fn emit_local_event(&self, event: ServiceEvent) {
@@ -304,26 +340,19 @@ impl ServiceBusState {
         &self,
         fabric: &dyn FabricDataPlane,
         pid: u64,
-        space: SpaceId,
-        app_id: String,
         kind: ServiceKind,
     ) -> Result<ServiceConnectionRecord, ClientError> {
-        let mut raw = [0u8; 8];
-        fabric.fill_random(&mut raw);
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
+        let connection_id = self.alloc_ephemeral_id(fabric, "srv");
         let state = match kind {
             ServiceKind::Pubsub => ServiceConnectionState::Pubsub {
-                watch: None,
                 ephemeral: Vec::new(),
             },
+            ServiceKind::Stream => ServiceConnectionState::Stream(StreamConnectionState::default()),
             other => ServiceConnectionState::Stateless(other),
         };
         let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
             pid,
-            space,
-            app_id,
             state,
         };
         let record = entry.record();
@@ -368,7 +397,7 @@ impl ServiceBusState {
         pm: Option<&ProcessManager>,
         pid: u64,
         connection_id: &str,
-    ) -> Result<(bool, Vec<(AccessDomainId, ObjectId)>), ClientError> {
+    ) -> Result<(bool, DroppedBusResources), ClientError> {
         let mut teardown = TeardownActions {
             unmount_provider_handles: Vec::new(),
             events: Vec::new(),
@@ -396,10 +425,10 @@ impl ServiceBusState {
             guard.remove(connection_id)
         };
         let Some(entry) = removed_entry else {
-            return Ok((false, Vec::new()));
+            return Ok((false, DroppedBusResources::default()));
         };
-        let mut dropped_objects = Vec::new();
-        collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+        let mut dropped = DroppedBusResources::default();
+        collect_connection_resources(&entry.state, &mut dropped);
         if let ServiceConnectionState::Userland(u) = &entry.state {
             let provider_initiated = u.provider_pid == pid;
             let reason = if provider_initiated {
@@ -410,10 +439,10 @@ impl ServiceBusState {
             collect_userland_teardown(connection_id, u, provider_initiated, reason, &mut teardown);
         }
         self.apply_teardown_actions(teardown, pm);
-        Ok((true, dropped_objects))
+        Ok((true, dropped))
     }
 
-    pub(crate) fn remove_pids(&self, pids: &[u64]) -> Vec<(AccessDomainId, ObjectId)> {
+    pub(crate) fn remove_pids(&self, pids: &[u64]) -> DroppedBusResources {
         self.remove_pids_inner(pids, None)
     }
 
@@ -421,18 +450,14 @@ impl ServiceBusState {
         &self,
         pids: &[u64],
         pm: &ProcessManager,
-    ) -> Vec<(AccessDomainId, ObjectId)> {
+    ) -> DroppedBusResources {
         self.remove_pids_inner(pids, Some(pm))
     }
 
-    fn remove_pids_inner(
-        &self,
-        pids: &[u64],
-        pm: Option<&ProcessManager>,
-    ) -> Vec<(AccessDomainId, ObjectId)> {
-        let mut dropped_objects = Vec::new();
+    fn remove_pids_inner(&self, pids: &[u64], pm: Option<&ProcessManager>) -> DroppedBusResources {
+        let mut dropped = DroppedBusResources::default();
         if pids.is_empty() {
-            return dropped_objects;
+            return dropped;
         }
         if let Ok(mut ready) = self.ready_providers.lock() {
             for pid in pids {
@@ -496,14 +521,14 @@ impl ServiceBusState {
                 _ => {
                     let keep = !pids.contains(&entry.pid);
                     if !keep {
-                        collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+                        collect_connection_resources(&entry.state, &mut dropped);
                     }
                     keep
                 }
             });
         }
         self.apply_teardown_actions(teardown, pm);
-        dropped_objects
+        dropped
     }
 
     pub(crate) fn clear(&self) {
@@ -529,46 +554,63 @@ impl ServiceBusState {
         }
     }
 
-    pub(crate) fn prune_for_pid(
-        &self,
-        pid: u64,
-        pm: &ProcessManager,
-    ) -> Vec<(AccessDomainId, ObjectId)> {
+    /// Prunes any `pubsub` subscriptions and `stream` listeners/handles on `pid` whose per-mount
+    /// `VfsPathAnchor` is no longer valid (mount unbound, replaced, downgraded, or shadowed).
+    pub(crate) fn prune_for_pid(&self, pid: u64, pm: &ProcessManager) -> DroppedBusResources {
         let Ok(proc_ref) = pm.process(pid) else {
             return self.remove_pids(&[pid]);
         };
         let Ok(mut guard) = self.connections.lock() else {
-            return Vec::new();
+            return DroppedBusResources::default();
         };
-        let mut dropped_objects = Vec::new();
+        let mut dropped = DroppedBusResources::default();
+        let mut closed_stream_events = Vec::new();
         for entry in guard.values_mut() {
             if entry.pid != pid {
                 continue;
             }
-            if let ServiceConnectionState::Pubsub { watch, ephemeral } = &mut entry.state {
-                if let Some(sub) = watch.as_mut() {
-                    sub.domains.retain(|d| proc_ref.has_domain_mount(*d, false));
-                }
-                ephemeral.retain_mut(|sub| match &mut sub.scope {
-                    EphemeralSubScope::ObjectBound { path, binding } => {
-                        if let Some(new_epoch) = proc_ref.verify_ephemeral_binding_with_epoch(
-                            path,
-                            binding.expected_space_path.as_ref(),
-                            binding.domain,
-                            binding.object,
-                        ) {
-                            binding.mount_revocation_epoch = new_epoch;
-                            true
-                        } else {
-                            dropped_objects.push((sub.domain, binding.object));
-                            false
+            match &mut entry.state {
+                ServiceConnectionState::Pubsub { ephemeral } => {
+                    ephemeral.retain(|sub| {
+                        let keep = proc_ref.is_anchor_valid(&sub.anchor);
+                        if !keep {
+                            let dom = sub.anchor.domain();
+                            for &oid in sub.anchor.object_ids() {
+                                dropped.ephemeral_objects.push((dom, oid));
+                            }
                         }
-                    }
-                    EphemeralSubScope::DomainWide => proc_ref.has_domain_mount(sub.domain, false),
-                });
+                        keep
+                    });
+                }
+                ServiceConnectionState::Stream(st) => {
+                    st.listeners
+                        .retain(|_, lst| proc_ref.is_anchor_valid(&lst.anchor));
+                    st.streams.retain(|sid, active| {
+                        let keep = proc_ref.is_anchor_valid(&active.anchor);
+                        if !keep {
+                            dropped.streams.push(Arc::clone(&active.handle));
+                            closed_stream_events.push(ServiceEvent {
+                                pid,
+                                connection_id: entry.connection_id.clone(),
+                                service_id: SRV_STREAM.to_owned(),
+                                event_json: encode_event_wire(&ServiceBusEventWire::StreamClosed {
+                                    stream_id: sid,
+                                    reason: "revoked",
+                                }),
+                                binary_payload: None,
+                            });
+                        }
+                        keep
+                    });
+                }
+                ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
             }
         }
-        dropped_objects
+        drop(guard);
+        for ev in closed_stream_events {
+            self.emit_local_event(ev);
+        }
+        dropped
     }
 
     pub(crate) fn prune_unmounted_domain_for_pid(
@@ -576,35 +618,64 @@ impl ServiceBusState {
         pid: u64,
         domain: AccessDomainId,
         pm: &ProcessManager,
-    ) -> Vec<(AccessDomainId, ObjectId)> {
-        let mut dropped_objects = self.prune_for_pid(pid, pm);
+    ) -> DroppedBusResources {
+        let mut dropped = self.prune_for_pid(pid, pm);
         let Ok(proc_ref) = pm.process(pid) else {
-            return dropped_objects;
+            return dropped;
         };
         if proc_ref.has_domain_mount(domain, false) {
-            return dropped_objects;
+            return dropped;
         }
         let Ok(mut guard) = self.connections.lock() else {
-            return dropped_objects;
+            return dropped;
         };
         for entry in guard.values_mut() {
             if entry.pid != pid {
                 continue;
             }
-            if let ServiceConnectionState::Pubsub { watch, ephemeral } = &mut entry.state {
-                if let Some(sub) = watch.as_mut() {
-                    sub.domains.remove(&domain);
+            match &mut entry.state {
+                ServiceConnectionState::Pubsub { ephemeral } => {
+                    ephemeral.retain(|sub| {
+                        let keep = sub.anchor.domain() != domain;
+                        if !keep {
+                            for &oid in sub.anchor.object_ids() {
+                                dropped.ephemeral_objects.push((domain, oid));
+                            }
+                        }
+                        keep
+                    });
                 }
-                ephemeral.retain(|sub| {
-                    let keep = sub.domain != domain;
-                    if !keep && let EphemeralSubScope::ObjectBound { binding, .. } = &sub.scope {
-                        dropped_objects.push((sub.domain, binding.object));
-                    }
-                    keep
-                });
+                ServiceConnectionState::Stream(st) => {
+                    st.listeners.retain(|_, lst| lst.anchor.domain() != domain);
+                    st.streams.retain(|_, active| {
+                        let keep = active.anchor.domain() != domain;
+                        if !keep {
+                            dropped.streams.push(Arc::clone(&active.handle));
+                        }
+                        keep
+                    });
+                }
+                ServiceConnectionState::Stateless(_) | ServiceConnectionState::Userland(_) => {}
             }
         }
-        dropped_objects
+        dropped
+    }
+
+    /// Reaps connections belonging to dead processes and returns their fabric resources for
+    /// proper async release (`unsubscribe_ephemeral` + `DirectStreamHandle::close`).
+    pub(crate) fn reap_dead_pids(&self, pm: &ProcessManager) -> DroppedBusResources {
+        let mut dead_pids: Vec<u64> = Vec::new();
+        if let Ok(guard) = self.connections.lock() {
+            for entry in guard.values() {
+                if pm.process(entry.pid).is_err() && !dead_pids.contains(&entry.pid) {
+                    dead_pids.push(entry.pid);
+                }
+            }
+        }
+        if dead_pids.is_empty() {
+            return DroppedBusResources::default();
+        }
+        self.remove_pids(&dead_pids)
     }
 
     pub(crate) fn dispatch_fabric_event(
@@ -613,190 +684,39 @@ impl ServiceBusState {
         pm: &ProcessManager,
     ) -> Vec<ServiceEvent> {
         let mut out = Vec::new();
-        let Ok(mut guard) = self.connections.lock() else {
+        let Ok(guard) = self.connections.lock() else {
             return out;
         };
-        guard.retain(|_, entry| pm.process(entry.pid).is_ok());
 
-        match event {
-            FabricEvent::EphemeralReceived(msg) => {
-                for entry in guard.values() {
-                    let ServiceConnectionState::Pubsub { ephemeral, .. } = &entry.state else {
-                        continue;
-                    };
-                    let Ok(proc_ref) = pm.process(entry.pid) else {
-                        continue;
-                    };
-                    // A5: Ephemeral delivery strictly requires CAP_PUBSUB_EPHEMERAL (watch-only PIDs excluded!).
-                    if pm.ensure_pubsub_ephemeral(entry.pid).is_err() {
-                        continue;
-                    }
-                    let current_epoch = proc_ref.namespace.mount_revocation_epoch();
-                    for sub in ephemeral {
-                        if sub.domain != msg.domain || sub.channel != msg.channel {
-                            continue;
-                        }
-                        let matched_path = match &sub.scope {
-                            EphemeralSubScope::ObjectBound { path, binding } => {
-                                if msg.target.object() != Some(binding.object)
-                                    || binding.mount_revocation_epoch != current_epoch
-                                {
-                                    continue;
-                                }
-                                Some(path.as_str())
-                            }
-                            EphemeralSubScope::DomainWide => {
-                                // A5: Object-scoped payloads & EditDelta MUST NEVER be delivered to
-                                // domain-wide unbound subscriptions; require active object read binding!
-                                if !matches!(msg.target, EphemeralTarget::Presence { object: None })
-                                {
-                                    continue;
-                                }
-                                if !proc_ref.has_domain_mount(sub.domain, false) {
-                                    continue;
-                                }
-                                None
-                            }
-                        };
-                        let event_json = format_ephemeral_event_json(msg, matched_path);
-                        out.push(ServiceEvent {
-                            pid: entry.pid,
-                            connection_id: entry.connection_id.clone(),
-                            service_id: SRV_PUBSUB.to_owned(),
-                            event_json,
-                            binary_payload: Some(msg.payload.as_slice().to_vec()),
-                        });
-                    }
-                }
-            }
-            FabricEvent::RecordAccepted {
-                domain,
-                object,
-                record_id,
-            } => {
-                let ts = now_epoch_ms();
-                for entry in guard.values() {
-                    let ServiceConnectionState::Pubsub {
-                        watch: Some(sub), ..
-                    } = &entry.state
-                    else {
-                        continue;
-                    };
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
-                        continue;
-                    };
-                    let matches_domain = (sub.include_parent || sub.domains.contains(domain))
-                        && proc_ref.has_domain_mount(*domain, false);
-                    if !matches_domain {
-                        continue;
-                    }
-                    let event_json = encode_event_wire(&ServiceBusEventWire::RecordAccepted {
-                        domain_hex: hex::encode(domain.as_bytes()),
-                        object_hex: hex::encode(object.as_bytes()),
-                        record_hex: hex::encode(record_id.as_bytes()),
-                        published_at_ms: ts,
-                    });
-                    out.push(ServiceEvent {
-                        pid: entry.pid,
-                        connection_id: entry.connection_id.clone(),
-                        service_id: SRV_PUBSUB.to_owned(),
-                        event_json,
-                        binary_payload: None,
-                    });
-                }
-            }
-            FabricEvent::DomainControlUpdated { domain, head } => {
-                let ts = now_epoch_ms();
-                for entry in guard.values() {
-                    let ServiceConnectionState::Pubsub {
-                        watch: Some(sub), ..
-                    } = &entry.state
-                    else {
-                        continue;
-                    };
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
-                        continue;
-                    };
-                    let matches_domain = (sub.include_parent || sub.domains.contains(domain))
-                        && proc_ref.has_domain_mount(*domain, false);
-                    if !matches_domain {
-                        continue;
-                    }
-                    let event_json = encode_event_wire(&ServiceBusEventWire::DomainUpdated {
-                        domain_hex: hex::encode(domain.as_bytes()),
-                        control_hex: hex::encode(head.as_bytes()),
-                        published_at_ms: ts,
-                    });
-                    out.push(ServiceEvent {
-                        pid: entry.pid,
-                        connection_id: entry.connection_id.clone(),
-                        service_id: SRV_PUBSUB.to_owned(),
-                        event_json,
-                        binary_payload: None,
-                    });
-                }
-            }
-            FabricEvent::DropUserPayloadReceived { parent_domain, .. } => {
-                let ts = now_epoch_ms();
-                for entry in guard.values() {
-                    let ServiceConnectionState::Pubsub {
-                        watch: Some(sub), ..
-                    } = &entry.state
-                    else {
-                        continue;
-                    };
-                    let Ok(proc_ref) = pm.ensure_pubsub_watch(entry.pid) else {
-                        continue;
-                    };
-                    if sub.include_parent && proc_ref.has_domain_mount(*parent_domain, false) {
-                        let event_json = encode_event_wire(&ServiceBusEventWire::DomainsChanged {
-                            parent_domain_hex: hex::encode(parent_domain.as_bytes()),
-                            published_at_ms: ts,
-                        });
-                        out.push(ServiceEvent {
-                            pid: entry.pid,
-                            connection_id: entry.connection_id.clone(),
-                            service_id: SRV_PUBSUB.to_owned(),
-                            event_json,
-                            binary_payload: None,
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-
-    pub(super) fn matching_topic_targets(
-        &self,
-        space: SpaceId,
-        topic: &str,
-        exclude_conn_id: Option<&str>,
-        pm: &ProcessManager,
-    ) -> Vec<ServiceConnectionRecord> {
-        let Ok(guard) = self.connections.lock() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (conn_id, entry) in guard.iter() {
-            if exclude_conn_id.is_some_and(|ex| ex == conn_id) {
-                continue;
-            }
-            if entry.space != space {
-                continue;
-            }
-            let ServiceConnectionState::Pubsub {
-                watch: Some(sub), ..
-            } = &entry.state
-            else {
-                continue;
+        if let FabricEvent::EphemeralReceived(msg) = event {
+            let Some(target_object) = msg.target.object() else {
+                return out;
             };
-            if pm.ensure_pubsub_watch(entry.pid).is_err() {
-                continue;
-            }
-            if sub.topics.iter().any(|p| topic_pattern_matches(p, topic)) {
-                out.push(entry.record());
+            for entry in guard.values() {
+                let ServiceConnectionState::Pubsub { ephemeral } = &entry.state else {
+                    continue;
+                };
+                let Ok(proc_ref) = pm.ensure_pubsub(entry.pid) else {
+                    continue;
+                };
+                for sub in ephemeral {
+                    if sub.anchor.domain() != msg.domain
+                        || sub.channel != msg.channel
+                        || !sub.anchor.object_ids().contains(&target_object)
+                        || !proc_ref.is_anchor_valid(&sub.anchor)
+                    {
+                        continue;
+                    }
+                    let event_json =
+                        format_ephemeral_event_json(msg, &sub.sub_id, sub.anchor.vfs_path.as_str());
+                    out.push(ServiceEvent {
+                        pid: entry.pid,
+                        connection_id: entry.connection_id.clone(),
+                        service_id: SRV_PUBSUB.to_owned(),
+                        event_json,
+                        binary_payload: Some(msg.payload.as_slice().to_vec()),
+                    });
+                }
             }
         }
         out

@@ -800,8 +800,10 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
     serviceId: "sys.pubsub@1",
     data: {
       kind: "ephemeral",
+      subId: "sub-1",
+      path: "/spaces/aa/data/chat",
       channel: "chat.typing",
-      class: "Presence",
+      mode: "read",
       authorUserHex: "aa".repeat(32),
       authorDeviceHex: "bb".repeat(32),
     },
@@ -810,14 +812,54 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   assert.equal(ev1.length, 0);
   assert.equal(ev2.length, 1);
   assert.equal(ev2[0].channel, "chat.typing");
+  assert.equal(ev2[0].raw.mode, "read");
   assert.deepEqual(Array.from(ev2[0].payload), [104, 101, 108, 108, 111]);
+
+  // VFS native watch/unwatch + honest lagged notification
+  const watchedEvents = [];
+  const watchP = webApi.vfs.watch(
+    "/spaces/aa/data/docs",
+    (ev) => watchedEvents.push(ev),
+    { recursive: true },
+  );
+  await Promise.resolve();
+  assert.equal(port.sent[6].payload.method, "vfs.watch");
+  assert.deepEqual(port.sent[6].payload.params, {
+    path: "/spaces/aa/data/docs",
+    recursive: true,
+  });
+  port.respond({
+    id: port.sent[6].payload.id,
+    ok: true,
+    result: { watchId: "watch-1", path: "/spaces/aa/data/docs", recursive: true },
+  });
+  const unwatch = await watchP;
+  port.respond({
+    event: "vfs-watch",
+    watchId: "watch-1",
+    path: "/spaces/aa/data/docs",
+    lagged: false,
+  });
+  port.respond({
+    event: "vfs-watch",
+    lagged: true,
+  });
+  assert.equal(watchedEvents.length, 2);
+  assert.equal(watchedEvents[0].lagged, false);
+  assert.equal(watchedEvents[1].lagged, true);
+  const unwatchP = unwatch();
+  await Promise.resolve();
+  assert.equal(port.sent[7].payload.method, "vfs.unwatch");
+  assert.deepEqual(port.sent[7].payload.params, { watchId: "watch-1" });
+  port.respond({ id: port.sent[7].payload.id, ok: true, result: { unwatched: true } });
+  await unwatchP;
 
   off1();
   const closeP = c2.close();
   await Promise.resolve();
-  assert.equal(port.sent[6].payload.method, "sys.disconnect");
-  assert.deepEqual(port.sent[6].payload.params, { connectionId: "srv-2-b" });
-  port.respond({ id: port.sent[6].payload.id, ok: true, result: null });
+  assert.equal(port.sent[8].payload.method, "sys.disconnect");
+  assert.deepEqual(port.sent[8].payload.params, { connectionId: "srv-2-b" });
+  port.respond({ id: port.sent[8].payload.id, ok: true, result: null });
   await closeP;
 
   port.respond({
@@ -882,22 +924,36 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
   const nativeEvents = [];
   nc.onEvent((e) => nativeEvents.push(e));
   const pubOut = await nc.call("publish", {
+    path: "/spaces/aa/data/chat",
     channel: "chat.typing",
-    class: "Presence",
+    mode: "read",
     payload: new Uint8Array([7, 8, 9]),
   });
   assert.equal(pubOut.ok, true);
 
-  wsSockets[0].onmessage?.({
-    data: JSON.stringify({
+  assert.equal(wsSockets[0].binaryType, "arraybuffer");
+  // Deliver true binary WebSocket frame via encodeBinaryRpcFrame (no JSON byte array!)
+  const binFrame = encodeBinaryRpcFrame(
+    {
       event: "srv-event",
+      binaryKey: "payload",
       connectionId: "srv-native-ps",
       serviceId: "sys.pubsub@1",
-      data: { kind: "ephemeral", channel: "chat.typing", class: "Presence" },
-      payload: [99, 100],
-    }),
+      data: {
+        kind: "ephemeral",
+        subId: "sub-n1",
+        path: "/spaces/aa/data/chat",
+        channel: "chat.typing",
+        mode: "read",
+      },
+    },
+    new Uint8Array([99, 100]),
+  );
+  wsSockets[0].onmessage?.({
+    data: binFrame.buffer.slice(binFrame.byteOffset, binFrame.byteOffset + binFrame.byteLength),
   });
   assert.equal(nativeEvents.length, 1);
+  assert.equal(nativeEvents[0].raw.mode, "read");
   assert.deepEqual(Array.from(nativeEvents[0].payload), [99, 100]);
   await nc.close();
 });

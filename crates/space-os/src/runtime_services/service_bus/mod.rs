@@ -3,33 +3,38 @@ mod domains_builtin;
 mod pubsub_builtin;
 mod routing;
 mod state;
+mod stream_builtin;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
-use peer_fabric::{AccessDomainId, EphemeralChannel, SpaceId};
-use space_vfs::VfsPath;
-use tokio::sync::{broadcast, oneshot};
+use n0_future::task::AbortOnDropHandle;
+use peer_fabric::{DirectStreamHandle, DirectStreamUnregister, EphemeralChannel};
+use tokio::sync::{Semaphore, broadcast, oneshot};
 
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::manifest::UnitKind;
 use crate::runtime_services::model::{ServiceBusDirective, ServiceCallerIdentity, ServiceEvent};
-use crate::runtime_services::process::EphemeralObjectBinding;
+use crate::runtime_services::process::VfsPathAnchor;
 
 pub use calls::{
     srv_call, srv_call_with_handles, srv_connect, srv_connect_target, srv_disconnect,
     srv_list_contract_providers, srv_list_instances, srv_ready, srv_report_provider_launch_error,
     srv_send_frame, srv_unready,
 };
-pub(crate) use state::release_ephemeral_object_subs;
+pub(crate) use state::release_bus_resources;
 pub(crate) use wire::{ServiceConnectionRecord, ServiceEndpoint, ServiceKind};
 
 const MAX_CONNECTIONS_PER_PID: usize = 64;
 const MAX_SUBS_PER_CONN: usize = 64;
+const MAX_STREAM_LISTENERS_PER_CONN: usize = 16;
+const MAX_STREAMS_PER_CONN: usize = 32;
+const INITIAL_STREAM_CREDITS: usize = 16;
+const MAX_STREAM_CREDITS: usize = 64;
 const MAX_INFLIGHT_CALLS_PER_CONN: usize = 32;
 const MAX_CALL_DEPTH: u8 = 8;
 const MAX_SRV_JSON_BYTES: usize = 256 * 1024;
@@ -41,28 +46,30 @@ const MAX_PENDING_LAUNCH_WAITERS: usize = 64;
 const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 512;
 const DIRECTIVE_CHANNEL_CAPACITY: usize = 128;
 
-#[derive(Clone, Debug, Default)]
-struct WatchSubscription {
-    include_parent: bool,
-    domains: BTreeSet<AccessDomainId>,
-    topics: BTreeSet<String>,
-}
-
-/// Scope of an ephemeral subscription: makes paired `(path, binding)` mismatches unrepresentable.
-#[derive(Clone, Debug)]
-enum EphemeralSubScope {
-    DomainWide,
-    ObjectBound {
-        path: VfsPath,
-        binding: EphemeralObjectBinding,
-    },
-}
-
 #[derive(Clone, Debug)]
 struct EphemeralSubscription {
-    domain: AccessDomainId,
+    sub_id: String,
     channel: EphemeralChannel,
-    scope: EphemeralSubScope,
+    anchor: VfsPathAnchor,
+}
+
+struct ActiveStreamListener {
+    anchor: VfsPathAnchor,
+    _unregister: DirectStreamUnregister,
+    _task: AbortOnDropHandle<()>,
+}
+
+struct ActiveDirectStream {
+    anchor: VfsPathAnchor,
+    handle: Arc<DirectStreamHandle>,
+    credits: Arc<Semaphore>,
+    _task: AbortOnDropHandle<()>,
+}
+
+#[derive(Default)]
+struct StreamConnectionState {
+    listeners: BTreeMap<String, ActiveStreamListener>,
+    streams: BTreeMap<String, ActiveDirectStream>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,13 +94,12 @@ struct UserlandConnectionState {
     pending_bytes_to_provider: usize,
 }
 
-#[derive(Clone, Debug)]
 enum ServiceConnectionState {
     Stateless(ServiceKind),
     Pubsub {
-        watch: Option<WatchSubscription>,
         ephemeral: Vec<EphemeralSubscription>,
     },
+    Stream(StreamConnectionState),
     Userland(Box<UserlandConnectionState>),
 }
 
@@ -102,17 +108,15 @@ impl ServiceConnectionState {
         match self {
             Self::Stateless(k) => ServiceEndpoint::Kernel(*k),
             Self::Pubsub { .. } => ServiceEndpoint::Kernel(ServiceKind::Pubsub),
+            Self::Stream(_) => ServiceEndpoint::Kernel(ServiceKind::Stream),
             Self::Userland(_) => ServiceEndpoint::Userland,
         }
     }
 }
 
-#[derive(Clone, Debug)]
 struct ServiceConnectionEntry {
     connection_id: String,
     pid: u64,
-    space: SpaceId,
-    app_id: String,
     state: ServiceConnectionState,
 }
 
@@ -121,8 +125,6 @@ impl ServiceConnectionEntry {
         ServiceConnectionRecord {
             connection_id: self.connection_id.clone(),
             pid: self.pid,
-            space: self.space,
-            app_id: self.app_id.clone(),
             endpoint: self.state.endpoint(),
         }
     }

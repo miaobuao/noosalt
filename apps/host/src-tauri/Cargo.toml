@@ -46,8 +46,5 @@ tokio = { workspace = true, features = ["full"] }
 tokio-tungstenite = { workspace = true }
 url = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = "=3.0.0"
-
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }

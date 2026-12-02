@@ -31,8 +31,8 @@ import type {
   PermissionTarget,
   PickedHandle,
   PortalPickOptions,
+  PubsubEphemeralEvent,
   PubsubServiceConnection,
-  PubsubWatchEvent,
   SafeRasterImage,
   SaveAsStreamSession,
   ServiceEvent,
@@ -41,7 +41,6 @@ import type {
   SetPermissionByHostRequest,
   ShellPtyOpenResult,
   ShellPtyPollResult,
-  SpaceChangeEvent,
   SpaceStatusSummary,
   SrvCallChunk,
   SrvCallOptions,
@@ -56,12 +55,16 @@ import type {
   SrvInstanceInfo,
   SrvMountedHandle,
   SrvServeHandler,
+  StreamEvent,
+  StreamServiceConnection,
   SubjectPermissions,
   VfsBeginWriteOptions,
   VfsLogEvent,
   VfsLogMutationOp,
   VfsMountInfo,
   VfsReadChunk,
+  VfsWatchEvent,
+  VfsWatchOptions,
   VfsWriteChunkAck,
   VfsWriteSession,
   WindowMeta,
@@ -136,6 +139,7 @@ declare const __SPACEKERNEL_BOOT__: NativeBootConfig | undefined;
 declare const __SPACEKERNEL_STAGE_ATTACH_NONCE__: string | undefined;
 
 export interface RuntimeWebSocketLike {
+  binaryType?: string;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onclose: ((ev: unknown) => void) | null;
@@ -260,72 +264,67 @@ export function extractRequestBinaryParam(
   return null;
 }
 
-function parsePubsubWatchEvent(raw: Record<string, unknown>): PubsubWatchEvent | null {
+function parsePubsubEphemeralEvent(raw: Record<string, unknown>): PubsubEphemeralEvent | null {
+  if (
+    raw.kind !== "ephemeral" ||
+    typeof raw.subId !== "string" ||
+    typeof raw.path !== "string" ||
+    typeof raw.channel !== "string" ||
+    (raw.mode !== "read" && raw.mode !== "write")
+  ) {
+    return null;
+  }
+  return {
+    kind: "ephemeral",
+    subId: raw.subId,
+    path: raw.path,
+    channel: raw.channel,
+    mode: raw.mode,
+    authorUserHex: typeof raw.authorUserHex === "string" ? raw.authorUserHex : "",
+    authorDeviceHex: typeof raw.authorDeviceHex === "string" ? raw.authorDeviceHex : "",
+    publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+  };
+}
+
+function parseStreamEvent(raw: Record<string, unknown>): StreamEvent | null {
   switch (raw.kind) {
-    case "recordAccepted":
+    case "stream.incoming":
       if (
-        typeof raw.domainHex !== "string" ||
-        typeof raw.objectHex !== "string" ||
-        typeof raw.recordHex !== "string"
-      ) {
-        return null;
-      }
-      return {
-        kind: "recordAccepted",
-        domainHex: raw.domainHex,
-        objectHex: raw.objectHex,
-        recordHex: raw.recordHex,
-        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
-      };
-    case "domainUpdated":
-      if (typeof raw.domainHex !== "string" || typeof raw.controlHex !== "string") {
-        return null;
-      }
-      return {
-        kind: "domainUpdated",
-        domainHex: raw.domainHex,
-        controlHex: raw.controlHex,
-        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
-      };
-    case "domainsChanged":
-      if (typeof raw.parentDomainHex !== "string") {
-        return null;
-      }
-      return {
-        kind: "domainsChanged",
-        parentDomainHex: raw.parentDomainHex,
-        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
-      };
-    case "ephemeral":
-      if (
+        typeof raw.listenerId !== "string" ||
+        typeof raw.streamId !== "string" ||
+        typeof raw.path !== "string" ||
         typeof raw.channel !== "string" ||
-        (raw.class !== "Presence" && raw.class !== "EditDelta")
+        (raw.mode !== "read" && raw.mode !== "write")
       ) {
         return null;
       }
       return {
-        kind: "ephemeral",
-        domainHex: typeof raw.domainHex === "string" ? raw.domainHex : "",
+        kind: "stream.incoming",
+        listenerId: raw.listenerId,
+        streamId: raw.streamId,
+        path: raw.path,
         channel: raw.channel,
-        class: raw.class,
-        path: typeof raw.path === "string" ? raw.path : null,
-        objectHex: typeof raw.objectHex === "string" ? raw.objectHex : null,
-        authorUserHex: typeof raw.authorUserHex === "string" ? raw.authorUserHex : "",
-        authorDeviceHex: typeof raw.authorDeviceHex === "string" ? raw.authorDeviceHex : "",
-        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
+        mode: raw.mode,
+        peerUserHex: typeof raw.peerUserHex === "string" ? raw.peerUserHex : "",
+        peerDeviceHex: typeof raw.peerDeviceHex === "string" ? raw.peerDeviceHex : "",
+        peerEndpointHex: typeof raw.peerEndpointHex === "string" ? raw.peerEndpointHex : "",
       };
-    case "topic":
-      if (typeof raw.topic !== "string") {
+    case "stream.data":
+      if (typeof raw.streamId !== "string") {
         return null;
       }
       return {
-        kind: "topic",
-        topic: raw.topic,
-        senderAppId: typeof raw.senderAppId === "string" ? raw.senderAppId : "",
-        senderPid: typeof raw.senderPid === "number" ? raw.senderPid : 0,
-        spaceHex: typeof raw.spaceHex === "string" ? raw.spaceHex : "",
-        publishedAtMs: typeof raw.publishedAtMs === "number" ? raw.publishedAtMs : 0,
-        payload: raw.payload ?? null,
+        kind: "stream.data",
+        streamId: raw.streamId,
+      };
+    case "stream.closed":
+      if (typeof raw.streamId !== "string") {
+        return null;
+      }
+      return {
+        kind: "stream.closed",
+        streamId: raw.streamId,
+        reason: typeof raw.reason === "string" ? raw.reason : "closed",
       };
     default:
       return null;
@@ -563,7 +562,7 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     { resolve: (v: unknown) => void; reject: (err: Error) => void; cleanup?: () => void }
   >();
   const envListeners = new Set<(meta: SessionMeta) => void>();
-  const spaceChangeListeners = new Set<(ev: SpaceChangeEvent) => void>();
+  const vfsWatchListeners = new Map<string, { path: string; fn: (ev: VfsWatchEvent) => void }>();
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(ev: PackagesChangeEvent) => void>();
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
@@ -1011,11 +1010,30 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       notifyEnvListeners();
       return true;
     }
-    if (msg.event === "space-changed") {
-      notifySet(spaceChangeListeners, {
-        event: "space-changed",
-        seq: typeof msg.seq === "number" ? msg.seq : 0,
-      });
+    if (msg.event === "vfs-watch") {
+      const lagged = Boolean(msg.lagged);
+      if (typeof msg.watchId === "string" && msg.watchId.length > 0) {
+        const entry = vfsWatchListeners.get(msg.watchId);
+        if (entry) {
+          try {
+            entry.fn({
+              watchId: msg.watchId,
+              path: typeof msg.path === "string" ? msg.path : entry.path,
+              lagged,
+            });
+          } catch {
+            // Isolate watcher errors.
+          }
+        }
+      } else if (lagged) {
+        for (const [watchId, entry] of vfsWatchListeners.entries()) {
+          try {
+            entry.fn({ watchId, path: entry.path, lagged: true });
+          } catch {
+            // Isolate watcher errors.
+          }
+        }
+      }
       return true;
     }
     if (msg.event === "open-target") {
@@ -1261,10 +1279,18 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       const listeners = serviceEventListeners.get(connectionId);
       if (!listeners || listeners.size === 0) return true;
       const parsedData: unknown =
-        serviceId === "sys.pubsub@1"
-          ? parsePubsubWatchEvent(rawData)
-          : rawData;
-      if (serviceId === "sys.pubsub@1" && parsedData === null) {
+        serviceId === "sys.pubsub@1" || serviceId === "kernel.pubsub@1"
+          ? parsePubsubEphemeralEvent(rawData)
+          : serviceId === "sys.stream@1" || serviceId === "kernel.stream@1"
+            ? parseStreamEvent(rawData)
+            : rawData;
+      if (
+        (serviceId === "sys.pubsub@1" ||
+          serviceId === "kernel.pubsub@1" ||
+          serviceId === "sys.stream@1" ||
+          serviceId === "kernel.stream@1") &&
+        parsedData === null
+      ) {
         return true;
       }
       const ev: ServiceEvent<unknown> = {
@@ -1339,6 +1365,11 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       return;
     }
     transport.ws = ws;
+    try {
+      ws.binaryType = "arraybuffer";
+    } catch {
+      // Ignore mock WebSockets with read-only binaryType.
+    }
     ws.onopen = () => {
       wsReconnectDelayMs = 250;
       try {
@@ -1347,15 +1378,45 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         // Ignore send errors on closing socket.
       }
     };
-    ws.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
+    const ALLOWED_BINARY_KEYS = new Set(["payload", "bytes", "data", "output"]);
+    const dispatchBinaryWsFrame = (buf: ArrayBuffer) => {
       try {
-        const msg: unknown = JSON.parse(ev.data);
-        if (isPlainRecord(msg)) {
-          handleHostEvent(msg);
-        }
+        const { header, payload } = decodeBinaryRpcFrame(buf);
+        const binaryKey =
+          typeof header.binaryKey === "string" && ALLOWED_BINARY_KEYS.has(header.binaryKey)
+            ? header.binaryKey
+            : "payload";
+        header[binaryKey] = payload;
+        handleHostEvent(header);
       } catch {
-        // Ignore malformed event payloads.
+        // Ignore malformed binary event frame.
+      }
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          const msg: unknown = JSON.parse(ev.data);
+          if (isPlainRecord(msg)) {
+            handleHostEvent(msg);
+          }
+        } catch {
+          // Ignore malformed event payloads.
+        }
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        dispatchBinaryWsFrame(ev.data);
+        return;
+      }
+      if (ArrayBuffer.isView(ev.data)) {
+        const view = ev.data;
+        const copy = new Uint8Array(view.byteLength);
+        copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+        dispatchBinaryWsFrame(copy.buffer);
+        return;
+      }
+      if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+        void ev.data.arrayBuffer().then(dispatchBinaryWsFrame).catch(() => {});
       }
     };
     ws.onclose = () => {
@@ -1454,7 +1515,13 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
         throw new RuntimeSpaceKernelError(rawCode, errMsg);
       }
       const binaryKey =
-        typeof header.binaryKey === "string" ? header.binaryKey : "bytes";
+        typeof header.binaryKey === "string" &&
+        (header.binaryKey === "bytes" ||
+          header.binaryKey === "data" ||
+          header.binaryKey === "payload" ||
+          header.binaryKey === "output")
+          ? header.binaryKey
+          : "bytes";
       const baseResult = isPlainRecord(header.result)
         ? Object.assign({}, header.result)
         : {};
@@ -1835,6 +1902,11 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     opts?: CallOptions,
   ): Promise<PubsubServiceConnection>;
   async function connectImpl(
+    serviceId: "sys.stream@1",
+    versionRange?: string,
+    opts?: CallOptions,
+  ): Promise<StreamServiceConnection>;
+  async function connectImpl(
     serviceId: string,
     versionRange?: string,
     opts?: CallOptions,
@@ -1844,7 +1916,10 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
     versionRange?: string,
     opts?: CallOptions,
   ): Promise<
-    SpaceKernelServiceConnection | DomainsServiceConnection | PubsubServiceConnection
+    | SpaceKernelServiceConnection
+    | DomainsServiceConnection
+    | PubsubServiceConnection
+    | StreamServiceConnection
   > {
     const res = await call<{ connectionId?: string; serviceId?: string }>(
       "sys.connect",
@@ -1907,11 +1982,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       return () => envListeners.delete(fn);
     },
     onHostUpdate: (fn) => api.onEnvChange(fn),
-    onSpaceChange: (fn) => {
-      if (typeof fn !== "function") return () => {};
-      spaceChangeListeners.add(fn);
-      return () => spaceChangeListeners.delete(fn);
-    },
     onOpenTarget: (fn) => {
       if (typeof fn !== "function") return () => {};
       openTargetListeners.add(fn);
@@ -2468,6 +2538,46 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
           events: (res.events || []).map((ev) => normalizeLogEvent(ev)),
           nextCursor: res.nextCursor ?? null,
         };
+      },
+      watch: async (
+        path: string,
+        onChange: (ev: VfsWatchEvent) => void,
+        opts?: VfsWatchOptions,
+      ): Promise<() => Promise<void>> => {
+        const signal = opts?.signal;
+        if (signal?.aborted) {
+          throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
+        }
+        // Do not pass `signal` to the in-flight RPC so an abort during registration never
+        // drops `watchId` and leaks a kernel watch slot; unwind immediately if aborted below.
+        const res = await call<{ watchId: string; path: string; recursive: boolean }>(
+          "vfs.watch",
+          { path, recursive: Boolean(opts?.recursive) },
+        );
+        const watchId = String(res.watchId);
+        const resolvedPath = typeof res.path === "string" ? res.path : path;
+        if (signal?.aborted) {
+          await call("vfs.unwatch", { watchId }).catch(() => {});
+          throw new RuntimeSpaceKernelError("Cancelled", "operation cancelled");
+        }
+        let active = true;
+        vfsWatchListeners.set(watchId, { path: resolvedPath, fn: onChange });
+        const onAbort = () => {
+          void unwatch();
+        };
+        const unwatch = async (): Promise<void> => {
+          if (!active) return;
+          active = false;
+          if (signal) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          vfsWatchListeners.delete(watchId);
+          await call("vfs.unwatch", { watchId }).catch(() => {});
+        };
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        return unwatch;
       },
     },
     sys: {

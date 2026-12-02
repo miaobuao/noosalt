@@ -241,12 +241,19 @@ export interface WatchEvent {
   seq: number;
 }
 
+export interface VfsWatchEvent {
+  pid: number;
+  watchId: string;
+  path: string;
+  lagged: boolean;
+}
+
 export interface ServiceEvent {
   pid: number;
   connectionId: string;
   serviceId: string;
   eventJson: string;
-  binaryPayload: number[] | null;
+  binaryPayload: Uint8Array | number[] | null;
 }
 
 export interface ServiceBusDirective {
@@ -265,6 +272,7 @@ export interface ServiceBusDirective {
 
 export interface WatchBatch {
   events: WatchEvent[];
+  vfsWatchEvents?: VfsWatchEvent[];
   serviceEvents: ServiceEvent[];
   serviceDirectives: ServiceBusDirective[];
   nextCursor: number;

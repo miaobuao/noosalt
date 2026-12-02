@@ -99,7 +99,12 @@ async fn sync_hot_permission_revocations(
         for &pid in pids {
             dropped.extend(service_bus.prune_for_pid(pid, pm));
         }
-        crate::runtime_services::service_bus::release_ephemeral_object_subs(fabric, dropped).await;
+        crate::runtime_services::service_bus::release_bus_resources(fabric, dropped).await;
+    }
+    if let Ok(watches) = super::get_node_vfs_watches(node_id) {
+        for &pid in pids {
+            watches.prune_for_pid(pid, pm);
+        }
     }
     for &pid in pids {
         if let Ok(proc_ref) = pm.process(pid) {
@@ -698,7 +703,7 @@ pub async fn proc_close_instance(
     instance_id: String,
 ) -> Result<Option<String>, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
         let closed = pm
             .close_instance_for_pid(
                 workbench_pid,
@@ -707,7 +712,8 @@ pub async fn proc_close_instance(
             )
             .map_err(|e| ClientError::from_vfs("close instance", &e))?;
         match closed {
-            Some((_, ev)) => {
+            Some((killed, ev)) => {
+                cleanup_killed_pids(node_id, fabric.as_ref(), &streaming, &killed).await;
                 let json =
                     serde_json::to_string(&ev).map_err(|e| ClientError::internal(e.to_string()))?;
                 Ok(Some(json))
@@ -723,10 +729,11 @@ pub async fn proc_report_surface_crashed(
     pid: u64,
 ) -> Result<Option<String>, ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
-        let ev = pm
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let (killed, ev) = pm
             .report_surface_crashed(pid)
             .map_err(|e| ClientError::from_vfs("report surface crashed", &e))?;
+        cleanup_killed_pids(node_id, fabric.as_ref(), &streaming, &killed).await;
         match ev {
             Some(e) => Ok(Some(
                 serde_json::to_string(&e).map_err(|err| ClientError::internal(err.to_string()))?,

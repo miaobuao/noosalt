@@ -21,6 +21,7 @@ use crate::runtime_services::service_bus::ServiceBusState;
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::vfs_watch::VfsWatchRegistry;
 
 pub use crate::runtime_services::export::{
     SpaceExportEntry, SpaceExportEntryKind, SpaceExportManifest, export_space_content,
@@ -71,8 +72,8 @@ pub use vfs_ops::{
     vfs_abort_write, vfs_append_log, vfs_begin_write, vfs_close, vfs_commit_write, vfs_create_log,
     vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir, vfs_mutate_log, vfs_open,
     vfs_read, vfs_read_log, vfs_read_range, vfs_read_tips, vfs_read_version, vfs_readdir,
-    vfs_remove, vfs_rename, vfs_stat, vfs_write, vfs_write_cas, vfs_write_chunk,
-    vfs_write_with_policy,
+    vfs_remove, vfs_rename, vfs_stat, vfs_unwatch, vfs_watch, vfs_write, vfs_write_cas,
+    vfs_write_chunk, vfs_write_with_policy,
 };
 
 type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);
@@ -88,6 +89,7 @@ struct NodeEntry {
     vfs_apps: Arc<ProcessManager>,
     service_bus: Arc<ServiceBusState>,
     streaming: Arc<StreamingSessionRegistry>,
+    vfs_watches: Arc<VfsWatchRegistry>,
     #[cfg(not(target_arch = "wasm32"))]
     shell_state: Arc<ShellRuntimeState>,
     space_icon_cache: Arc<SpaceIconCache>,
@@ -323,10 +325,21 @@ pub(crate) fn get_node_streaming(node_id: u64) -> Result<NodeStreamingTuple, Cli
     ))
 }
 
+pub(crate) fn get_node_vfs_watches(node_id: u64) -> Result<Arc<VfsWatchRegistry>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(Arc::clone(&entry.vfs_watches))
+}
+
 type NodeEventParts = (
     Arc<dyn FabricFacade>,
     Arc<ProcessManager>,
     Arc<ServiceBusState>,
+    Arc<VfsWatchRegistry>,
     Arc<AtomicU64>,
     tokio::sync::watch::Receiver<bool>,
 );
@@ -342,6 +355,7 @@ fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
         Arc::clone(&entry.fabric),
         Arc::clone(&entry.vfs_apps),
         Arc::clone(&entry.service_bus),
+        Arc::clone(&entry.vfs_watches),
         Arc::clone(&entry.event_cursor),
         entry.close_tx.subscribe(),
     ))

@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::domains_builtin::handle_domains_call;
 use super::pubsub_builtin::handle_pubsub_call;
+use super::stream_builtin::handle_stream_call;
 use super::wire::{
     AsyncCallStartedWire, MountedCallHandleWire, ReplyHandleWire, ServiceBusEventWire,
     ServiceEndpoint, ServiceKind, check_payload_limits, encode_event_wire, parse_params_object,
@@ -16,8 +17,8 @@ use super::{
 };
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::host::{
-    get_node_service_bus, get_node_streaming, get_node_vfs, get_node_with_icon_cache,
-    run_on_runtime,
+    get_node_service_bus, get_node_streaming, get_node_vfs, get_node_vfs_watches,
+    get_node_with_icon_cache, run_on_runtime,
 };
 use crate::runtime_services::kernel_services::{self, ok_typed};
 use crate::runtime_services::manifest::KernelContract;
@@ -682,7 +683,7 @@ pub async fn srv_disconnect(
         let (fabric, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
         let (_, dropped) = service_bus.disconnect_with_pm(Some(&pm), pid, &connection_id)?;
-        super::state::release_ephemeral_object_subs(fabric.as_ref(), dropped).await;
+        super::state::release_bus_resources(fabric.as_ref(), dropped).await;
         Ok(())
     })
     .await
@@ -746,7 +747,7 @@ pub async fn srv_call_with_handles(
             }
             ServiceEndpoint::Kernel(kind) => match kind {
                 ServiceKind::Domains => {
-                    handle_domains_call(
+                    let resp = handle_domains_call(
                         fabric.as_ref(),
                         &pm,
                         &service_bus,
@@ -755,7 +756,14 @@ pub async fn srv_call_with_handles(
                         &method,
                         &params_json,
                     )
-                    .await
+                    .await;
+                    if method == "unmountChild"
+                        && resp.is_ok()
+                        && let Ok(vfs_watches) = get_node_vfs_watches(node_id)
+                    {
+                        vfs_watches.prune_for_pid(pid, &pm);
+                    }
+                    resp
                 }
                 ServiceKind::DomainsGovernance => {
                     kernel_services::handle_domains_governance_call(
@@ -770,6 +778,18 @@ pub async fn srv_call_with_handles(
                 }
                 ServiceKind::Pubsub => {
                     handle_pubsub_call(
+                        fabric.as_ref(),
+                        &pm,
+                        &service_bus,
+                        &conn,
+                        &method,
+                        &params_json,
+                        binary_payload,
+                    )
+                    .await
+                }
+                ServiceKind::Stream => {
+                    handle_stream_call(
                         fabric.as_ref(),
                         &pm,
                         &service_bus,

@@ -86,6 +86,19 @@ impl DirectStreamHandle {
         *self.cancel_rx.borrow()
     }
 
+    /// Resolves immediately if already cancelled, or as soon as real-time revocation / teardown fires.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.cancel_rx.clone();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     /// Sends one binary payload frame (bounded to `MAX_DIRECT_STREAM_FRAME_BYTES`), aborting
     /// immediately if real-time revocation fires while waiting for transport send capacity.
     pub async fn send(&self, payload: Bytes) -> Result<(), FabricError> {
@@ -114,14 +127,15 @@ impl DirectStreamHandle {
 
     /// Receives the next binary payload frame, returning `Ok(None)` on clean remote EOF or
     /// real-time revocation / session teardown.
-    pub async fn recv(&mut self) -> Result<Option<Bytes>, FabricError> {
-        if *self.cancel_rx.borrow() {
+    pub async fn recv(&self) -> Result<Option<Bytes>, FabricError> {
+        if self.is_cancelled() {
             self.stream.close().await;
             return Ok(None);
         }
+        let mut cancel_rx = self.cancel_rx.clone();
         tokio::select! {
             biased;
-            Ok(()) | Err(_) = self.cancel_rx.changed() => {
+            Ok(()) | Err(_) = cancel_rx.changed() => {
                 self.stream.close().await;
                 Ok(None)
             }
@@ -152,6 +166,28 @@ pub struct DirectStreamListener {
     registry: Arc<Mutex<DirectStreamRegistry>>,
 }
 
+/// Synchronous handle that immediately unregisters a [`DirectStreamListener`] from the registry
+/// without waiting for an async accept task to poll its `Drop`.
+pub struct DirectStreamUnregister {
+    listener_id: u64,
+    filter: DirectStreamFilter,
+    registry: Arc<Mutex<DirectStreamRegistry>>,
+}
+
+impl DirectStreamUnregister {
+    pub fn unregister(&self) {
+        if let Ok(mut reg) = self.registry.lock() {
+            reg.remove(self.listener_id, &self.filter);
+        }
+    }
+}
+
+impl Drop for DirectStreamUnregister {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 impl DirectStreamListener {
     pub async fn accept(&mut self) -> Option<DirectStreamHandle> {
         self.rx.recv().await
@@ -159,6 +195,14 @@ impl DirectStreamListener {
 
     pub fn try_accept(&mut self) -> Option<DirectStreamHandle> {
         self.rx.try_recv().ok()
+    }
+
+    pub fn unregister_handle(&self) -> DirectStreamUnregister {
+        DirectStreamUnregister {
+            listener_id: self.listener_id,
+            filter: self.filter.clone(),
+            registry: Arc::clone(&self.registry),
+        }
     }
 }
 

@@ -1451,12 +1451,10 @@ export default function App() {
   onMount(async () => {
     const offWm = api.wm.subscribe(handleWmEvent);
     const offComp = api.compositor.subscribe(handleCompositorEvent);
+    const watchAbort = new AbortController();
     const offSpaces = api.spaces.subscribe((next) => {
       setRawSpaces(next);
       void refreshPackagesForSpaces(next);
-      void refreshWorkbenchPrefs();
-    });
-    const offSpaceChange = api.onSpaceChange(() => {
       void refreshWorkbenchPrefs();
       void refreshSelfProfile();
     });
@@ -1493,12 +1491,12 @@ export default function App() {
 
     onCleanup(() => {
       unmounted = true;
+      watchAbort.abort();
       void stopBackdropService?.().catch(() => {});
       stopBackdropService = null;
       offWm();
       offComp();
       offSpaces();
-      offSpaceChange();
       offPkgs();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pagehide", onPageHide);
@@ -1519,8 +1517,29 @@ export default function App() {
       activeChromeAnims.clear();
     });
 
-    await api.ready();
+    const readyMeta = await api.ready();
     setSdkReady(true);
+    const personalHex = (readyMeta?.personalSpaceHex ?? api.info().personalSpaceHex ?? "").trim();
+    if (personalHex && !unmounted) {
+      void api.vfs
+        .watch(
+          `/spaces/${personalHex}/data/.config/workbench`,
+          () => {
+            void refreshWorkbenchPrefs();
+          },
+          { recursive: true, signal: watchAbort.signal },
+        )
+        .catch(() => {});
+      void api.vfs
+        .watch(
+          `/spaces/${personalHex}/.meta/members`,
+          () => {
+            void refreshSelfProfile();
+          },
+          { recursive: true, signal: watchAbort.signal },
+        )
+        .catch(() => {});
+    }
 
     const backdropDescribe = {
       contract: CONTRACT_HOST_BACKDROP,

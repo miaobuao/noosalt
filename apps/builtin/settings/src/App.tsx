@@ -527,14 +527,10 @@ export function App() {
       });
       void refreshPreferences();
     });
-    const offSpace = api.onSpaceChange(() => {
-      void refreshAll(false);
-    });
+    const watchAbort = new AbortController();
     const offSpaces = api.spaces.subscribe((next) => {
       setSpaces(next);
-      if (section() === "storage") {
-        void refreshStorageOverview();
-      }
+      void refreshAll(false);
     });
     const onFocus = () => {
       void refreshAll(false);
@@ -542,8 +538,8 @@ export function App() {
     window.addEventListener("focus", onFocus);
 
     onCleanup(() => {
+      watchAbort.abort();
       offHost();
-      offSpace();
       offSpaces();
       window.removeEventListener("focus", onFocus);
       if (copyResetTimer !== null) window.clearTimeout(copyResetTimer);
@@ -558,7 +554,21 @@ export function App() {
       avatarLoader.dispose();
     });
 
-    void api.ready().then(() => refreshAll(true));
+    void api.ready().then((readyMeta) => {
+      void refreshAll(true);
+      const personalHex = (readyMeta?.personalSpaceHex ?? api.info().personalSpaceHex ?? "").trim();
+      if (personalHex) {
+        void api.vfs
+          .watch(
+            `/spaces/${personalHex}/.meta`,
+            () => {
+              void refreshAll(false);
+            },
+            { recursive: true, signal: watchAbort.signal },
+          )
+          .catch(() => {});
+      }
+    });
   });
 
   async function refreshPermissions(): Promise<void> {

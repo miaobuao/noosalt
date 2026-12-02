@@ -419,7 +419,10 @@ pub(crate) async fn cleanup_killed_pids(
         } else {
             service_bus.remove_pids(killed_pids)
         };
-        super::service_bus::release_ephemeral_object_subs(fabric, dropped).await;
+        super::service_bus::release_bus_resources(fabric, dropped).await;
+    }
+    if let Ok(watches) = super::host::get_node_vfs_watches(node_id) {
+        watches.remove_pids(killed_pids);
     }
     streaming.abort_for_pids(fabric, killed_pids).await;
 }
@@ -1804,8 +1807,6 @@ mod tests {
         let wild_conn = ServiceConnectionRecord {
             connection_id: "srv-wild".to_owned(),
             pid: wild_pid,
-            space,
-            app_id: "org.example.wildcard".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
         let denied = handle_domains_governance_call(
@@ -1825,8 +1826,6 @@ mod tests {
         let gov_conn = ServiceConnectionRecord {
             connection_id: "srv-gov".to_owned(),
             pid: gov_pid,
-            space,
-            app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::DomainsGovernance),
         };
         let prep_resp = handle_domains_governance_call(
@@ -1976,8 +1975,6 @@ mod tests {
         let media_conn = ServiceConnectionRecord {
             connection_id: "srv-media".to_owned(),
             pid: wild_pid,
-            space,
-            app_id: "org.example.wildcard".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::Media),
         };
         let sanitized = handle_media_call(
@@ -2004,8 +2001,6 @@ mod tests {
         let asset_conn = ServiceConnectionRecord {
             connection_id: "srv-asset".to_owned(),
             pid: gov_pid,
-            space,
-            app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::HostAssets),
         };
         let set_resp = handle_host_assets_call(
@@ -2049,8 +2044,6 @@ mod tests {
         let spaces_conn = ServiceConnectionRecord {
             connection_id: "srv-spaces".to_owned(),
             pid: gov_pid,
-            space,
-            app_id: "org.example.gov".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
         };
         let spaces_resp =
@@ -2070,8 +2063,6 @@ mod tests {
         let wild_spaces_conn = ServiceConnectionRecord {
             connection_id: "srv-spaces-wild".to_owned(),
             pid: wild_pid,
-            space,
-            app_id: "org.example.wildcard".to_owned(),
             endpoint: ServiceEndpoint::Kernel(ServiceKind::Spaces),
         };
         let wild_spaces_err = handle_spaces_read_call(
