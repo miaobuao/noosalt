@@ -337,6 +337,15 @@ pub fn validate_safe_svg(bytes: &[u8]) -> Result<(), VfsError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| VfsError::InvalidInput("SVG icon must be valid UTF-8".into()))?;
     validate_xml_entities(text)?;
+    let lower_full = text.to_ascii_lowercase();
+    if lower_full.contains("<script")
+        || lower_full.contains("<foreignobject")
+        || lower_full.contains("javascript:")
+    {
+        return Err(VfsError::InvalidInput(
+            "SVG icon contains disallowed script or javascript: sequence".into(),
+        ));
+    }
 
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();

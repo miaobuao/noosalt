@@ -374,9 +374,20 @@ function syncCleanMirror(repoRoot, mirrorDir, trackedFiles) {
   return latestMtimeSec;
 }
 
+// Keep third-party crates at opt-level=2 (from Cargo.toml) while compiling mutated workspace
+// crates at opt-level=0 so single-line security mutant rebuilds avoid repeating LLVM -O2 passes.
+const MUTATED_WORKSPACE_OPT0_CONFIG_ARGS = [
+  'protocol-core',
+  'replica-kernel',
+  'node-substrate',
+  'driver-storage',
+  'peer-fabric',
+  'space-vfs',
+].flatMap((pkg) => ['--config', `profile.test.package.${pkg}.opt-level=0`]);
+
 function runCargoAsync(cargoArgs, { cwd, env }) {
   return new Promise((resolve, reject) => {
-    const child = spawn('cargo', cargoArgs, {
+    const child = spawn('cargo', [...MUTATED_WORKSPACE_OPT0_CONFIG_ARGS, ...cargoArgs], {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

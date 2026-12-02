@@ -937,9 +937,12 @@ pub fn validate_http_host_pattern(raw: &str) -> Result<String, VfsError> {
             "HTTP host pattern '{raw}' must include at least two DNS labels"
         )));
     }
-    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(VfsError::InvalidInput(format!(
-            "raw IP literal '{raw}' cannot appear in static HTTP host allowlist"
+            "raw IP literal or numeric TLD '{raw}' cannot appear in static HTTP host allowlist"
         )));
     }
     if !labels.iter().all(|l| is_valid_dns_label(l)) {

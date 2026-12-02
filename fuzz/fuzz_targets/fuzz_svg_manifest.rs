@@ -49,9 +49,20 @@ fuzz_target!(|data: &[u8]| {
     // 3. Direct fuzzing of pure manifest & routing validators.
     if let Ok(text) = std::str::from_utf8(data) {
         if let Ok(pat) = validate_http_host_pattern(text) {
+            let domain = pat.strip_prefix("*.").unwrap_or(&pat);
             assert!(
-                !pat.contains("localhost"),
+                domain != "localhost" && !domain.ends_with(".localhost"),
                 "static host allowlist accepted localhost: {pat}"
+            );
+            assert!(
+                domain == "*"
+                    || !domain
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()),
+                "static host allowlist accepted numeric TLD / IP literal: {pat}"
             );
             assert!(!pat.contains('/'));
             assert!(!pat.contains(':'));
