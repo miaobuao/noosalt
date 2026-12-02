@@ -40,6 +40,37 @@ function hasCommand(cmd) {
   }
 }
 
+function buildIcoFromPngs(entries) {
+  const count = entries.length;
+  const headerSize = 6 + count * 16;
+  let offset = headerSize;
+  const parts = [];
+  const header = Buffer.alloc(6);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // image type = ICO
+  header.writeUInt16LE(count, 4);
+  parts.push(header);
+
+  for (const { size, png } of entries) {
+    const dir = Buffer.alloc(16);
+    dir.writeUInt8(size >= 256 ? 0 : size, 0); // width (0 means 256)
+    dir.writeUInt8(size >= 256 ? 0 : size, 1); // height (0 means 256)
+    dir.writeUInt8(0, 2); // color palette count
+    dir.writeUInt8(0, 3); // reserved
+    dir.writeUInt16LE(1, 4); // color planes
+    dir.writeUInt16LE(32, 6); // bits per pixel
+    dir.writeUInt32LE(png.length, 8);
+    dir.writeUInt32LE(offset, 12);
+    parts.push(dir);
+    offset += png.length;
+  }
+
+  for (const { png } of entries) {
+    parts.push(png);
+  }
+  return Buffer.concat(parts);
+}
+
 function generateIcons() {
   const svgPath = path.join(hostDir, "public", "favicon.svg");
   mkdirSync(publicIconsDir, { recursive: true });
@@ -66,8 +97,19 @@ function generateIcons() {
   run("resvg", ["--width", "192", "--height", "192", tmpBaseSvg, path.join(publicIconsDir, "icon-192.png")]);
   run("resvg", ["--width", "512", "--height", "512", tmpBaseSvg, path.join(publicIconsDir, "icon-512.png")]);
   run("resvg", ["--width", "512", "--height", "512", tmpMaskableSvg, path.join(publicIconsDir, "icon-maskable-512.png")]);
-  // Tauri icon (512x512 RGBA PNG)
+  // Tauri desktop/mobile icon (512x512 RGBA PNG + multi-size Windows ICO)
   run("resvg", ["--width", "512", "--height", "512", tmpMaskableSvg, path.join(tauriIconsDir, "icon.png")]);
+  const icoEntries = [];
+  for (const size of [16, 32, 48, 256]) {
+    const tmpPng = path.join(tauriIconsDir, `.icon-${size}.png`);
+    try {
+      run("resvg", ["--width", String(size), "--height", String(size), tmpMaskableSvg, tmpPng]);
+      icoEntries.push({ size, png: readFileSync(tmpPng) });
+    } finally {
+      rmSync(tmpPng, { force: true });
+    }
+  }
+  writeFileSync(path.join(tauriIconsDir, "icon.ico"), buildIcoFromPngs(icoEntries));
   rmSync(tmpBaseSvg, { force: true });
   rmSync(tmpMaskableSvg, { force: true });
 }
