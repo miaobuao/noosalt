@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_core::{
-    AccessDomainId, BlobChunkId, DomainControlId, ObjectId, PhaseSecret, RecordId, UserId,
+    AccessDomainId, BlobChunkId, ContentHash, DomainControlId, ObjectId, PhaseSecret, RecordId,
+    UserId, derive_phase_secret_commit,
 };
 
 use crate::authority::{ControlApplyDelta, DomainControlOp, DomainControlRecordV1, DomainState};
@@ -25,6 +26,7 @@ pub struct MemoryReplica {
     users: BTreeMap<UserId, UserControlState>,
     domains: BTreeMap<AccessDomainId, DomainState>,
     phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    phase_secrets_by_commit: BTreeMap<(AccessDomainId, ContentHash), PhaseSecret>,
     object_heads: BTreeMap<(AccessDomainId, ObjectId), ObjectHeadStateV1>,
     records: BTreeMap<
         (AccessDomainId, ObjectId, RecordId),
@@ -127,6 +129,22 @@ impl MemoryReplica {
         self.users.entry(record.user).or_default().apply(record)
     }
 
+    fn resolve_phase_secret(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Option<&PhaseSecret> {
+        if let Some(sec) = self.phase_secrets.get(&(domain, phase)) {
+            return Some(sec);
+        }
+        let commit = self
+            .domains
+            .get(&domain)
+            .and_then(|dom| dom.control_record_by_id(phase))
+            .and_then(|dc| dc.phase_secret_commit)?;
+        self.phase_secrets_by_commit.get(&(domain, commit))
+    }
+
     pub fn register_phase_secret(
         &mut self,
         domain: AccessDomainId,
@@ -137,8 +155,12 @@ impl MemoryReplica {
             .domains
             .get(&domain)
             .ok_or(KernelError::UnknownDomain)?;
-        let existing = self.phase_secrets.get(&(domain, phase));
+        let existing = self.resolve_phase_secret(domain, phase);
         if validate_phase_secret(dom, phase, &secret, existing)? {
+            let commit = derive_phase_secret_commit(domain, &secret);
+            self.phase_secrets_by_commit
+                .entry((domain, commit))
+                .or_insert_with(|| secret.clone());
             self.phase_secrets.insert((domain, phase), secret);
         }
         Ok(())
@@ -235,9 +257,7 @@ impl MemoryReplica {
             .and_then(|d| d.genesis().parent_domain())
             .and_then(|pid| self.domains.get(&pid));
         let author_user = self.users.get(&record.context.author.user);
-        let phase_secret = self
-            .phase_secrets
-            .get(&(domain_id, record.context.policy_phase));
+        let phase_secret = self.resolve_phase_secret(domain_id, record.context.policy_phase);
         let object_head = self.object_heads.get(&(domain_id, object_id));
         let object_core = object_head.map(ObjectHeadStateV1::core);
         let existing_record_state = self

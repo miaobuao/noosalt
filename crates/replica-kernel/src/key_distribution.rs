@@ -71,6 +71,8 @@ pub struct RotationContext {
     /// admin rotation occurs (signals future admin-tree key state invalidation).
     pub invalidates_admin_state: bool,
     pub owner: UserId,
+    /// Post-transition member set; populated whenever `requires_rotation` is `true`
+    /// (empty on non-rotating transitions and idempotent replays to avoid $O(N)$ allocations).
     pub post_members: BTreeSet<UserId>,
     pub revoked_users: BTreeSet<UserId>,
     pub added_users: BTreeSet<UserId>,

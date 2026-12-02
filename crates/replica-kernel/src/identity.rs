@@ -336,18 +336,83 @@ pub enum DeviceStatus {
     Retired,
 }
 
+/// Compact sorted device table with exact-capacity small-N growth.
+/// Avoids allocating an 11-entry `BTreeMap` leaf node per user when users typically own 1–3 devices.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UserDeviceTable(Vec<(DeviceId, DeviceStatus)>);
+
+impl UserDeviceTable {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, device: &DeviceId) -> Option<&DeviceStatus> {
+        let idx = self.0.binary_search_by_key(device, |(d, _)| *d).ok()?;
+        Some(&self.0[idx].1)
+    }
+
+    pub fn get_mut(&mut self, device: &DeviceId) -> Option<&mut DeviceStatus> {
+        let idx = self.0.binary_search_by_key(device, |(d, _)| *d).ok()?;
+        Some(&mut self.0[idx].1)
+    }
+
+    pub fn contains_key(&self, device: &DeviceId) -> bool {
+        self.0.binary_search_by_key(device, |(d, _)| *d).is_ok()
+    }
+
+    pub fn insert(&mut self, device: DeviceId, status: DeviceStatus) -> Option<DeviceStatus> {
+        match self.0.binary_search_by_key(&device, |(d, _)| *d) {
+            Ok(idx) => Some(std::mem::replace(&mut self.0[idx].1, status)),
+            Err(idx) => {
+                if self.0.len() == self.0.capacity() && self.0.len() < 4 {
+                    self.0.reserve_exact(1);
+                }
+                self.0.insert(idx, (device, status));
+                None
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&DeviceId, &DeviceStatus)> {
+        self.0.iter().map(|(d, s)| (d, s))
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &DeviceStatus> {
+        self.0.iter().map(|(_, s)| s)
+    }
+}
+
+impl<'a> IntoIterator for &'a UserDeviceTable {
+    type Item = (&'a DeviceId, &'a DeviceStatus);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (DeviceId, DeviceStatus)>,
+        fn(&'a (DeviceId, DeviceStatus)) -> (&'a DeviceId, &'a DeviceStatus),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn unpack(pair: &(DeviceId, DeviceStatus)) -> (&DeviceId, &DeviceStatus) {
+            (&pair.0, &pair.1)
+        }
+        self.0.iter().map(unpack)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UserControlState {
     user: Option<UserId>,
     records: Vec<UserControlRecordV1>,
-    devices: BTreeMap<DeviceId, DeviceStatus>,
+    devices: UserDeviceTable,
     management_host: Option<DeviceId>,
 }
 
 impl UserControlState {
     #[cfg(test)]
     pub(crate) fn from_test_active_devices(user: UserId, devices: &[DeviceId]) -> Self {
-        let mut map = BTreeMap::new();
+        let mut map = UserDeviceTable::default();
         for &dev in devices {
             map.insert(
                 dev,
@@ -384,7 +449,7 @@ impl UserControlState {
         )
     }
 
-    pub fn devices(&self) -> &BTreeMap<DeviceId, DeviceStatus> {
+    pub const fn devices(&self) -> &UserDeviceTable {
         &self.devices
     }
 
@@ -558,6 +623,9 @@ impl UserControlState {
             }
         }
         self.user = Some(record.user);
+        if self.records.len() == self.records.capacity() && self.records.len() < 4 {
+            self.records.reserve_exact(1);
+        }
         self.records.push(record);
         Ok(())
     }
@@ -1263,5 +1331,115 @@ mod tests {
         let verified_c = resp_ok.verify_client_finish(&client_sig, &users).unwrap();
         assert_eq!(verified_s.peer(), d_s.device_ref());
         assert_eq!(verified_c.peer(), d_c.device_ref());
+    }
+
+    #[test]
+    fn user_device_table_capacity_ordering_retirement_and_permutation_laws() {
+        let user = UserIdentity::from_seed([0x41; 32]);
+        // Authorize 12 devices in reverse DeviceId order to stress exact-capacity growth (1..=4 -> 12)
+        // and verify strict sorted order, endpoint preservation on HPKE update, retirement rejection,
+        // and deterministic `management_host` fallback to smallest active `DeviceId`.
+        let mut devs: Vec<DeviceIdentity> = (0u8..12)
+            .map(|i| DeviceIdentity::from_seed(user.user_id(), [0x50 + i; 32]))
+            .collect();
+        devs.sort_by_key(DeviceIdentity::device_id);
+
+        let mut st = UserControlState::default();
+        let mut prev_rec: Option<UserControlRecordV1> = None;
+        for dev in devs.iter().rev() {
+            let rec = match &prev_rec {
+                None => UserControlRecordV1::sign_genesis(
+                    &user,
+                    UserControlOp::AuthorizeDevice {
+                        device: dev.device_id(),
+                        hpke_pubkey: dev.hpke_public_key(),
+                    },
+                ),
+                Some(prev) => UserControlRecordV1::sign_next(
+                    &user,
+                    prev,
+                    UserControlOp::AuthorizeDevice {
+                        device: dev.device_id(),
+                        hpke_pubkey: dev.hpke_public_key(),
+                    },
+                ),
+            };
+            st.apply(rec.clone()).expect("authorize device");
+            prev_rec = Some(rec);
+        }
+
+        let active_ids: Vec<DeviceId> = st
+            .active_device_hpke_keys()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        let expected_ids: Vec<DeviceId> = devs.iter().map(DeviceIdentity::device_id).collect();
+        assert_eq!(
+            active_ids, expected_ids,
+            "UserDeviceTable MUST preserve strict sorted order matching BTreeMap"
+        );
+
+        // Set endpoint on smallest device, then update its HPKE key -> endpoint MUST be preserved!
+        let d0 = devs[0].device_id();
+        let ep0 = EndpointId::from_bytes([0xE0; 32]);
+        let r_ep = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::SetDeviceEndpoint {
+                device: d0,
+                endpoint: ep0,
+            },
+        );
+        st.apply(r_ep.clone()).expect("set endpoint");
+        prev_rec = Some(r_ep);
+
+        let new_pk = HpkePublicKey::from_bytes([0xAA; 32]);
+        let r_rekey = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::AuthorizeDevice {
+                device: d0,
+                hpke_pubkey: new_pk,
+            },
+        );
+        st.apply(r_rekey.clone()).expect("update active hpke");
+        prev_rec = Some(r_rekey);
+        assert_eq!(
+            st.device_endpoints().find(|&(d, _)| d == d0),
+            Some((d0, ep0))
+        );
+        assert_eq!(st.active_device_hpke_key(d0), Some(new_pk));
+
+        // Promote d0 to management_host, then retire d0 -> fallback MUST pick smallest remaining (devs[1]),
+        // and re-authorizing retired d0 MUST fail closed!
+        let r_host = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::SetManagementHost { device: d0 },
+        );
+        st.apply(r_host.clone()).expect("set management host");
+        prev_rec = Some(r_host);
+        assert_eq!(st.management_host(), Some(d0));
+
+        let r_retire = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::RetireDevice { device: d0 },
+        );
+        st.apply(r_retire.clone()).expect("retire d0");
+        prev_rec = Some(r_retire);
+        assert!(!st.is_device_active(d0));
+        assert!(st.was_device_ever_authorized(d0));
+        assert_eq!(st.management_host(), Some(devs[1].device_id()));
+
+        let r_reauth = UserControlRecordV1::sign_next(
+            &user,
+            prev_rec.as_ref().expect("prev"),
+            UserControlOp::AuthorizeDevice {
+                device: d0,
+                hpke_pubkey: devs[0].hpke_public_key(),
+            },
+        );
+        assert_eq!(st.apply(r_reauth), Err(KernelError::DeviceRetired));
     }
 }
