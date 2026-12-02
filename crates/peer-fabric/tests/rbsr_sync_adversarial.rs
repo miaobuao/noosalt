@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use node_substrate::hal::{
-    AlpnId, ByteStream, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort, RawStorePort,
+    AlpnId, ByteStream, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort, RawStorePort,
 };
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
@@ -30,8 +30,9 @@ use node_substrate::{
     UserIdentity, WireValue, WritePolicy, reconcile_step,
 };
 use peer_fabric::{
-    AreaOfInterest, FabricDataPlane, FabricNode, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
-    ProtocolFlags, StorageClass,
+    AreaOfInterest, ConnectionPreambleV1, FabricDataPlane, FabricNode, ObjectScope, PeerCaps,
+    PeerLinkReq, PeerLinkResp, ProtocolFlags, SPACEKERNEL_ALPN, SessionHandshakeAckV1,
+    StorageClass, StreamOpenHeaderV1,
 };
 
 struct CountingByteStream {
@@ -62,6 +63,50 @@ impl ByteStream for CountingByteStream {
 
     fn close(&self) -> HalFuture<'_, ()> {
         self.inner.close()
+    }
+}
+
+struct CountingRawConnection {
+    inner: Arc<dyn RawConnection>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    frames_sent: Arc<AtomicU64>,
+}
+
+impl RawConnection for CountingRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.inner.peer()
+    }
+
+    fn alpn(&self) -> &AlpnId {
+        self.inner.alpn()
+    }
+
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        let bytes_sent = Arc::clone(&self.bytes_sent);
+        let bytes_recv = Arc::clone(&self.bytes_recv);
+        let frames_sent = Arc::clone(&self.frames_sent);
+        Box::pin(async move {
+            let stream = self.inner.open_bi().await?;
+            Ok(Box::new(CountingByteStream {
+                inner: stream,
+                bytes_sent,
+                bytes_recv,
+                frames_sent,
+            }) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        self.inner.accept_bi()
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        self.inner.close()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 }
 
@@ -126,27 +171,27 @@ impl RawNetPort for CountingRawNet {
         self.inner.next_mesh_event()
     }
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
         let bytes_sent = Arc::clone(&self.bytes_sent);
         let bytes_recv = Arc::clone(&self.bytes_recv);
         let frames_sent = Arc::clone(&self.frames_sent);
         Box::pin(async move {
-            let stream = self.inner.open_raw_stream(peer, alpn).await?;
-            Ok(Box::new(CountingByteStream {
-                inner: stream,
+            let conn = self.inner.connect(peer, alpn).await?;
+            Ok(Arc::new(CountingRawConnection {
+                inner: conn,
                 bytes_sent,
                 bytes_recv,
                 frames_sent,
-            }) as Box<dyn ByteStream>)
+            }) as Arc<dyn RawConnection>)
         })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
-        self.inner.accept_raw_stream()
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
+        self.inner.accept_connection()
     }
 
     fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
@@ -589,12 +634,13 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
 
     // Bob (authorized member) explicitly probing FetchRecords for `secret_rid` (outside Alice's AOI)
     // MUST receive 0 records (AOI scope strictly enforced on FetchRecords)!
-    let alpn = AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn");
-    let stream = bob_node
+    let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn");
+    let conn = bob_node
         .raw_net()
-        .open_raw_stream(alice_ep, alpn)
+        .connect(alice_ep, alpn)
         .await
-        .expect("open stream");
+        .expect("connect");
+    let stream0 = conn.open_bi().await.expect("open handshake stream");
     let caps = PeerCaps::new(
         StorageClass::Durable,
         NonZeroU32::new(256 * 1024).expect("nz"),
@@ -603,11 +649,13 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
     let (init, hello) = bob_node
         .start_handshake(alice_ep, caps.to_canonical_bytes())
         .expect("hello");
-    stream
-        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+    stream0
+        .send_frame(Bytes::from(
+            ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+        ))
         .await
-        .expect("send hello");
-    let resp_bytes = stream.recv_frame().await.expect("recv").expect("some");
+        .expect("send preamble");
+    let resp_bytes = stream0.recv_frame().await.expect("recv").expect("some");
     let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
         peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes).expect("auth")
     else {
@@ -616,22 +664,33 @@ async fn rbsr_adversarial_malformed_bounds_dos_and_unauthorized_isolation() {
     let (_, client_sig) = bob_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");
-    stream
+    stream0
         .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
         .await
         .expect("send sig");
+    let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+    SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("ack");
+    stream0.close().await;
 
+    let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+    rpc_stream
+        .send_frame(Bytes::from(
+            StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+        ))
+        .await
+        .expect("send header");
     let probe = PeerLinkReq::FetchRecords {
         domain: dom,
         aoi: ObjectScope::All,
         record_ids: vec![secret_rid],
     };
-    stream
+    rpc_stream
         .send_frame(Bytes::from(probe.to_canonical_bytes()))
         .await
         .expect("send probe");
-    let reply_bytes = stream.recv_frame().await.expect("recv").expect("some");
-    stream.close().await;
+    let reply_bytes = rpc_stream.recv_frame().await.expect("recv").expect("some");
+    rpc_stream.close().await;
+    conn.close().await;
     let reply = PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode resp");
     match reply {
         PeerLinkResp::FetchRecords { records, .. } => {
@@ -1015,12 +1074,13 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
 
     // Helper for raw authenticated PeerLink RPC
     let send_raw_rpc = |client: Arc<LocalNode>, req: PeerLinkReq| async move {
-        let alpn = AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn");
-        let stream = client
+        let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn");
+        let conn = client
             .raw_net()
-            .open_raw_stream(alice_ep, alpn)
+            .connect(alice_ep, alpn)
             .await
-            .expect("open stream");
+            .expect("connect");
+        let stream0 = conn.open_bi().await.expect("open handshake stream");
         let caps = PeerCaps::new(
             StorageClass::Durable,
             NonZeroU32::new(256 * 1024).expect("nz"),
@@ -1029,11 +1089,13 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
         let (init, hello) = client
             .start_handshake(alice_ep, caps.to_canonical_bytes())
             .expect("hello");
-        stream
-            .send_frame(Bytes::from(hello.to_canonical_bytes()))
+        stream0
+            .send_frame(Bytes::from(
+                ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+            ))
             .await
-            .expect("send hello");
-        let resp_bytes = stream.recv_frame().await.expect("recv").expect("some");
+            .expect("send preamble");
+        let resp_bytes = stream0.recv_frame().await.expect("recv").expect("some");
         let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
             peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes).expect("auth")
         else {
@@ -1042,16 +1104,28 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
         let (_, client_sig) = client
             .finish_initiator_handshake(init, &resp_auth)
             .expect("finish");
-        stream
+        stream0
             .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
             .await
             .expect("send sig");
-        stream
+        let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+        SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("ack");
+        stream0.close().await;
+
+        let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+        rpc_stream
+            .send_frame(Bytes::from(
+                StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+            ))
+            .await
+            .expect("send header");
+        rpc_stream
             .send_frame(Bytes::from(req.to_canonical_bytes()))
             .await
             .expect("send req");
-        let reply_bytes = stream.recv_frame().await.expect("recv").expect("some");
-        stream.close().await;
+        let reply_bytes = rpc_stream.recv_frame().await.expect("recv").expect("some");
+        rpc_stream.close().await;
+        conn.close().await;
         PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode resp")
     };
 
@@ -1162,9 +1236,9 @@ async fn rbsr_randomized_property_fuzz_budget_dos_aoi_and_push_only_authz() {
     }
 }
 
-/// Custom adversarial RawNetPort wrapper that intercepts outbound `PEER_LINK_ALPN` streams to a
-/// specific target endpoint and runs a scripted Byzantine responder after completing a real
-/// authenticated handshake!
+/// Custom adversarial RawNetPort wrapper that intercepts outbound `SPACEKERNEL_ALPN` connections
+/// to a specific target endpoint and runs a scripted Byzantine responder after completing a real
+/// connection-level authenticated handshake on Stream #0!
 struct ByzantineResponderNet {
     inner: Arc<dyn RawNetPort>,
     victim_ep: EndpointId,
@@ -1182,53 +1256,67 @@ enum ByzantineMode {
     UnauthorizedOnPushOnly,
 }
 
-impl RawNetPort for ByzantineResponderNet {
-    fn local_endpoint_id(&self) -> EndpointId {
-        self.inner.local_endpoint_id()
+struct ChanStream {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>,
+}
+
+impl ByteStream for ChanStream {
+    fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        Box::pin(async move {
+            self.tx
+                .send(frame)
+                .await
+                .map_err(|_| HalError::Net("closed".into()))
+        })
     }
 
-    fn max_mesh_frame_bytes(&self) -> usize {
-        self.inner.max_mesh_frame_bytes()
+    fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+        Box::pin(async move { Ok(self.rx.lock().await.recv().await) })
     }
 
-    fn join_topic(
-        &self,
-        topic: TopicId,
-        bootstrap_peers: Vec<EndpointId>,
-    ) -> HalFuture<'_, Result<(), HalError>> {
-        self.inner.join_topic(topic, bootstrap_peers)
+    fn close(&self) -> HalFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct ByzantineRawConnection {
+    peer: EndpointId,
+    alpn: AlpnId,
+    responder_node: Arc<LocalNode>,
+    mode: Arc<std::sync::Mutex<ByzantineMode>>,
+    next_stream_idx: AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+    close_notify: tokio::sync::Notify,
+}
+
+impl RawConnection for ByzantineRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.peer
     }
 
-    fn leave_topic(&self, topic: TopicId) -> HalFuture<'_, Result<(), HalError>> {
-        self.inner.leave_topic(topic)
+    fn alpn(&self) -> &AlpnId {
+        &self.alpn
     }
 
-    fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
-        self.inner.broadcast(topic, frame)
-    }
-
-    fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
-        self.inner.next_mesh_event()
-    }
-
-    fn open_raw_stream(
-        &self,
-        peer: EndpointId,
-        alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
-        if peer == self.victim_ep && alpn.as_bytes() == peer_fabric::PEER_LINK_ALPN {
-            let mode = *self.mode.lock().expect("mode");
-            let resp_node = Arc::clone(&self.responder_node);
-            return Box::pin(async move {
-                let (client_tx, mut server_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-                let (server_tx, client_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Box::pin(async { Err(HalError::Net("connection closed".into())) });
+        }
+        let idx = self.next_stream_idx.fetch_add(1, Ordering::Relaxed);
+        let resp_node = Arc::clone(&self.responder_node);
+        let mode_lock = Arc::clone(&self.mode);
+        Box::pin(async move {
+            let (client_tx, mut server_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+            let (server_tx, client_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+            if idx == 0 {
+                // Stream #0: real mutual Ed25519 connection handshake.
                 tokio::spawn(async move {
-                    // Complete authentic bidirectional Ed25519 PeerLink handshake first.
-                    let Some(hello_bytes) = server_rx.recv().await else {
+                    let Some(preamble_bytes) = server_rx.recv().await else {
                         return;
                     };
-                    let Ok(hello) =
-                        node_substrate::HandshakeHello::from_canonical_bytes(&hello_bytes)
+                    let Ok(ConnectionPreambleV1::Session(client_auth)) =
+                        ConnectionPreambleV1::from_canonical_bytes(&preamble_bytes)
                     else {
                         return;
                     };
@@ -1237,11 +1325,11 @@ impl RawNetPort for ByzantineResponderNet {
                         NonZeroU32::new(256 * 1024).expect("nz"),
                         ProtocolFlags::V1,
                     );
-                    let expected_client_ep = hello.endpoint;
+                    let expected_client_ep = client_auth.hello.endpoint;
                     let Ok((resp_state, resp_auth)) = resp_node.respond_handshake(
                         expected_client_ep,
                         caps.to_canonical_bytes(),
-                        hello,
+                        *client_auth,
                     ) else {
                         return;
                     };
@@ -1268,8 +1356,20 @@ impl RawNetPort for ByzantineResponderNet {
                     {
                         return;
                     }
-
-                    // Scripted Byzantine RPC responses!
+                    let _ = server_tx
+                        .send(Bytes::from(SessionHandshakeAckV1.to_canonical_bytes()))
+                        .await;
+                });
+            } else {
+                // Stream #N: read StreamOpenHeaderV1, then run scripted Byzantine RPC loop.
+                let mode = *mode_lock.lock().expect("mode");
+                tokio::spawn(async move {
+                    let Some(hdr_bytes) = server_rx.recv().await else {
+                        return;
+                    };
+                    if StreamOpenHeaderV1::from_canonical_bytes(&hdr_bytes).is_err() {
+                        return;
+                    }
                     let empty_sync_resp = |has_more_uc: bool, ucs: Vec<UserControlRecordV1>| {
                         PeerLinkResp::SyncControls(Box::new(
                             peer_fabric::SyncControlsResponsePayload {
@@ -1467,38 +1567,85 @@ impl RawNetPort for ByzantineResponderNet {
                         }
                     }
                 });
-
-                struct ChanStream {
-                    tx: tokio::sync::mpsc::Sender<Bytes>,
-                    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>,
-                }
-                impl ByteStream for ChanStream {
-                    fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
-                        Box::pin(async move {
-                            self.tx
-                                .send(frame)
-                                .await
-                                .map_err(|_| HalError::Net("closed".into()))
-                        })
-                    }
-                    fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
-                        Box::pin(async move { Ok(self.rx.lock().await.recv().await) })
-                    }
-                    fn close(&self) -> HalFuture<'_, ()> {
-                        Box::pin(async {})
-                    }
-                }
-                Ok(Box::new(ChanStream {
-                    tx: client_tx,
-                    rx: tokio::sync::Mutex::new(client_rx),
-                }) as Box<dyn ByteStream>)
-            });
-        }
-        self.inner.open_raw_stream(peer, alpn)
+            }
+            Ok(Box::new(ChanStream {
+                tx: client_tx,
+                rx: tokio::sync::Mutex::new(client_rx),
+            }) as Box<dyn ByteStream>)
+        })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
-        self.inner.accept_raw_stream()
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        Box::pin(async move {
+            if !self.closed.load(Ordering::Acquire) {
+                self.close_notify.notified().await;
+            }
+            None
+        })
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
+        Box::pin(async {})
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+impl RawNetPort for ByzantineResponderNet {
+    fn local_endpoint_id(&self) -> EndpointId {
+        self.inner.local_endpoint_id()
+    }
+
+    fn max_mesh_frame_bytes(&self) -> usize {
+        self.inner.max_mesh_frame_bytes()
+    }
+
+    fn join_topic(
+        &self,
+        topic: TopicId,
+        bootstrap_peers: Vec<EndpointId>,
+    ) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.join_topic(topic, bootstrap_peers)
+    }
+
+    fn leave_topic(&self, topic: TopicId) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.leave_topic(topic)
+    }
+
+    fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        self.inner.broadcast(topic, frame)
+    }
+
+    fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>> {
+        self.inner.next_mesh_event()
+    }
+
+    fn connect(
+        &self,
+        peer: EndpointId,
+        alpn: AlpnId,
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
+        if peer == self.victim_ep && alpn.as_bytes() == SPACEKERNEL_ALPN {
+            let conn = Arc::new(ByzantineRawConnection {
+                peer,
+                alpn,
+                responder_node: Arc::clone(&self.responder_node),
+                mode: Arc::clone(&self.mode),
+                next_stream_idx: AtomicU64::new(0),
+                closed: std::sync::atomic::AtomicBool::new(false),
+                close_notify: tokio::sync::Notify::new(),
+            });
+            return Box::pin(async move { Ok(conn as Arc<dyn RawConnection>) });
+        }
+        self.inner.connect(peer, alpn)
+    }
+
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
+        self.inner.accept_connection()
     }
 
     fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {

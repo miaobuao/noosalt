@@ -21,15 +21,15 @@ use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InM
 use node_substrate::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BoundedCanonicalSet, DagPolicy,
     DeviceIdentity, DomainControlOp, DomainControlRecordV1, EndpointId, GrantAudience,
-    GrantableRole, InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PAIRING_ALPN,
-    PairingWireReq, PairingWireResp, PhaseSecret, RecordPayloadV1, RetentionRef, SpaceId,
+    GrantableRole, InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PairingWireReq,
+    PairingWireResp, PhaseSecret, RecordPayloadV1, RetentionRef, SpaceId, TopicScope,
     UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
 };
 use peer_fabric::{
-    DomainGenesisSpec, DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel,
-    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane,
-    FabricNode, PeerCaps, ProtocolFlags, StorageClass, UserDropPayloadV1,
-    derive_domain_drop_bucket,
+    CeremonyKindV1, ConnectionPreambleV1, DomainGenesisSpec, DropEnvelopeV1, DropPutDecision,
+    DropTtlMs, EphemeralChannel, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget,
+    FabricCeremonies, FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, SPACEKERNEL_ALPN,
+    StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
 };
 
 async fn boot_node(
@@ -452,14 +452,20 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
         &offer.offer.secret,
         fake_ep,
     );
-    let s = bob_local
+    let conn = bob_local
         .raw_net()
-        .open_raw_stream(
+        .connect(
             alice_ep,
-            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
+            AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn"),
         )
         .await
-        .expect("open spoof");
+        .expect("connect spoof");
+    let s = conn.open_bi().await.expect("open spoof");
+    s.send_frame(Bytes::from(
+        ConnectionPreambleV1::Ceremony(CeremonyKindV1::Pairing).to_canonical_bytes(),
+    ))
+    .await
+    .expect("send preamble");
     s.send_frame(Bytes::from(
         PairingWireReq::Join {
             ceremony: offer.offer.ceremony,
@@ -478,6 +484,7 @@ async fn pairing_and_recovery_bootstrap_co_member_controls_and_child_domains() {
             .expect("dec");
     assert!(matches!(spoof_resp, PairingWireResp::Rejected { .. }));
     s.close().await;
+    conn.close().await;
 
     // Legitimate join + approve + poll enrolls with both root_dom and child_dom!
     fab2.join_pairing(offer.clone()).await.expect("join2");
@@ -781,7 +788,7 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
     use node_substrate::{
         BaseWritePolicy, DagPolicy, GrantAudience, MAX_MERGEABLE_PARENTS, MeshEvent, ObjectFlags,
         ObjectGenesisV1, RecordPayloadV1, TypeId, WireValue, WritePolicy, aead_encrypt,
-        derive_topic_keys,
+        derive_scoped_topic_keys,
     };
     use peer_fabric::FabricEvent;
     use peer_fabric::{
@@ -901,13 +908,21 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         "ephemeral payload > 16 KiB must return explicit Err"
     );
 
+    // Subscribe Alice to admin_obj's ephemeral sub-topic so she receives object-scoped EditDelta traffic.
+    alice_fab
+        .subscribe_ephemeral(domain, TopicScope::Object(admin_obj))
+        .await
+        .expect("subscribe object sub-topic");
+
     // Craft a valid gossip EditDelta from Bob (Role::Editor, NOT Manager) targeting admin_obj
     let dom_state = alice_local.domain_state(domain).expect("ds").expect("some");
     let phase_secret = alice_local
         .domain_phase_secret(domain, dom_state.head())
         .expect("ps")
         .expect("some");
-    let (topic_id, topic_key) = derive_topic_keys(domain, &phase_secret).expect("topic keys");
+    let (topic_id, topic_key) =
+        derive_scoped_topic_keys(domain, TopicScope::Object(admin_obj), &phase_secret)
+            .expect("topic keys");
 
     let bob_edit_frame = GossipFrameV1::sign_ephemeral(
         domain,
@@ -935,10 +950,11 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .expect("process bob edit");
     assert!(
         rx.try_recv().is_err(),
-        "L3 inbound EditDelta from non-manager targeting ManagersOnly object MUST be dropped"
+        "inbound EditDelta from non-manager targeting ManagersOnly object MUST be dropped"
     );
 
-    // Promote Bob to Manager -> now Bob's inbound EditDelta on ManagersOnly object MUST be accepted!
+    // Promote Bob to Manager -> now Bob's inbound EditDelta on ManagersOnly object MUST be accepted
+    // (and Alice's active object sub-topic MUST have auto-rotated to the new phase!).
     alice_fab
         .apply_domain_control(
             domain,
@@ -957,7 +973,8 @@ async fn inbound_edit_delta_policy_elastic_drop_quota_persisted_invites_and_pair
         .domain_phase_secret(domain, dom_state2.head())
         .expect("ps2")
         .expect("some");
-    let (topic2, key2) = derive_topic_keys(domain, &ps2).expect("topic keys 2");
+    let (topic2, key2) = derive_scoped_topic_keys(domain, TopicScope::Object(admin_obj), &ps2)
+        .expect("topic keys 2");
     let boxed2 = aead_encrypt(
         &key2,
         node_substrate::ObjectNonce::from_bytes([0x22; 24]),

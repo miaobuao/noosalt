@@ -1744,6 +1744,171 @@ export const CODE_SECURITY_MUTATIONS = [
       'child_invite_and_fetch_phase_secrets_enforce_revocation_parent_barrier_and_preemption',
     ],
   },
+  {
+    id: 'session-handshake-unknown-device-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Session preamble handler MUST silently drop unknown or retired devices before VersionMismatch/Auth to prevent pre-auth identity oracle',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                if !self.is_local_device_unlocked_and_active()
+                    || !self
+                        .node
+                        .is_device_active(client_auth.hello.device)
+                        .unwrap_or(false)
+                    || client_auth`,
+    after: `                if !self.is_local_device_unlocked_and_active()
+                    || (false
+                        && !self
+                            .node
+                            .is_device_active(client_auth.hello.device)
+                            .unwrap_or(false))
+                    || client_auth`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'single_alpn_session_reuse_handshake_oracle_and_version_mismatch',
+    ],
+  },
+  {
+    id: 'session-handshake-locked-node-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Session preamble handler MUST silently drop handshakes while local node is locked before emitting VersionMismatch/Auth',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                if !self.is_local_device_unlocked_and_active()
+                    || !self
+                        .node
+                        .is_device_active(client_auth.hello.device)`,
+    after: `                if (false && !self.is_local_device_unlocked_and_active())
+                    || !self
+                        .node
+                        .is_device_active(client_auth.hello.device)`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'single_alpn_session_reuse_handshake_oracle_and_version_mismatch',
+    ],
+  },
+  {
+    id: 'session-handshake-client-hello-signature-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Session preamble handler MUST cryptographically verify client_auth.verify_client_hello before VersionMismatch/Auth to prevent spoofed DeviceRef probing',
+    file: 'crates/peer-fabric/src/engine.rs',
+    before: `                    || client_auth
+                        .verify_client_hello(peer_endpoint, self.endpoint_id())
+                        .is_err()`,
+    after: `                    || (false
+                        && client_auth
+                            .verify_client_hello(peer_endpoint, self.endpoint_id())
+                            .is_err())`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'single_alpn_session_reuse_handshake_oracle_and_version_mismatch',
+    ],
+  },
+  {
+    id: 'direct-stream-inbound-write-role-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound DirectStreamMode::Write MUST enforce role.can_edit() so Viewers cannot open write streams',
+    file: 'crates/peer-fabric/src/direct.rs',
+    before: `                    if open.mode == DirectStreamMode::Write {
+                        if !role.can_edit() {
+                            authorized = false;
+                        } else if let Some(oid) = open.object {`,
+    after: `                    if open.mode == DirectStreamMode::Write {
+                        if false && !role.can_edit() {
+                            authorized = false;
+                        } else if let Some(oid) = open.object {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_teardown',
+    ],
+  },
+  {
+    id: 'direct-stream-inbound-write-object-policy-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound DirectStreamMode::Write targeting an object MUST enforce can_user_edit_object()',
+    file: 'crates/peer-fabric/src/direct.rs',
+    before: `                        } else if let Some(oid) = open.object {
+                            authorized = self
+                                .node
+                                .can_user_edit_object(open.domain, oid, peer_device.user)
+                                .await?;
+                        }`,
+    after: `                        } else if let Some(oid) = open.object {
+                            let _ = (oid, peer_device.user);
+                            authorized = true;
+                        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_teardown',
+    ],
+  },
+  {
+    id: 'gossip-ephemeral-scope-binding-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound GossipFrameV1::Ephemeral MUST enforce exact TopicScope match against target.object()',
+    file: 'crates/peer-fabric/src/gossip.rs',
+    before: `                        if scope != expected_scope {
+                            return Ok(followups);
+                        }`,
+    after: `                        if false && scope != expected_scope {
+                            return Ok(followups);
+                        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have_oracle_guard',
+    ],
+  },
+  {
+    id: 'gossip-blob-want-cross-domain-oracle-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Inbound GossipFrameV1::BlobWant MUST verify domain_owns_blob_chunk_async before advertising BlobHave',
+    file: 'crates/peer-fabric/src/gossip.rs',
+    before: `                            // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
+                            if self.node.domain_owns_blob_chunk_async(domain, cid).await? {
+                                owned_present.push(cid);
+                            }`,
+    after: `                            // Cross-domain chunk oracle guard: ONLY advertise chunks owned by \`domain\`!
+                            if true || self.node.domain_owns_blob_chunk_async(domain, cid).await? {
+                                owned_present.push(cid);
+                            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--test',
+      'transport_and_gossip_security',
+      'gossip_object_subtopics_retiring_drain_bootstrap_cap_and_blob_want_have_oracle_guard',
+    ],
+  },
 
   // ==================== space-os ====================
   {

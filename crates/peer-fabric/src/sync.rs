@@ -442,7 +442,6 @@ impl FabricNode {
                 self.handle_drop_put_request(peer, parent_domain, bucket, *envelope, ttl_ms)
                     .await
             }
-            PeerLinkReq::DropSubscribe { .. } => Ok(PeerLinkResp::DropRejected),
             PeerLinkReq::FetchKeyShard {
                 domain,
                 phase,

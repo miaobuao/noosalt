@@ -197,13 +197,12 @@ impl CustodianState {
 
     pub fn register_subscriber(
         &mut self,
-        parent_domain: AccessDomainId,
-        buckets: &BTreeSet<DropBucketId>,
+        subscriptions: &BTreeSet<(AccessDomainId, DropBucketId)>,
         tx: mpsc::Sender<DropStreamFrame>,
     ) -> u64 {
         let id = self.next_subscriber_id;
         self.next_subscriber_id = self.next_subscriber_id.saturating_add(1);
-        for &b in buckets {
+        for &(parent_domain, b) in subscriptions {
             self.subscribers
                 .entry((parent_domain, b))
                 .or_default()

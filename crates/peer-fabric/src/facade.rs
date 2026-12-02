@@ -19,11 +19,14 @@ use node_substrate::{
     ObjectId, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
     PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
     RecoveryAssistBundleV1, RefScope, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
-    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, TipsQuery, UserControlRecordV1,
-    UserDeviceSummary, UserId, UserIdentity,
+    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, TipsQuery, TopicScope,
+    UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
 };
 use tokio::sync::broadcast;
 
+use crate::direct::{
+    DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
+};
 use crate::drop::{DropBucketId, OfflineDeliveryState, UserDropPayloadV1};
 use crate::engine::FabricError;
 use crate::wire::{EphemeralChannel, EphemeralPayload, EphemeralTarget, ObjectScope};
@@ -472,12 +475,30 @@ pub trait FabricDataPlane: Send + Sync {
         len: u64,
     ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>>;
 
-    // ── PubSub ──
+    // ── PubSub & Direct Streams ──
     fn watch(&self) -> broadcast::Receiver<FabricEvent>;
     fn publish_ephemeral(
         &self,
         req: EphemeralPublishRequest,
     ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn subscribe_ephemeral(
+        &self,
+        domain: AccessDomainId,
+        scope: TopicScope,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn unsubscribe_ephemeral(
+        &self,
+        domain: AccessDomainId,
+        scope: TopicScope,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn open_direct_stream(
+        &self,
+        spec: DirectStreamSpec,
+    ) -> FabricFuture<'_, Result<DirectStreamHandle, FabricError>>;
+    fn listen_direct_streams(
+        &self,
+        filter: DirectStreamFilter,
+    ) -> Result<DirectStreamListener, FabricError>;
 
     // ── Local KV & Sync Control ──
     fn local_kv_get<'a>(

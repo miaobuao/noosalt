@@ -31,7 +31,7 @@ use node_substrate::{
 };
 use peer_fabric::{
     DropEnvelopeV1, DropPutDecision, DropTtlMs, EphemeralChannel, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent, PEER_LINK_ALPN,
+    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent, SPACEKERNEL_ALPN,
     StorageClass, UserDropPayloadV1, derive_domain_drop_bucket, derive_user_drop_bucket,
 };
 use space_vfs::VfsPath;
@@ -306,7 +306,7 @@ async fn real_iroh_loopback_three_node_sync_gossip_and_blind_drop() {
         device: dev,
         storage_class: sc,
         iroh: IrohDriverConfig {
-            alpns: BTreeSet::from([AlpnId::try_from_bytes(PEER_LINK_ALPN).expect("alpn")]),
+            alpns: BTreeSet::from([AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn")]),
             secret_key_bytes: None,
             transport_mode: IrohTransportMode::DirectOnly { bind_addr: None },
         },

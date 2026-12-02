@@ -336,12 +336,13 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
 
     // Send raw authenticated `PeerLinkReq::FinalizeSync` from Alice to Bob while `l1_ref` is missing!
     let alpn =
-        node_substrate::hal::AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn");
-    let stream = alice_node
+        node_substrate::hal::AlpnId::try_from_bytes(peer_fabric::SPACEKERNEL_ALPN).expect("alpn");
+    let conn = alice_node
         .raw_net()
-        .open_raw_stream(bob_ep, alpn)
+        .connect(bob_ep, alpn)
         .await
-        .expect("open stream");
+        .expect("connect");
+    let stream0 = conn.open_bi().await.expect("open handshake stream");
     let caps = PeerCaps::new(
         StorageClass::Durable,
         NonZeroU32::new(256 * 1024).expect("nz"),
@@ -350,11 +351,13 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let (init, hello) = alice_node
         .start_handshake(bob_ep, caps.to_canonical_bytes())
         .expect("hello");
-    stream
-        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+    stream0
+        .send_frame(Bytes::from(
+            peer_fabric::ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+        ))
         .await
-        .expect("send hello");
-    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+        .expect("send preamble");
+    let resp_bytes = stream0.recv_frame().await.expect("recv").expect("auth");
     let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
         peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes)
             .expect("decode auth")
@@ -364,20 +367,32 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let (_, client_sig) = alice_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");
-    stream
+    stream0
         .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
         .await
         .expect("send sig");
+    let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+    peer_fabric::SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("decode ack");
+    stream0.close().await;
+
+    let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+    rpc_stream
+        .send_frame(Bytes::from(
+            peer_fabric::StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+        ))
+        .await
+        .expect("send header");
     let fin_req = peer_fabric::PeerLinkReq::FinalizeSync {
         domain: dom,
         aoi: peer_fabric::ObjectScope::All,
     };
-    stream
+    rpc_stream
         .send_frame(Bytes::from(fin_req.to_canonical_bytes()))
         .await
         .expect("send finalize");
-    let fin_bytes = stream.recv_frame().await.expect("recv").expect("reply");
-    stream.close().await;
+    let fin_bytes = rpc_stream.recv_frame().await.expect("recv").expect("reply");
+    rpc_stream.close().await;
+    conn.close().await;
     match peer_fabric::PeerLinkResp::from_canonical_bytes(&fin_bytes).expect("decode finalize") {
         peer_fabric::PeerLinkResp::FinalizeSync(payload) => {
             let ack = payload

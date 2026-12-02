@@ -1,6 +1,6 @@
 //! Security regression tests for ceremony and transport hardening:
-//! - `RECOVERY_ALPN` requires armed single-use `assist_secret` + matching local user + active membership scope.
-//! - `INVITATION_ALPN` requires verified `claimer_sig` and enforces grant audience/expiry/role.
+//! - Recovery ceremony requires armed single-use `assist_secret` + matching local user + active membership scope.
+//! - Invitation ceremony requires verified `claimer_sig` and enforces grant audience/expiry/role.
 //! - `FetchChunks` blocks cross-domain blob chunk oracle.
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -15,15 +15,40 @@ use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobCompressionPolicy,
     BoundedCanonicalSet, CanonicalSet, CeremonySecret, DagPolicy, DeviceIdentity, DomainControlOp,
     DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1, DomainTopology, EndpointId,
-    GrantAudience, GrantableRole, HistorySealV1, INVITATION_ALPN, InlinePayload, InvitationId,
-    InvitationWireReq, InvitationWireResp, JoinGrantSpec, KernelError, LocalNode,
-    MAX_INLINE_SEAL_RECORDS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce, PAIRING_ALPN,
-    PairingWireReq, PairingWireResp, PhaseSecret, RECOVERY_ALPN, RecordContextV1, RecordPayloadV1,
-    RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp, RetentionRef, SignedRecordV1, SpaceId,
-    StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
-    WireValue, WritePolicy, derive_parents_digest, derive_phase_secret_commit,
-    seal_sharded_key_distribution,
+    GrantAudience, GrantableRole, HistorySealV1, InlinePayload, InvitationId, InvitationWireReq,
+    InvitationWireResp, JoinGrantSpec, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS, NodeError,
+    ObjectFlags, ObjectGenesisV1, ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret,
+    RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp,
+    RetentionRef, SignedRecordV1, SpaceId, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, derive_parents_digest,
+    derive_phase_secret_commit, seal_sharded_key_distribution,
 };
+
+async fn open_ceremony_test_stream(
+    local: &LocalNode,
+    target: EndpointId,
+    kind: peer_fabric::CeremonyKindV1,
+) -> (
+    Arc<dyn node_substrate::hal::RawConnection>,
+    Box<dyn node_substrate::hal::ByteStream>,
+) {
+    let conn = local
+        .raw_net()
+        .connect(
+            target,
+            AlpnId::try_from_bytes(peer_fabric::SPACEKERNEL_ALPN).expect("alpn"),
+        )
+        .await
+        .expect("connect ceremony");
+    let stream = conn.open_bi().await.expect("open ceremony stream");
+    stream
+        .send_frame(Bytes::from(
+            peer_fabric::ConnectionPreambleV1::Ceremony(kind).to_canonical_bytes(),
+        ))
+        .await
+        .expect("send ceremony preamble");
+    (conn, stream)
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -187,14 +212,9 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
         .expect("alice domain");
 
     // 1. Unsolicited Start with random secret MUST be rejected fail-closed.
-    let stream = bob_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(RECOVERY_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open recovery stream");
+    let (_conn1, stream) =
+        open_ceremony_test_stream(&bob_local, alice_ep, peer_fabric::CeremonyKindV1::Recovery)
+            .await;
     let unsolicited = RecoveryWireReq::Start {
         user: alice_user.user_id(),
         assist_secret: CeremonySecret::from_bytes([0x99; 32]),
@@ -215,14 +235,9 @@ async fn recovery_alpn_rejects_unsolicited_cross_user_and_replay_requests() {
         .expect("create assist bundle");
 
     // 2a. Cross-user Start using Bob's UserId MUST be rejected even with the armed secret.
-    let stream2 = bob_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(RECOVERY_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open recovery stream 2");
+    let (_conn2, stream2) =
+        open_ceremony_test_stream(&bob_local, alice_ep, peer_fabric::CeremonyKindV1::Recovery)
+            .await;
     let wrong_user = RecoveryWireReq::Start {
         user: bob_user.user_id(),
         assist_secret: assist.assist_secret.clone(),
@@ -321,14 +336,12 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
         claimer_endpoint: bob_ep,
         claimer_sig: forged_sig,
     };
-    let s1 = mallory_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open forged invite stream");
+    let (_c1, s1) = open_ceremony_test_stream(
+        &mallory_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Invitation,
+    )
+    .await;
     s1.send_frame(Bytes::from(forged_req.to_canonical_bytes()))
         .await
         .expect("send forged");
@@ -352,14 +365,12 @@ async fn invitation_alpn_rejects_forged_claimer_sig_and_accepts_valid_signed_cla
         claimer_endpoint: bob_ep,
         claimer_sig: valid_sig,
     };
-    let s2 = bob_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open valid invite stream");
+    let (_c2, s2) = open_ceremony_test_stream(
+        &bob_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Invitation,
+    )
+    .await;
     s2.send_frame(Bytes::from(valid_req.to_canonical_bytes()))
         .await
         .expect("send valid");
@@ -1265,14 +1276,12 @@ async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() 
             mallory_ep,
         ),
     };
-    let s1 = mallory_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open hijack");
+    let (_c1, s1) = open_ceremony_test_stream(
+        &mallory_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Pairing,
+    )
+    .await;
     s1.send_frame(Bytes::from(hijack_join.to_canonical_bytes()))
         .await
         .expect("send hijack");
@@ -1291,14 +1300,12 @@ async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() 
         .expect("approve");
 
     // 4. Mallory attempts Join AFTER approval -> MUST be Rejected (never returns Approved on Join!).
-    let s2 = mallory_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open post-approve hijack");
+    let (_c2, s2) = open_ceremony_test_stream(
+        &mallory_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Pairing,
+    )
+    .await;
     s2.send_frame(Bytes::from(hijack_join.to_canonical_bytes()))
         .await
         .expect("send post-approve hijack");
@@ -1323,14 +1330,12 @@ async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() 
             &[0x55; 32],
         ),
     };
-    let s3 = mallory_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open forged poll");
+    let (_c3, s3) = open_ceremony_test_stream(
+        &mallory_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Pairing,
+    )
+    .await;
     s3.send_frame(Bytes::from(forged_poll.to_canonical_bytes()))
         .await
         .expect("send forged poll");
@@ -1355,14 +1360,12 @@ async fn pairing_prevents_post_join_hijack_forged_poll_and_replay_consumption() 
     );
 
     // 7. Subsequent Poll even with correct secret MUST be rejected (single-use consumed)!
-    let s4 = mallory_local
-        .raw_net()
-        .open_raw_stream(
-            alice_ep,
-            AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"),
-        )
-        .await
-        .expect("open replay poll");
+    let (_c4, s4) = open_ceremony_test_stream(
+        &mallory_local,
+        alice_ep,
+        peer_fabric::CeremonyKindV1::Pairing,
+    )
+    .await;
     let replay_poll = PairingWireReq::Poll {
         ceremony: offer.offer.ceremony,
         secret: offer.offer.secret.clone(),

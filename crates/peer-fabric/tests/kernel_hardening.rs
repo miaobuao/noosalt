@@ -1394,14 +1394,15 @@ async fn raw_peer_link_rpc(
     req: &peer_fabric::PeerLinkReq,
 ) -> peer_fabric::PeerLinkResp {
     use node_substrate::WireValue as _;
-    let stream = client_node
+    let conn = client_node
         .raw_net()
-        .open_raw_stream(
+        .connect(
             target_ep,
-            node_substrate::AlpnId::try_from_bytes(peer_fabric::PEER_LINK_ALPN).expect("alpn"),
+            node_substrate::AlpnId::try_from_bytes(peer_fabric::SPACEKERNEL_ALPN).expect("alpn"),
         )
         .await
-        .expect("open peer link");
+        .expect("connect peer link");
+    let stream0 = conn.open_bi().await.expect("open handshake stream");
     let caps = peer_fabric::PeerCaps::new(
         peer_fabric::StorageClass::Durable,
         NonZeroU32::new(256 * 1024).expect("nz"),
@@ -1410,11 +1411,13 @@ async fn raw_peer_link_rpc(
     let (init, hello) = client_node
         .start_handshake(target_ep, caps.to_canonical_bytes())
         .expect("hello");
-    stream
-        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+    stream0
+        .send_frame(Bytes::from(
+            peer_fabric::ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+        ))
         .await
-        .expect("send hello");
-    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+        .expect("send preamble");
+    let resp_bytes = stream0.recv_frame().await.expect("recv").expect("auth");
     let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
         peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes)
             .expect("decode auth")
@@ -1424,16 +1427,28 @@ async fn raw_peer_link_rpc(
     let (_, client_sig) = client_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");
-    stream
+    stream0
         .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
         .await
         .expect("send sig");
-    stream
+    let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+    peer_fabric::SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("decode ack");
+    stream0.close().await;
+
+    let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+    rpc_stream
+        .send_frame(Bytes::from(
+            peer_fabric::StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+        ))
+        .await
+        .expect("send header");
+    rpc_stream
         .send_frame(Bytes::from(req.to_canonical_bytes()))
         .await
         .expect("send req");
-    let reply_bytes = stream.recv_frame().await.expect("recv").expect("reply");
-    stream.close().await;
+    let reply_bytes = rpc_stream.recv_frame().await.expect("recv").expect("reply");
+    rpc_stream.close().await;
+    conn.close().await;
     peer_fabric::PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode reply")
 }
 

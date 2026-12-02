@@ -766,6 +766,41 @@ impl VerifiedPeerLink {
     }
 }
 
+fn client_hello_transcript(
+    expected_server_endpoint: EndpointId,
+    client_hello: &HandshakeHello,
+) -> Vec<u8> {
+    let mut enc = Encoder::default();
+    enc.array(3);
+    enc.bytes(b"hello");
+    expected_server_endpoint.encode(&mut enc);
+    client_hello.encode(&mut enc);
+    enc.into_bytes()
+}
+
+impl HandshakeAuth {
+    /// Cryptographically verifies a client's signed `HandshakeHello` against the transport
+    /// `expected_client_endpoint` and this server's `local_server_endpoint`, proving key ownership
+    /// BEFORE the responder emits `VersionMismatch` or `ServerAuth`.
+    pub fn verify_client_hello(
+        &self,
+        expected_client_endpoint: EndpointId,
+        local_server_endpoint: EndpointId,
+    ) -> Result<(), KernelError> {
+        if self.hello.endpoint != expected_client_endpoint {
+            return Err(KernelError::InvalidHandshake);
+        }
+        let transcript = client_hello_transcript(local_server_endpoint, &self.hello);
+        verify_ed25519(
+            &self.hello.device.device,
+            PURPOSE_PEER_HANDSHAKE,
+            &transcript,
+            &self.signature,
+        )
+        .map_err(|_| KernelError::InvalidHandshake)
+    }
+}
+
 fn handshake_transcript(
     role_tag: &[u8],
     client: &HandshakeHello,
@@ -791,14 +826,21 @@ impl PeerHandshakeInitiator {
         expected_server_endpoint: EndpointId,
         nonce: [u8; 32],
         peer_meta: Vec<u8>,
-    ) -> Result<(Self, HandshakeHello), KernelError> {
+    ) -> Result<(Self, HandshakeAuth), KernelError> {
         let hello = HandshakeHello::new(local.device_ref(), local_endpoint, nonce, peer_meta)?;
+        let hello_transcript = client_hello_transcript(expected_server_endpoint, &hello);
+        let hello_sig = local
+            .signing_key
+            .sign(PURPOSE_PEER_HANDSHAKE, &hello_transcript);
         Ok((
             Self {
                 client_hello: hello.clone(),
                 expected_server_endpoint,
             },
-            hello,
+            HandshakeAuth {
+                hello,
+                signature: hello_sig,
+            },
         ))
     }
 
@@ -856,11 +898,10 @@ impl PeerHandshakeResponder {
         expected_client_endpoint: EndpointId,
         server_nonce: [u8; 32],
         server_meta: Vec<u8>,
-        client_hello: HandshakeHello,
+        client_auth: HandshakeAuth,
     ) -> Result<(Self, HandshakeAuth), KernelError> {
-        if client_hello.endpoint != expected_client_endpoint {
-            return Err(KernelError::InvalidHandshake);
-        }
+        client_auth.verify_client_hello(expected_client_endpoint, local_endpoint)?;
+        let client_hello = client_auth.hello;
         let server_hello = HandshakeHello::new(
             local.device_ref(),
             local_endpoint,

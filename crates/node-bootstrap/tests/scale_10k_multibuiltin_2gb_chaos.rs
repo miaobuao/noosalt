@@ -42,7 +42,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use driver_storage::SqliteRawStore;
 use node_substrate::hal::{
-    AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort,
+    AlpnId, ByteStream, EnvPort, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort,
     RawStorePort,
 };
 use node_substrate::mem_hal::{
@@ -57,10 +57,11 @@ use node_substrate::{
     UserIdentity, WireValue,
 };
 use peer_fabric::{
-    DomainGenesisSpec, EphemeralChannel, EphemeralPayload, EphemeralPublishRequest,
-    EphemeralTarget, FabricCeremonies, FabricDataPlane, FabricNode, InvitationClaimPhase,
-    PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake, ProtocolFlags,
-    SpaceId, StorageClass,
+    ConnectionPreambleV1, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
+    EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane, FabricNode,
+    InvitationClaimPhase, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake,
+    ProtocolFlags, SPACEKERNEL_ALPN, SessionHandshakeAckV1, SpaceId, StorageClass,
+    StreamOpenHeaderV1,
 };
 use space_os::SpaceOs;
 use space_os::projectors::LogPayloadV1;
@@ -341,11 +342,11 @@ impl RawNetPort for ChaosMeteredRawNet {
         })
     }
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
         let sent = Arc::clone(&self.bytes_sent);
         let recv = Arc::clone(&self.bytes_recv);
         let faults = Arc::clone(&self.faults);
@@ -356,31 +357,34 @@ impl RawNetPort for ChaosMeteredRawNet {
                 tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
             }
             if faults.is_dropped(local_ep, peer) {
-                return Err(HalError::Net("asymmetric/flaky one-way stream drop".into()));
+                return Err(HalError::Net(
+                    "asymmetric/flaky one-way connect drop".into(),
+                ));
             }
-            let stream = self.inner.open_raw_stream(peer, alpn).await?;
-            Ok(Box::new(MeteredByteStream {
-                inner: stream,
+            let conn = self.inner.connect(peer, alpn).await?;
+            Ok(Arc::new(MeteredRawConnection {
+                inner: conn,
                 bytes_sent: sent,
                 bytes_recv: recv,
-            }) as Box<dyn ByteStream>)
+                faults: Some(faults),
+                local_ep,
+            }) as Arc<dyn RawConnection>)
         })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
         let sent = Arc::clone(&self.bytes_sent);
         let recv = Arc::clone(&self.bytes_recv);
+        let local_ep = self.endpoint;
         Box::pin(async move {
-            let inbound = self.inner.accept_raw_stream().await?;
-            Some(InboundRawStream {
-                peer: inbound.peer,
-                alpn: inbound.alpn,
-                stream: Box::new(MeteredByteStream {
-                    inner: inbound.stream,
-                    bytes_sent: sent,
-                    bytes_recv: recv,
-                }),
-            })
+            let conn = self.inner.accept_connection().await?;
+            Some(Arc::new(MeteredRawConnection {
+                inner: conn,
+                bytes_sent: sent,
+                bytes_recv: recv,
+                faults: None,
+                local_ep,
+            }) as Arc<dyn RawConnection>)
         })
     }
 
@@ -389,17 +393,82 @@ impl RawNetPort for ChaosMeteredRawNet {
     }
 }
 
+struct MeteredRawConnection {
+    inner: Arc<dyn RawConnection>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    faults: Option<Arc<AsymmetricFaultTable>>,
+    local_ep: EndpointId,
+}
+
+impl RawConnection for MeteredRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.inner.peer()
+    }
+
+    fn alpn(&self) -> &AlpnId {
+        self.inner.alpn()
+    }
+
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        let sent = Arc::clone(&self.bytes_sent);
+        let recv = Arc::clone(&self.bytes_recv);
+        let faults = self.faults.clone();
+        let local_ep = self.local_ep;
+        let peer = self.inner.peer();
+        Box::pin(async move {
+            if let Some(ref f) = faults {
+                let jitter = f.next_jitter_ms();
+                if jitter > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
+                }
+                if f.is_dropped(local_ep, peer) {
+                    return Err(HalError::Net("asymmetric/flaky one-way stream drop".into()));
+                }
+            }
+            let stream = self.inner.open_bi().await?;
+            Ok(Box::new(MeteredByteStream {
+                inner: stream,
+                bytes_sent: sent,
+                bytes_recv: recv,
+            }) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        let sent = Arc::clone(&self.bytes_sent);
+        let recv = Arc::clone(&self.bytes_recv);
+        Box::pin(async move {
+            let stream = self.inner.accept_bi().await?;
+            Some(Box::new(MeteredByteStream {
+                inner: stream,
+                bytes_sent: sent,
+                bytes_recv: recv,
+            }) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        self.inner.close()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
+
 async fn raw_peer_link_rpc(
     client_node: &LocalNode,
     target_ep: EndpointId,
     req: &PeerLinkReq,
 ) -> PeerLinkResp {
-    let alpn = AlpnId::try_from_bytes(PEER_LINK_ALPN).expect("alpn");
-    let stream = client_node
+    let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn");
+    let conn = client_node
         .raw_net()
-        .open_raw_stream(target_ep, alpn)
+        .connect(target_ep, alpn)
         .await
-        .expect("open peer link stream");
+        .expect("connect peer link");
+    let stream0 = conn.open_bi().await.expect("open handshake stream");
     let caps = PeerCaps::new(
         StorageClass::Durable,
         NonZeroU32::new(48 * 1024).expect("nz"),
@@ -408,11 +477,13 @@ async fn raw_peer_link_rpc(
     let (init, hello) = client_node
         .start_handshake(target_ep, caps.to_canonical_bytes())
         .expect("start handshake");
-    stream
-        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+    stream0
+        .send_frame(Bytes::from(
+            ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+        ))
         .await
-        .expect("send hello");
-    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+        .expect("send preamble");
+    let resp_bytes = stream0.recv_frame().await.expect("recv").expect("auth");
     let PeerLinkServerHandshake::Auth(resp_auth) =
         PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes).expect("decode auth")
     else {
@@ -421,16 +492,28 @@ async fn raw_peer_link_rpc(
     let (_, client_sig) = client_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish handshake");
-    stream
+    stream0
         .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
         .await
         .expect("send client sig");
-    stream
+    let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+    SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("decode ack");
+    stream0.close().await;
+
+    let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+    rpc_stream
+        .send_frame(Bytes::from(
+            StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+        ))
+        .await
+        .expect("send header");
+    rpc_stream
         .send_frame(Bytes::from(req.to_canonical_bytes()))
         .await
         .expect("send req");
-    let reply_bytes = stream.recv_frame().await.expect("recv").expect("reply");
-    stream.close().await;
+    let reply_bytes = rpc_stream.recv_frame().await.expect("recv").expect("reply");
+    rpc_stream.close().await;
+    conn.close().await;
     PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode reply")
 }
 

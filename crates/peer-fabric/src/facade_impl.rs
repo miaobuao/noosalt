@@ -15,14 +15,17 @@ use node_substrate::{
     ObjectId, ObjectLease, ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, PhaseSecret,
     RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1,
     RetentionRef, Role, RosterPageQuery, SealChunkCoord, SealChunkCount, SpaceId, StorageEpoch,
-    StorageReclaimReport, TipsQuery, UserControlOp, UserControlRecordV1, UserDeviceSummary, UserId,
-    UserIdentity, derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
-    seal_sharded_key_distribution,
+    StorageReclaimReport, TipsQuery, TopicScope, UserControlOp, UserControlRecordV1,
+    UserDeviceSummary, UserId, UserIdentity, derive_history_seal_root, derive_parents_digest,
+    derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
 use crate::ceremonies::{ApproverPairingEntry, ApproverPairingState, PendingInvitationEntry};
+use crate::direct::{
+    DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec,
+};
 use crate::drop::UserDropPayloadV1;
 use crate::engine::{FabricBucket, FabricError, FabricNode};
 use crate::facade::{
@@ -55,6 +58,8 @@ impl FabricCeremonies for FabricNode {
 
     fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
+            // Lock LocalNode FIRST so no concurrent inbound/outbound handshake can race past teardown.
+            self.node.lock().await?;
             let (stale_leases, stale_topics) = if let Ok(mut st) = self.state.lock() {
                 let mut leases: Vec<LeaseId> = st
                     .pending_blob_leases
@@ -64,6 +69,8 @@ impl FabricCeremonies for FabricNode {
                 leases.extend(st.pending_object_leases.values().copied());
                 st.pending_blob_leases.clear();
                 st.pending_object_leases.clear();
+                st.topic_bootstrapped_peers.clear();
+                st.last_emitted_digest.clear();
                 let topics = st.topics.clear_returning_topics();
                 (leases, topics)
             } else {
@@ -89,7 +96,7 @@ impl FabricCeremonies for FabricNode {
                 )]
                 let _ = self.node.raw_net().leave_topic(topic).await;
             }
-            self.node.lock().await?;
+            self.teardown_all_sessions().await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "watch channel may have no subscribers"
@@ -188,12 +195,13 @@ impl FabricCeremonies for FabricNode {
                 self.node.raw_net().disconnect_endpoint(ep).await;
             }
             if device == local_dev.device_id() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "watch channel may have no subscribers"
-                )]
-                let _ = self.events_tx.send(FabricEvent::LocalRetired);
+                self.teardown_local_device_retirement().await;
             } else {
+                self.enforce_retired_device_teardown(DeviceRef {
+                    user: local_dev.user_id(),
+                    device,
+                })
+                .await;
                 let owned_domains = self.node.list_domains()?;
                 for domain in owned_domains {
                     if self.node.effective_role(domain, local_dev.user_id())? == Some(Role::Owner) {
@@ -550,13 +558,14 @@ impl FabricDataPlane for FabricNode {
             let mut obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
             let mut drop_obl_keys_to_delete: Vec<Vec<u8>> = Vec::new();
 
+            self.cancel_streams_for_domains(&target_set);
             for &(_, dom) in &targets {
                 self.leave_domain_topic(dom).await;
             }
 
             {
                 let mut subs = self.drop_subscriptions.lock().await;
-                subs.retain(|(_, d), _| !target_set.contains(d));
+                subs.retain(|_, sub| !sub.domain_buckets.keys().any(|d| target_set.contains(d)));
             }
 
             if let Ok(mut gates) = self.domain_control_gates.lock() {
@@ -569,6 +578,7 @@ impl FabricDataPlane for FabricNode {
                 for &dom in &target_set {
                     st.aoi.remove(&dom);
                     st.last_emitted_digest.remove(&dom);
+                    st.chunk_providers.remove_domain(dom);
                 }
                 st.converged_shared
                     .retain(|(_, d), _| !target_set.contains(d));
@@ -1032,6 +1042,10 @@ impl FabricDataPlane for FabricNode {
             if self.is_domain_barrier_active(req.domain)? {
                 return Err(FabricError::Unauthorized);
             }
+            let scope = match req.target.object() {
+                Some(oid) => TopicScope::Object(oid),
+                None => TopicScope::DomainRoot,
+            };
             let frame = GossipFrameV1::sign_ephemeral(
                 req.domain,
                 req.target,
@@ -1039,8 +1053,39 @@ impl FabricDataPlane for FabricNode {
                 req.payload,
                 &dev,
             );
-            self.broadcast_gossip_frame(req.domain, &frame).await
+            self.broadcast_scoped_gossip_frame(req.domain, scope, &frame)
+                .await
         })
+    }
+
+    fn subscribe_ephemeral(
+        &self,
+        domain: AccessDomainId,
+        scope: TopicScope,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { self.subscribe_ephemeral_scope(domain, scope).await })
+    }
+
+    fn unsubscribe_ephemeral(
+        &self,
+        domain: AccessDomainId,
+        scope: TopicScope,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { self.unsubscribe_ephemeral_scope(domain, scope).await })
+    }
+
+    fn open_direct_stream(
+        &self,
+        spec: DirectStreamSpec,
+    ) -> FabricFuture<'_, Result<DirectStreamHandle, FabricError>> {
+        Box::pin(async move { self.open_direct_stream_impl(spec).await })
+    }
+
+    fn listen_direct_streams(
+        &self,
+        filter: DirectStreamFilter,
+    ) -> Result<DirectStreamListener, FabricError> {
+        self.listen_direct_streams_impl(filter)
     }
 
     fn local_kv_get<'a>(
@@ -1397,6 +1442,14 @@ impl FabricNode {
         let key_dist_payload = sealed_key_dist
             .as_ref()
             .map(|(sealed, _)| sealed.payload.clone());
+        let is_revocation_or_demotion = matches!(
+            &op,
+            DomainControlOp::RemoveMember { .. }
+                | DomainControlOp::TransferOwnership { .. }
+                | DomainControlOp::SetMemberRole { .. }
+                | DomainControlOp::SetGroupMember { present: false, .. }
+        ) || parent_strips_member
+            || parent_demotes_manager;
         let record = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
             domain,
             parents,
@@ -1448,7 +1501,8 @@ impl FabricNode {
         self.node
             .register_phase_secret(domain, new_head, next_secret)
             .await?;
-        self.refresh_or_leave_domain_topic(domain).await?;
+        self.post_domain_control_refresh(domain, !is_revocation_or_demotion)
+            .await;
 
         let total_recipients = sealed_key_dist
             .as_ref()

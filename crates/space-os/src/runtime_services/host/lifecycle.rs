@@ -301,7 +301,12 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
     let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
     for pid in updated_pids {
         if let Some(ref sb) = service_bus {
-            sb.prune_for_pid(pid, pm);
+            let dropped = sb.prune_for_pid(pid, pm);
+            crate::runtime_services::service_bus::release_ephemeral_object_subs(
+                fabric.as_ref(),
+                dropped,
+            )
+            .await;
         }
         if let Some(ref st) = streaming
             && let Ok(proc_ref) = pm.process(pid)

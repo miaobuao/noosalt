@@ -10,7 +10,8 @@ use crate::drop::{
     MAX_DROP_TTL_MS,
 };
 use crate::wire::{
-    AckCoverageKind, DropTtlMs, EphemeralClass, ObjectScope, PeerCaps, ProtocolFlags, StorageClass,
+    AckCoverageKind, CeremonyKindV1, DirectStreamAcceptV1, DirectStreamMode, DropTtlMs,
+    EphemeralClass, ObjectScope, PeerCaps, ProtocolFlags, SessionHandshakeAckV1, StorageClass,
 };
 
 fn sym_object_id() -> ObjectId {
@@ -210,6 +211,18 @@ fn fabric_wire_primitives_canonical_bijection() {
     }
     if let Ok(cov) = AckCoverageKind::from_canonical_bytes(slice) {
         assert_eq!(cov.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(ck) = CeremonyKindV1::from_canonical_bytes(slice) {
+        assert_eq!(ck.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(dm) = DirectStreamMode::from_canonical_bytes(slice) {
+        assert_eq!(dm.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(da) = DirectStreamAcceptV1::from_canonical_bytes(slice) {
+        assert_eq!(da.to_canonical_bytes().as_slice(), slice);
+    }
+    if let Ok(ack) = SessionHandshakeAckV1::from_canonical_bytes(slice) {
+        assert_eq!(ack.to_canonical_bytes().as_slice(), slice);
     }
 }
 

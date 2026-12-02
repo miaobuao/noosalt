@@ -414,11 +414,12 @@ pub(crate) async fn cleanup_killed_pids(
         shell_state.remove_pids(killed_pids).await;
     }
     if let Ok(service_bus) = get_node_service_bus(node_id) {
-        if let Ok((_, pm)) = super::host::get_node_vfs(node_id) {
-            service_bus.remove_pids_with_pm(killed_pids, &pm);
+        let dropped = if let Ok((_, pm)) = super::host::get_node_vfs(node_id) {
+            service_bus.remove_pids_with_pm(killed_pids, &pm)
         } else {
-            service_bus.remove_pids(killed_pids);
-        }
+            service_bus.remove_pids(killed_pids)
+        };
+        super::service_bus::release_ephemeral_object_subs(fabric, dropped).await;
     }
     streaming.abort_for_pids(fabric, killed_pids).await;
 }

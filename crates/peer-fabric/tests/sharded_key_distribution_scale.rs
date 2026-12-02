@@ -32,11 +32,11 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use node_substrate::hal::{
-    AlpnId, ByteStream, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort, RawStorePort,
+    AlpnId, ByteStream, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort, RawStorePort,
 };
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
@@ -52,25 +52,41 @@ use node_substrate::{
     seal_grant_phase_access_envelope, seal_sharded_key_distribution,
 };
 use peer_fabric::{
-    DomainGenesisSpec, FabricCeremonies, FabricDataPlane, FabricError, FabricNode, PEER_LINK_ALPN,
-    PeerCaps, PeerLinkReq, PeerLinkResp, ProtocolFlags, StorageClass,
+    CeremonyKindV1, ConnectionPreambleV1, DomainGenesisSpec, FabricCeremonies, FabricDataPlane,
+    FabricError, FabricNode, PeerCaps, PeerLinkReq, PeerLinkResp, ProtocolFlags, SPACEKERNEL_ALPN,
+    SessionHandshakeAckV1, StorageClass, StreamOpenHeaderV1,
 };
 
 struct CountingByteStream {
     inner: Box<dyn ByteStream>,
     bytes_sent: Arc<AtomicU64>,
     bytes_recv: Arc<AtomicU64>,
+    invite_bytes_recv: Arc<AtomicU64>,
+    first_sent: AtomicBool,
+    is_invitation: AtomicBool,
 }
 
 impl ByteStream for CountingByteStream {
     fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>> {
+        if !self.first_sent.swap(true, Ordering::Relaxed)
+            && matches!(
+                ConnectionPreambleV1::from_canonical_bytes(&frame),
+                Ok(ConnectionPreambleV1::Ceremony(CeremonyKindV1::Invitation))
+            )
+        {
+            self.is_invitation.store(true, Ordering::Relaxed);
+        }
         self.bytes_sent
             .fetch_add(frame.len() as u64, Ordering::Relaxed);
         self.inner.send_frame(frame)
     }
 
     fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
-        let recv_counter = Arc::clone(&self.bytes_recv);
+        let recv_counter = if self.is_invitation.load(Ordering::Relaxed) {
+            Arc::clone(&self.invite_bytes_recv)
+        } else {
+            Arc::clone(&self.bytes_recv)
+        };
         Box::pin(async move {
             let res = self.inner.recv_frame().await?;
             if let Some(ref b) = res {
@@ -82,6 +98,52 @@ impl ByteStream for CountingByteStream {
 
     fn close(&self) -> HalFuture<'_, ()> {
         self.inner.close()
+    }
+}
+
+struct CountingRawConnection {
+    inner: Arc<dyn RawConnection>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    invite_bytes_recv: Arc<AtomicU64>,
+}
+
+impl RawConnection for CountingRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.inner.peer()
+    }
+
+    fn alpn(&self) -> &AlpnId {
+        self.inner.alpn()
+    }
+
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        let bytes_sent = Arc::clone(&self.bytes_sent);
+        let bytes_recv = Arc::clone(&self.bytes_recv);
+        let invite_bytes_recv = Arc::clone(&self.invite_bytes_recv);
+        Box::pin(async move {
+            let stream = self.inner.open_bi().await?;
+            Ok(Box::new(CountingByteStream {
+                inner: stream,
+                bytes_sent,
+                bytes_recv,
+                invite_bytes_recv,
+                first_sent: AtomicBool::new(false),
+                is_invitation: AtomicBool::new(false),
+            }) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        self.inner.accept_bi()
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        self.inner.close()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 }
 
@@ -150,29 +212,27 @@ impl RawNetPort for CountingRawNet {
         self.inner.next_mesh_event()
     }
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
         let bytes_sent = Arc::clone(&self.bytes_sent);
-        let bytes_recv = if alpn.as_bytes() == peer_fabric::INVITATION_ALPN {
-            Arc::clone(&self.invite_bytes_recv)
-        } else {
-            Arc::clone(&self.bytes_recv)
-        };
+        let bytes_recv = Arc::clone(&self.bytes_recv);
+        let invite_bytes_recv = Arc::clone(&self.invite_bytes_recv);
         Box::pin(async move {
-            let stream = self.inner.open_raw_stream(peer, alpn).await?;
-            Ok(Box::new(CountingByteStream {
-                inner: stream,
+            let conn = self.inner.connect(peer, alpn).await?;
+            Ok(Arc::new(CountingRawConnection {
+                inner: conn,
                 bytes_sent,
                 bytes_recv,
-            }) as Box<dyn ByteStream>)
+                invite_bytes_recv,
+            }) as Arc<dyn RawConnection>)
         })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
-        self.inner.accept_raw_stream()
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
+        self.inner.accept_connection()
     }
 
     fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
@@ -245,12 +305,13 @@ async fn raw_peer_link_rpc(
     target_ep: EndpointId,
     req: &PeerLinkReq,
 ) -> PeerLinkResp {
-    let alpn = AlpnId::try_from_bytes(PEER_LINK_ALPN).expect("alpn");
-    let stream = client_node
+    let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn");
+    let conn = client_node
         .raw_net()
-        .open_raw_stream(target_ep, alpn)
+        .connect(target_ep, alpn)
         .await
-        .expect("open stream");
+        .expect("connect");
+    let stream0 = conn.open_bi().await.expect("open handshake stream");
     let caps = PeerCaps::new(
         StorageClass::Durable,
         NonZeroU32::new(256 * 1024).expect("nz"),
@@ -259,11 +320,13 @@ async fn raw_peer_link_rpc(
     let (init, hello) = client_node
         .start_handshake(target_ep, caps.to_canonical_bytes())
         .expect("hello");
-    stream
-        .send_frame(Bytes::from(hello.to_canonical_bytes()))
+    stream0
+        .send_frame(Bytes::from(
+            ConnectionPreambleV1::Session(Box::new(hello)).to_canonical_bytes(),
+        ))
         .await
-        .expect("send hello");
-    let resp_bytes = stream.recv_frame().await.expect("recv").expect("auth");
+        .expect("send preamble");
+    let resp_bytes = stream0.recv_frame().await.expect("recv").expect("auth");
     let peer_fabric::PeerLinkServerHandshake::Auth(resp_auth) =
         peer_fabric::PeerLinkServerHandshake::from_canonical_bytes(&resp_bytes)
             .expect("decode auth")
@@ -273,16 +336,28 @@ async fn raw_peer_link_rpc(
     let (_, client_sig) = client_node
         .finish_initiator_handshake(init, &resp_auth)
         .expect("finish");
-    stream
+    stream0
         .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
         .await
         .expect("send sig");
-    stream
+    let ack_bytes = stream0.recv_frame().await.expect("recv ack").expect("ack");
+    SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).expect("decode ack");
+    stream0.close().await;
+
+    let rpc_stream = conn.open_bi().await.expect("open rpc stream");
+    rpc_stream
+        .send_frame(Bytes::from(
+            StreamOpenHeaderV1::ControlRpc.to_canonical_bytes(),
+        ))
+        .await
+        .expect("send header");
+    rpc_stream
         .send_frame(Bytes::from(req.to_canonical_bytes()))
         .await
         .expect("send req");
-    let reply_bytes = stream.recv_frame().await.expect("recv").expect("reply");
-    stream.close().await;
+    let reply_bytes = rpc_stream.recv_frame().await.expect("recv").expect("reply");
+    rpc_stream.close().await;
+    conn.close().await;
     PeerLinkResp::from_canonical_bytes(&reply_bytes).expect("decode reply")
 }
 

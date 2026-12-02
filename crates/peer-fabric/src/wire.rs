@@ -1,6 +1,7 @@
-//! L3 Wire Protocol Frames:
-//! - Plane A: 3 E2EE Gossip topic frames (`RecordPush`, `StateDigest`, `Ephemeral`).
-//! - Plane B: Authenticated `PeerLink` (`Sync` + `Fetch` + `DurableAckV1`).
+//! Wire Protocol Frames:
+//! - Plane A: E2EE Gossip topic frames (`RecordPush`, `StateDigest`, `Ephemeral`, `BlobWant`, `BlobHave`).
+//! - Plane B: Unified `spacekernel/1` connection preamble, stream-open headers (`ControlRpc`,
+//!   `BulkTransfer`, `DropSubscribe`, `Direct`), and RPC payloads (`Sync` + `Fetch` + `DropPut` + `DurableAckV1`).
 
 use std::num::{NonZeroU32, NonZeroU64};
 
@@ -15,14 +16,24 @@ use crate::drop::{
     DEFAULT_DROP_TTL_MS, DropBucketId, DropEnvelopeV1, DropSubscribeCursor, MAX_DROP_TTL_MS,
 };
 
-pub const PEER_LINK_ALPN: &[u8] = b"spacekernel/replication/1";
+/// Single unified point-to-point QUIC ALPN for all ceremonies, control RPCs, bulk blob transfers,
+/// multiplexed Drop subscriptions, and generic non-persisted direct streams.
+pub const SPACEKERNEL_ALPN: &[u8] = b"spacekernel/1";
 const PURPOSE_EPHEMERAL: &[u8] = b"spacekernel/ephemeral/v1";
 const PURPOSE_DURABLE_ACK: &[u8] = b"spacekernel/durable-ack/v1";
 
 /// Hard payload cap for `GossipFrameV1::Ephemeral`.
 pub const MAX_EPHEMERAL_PAYLOAD_BYTES: usize = 16 * 1024;
-/// Hard UTF-8 byte cap for ephemeral channel names.
+/// Hard UTF-8 byte cap for ephemeral and direct-stream channel names.
 pub const MAX_EPHEMERAL_CHANNEL_BYTES: usize = 128;
+/// Hard chunk-ID count cap for `GossipFrameV1::BlobWant` / `BlobHave`.
+pub const MAX_GOSSIP_WANT_HAVE_CHUNKS: usize = 16;
+/// Hard frame payload cap for generic non-persisted `Direct` streams (1 MiB).
+pub const MAX_DIRECT_STREAM_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum parent domains multiplexed on one custodian `DropSubscribe` stream.
+pub const MAX_DROP_DOMAINS_PER_STREAM: usize = 64;
+/// Maximum total buckets multiplexed across all domains on one custodian `DropSubscribe` stream.
+pub const MAX_DROP_BUCKETS_PER_STREAM: usize = 512;
 
 const DEFAULT_MAX_FRAME_BYTES: NonZeroU32 = match NonZeroU32::new(48 * 1024) {
     Some(v) => v,
@@ -236,8 +247,8 @@ impl WireValue for PeerCaps {
     }
 }
 
-/// Tagged responder handshake frame on `PEER_LINK_ALPN` allowing structured `VersionMismatch`
-/// rejections before closing incompatible connections.
+/// Tagged responder handshake frame on `SPACEKERNEL_ALPN` allowing structured `VersionMismatch`
+/// rejections for known active peers before closing incompatible connections.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerLinkServerHandshake {
     Auth(Box<HandshakeAuth>),
@@ -266,6 +277,287 @@ impl WireValue for PeerLinkServerHandshake {
         match decoder.unsigned()? {
             0 => Ok(Self::Auth(Box::new(HandshakeAuth::decode(decoder)?))),
             1 => Ok(Self::VersionMismatch(ProtocolMismatch::decode(decoder)?)),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Unauthenticated ceremony type dispatched on Stream #0 of a `SPACEKERNEL_ALPN` connection.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum CeremonyKindV1 {
+    Pairing = 0,
+    Invitation = 1,
+    Recovery = 2,
+}
+
+impl WireValue for CeremonyKindV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Pairing),
+            1 => Ok(Self::Invitation),
+            2 => Ok(Self::Recovery),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// First frame sent by the initiator on Stream #0 of every `SPACEKERNEL_ALPN` connection,
+/// separating unauthenticated bootstrap ceremonies from connection-level mutual Ed25519 sessions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionPreambleV1 {
+    Ceremony(CeremonyKindV1),
+    Session(Box<HandshakeAuth>),
+}
+
+impl WireValue for ConnectionPreambleV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::Ceremony(kind) => {
+                encoder.unsigned(0);
+                kind.encode(encoder);
+            }
+            Self::Session(auth) => {
+                encoder.unsigned(1);
+                auth.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Ceremony(CeremonyKindV1::decode(decoder)?)),
+            1 => Ok(Self::Session(Box::new(HandshakeAuth::decode(decoder)?))),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Final acknowledgment frame sent by the responder on Stream #0 once `finish_responder_handshake`
+/// succeeds, signaling that the connection is mutually authenticated and ready for multiplexed streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionHandshakeAckV1;
+
+impl WireValue for SessionHandshakeAckV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        if decoder.unsigned()? != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self)
+    }
+}
+
+/// Authorization mode for a generic non-persisted direct stream anchored on a domain/object.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum DirectStreamMode {
+    /// Any active domain member (including read-only `Viewer`).
+    Read = 0,
+    /// Requires write capability (`can_user_edit_object` when bound to an object, else `role.can_edit()`).
+    Write = 1,
+}
+
+impl WireValue for DirectStreamMode {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::Read),
+            1 => Ok(Self::Write),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// Parameters opening a generic non-persisted direct bidirectional stream on an authenticated session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectStreamOpenV1 {
+    pub domain: AccessDomainId,
+    pub object: Option<ObjectId>,
+    pub channel: EphemeralChannel,
+    pub mode: DirectStreamMode,
+}
+
+impl WireValue for DirectStreamOpenV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        encoder.option(self.object.as_ref());
+        encoder.text(self.channel.as_str());
+        self.mode.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        let domain = AccessDomainId::decode(decoder)?;
+        let object = decoder.option()?;
+        let channel = EphemeralChannel::new(decoder.text(MAX_EPHEMERAL_CHANNEL_BYTES)?)?;
+        let mode = DirectStreamMode::decode(decoder)?;
+        Ok(Self {
+            domain,
+            object,
+            channel,
+            mode,
+        })
+    }
+}
+
+/// Responder decision frame sent on a newly opened `Direct` stream before payload frames flow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DirectStreamAcceptV1 {
+    Accepted = 0,
+    Unauthorized = 1,
+    NoListener = 2,
+    Busy = 3,
+}
+
+impl WireValue for DirectStreamAcceptV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(u64::from(*self as u8));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Accepted),
+            1 => Ok(Self::Unauthorized),
+            2 => Ok(Self::NoListener),
+            3 => Ok(Self::Busy),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+/// One parent domain's bucket subscriptions multiplexed onto a single custodian `DropSubscribe` stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DropDomainSubscription {
+    pub parent_domain: AccessDomainId,
+    pub subscriptions: Vec<DropSubscribeCursor>,
+}
+
+impl WireValue for DropDomainSubscription {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.parent_domain.encode(encoder);
+        encoder.array(self.subscriptions.len() as u64);
+        for sub in &self.subscriptions {
+            sub.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let parent_domain = AccessDomainId::decode(decoder)?;
+        let n = decoder.bounded_array_len_max(256)?;
+        let mut subscriptions = Vec::with_capacity(n);
+        for _ in 0..n {
+            subscriptions.push(DropSubscribeCursor::decode(decoder)?);
+        }
+        Ok(Self {
+            parent_domain,
+            subscriptions,
+        })
+    }
+}
+
+/// First frame sent on every post-handshake bidirectional stream multiplexed over an authenticated
+/// `SPACEKERNEL_ALPN` connection, classifying its traffic pool strictly before request dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StreamOpenHeaderV1 {
+    /// Short-lived control/sync/DropPut RPC stream (`TrafficClass::ControlRpc`).
+    ControlRpc,
+    /// Pipelined bulk blob chunk transfer stream (`TrafficClass::BulkTransfer`).
+    BulkTransfer,
+    /// Long-lived custodian Drop push stream multiplexing 1..=64 parent domains (`TrafficClass::LongStream`).
+    DropSubscribe {
+        domains: Vec<DropDomainSubscription>,
+    },
+    /// Long-lived non-persisted direct bidirectional stream (`TrafficClass::LongStream`).
+    Direct(DirectStreamOpenV1),
+}
+
+impl WireValue for StreamOpenHeaderV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::ControlRpc => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(0);
+            }
+            Self::BulkTransfer => {
+                encoder.array(2);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+            }
+            Self::DropSubscribe { domains } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(2);
+                encoder.array(domains.len() as u64);
+                for d in domains {
+                    d.encode(encoder);
+                }
+            }
+            Self::Direct(open) => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                open.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(3)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 2) => Ok(Self::ControlRpc),
+            (1, 2) => Ok(Self::BulkTransfer),
+            (2, 3) => {
+                let n = decoder.bounded_array_len_max(MAX_DROP_DOMAINS_PER_STREAM)?;
+                if n == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut domains = Vec::with_capacity(n);
+                let mut total_buckets = 0usize;
+                for _ in 0..n {
+                    let sub = DropDomainSubscription::decode(decoder)?;
+                    total_buckets = total_buckets.saturating_add(sub.subscriptions.len());
+                    if total_buckets > MAX_DROP_BUCKETS_PER_STREAM {
+                        return Err(DecodeError::LimitExceeded);
+                    }
+                    domains.push(sub);
+                }
+                Ok(Self::DropSubscribe { domains })
+            }
+            (3, 3) => Ok(Self::Direct(DirectStreamOpenV1::decode(decoder)?)),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -576,6 +868,16 @@ pub enum GossipFrameV1 {
         payload: EphemeralPayload,
         signature: Ed25519Signature,
     },
+    /// Domain-E2EE query asking peers in `domain` whether they hold specific encrypted blob chunks.
+    BlobWant {
+        domain: AccessDomainId,
+        chunk_ids: Vec<BlobChunkId>,
+    },
+    /// Domain-E2EE untrusted routing hint advertising local possession of chunks owned by `domain`.
+    BlobHave {
+        domain: AccessDomainId,
+        chunk_ids: Vec<BlobChunkId>,
+    },
 }
 
 impl GossipFrameV1 {
@@ -686,6 +988,26 @@ impl WireValue for GossipFrameV1 {
                 encoder.bytes(payload.as_slice());
                 signature.encode(encoder);
             }
+            Self::BlobWant { domain, chunk_ids } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                domain.encode(encoder);
+                encoder.array(chunk_ids.len() as u64);
+                for cid in chunk_ids {
+                    cid.encode(encoder);
+                }
+            }
+            Self::BlobHave { domain, chunk_ids } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
+                domain.encode(encoder);
+                encoder.array(chunk_ids.len() as u64);
+                for cid in chunk_ids {
+                    cid.encode(encoder);
+                }
+            }
         }
     }
 
@@ -729,6 +1051,30 @@ impl WireValue for GossipFrameV1 {
                     payload,
                     signature,
                 })
+            }
+            (4, 4) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_GOSSIP_WANT_HAVE_CHUNKS)?;
+                if n == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut chunk_ids = Vec::with_capacity(n);
+                for _ in 0..n {
+                    chunk_ids.push(BlobChunkId::decode(decoder)?);
+                }
+                Ok(Self::BlobWant { domain, chunk_ids })
+            }
+            (5, 4) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_GOSSIP_WANT_HAVE_CHUNKS)?;
+                if n == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut chunk_ids = Vec::with_capacity(n);
+                for _ in 0..n {
+                    chunk_ids.push(BlobChunkId::decode(decoder)?);
+                }
+                Ok(Self::BlobHave { domain, chunk_ids })
             }
             _ => Err(DecodeError::InvalidValue),
         }
@@ -989,10 +1335,6 @@ pub enum PeerLinkReq {
         envelope: Box<DropEnvelopeV1>,
         ttl_ms: DropTtlMs,
     },
-    DropSubscribe {
-        parent_domain: AccessDomainId,
-        subscriptions: Vec<DropSubscribeCursor>,
-    },
     /// One Negentropy / RBSR range-reconciliation round over `domain` within `aoi`.
     Reconcile {
         domain: AccessDomainId,
@@ -1043,7 +1385,7 @@ impl PeerLinkReq {
             | Self::FetchChunks { domain, .. }
             | Self::FetchKeyShard { domain, .. }
             | Self::FetchPhaseSecrets { domain, .. } => Some(*domain),
-            Self::SyncControls { .. } | Self::DropPut { .. } | Self::DropSubscribe { .. } => None,
+            Self::SyncControls { .. } | Self::DropPut { .. } => None,
         }
     }
 }
@@ -1104,19 +1446,6 @@ impl WireValue for PeerLinkReq {
                 bucket.encode(encoder);
                 envelope.encode(encoder);
                 ttl_ms.encode(encoder);
-            }
-            Self::DropSubscribe {
-                parent_domain,
-                subscriptions,
-            } => {
-                encoder.array(4);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(3);
-                parent_domain.encode(encoder);
-                encoder.array(subscriptions.len() as u64);
-                for sub in subscriptions {
-                    sub.encode(encoder);
-                }
             }
             Self::Reconcile {
                 domain,
@@ -1237,18 +1566,6 @@ impl WireValue for PeerLinkReq {
                 envelope: Box::new(DropEnvelopeV1::decode(decoder)?),
                 ttl_ms: DropTtlMs::decode(decoder)?,
             }),
-            (3, 4) => {
-                let parent_domain = AccessDomainId::decode(decoder)?;
-                let n = decoder.bounded_array_len_max(256)?;
-                let mut subscriptions = Vec::new();
-                for _ in 0..n {
-                    subscriptions.push(DropSubscribeCursor::decode(decoder)?);
-                }
-                Ok(Self::DropSubscribe {
-                    parent_domain,
-                    subscriptions,
-                })
-            }
             (4, 5) => Ok(Self::Reconcile {
                 domain: AccessDomainId::decode(decoder)?,
                 aoi: ObjectScope::decode(decoder)?,

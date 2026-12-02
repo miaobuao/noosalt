@@ -95,10 +95,11 @@ async fn sync_hot_permission_revocations(
         return;
     }
     if let Ok(service_bus) = get_node_service_bus(node_id) {
-        service_bus.disconnect_revoked_for_pids(pids, pm);
+        let mut dropped = service_bus.disconnect_revoked_for_pids(pids, pm);
         for &pid in pids {
-            service_bus.prune_for_pid(pid, pm);
+            dropped.extend(service_bus.prune_for_pid(pid, pm));
         }
+        crate::runtime_services::service_bus::release_ephemeral_object_subs(fabric, dropped).await;
     }
     for &pid in pids {
         if let Ok(proc_ref) = pm.process(pid) {

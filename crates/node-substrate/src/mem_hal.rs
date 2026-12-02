@@ -4,7 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use replica_kernel::{BlobChunkId, EndpointId, TopicId, domain_separated_hash};
@@ -12,31 +13,48 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use zeroize::Zeroizing;
 
 use crate::hal::{
-    AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
-    KeyPort, KeyRange, KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawNetPort,
-    RawStorePort,
+    AlpnId, ByteStream, EnvPort, HalError, HalFuture, KeyHostSecurityTier, KeyPort, KeyRange,
+    KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection, RawNetPort, RawStorePort,
 };
 
-// ==================== In-Memory ByteStream Pair ====================
+// ==================== In-Memory ByteStream Pair & Bidirectional RawConnection ====================
+
+type SharedTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<Bytes>>>>;
+type WeakTxSlot = Weak<Mutex<Option<mpsc::UnboundedSender<Bytes>>>>;
 
 struct ChannelByteStream {
-    tx: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+    tx: SharedTxSlot,
     rx: AsyncMutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
 }
 
+impl Drop for ChannelByteStream {
+    fn drop(&mut self) {
+        if let Ok(mut tx_guard) = self.tx.lock() {
+            *tx_guard = None;
+        }
+    }
+}
+
 impl ChannelByteStream {
-    fn pair() -> (Box<dyn ByteStream>, Box<dyn ByteStream>) {
+    fn pair() -> (
+        Box<dyn ByteStream>,
+        Box<dyn ByteStream>,
+        SharedTxSlot,
+        SharedTxSlot,
+    ) {
         let (tx_a, rx_b) = mpsc::unbounded_channel();
         let (tx_b, rx_a) = mpsc::unbounded_channel();
+        let tx_a_slot = Arc::new(Mutex::new(Some(tx_a)));
+        let tx_b_slot = Arc::new(Mutex::new(Some(tx_b)));
         let a = Self {
-            tx: Mutex::new(Some(tx_a)),
+            tx: Arc::clone(&tx_a_slot),
             rx: AsyncMutex::new(Some(rx_a)),
         };
         let b = Self {
-            tx: Mutex::new(Some(tx_b)),
+            tx: Arc::clone(&tx_b_slot),
             rx: AsyncMutex::new(Some(rx_b)),
         };
-        (Box::new(a), Box::new(b))
+        (Box::new(a), Box::new(b), tx_a_slot, tx_b_slot)
     }
 }
 
@@ -79,6 +97,172 @@ impl ByteStream for ChannelByteStream {
     }
 }
 
+type StreamAcceptSender = Arc<Mutex<Option<mpsc::UnboundedSender<Box<dyn ByteStream>>>>>;
+
+struct InMemoryConnShared {
+    closed: AtomicBool,
+    a_to_b: StreamAcceptSender,
+    b_to_a: StreamAcceptSender,
+    active_stream_txs: Mutex<Vec<WeakTxSlot>>,
+}
+
+impl InMemoryConnShared {
+    fn force_close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut g) = self.a_to_b.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.b_to_a.lock() {
+            *g = None;
+        }
+        if let Ok(mut list) = self.active_stream_txs.lock() {
+            for weak in list.drain(..) {
+                if let Some(slot) = weak.upgrade()
+                    && let Ok(mut tx) = slot.lock()
+                {
+                    *tx = None;
+                }
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+struct InMemoryRawConnection {
+    local: EndpointId,
+    peer: EndpointId,
+    alpn: AlpnId,
+    hub: InMemoryNetHub,
+    shared: Arc<InMemoryConnShared>,
+    open_tx: StreamAcceptSender,
+    accept_rx: AsyncMutex<mpsc::UnboundedReceiver<Box<dyn ByteStream>>>,
+}
+
+impl InMemoryRawConnection {
+    fn pair(
+        a_ep: EndpointId,
+        b_ep: EndpointId,
+        alpn: AlpnId,
+        hub: InMemoryNetHub,
+    ) -> (
+        Arc<dyn RawConnection>,
+        Arc<dyn RawConnection>,
+        Arc<InMemoryConnShared>,
+    ) {
+        let (a_tx, b_rx) = mpsc::unbounded_channel();
+        let (b_tx, a_rx) = mpsc::unbounded_channel();
+        let a_to_b = Arc::new(Mutex::new(Some(a_tx)));
+        let b_to_a = Arc::new(Mutex::new(Some(b_tx)));
+        let shared = Arc::new(InMemoryConnShared {
+            closed: AtomicBool::new(false),
+            a_to_b: Arc::clone(&a_to_b),
+            b_to_a: Arc::clone(&b_to_a),
+            active_stream_txs: Mutex::new(Vec::new()),
+        });
+        let conn_a = Arc::new(Self {
+            local: a_ep,
+            peer: b_ep,
+            alpn: alpn.clone(),
+            hub: hub.clone(),
+            shared: Arc::clone(&shared),
+            open_tx: a_to_b,
+            accept_rx: AsyncMutex::new(a_rx),
+        });
+        let conn_b = Arc::new(Self {
+            local: b_ep,
+            peer: a_ep,
+            alpn,
+            hub,
+            shared: Arc::clone(&shared),
+            open_tx: b_to_a,
+            accept_rx: AsyncMutex::new(b_rx),
+        });
+        (conn_a, conn_b, shared)
+    }
+}
+
+impl Drop for InMemoryRawConnection {
+    fn drop(&mut self) {
+        self.shared.force_close();
+    }
+}
+
+impl RawConnection for InMemoryRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.peer
+    }
+
+    fn alpn(&self) -> &AlpnId {
+        &self.alpn
+    }
+
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        Box::pin(async move {
+            if self.shared.is_closed() {
+                return Err(HalError::Closed);
+            }
+            {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .map_err(|_| HalError::Net("hub lock poisoned".into()))?;
+                if st
+                    .partitioned
+                    .contains(&UnorderedEndpointPair::new(self.local, self.peer))
+                {
+                    return Err(HalError::Net("network partitioned".into()));
+                }
+                let count = st
+                    .streams_opened
+                    .entry((self.local, self.peer))
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            let (local_stream, remote_stream, tx_a, tx_b) = ChannelByteStream::pair();
+            if let Ok(mut list) = self.shared.active_stream_txs.lock() {
+                if list.len() >= 128 {
+                    list.retain(|weak| {
+                        weak.upgrade()
+                            .is_some_and(|slot| slot.lock().is_ok_and(|g| g.is_some()))
+                    });
+                }
+                list.push(Arc::downgrade(&tx_a));
+                list.push(Arc::downgrade(&tx_b));
+            }
+            let send_res = {
+                let guard = self.open_tx.lock().map_err(|_| HalError::Closed)?;
+                let Some(tx) = guard.as_ref() else {
+                    return Err(HalError::Closed);
+                };
+                tx.send(remote_stream)
+            };
+            send_res.map_err(|_| HalError::Closed)?;
+            Ok(local_stream)
+        })
+    }
+
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        Box::pin(async move {
+            let mut rx = self.accept_rx.lock().await;
+            rx.recv().await
+        })
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        Box::pin(async move {
+            self.shared.force_close();
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.shared.is_closed()
+    }
+}
+
 // ==================== In-Memory Raw Network Hub ====================
 
 /// Symmetric canonical pair of endpoints, making asymmetric partitions/drops unrepresentable.
@@ -93,13 +277,14 @@ impl UnorderedEndpointPair {
 
 struct HubNode {
     mesh_tx: mpsc::UnboundedSender<MeshEvent>,
-    inbound_stream_tx: mpsc::UnboundedSender<InboundRawStream>,
+    inbound_conn_tx: mpsc::UnboundedSender<Arc<dyn RawConnection>>,
     topics: BTreeSet<TopicId>,
 }
 
 #[derive(Default)]
 struct HubState {
     nodes: BTreeMap<EndpointId, HubNode>,
+    active_conns: BTreeMap<UnorderedEndpointPair, Vec<Arc<InMemoryConnShared>>>,
     /// Symmetric endpoint pairs that are currently network-partitioned (blocks streams & gossip).
     partitioned: BTreeSet<UnorderedEndpointPair>,
     /// When present, Gossip messages between the pair are SILENTLY dropped with ZERO `Lagged` event!
@@ -121,35 +306,57 @@ impl InMemoryNetHub {
 
     pub fn register_endpoint(&self, endpoint: EndpointId) -> Arc<InMemoryRawNet> {
         let (mesh_tx, mesh_rx) = mpsc::unbounded_channel();
-        let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+        let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let mut stale_conns = Vec::new();
         if let Ok(mut st) = self.state.lock() {
+            let matching_pairs: Vec<UnorderedEndpointPair> = st
+                .active_conns
+                .keys()
+                .filter(|pair| pair.0 == endpoint || pair.1 == endpoint)
+                .copied()
+                .collect();
+            for pair in matching_pairs {
+                if let Some(conns) = st.active_conns.remove(&pair) {
+                    stale_conns.extend(conns);
+                }
+            }
             st.nodes.insert(
                 endpoint,
                 HubNode {
                     mesh_tx,
-                    inbound_stream_tx: stream_tx,
+                    inbound_conn_tx: conn_tx,
                     topics: BTreeSet::new(),
                 },
             );
+        }
+        for conn in stale_conns {
+            conn.force_close();
         }
         Arc::new(InMemoryRawNet {
             endpoint,
             hub: self.clone(),
             mesh_rx: AsyncMutex::new(mesh_rx),
-            stream_rx: AsyncMutex::new(stream_rx),
+            conn_rx: AsyncMutex::new(conn_rx),
             max_frame_bytes: 48 * 1024,
         })
     }
 
     /// Simulates bidirectional network partition between `a` and `b`.
     pub fn set_partition(&self, a: EndpointId, b: EndpointId, partitioned: bool) {
-        if let Ok(mut st) = self.state.lock() {
+        let to_close = if let Ok(mut st) = self.state.lock() {
             let pair = UnorderedEndpointPair::new(a, b);
             if partitioned {
                 st.partitioned.insert(pair);
+                st.active_conns.remove(&pair).unwrap_or_default()
             } else {
                 st.partitioned.remove(&pair);
+                Vec::new()
             }
+        } else {
+            Vec::new()
+        };
+        for conn in to_close {
+            conn.force_close();
         }
     }
 
@@ -184,7 +391,7 @@ pub struct InMemoryRawNet {
     endpoint: EndpointId,
     hub: InMemoryNetHub,
     mesh_rx: AsyncMutex<mpsc::UnboundedReceiver<MeshEvent>>,
-    stream_rx: AsyncMutex<mpsc::UnboundedReceiver<InboundRawStream>>,
+    conn_rx: AsyncMutex<mpsc::UnboundedReceiver<Arc<dyn RawConnection>>>,
     max_frame_bytes: usize,
 }
 
@@ -338,55 +545,62 @@ impl RawNetPort for InMemoryRawNet {
         })
     }
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
         Box::pin(async move {
-            let (client_stream, server_stream) = ChannelByteStream::pair();
+            let (client_conn, server_conn, shared) =
+                InMemoryRawConnection::pair(self.endpoint, peer, alpn, self.hub.clone());
             let inbound_tx = {
                 let mut st = self
                     .hub
                     .state
                     .lock()
                     .map_err(|_| HalError::Net("hub lock poisoned".into()))?;
-                if st
-                    .partitioned
-                    .contains(&UnorderedEndpointPair::new(self.endpoint, peer))
-                {
+                let pair = UnorderedEndpointPair::new(self.endpoint, peer);
+                if st.partitioned.contains(&pair) {
                     return Err(HalError::Net("network partitioned".into()));
                 }
                 let tx = st
                     .nodes
                     .get(&peer)
                     .ok_or_else(|| HalError::Net("peer offline".into()))?
-                    .inbound_stream_tx
+                    .inbound_conn_tx
                     .clone();
-                let count = st.streams_opened.entry((self.endpoint, peer)).or_insert(0);
-                *count = count.saturating_add(1);
+                let list = st.active_conns.entry(pair).or_default();
+                list.retain(|c| !c.is_closed());
+                list.push(Arc::clone(&shared));
                 tx
             };
-            inbound_tx
-                .send(InboundRawStream {
-                    peer: self.endpoint,
-                    alpn,
-                    stream: server_stream,
-                })
-                .map_err(|_| HalError::Closed)?;
-            Ok(client_stream)
+            if inbound_tx.send(server_conn).is_err() {
+                shared.force_close();
+                return Err(HalError::Closed);
+            }
+            Ok(client_conn)
         })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
         Box::pin(async move {
-            let mut rx = self.stream_rx.lock().await;
+            let mut rx = self.conn_rx.lock().await;
             rx.recv().await
         })
     }
 
-    fn disconnect_endpoint(&self, _peer: EndpointId) -> HalFuture<'_, ()> {
-        Box::pin(async {})
+    fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()> {
+        Box::pin(async move {
+            let to_close = if let Ok(mut st) = self.hub.state.lock() {
+                let pair = UnorderedEndpointPair::new(self.endpoint, peer);
+                st.active_conns.remove(&pair).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for conn in to_close {
+                conn.force_close();
+            }
+        })
     }
 }
 

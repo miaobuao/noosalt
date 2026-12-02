@@ -52,11 +52,11 @@ pub use causal::{
     verify_and_plan_accept,
 };
 pub use ceremony::{
-    CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, INVITATION_ALPN,
-    InvitationBundleV1, InvitationEntrypoint, InvitationWireReq, InvitationWireResp,
-    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, PAIRING_ALPN, PairingBundleV1,
-    PairingOfferV1, PairingWireReq, PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1,
-    RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap, seal_pairing_bootstrap,
+    CeremonySecret, DomainBootstrapBundle, DomainInvitationV1, GrantAudience, InvitationBundleV1,
+    InvitationEntrypoint, InvitationWireReq, InvitationWireResp, JoinGrantLifecycle, JoinGrantSpec,
+    JoinGrantState, PairingBundleV1, PairingOfferV1, PairingWireReq, PairingWireResp,
+    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, open_pairing_bootstrap,
+    seal_pairing_bootstrap,
 };
 pub use error::KernelError;
 pub use identity::{
@@ -97,9 +97,9 @@ pub use protocol_core::{
     ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordId, RecoveryCardId,
     RecoveryPublicKey, STORAGE_VERSION_V1, SchemaVersion, SigningKeyPair, SpaceId, StorageEpoch,
     StorageGateAction, StorageGateError, StorageVersionDecision, SubkeyId, SymmetricKey, TopicId,
-    TypeId, UserId, WireValue, aead_decrypt, aead_decrypt_detached, aead_encrypt,
+    TopicScope, TypeId, UserId, WireValue, aead_decrypt, aead_decrypt_detached, aead_encrypt,
     check_storage_version, decode_storage_version, derive_content_hash, derive_phase_secret_commit,
-    derive_topic_keys, domain_separated_hash, encode_storage_version,
+    derive_scoped_topic_keys, derive_topic_keys, domain_separated_hash, encode_storage_version,
     evaluate_numeric_storage_gate, evaluate_storage_gate, hpke_seal, reconcile_step, split_fastcdc,
     verify_ed25519,
 };

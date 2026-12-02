@@ -10,11 +10,11 @@ use bytes::Bytes;
 use replica_kernel::{
     AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, ContentHash, DeviceId,
     DeviceIdentity, DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
-    DomainState, Ed25519Signature, EndpointId, HandshakeAuth, HandshakeHello, KernelError,
-    LocalWorkEntry, ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId,
-    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope,
-    RetentionRef, UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity,
-    VerifiedPeerLink, WireValue, derive_phase_secret_commit, validate_phase_secret,
+    DomainState, Ed25519Signature, EndpointId, HandshakeAuth, KernelError, LocalWorkEntry,
+    ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope, RetentionRef,
+    UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity, VerifiedPeerLink,
+    WireValue, derive_phase_secret_commit, validate_phase_secret,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -1771,7 +1771,7 @@ impl LocalNode {
         &self,
         expected_server_endpoint: EndpointId,
         peer_meta: Vec<u8>,
-    ) -> Result<(PeerHandshakeInitiator, HandshakeHello), NodeError> {
+    ) -> Result<(PeerHandshakeInitiator, HandshakeAuth), NodeError> {
         let dev = self.local_device()?;
         let local_ep = self.net.local_endpoint_id();
         let mut nonce = [0u8; 32];
@@ -1789,7 +1789,7 @@ impl LocalNode {
         &self,
         expected_client_endpoint: EndpointId,
         peer_meta: Vec<u8>,
-        client_hello: HandshakeHello,
+        client_auth: HandshakeAuth,
     ) -> Result<(PeerHandshakeResponder, HandshakeAuth), NodeError> {
         let dev = self.local_device()?;
         let local_ep = self.net.local_endpoint_id();
@@ -1801,7 +1801,7 @@ impl LocalNode {
             expected_client_endpoint,
             nonce,
             peer_meta,
-            client_hello,
+            client_auth,
         )?)
     }
 

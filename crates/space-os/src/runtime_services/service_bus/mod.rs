@@ -25,6 +25,7 @@ pub use calls::{
     srv_list_contract_providers, srv_list_instances, srv_ready, srv_report_provider_launch_error,
     srv_send_frame, srv_unready,
 };
+pub(crate) use state::release_ephemeral_object_subs;
 pub(crate) use wire::{ServiceConnectionRecord, ServiceEndpoint, ServiceKind};
 
 const MAX_CONNECTIONS_PER_PID: usize = 64;

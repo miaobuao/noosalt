@@ -1,19 +1,19 @@
-//! L3 Ceremony protocols (`PAIRING_ALPN`, `INVITATION_ALPN`, `RECOVERY_ALPN`)
-//! implemented purely over `node_substrate::hal::RawNetPort` (zero vendor imports).
+//! Ceremony protocols (`Pairing`, `Invitation`, `Recovery`) dispatched on Stream #0 of
+//! `SPACEKERNEL_ALPN` purely over `node_substrate::hal::RawNetPort` (zero vendor imports).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use node_substrate::{
-    AccessDomainId, AlpnId, CeremonySecret, DeviceId, DeviceIdentity, DeviceRef,
+    AccessDomainId, ByteStream, CeremonySecret, DeviceId, DeviceIdentity, DeviceRef,
     DomainBootstrapBundle, DomainControlOp, DomainInvitationV1, DomainTopology, EndpointId,
-    GrantAudience, GrantableRole, HpkePublicKey, INVITATION_ALPN, InvitationBundleV1,
-    InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec,
-    KernelError, PAIRING_ALPN, PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq,
-    PairingWireResp, RECOVERY_ALPN, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp,
-    SpaceId, UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity, WireValue,
-    open_pairing_bootstrap, seal_pairing_bootstrap,
+    GrantAudience, GrantableRole, HpkePublicKey, InvitationBundleV1, InvitationEntrypoint,
+    InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec, KernelError,
+    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PairingWireReq, PairingWireResp,
+    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SpaceId, UserControlOp,
+    UserControlRecordV1, UserControlState, UserId, UserIdentity, WireValue, open_pairing_bootstrap,
+    seal_pairing_bootstrap,
 };
 use zeroize::Zeroizing;
 
@@ -22,6 +22,7 @@ use crate::facade::{
     ApproverPairingSnapshot, ApproverPairingStateSnapshot, EnrolleePairingPhase,
     EnrolleePairingSnapshot, FabricEvent, InvitationClaimPhase, PendingInvitationSnapshot,
 };
+use crate::wire::CeremonyKindV1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PairingCandidate {
@@ -362,13 +363,9 @@ pub(crate) struct CeremonyRuntimeState {
     pub pending_invitations: BTreeMap<InvitationId, PendingInvitationEntry>,
     pub issued_invitation_secrets: BTreeMap<InvitationId, IssuedInvitationSecretEntry>,
     /// Explicitly armed recovery-assist secrets scanned in constant time.
-    /// Inbound `RECOVERY_ALPN` streams are rejected fail-closed unless a matching secret is active
+    /// Inbound recovery ceremony streams are rejected fail-closed unless a matching secret is active
     /// AND the caller recovers `local_user`.
     pub recovery_assist_secrets: Vec<ArmedRecoveryAssist>,
-}
-
-fn alpn(bytes: &[u8]) -> Result<AlpnId, FabricError> {
-    AlpnId::try_from_bytes(bytes).map_err(|e| FabricError::Transport(e.to_string()))
 }
 
 impl FabricNode {
@@ -608,13 +605,17 @@ impl FabricNode {
 
     pub(crate) async fn handle_inbound_pairing_stream(
         &self,
-        inbound: node_substrate::InboundRawStream,
+        peer: EndpointId,
+        stream: Box<dyn ByteStream>,
     ) -> Result<(), FabricError> {
-        if self.node.local_user_opt().is_none() {
-            inbound.stream.close().await;
+        if !self.is_local_device_unlocked_and_active() {
+            stream.close().await;
             return Ok(());
         }
-        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+        let Some(frame) = self
+            .recv_frame_timed_ms(stream.as_ref(), crate::engine::PREAMBLE_TIMEOUT_MS)
+            .await?
+        else {
             return Ok(());
         };
         let req = PairingWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
@@ -629,7 +630,7 @@ impl FabricNode {
                 candidate_endpoint,
                 candidate_sig,
             } => {
-                if candidate_endpoint != inbound.peer {
+                if candidate_endpoint != peer {
                     PairingWireResp::Rejected {
                         reason: "candidate endpoint does not match transport peer".into(),
                     }
@@ -814,11 +815,13 @@ impl FabricNode {
                 }
             }
         };
-        let send_res = inbound
-            .stream
-            .send_frame(Bytes::from(resp.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()));
+        let send_res = self
+            .send_frame_timed_ms(
+                stream.as_ref(),
+                Bytes::from(resp.to_canonical_bytes()),
+                crate::engine::PREAMBLE_TIMEOUT_MS,
+            )
+            .await;
         if send_res.is_ok()
             && let Some(guard) = delivery_guard.as_mut()
         {
@@ -826,22 +829,27 @@ impl FabricNode {
         }
         drop(delivery_guard);
         send_res?;
-        inbound.stream.close().await;
+        stream.close().await;
         Ok(())
     }
 
     pub(crate) async fn handle_inbound_invitation_stream(
         &self,
-        inbound: node_substrate::InboundRawStream,
+        peer: EndpointId,
+        stream: Box<dyn ByteStream>,
     ) -> Result<(), FabricError> {
-        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+        if !self.is_local_device_unlocked_and_active() {
+            stream.close().await;
+            return Ok(());
+        }
+        let Some(frame) = self
+            .recv_frame_timed_ms(stream.as_ref(), crate::engine::PREAMBLE_TIMEOUT_MS)
+            .await?
+        else {
             return Ok(());
         };
         let req = InvitationWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
-        match self
-            .process_inbound_invitation_claim(inbound.peer, req)
-            .await
-        {
+        match self.process_inbound_invitation_claim(peer, req).await {
             Ok((all_ucs, all_dcs, all_secrets)) => {
                 let secrets_vec: Vec<_> = all_secrets.into_iter().collect();
                 let mut u_off = 0usize;
@@ -869,11 +877,8 @@ impl FabricNode {
                         phase_secrets: page_secrets,
                         has_more,
                     };
-                    inbound
-                        .stream
-                        .send_frame(Bytes::from(resp.to_canonical_bytes()))
-                        .await
-                        .map_err(|e| FabricError::Transport(e.to_string()))?;
+                    self.send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
+                        .await?;
                     u_off = u_end;
                     d_off = d_end;
                     s_off = s_end;
@@ -886,14 +891,15 @@ impl FabricNode {
                 let resp = InvitationWireResp::Rejected {
                     reason: err.to_string(),
                 };
-                inbound
-                    .stream
-                    .send_frame(Bytes::from(resp.to_canonical_bytes()))
-                    .await
-                    .map_err(|e| FabricError::Transport(e.to_string()))?;
+                self.send_frame_timed_ms(
+                    stream.as_ref(),
+                    Bytes::from(resp.to_canonical_bytes()),
+                    crate::engine::PREAMBLE_TIMEOUT_MS,
+                )
+                .await?;
             }
         }
-        inbound.stream.close().await;
+        stream.close().await;
         Ok(())
     }
 
@@ -970,11 +976,23 @@ impl FabricNode {
             return Err(FabricError::Unauthorized);
         }
         // Apply claimer's own UserControl chain ONLY (reject foreign-user control smuggling).
+        let mut retired_candidates = Vec::new();
         for uc in req.claimer_user_controls {
             if uc.user != req.claimer_device.user {
                 return Err(FabricError::Unauthorized);
             }
+            if let UserControlOp::RetireDevice { device } = uc.op {
+                retired_candidates.push(DeviceRef {
+                    user: uc.user,
+                    device,
+                });
+            }
             self.node.apply_user_control(uc).await?;
+        }
+        for retired in retired_candidates {
+            if !self.node.is_device_active(retired).unwrap_or(true) {
+                self.enforce_retired_device_teardown(retired).await;
+            }
         }
         if !self.node.is_device_active(req.claimer_device)? {
             return Err(FabricError::Unauthorized);
@@ -1019,9 +1037,17 @@ impl FabricNode {
 
     pub(crate) async fn handle_inbound_recovery_stream(
         &self,
-        inbound: node_substrate::InboundRawStream,
+        _peer: EndpointId,
+        stream: Box<dyn ByteStream>,
     ) -> Result<(), FabricError> {
-        let Some(frame) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+        if !self.is_local_device_unlocked_and_active() {
+            stream.close().await;
+            return Ok(());
+        }
+        let Some(frame) = self
+            .recv_frame_timed_ms(stream.as_ref(), crate::engine::PREAMBLE_TIMEOUT_MS)
+            .await?
+        else {
             return Ok(());
         };
         let req = RecoveryWireReq::from_canonical_bytes(&frame).map_err(KernelError::from)?;
@@ -1037,11 +1063,14 @@ impl FabricNode {
                 clippy::let_underscore_must_use,
                 reason = "best-effort rejection reply before closing stream"
             )]
-            let _ = inbound
-                .stream
-                .send_frame(Bytes::from(rej.to_canonical_bytes()))
+            let _ = self
+                .send_frame_timed_ms(
+                    stream.as_ref(),
+                    Bytes::from(rej.to_canonical_bytes()),
+                    crate::engine::PREAMBLE_TIMEOUT_MS,
+                )
                 .await;
-            inbound.stream.close().await;
+            stream.close().await;
             return Ok(());
         };
 
@@ -1068,11 +1097,14 @@ impl FabricNode {
                 clippy::let_underscore_must_use,
                 reason = "best-effort rejection reply before closing stream"
             )]
-            let _ = inbound
-                .stream
-                .send_frame(Bytes::from(rej.to_canonical_bytes()))
+            let _ = self
+                .send_frame_timed_ms(
+                    stream.as_ref(),
+                    Bytes::from(rej.to_canonical_bytes()),
+                    crate::engine::PREAMBLE_TIMEOUT_MS,
+                )
                 .await;
-            inbound.stream.close().await;
+            stream.close().await;
             return Ok(());
         }
 
@@ -1085,11 +1117,14 @@ impl FabricNode {
                 clippy::let_underscore_must_use,
                 reason = "best-effort rejection reply before closing stream"
             )]
-            let _ = inbound
-                .stream
-                .send_frame(Bytes::from(rej.to_canonical_bytes()))
+            let _ = self
+                .send_frame_timed_ms(
+                    stream.as_ref(),
+                    Bytes::from(rej.to_canonical_bytes()),
+                    crate::engine::PREAMBLE_TIMEOUT_MS,
+                )
                 .await;
-            inbound.stream.close().await;
+            stream.close().await;
             return Ok(());
         }
         let mut nonce = [0u8; 32];
@@ -1098,13 +1133,17 @@ impl FabricNode {
             nonce,
             existing_user_controls: existing,
         };
-        inbound
-            .stream
-            .send_frame(Bytes::from(ch.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        self.send_frame_timed_ms(
+            stream.as_ref(),
+            Bytes::from(ch.to_canonical_bytes()),
+            crate::engine::PREAMBLE_TIMEOUT_MS,
+        )
+        .await?;
 
-        let Some(prove_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+        let Some(prove_bytes) = self
+            .recv_frame_timed_ms(stream.as_ref(), crate::engine::PREAMBLE_TIMEOUT_MS)
+            .await?
+        else {
             return Ok(());
         };
         let prove_req =
@@ -1150,10 +1189,22 @@ impl FabricNode {
                                 }
                             } else {
                                 let mut apply_err = None;
+                                let mut retired_candidates = Vec::new();
                                 for uc in new_controls {
+                                    if let UserControlOp::RetireDevice { device } = uc.op {
+                                        retired_candidates.push(DeviceRef {
+                                            user: uc.user,
+                                            device,
+                                        });
+                                    }
                                     if let Err(e) = self.node.apply_user_control(uc).await {
                                         apply_err = Some(e);
                                         break;
+                                    }
+                                }
+                                for retired in retired_candidates {
+                                    if !self.node.is_device_active(retired).unwrap_or(true) {
+                                        self.enforce_retired_device_teardown(retired).await;
                                     }
                                 }
                                 if let Some(err) = apply_err {
@@ -1180,12 +1231,9 @@ impl FabricNode {
                 reason: "invalid recovery proof".into(),
             },
         };
-        inbound
-            .stream
-            .send_frame(Bytes::from(resp.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        inbound.stream.close().await;
+        self.send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
+            .await?;
+        stream.close().await;
         Ok(())
     }
 
@@ -1262,10 +1310,9 @@ impl FabricNode {
         let candidate = DeviceIdentity::from_seed(target_user, *dev_seed);
         let local_ep = net.local_endpoint_id();
 
-        let stream = net
-            .open_raw_stream(bundle.offer.approver_endpoint, alpn(PAIRING_ALPN)?)
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let (conn, stream) = self
+            .open_ceremony_stream(bundle.offer.approver_endpoint, CeremonyKindV1::Pairing)
+            .await?;
         let candidate_sig = PairingWireReq::sign_join(
             &candidate,
             bundle.offer.ceremony,
@@ -1289,9 +1336,11 @@ impl FabricNode {
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?
         else {
+            conn.close().await;
             return Err(FabricError::Transport("pairing stream closed early".into()));
         };
         stream.close().await;
+        conn.close().await;
         let resp = PairingWireResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
         let state = match resp {
             PairingWireResp::Pending => EnrolleePairingState::PendingApproval {
@@ -1352,10 +1401,8 @@ impl FabricNode {
             approver_endpoint,
             secret,
         } = &entry.state
-            && let Ok(stream) = self
-                .node
-                .raw_net()
-                .open_raw_stream(*approver_endpoint, alpn(PAIRING_ALPN)?)
+            && let Ok((conn, stream)) = self
+                .open_ceremony_stream(*approver_endpoint, CeremonyKindV1::Pairing)
                 .await
         {
             let candidate = DeviceIdentity::from_seed(entry.user, **device_seed);
@@ -1410,6 +1457,7 @@ impl FabricNode {
                 }
             }
             stream.close().await;
+            conn.close().await;
         }
         Ok(Some(entry.snapshot()))
     }
@@ -1590,10 +1638,12 @@ impl FabricNode {
             claimer_sig,
         };
 
-        let invite_alpn = alpn(INVITATION_ALPN)?;
         let mut phase = InvitationClaimPhase::PendingHost;
         for target in dial_targets {
-            if let Ok(stream) = net.open_raw_stream(target, invite_alpn.clone()).await {
+            if let Ok((conn, stream)) = self
+                .open_ceremony_stream(target, CeremonyKindV1::Invitation)
+                .await
+            {
                 if stream
                     .send_frame(Bytes::from(req.to_canonical_bytes()))
                     .await
@@ -1642,6 +1692,7 @@ impl FabricNode {
                     if stream_rejected {
                         phase = InvitationClaimPhase::Rejected;
                         stream.close().await;
+                        conn.close().await;
                         break;
                     }
                     if got_admitted {
@@ -1655,6 +1706,7 @@ impl FabricNode {
                         {
                             phase = InvitationClaimPhase::Rejected;
                             stream.close().await;
+                            conn.close().await;
                             break;
                         }
                         let Ok(certified_prefix_ids) = self.node.preview_invitation_admission(
@@ -1666,14 +1718,27 @@ impl FabricNode {
                         ) else {
                             phase = InvitationClaimPhase::Rejected;
                             stream.close().await;
+                            conn.close().await;
                             break;
                         };
+                        let mut retired_candidates = Vec::new();
                         for uc in member_user_controls {
+                            if let UserControlOp::RetireDevice { device } = uc.op {
+                                retired_candidates.push(DeviceRef {
+                                    user: uc.user,
+                                    device,
+                                });
+                            }
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort intake of verified bootstrap member user controls"
                             )]
                             let _ = self.node.apply_user_control(uc).await;
+                        }
+                        for retired in retired_candidates {
+                            if !self.node.is_device_active(retired).unwrap_or(true) {
+                                self.enforce_retired_device_teardown(retired).await;
+                            }
                         }
                         for dc in domain_controls {
                             let replay = certified_prefix_ids.contains(&dc.control_id());
@@ -1689,6 +1754,7 @@ impl FabricNode {
                         {
                             phase = InvitationClaimPhase::Rejected;
                             stream.close().await;
+                            conn.close().await;
                             break;
                         }
                         for (cid, sec) in phase_secrets {
@@ -1709,10 +1775,12 @@ impl FabricNode {
                         let _ = self.sync_with_peer(target, bundle.invitation.domain).await;
                         phase = InvitationClaimPhase::Admitted;
                         stream.close().await;
+                        conn.close().await;
                         break;
                     }
                 }
                 stream.close().await;
+                conn.close().await;
             }
         }
 
@@ -1773,10 +1841,9 @@ impl FabricNode {
         }
         let net = self.node.raw_net();
         net.add_peer_addrs(assist.endpoint, assist.addrs.clone());
-        let stream = net
-            .open_raw_stream(assist.endpoint, alpn(RECOVERY_ALPN)?)
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let (conn, stream) = self
+            .open_ceremony_stream(assist.endpoint, CeremonyKindV1::Recovery)
+            .await?;
 
         let start = RecoveryWireReq::Start {
             user: user_identity.user_id(),
@@ -1863,11 +1930,13 @@ impl FabricNode {
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?
         else {
+            conn.close().await;
             return Err(FabricError::Transport(
                 "recovery stream closed before completion".into(),
             ));
         };
         stream.close().await;
+        conn.close().await;
         let RecoveryWireResp::Recovered {
             user_controls,
             domains,
@@ -1973,14 +2042,17 @@ mod ceremony_security_tests {
     };
     use node_substrate::{
         AccessDomainId, CeremonySecret, DeviceIdentity, DomainControlOp, DomainInvitationV1,
-        EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN, InvitationId, InvitationWireReq,
+        EndpointId, GrantAudience, GrantableRole, InvitationId, InvitationWireReq,
         InvitationWireResp, JoinGrantSpec, LocalNode, SpaceId, UserControlOp, UserControlRecordV1,
         UserIdentity, WireValue,
     };
 
     use crate::engine::FabricNode;
     use crate::facade::{DomainGenesisSpec, FabricDataPlane};
-    use crate::wire::{PeerCaps, ProtocolFlags, StorageClass};
+    use crate::wire::{
+        CeremonyKindV1, ConnectionPreambleV1, PeerCaps, ProtocolFlags, SPACEKERNEL_ALPN,
+        StorageClass,
+    };
 
     #[tokio::test]
     async fn invitation_delivers_all_non_preempted_domain_phase_secrets() {
@@ -2123,20 +2195,28 @@ mod ceremony_security_tests {
             claimer_sig,
         };
 
-        let stream = bob_local
+        let conn = bob_local
             .raw_net()
-            .open_raw_stream(
+            .connect(
                 alice_ep,
-                AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
+                AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn"),
             )
             .await
-            .expect("open invite");
+            .expect("connect invite");
+        let stream = conn.open_bi().await.expect("open_bi invite");
+        stream
+            .send_frame(Bytes::from(
+                ConnectionPreambleV1::Ceremony(CeremonyKindV1::Invitation).to_canonical_bytes(),
+            ))
+            .await
+            .expect("send preamble");
         stream
             .send_frame(Bytes::from(req.to_canonical_bytes()))
             .await
             .expect("send");
         let resp_bytes = stream.recv_frame().await.expect("recv").expect("frame");
         stream.close().await;
+        conn.close().await;
         match InvitationWireResp::from_canonical_bytes(&resp_bytes).expect("decode") {
             InvitationWireResp::Admitted { phase_secrets, .. } => {
                 assert!(
