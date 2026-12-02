@@ -229,4 +229,13 @@ mod tests {
             "poisoned latch must prevent writing to underlying store"
         );
     }
+
+    #[test]
+    fn local_kv_aad_binds_store_id_and_key_against_row_swap() {
+        let s1 = [0x11; 32];
+        let s2 = [0x22; 32];
+        assert_ne!(local_kv_aad(&s1, b"alpha"), local_kv_aad(&s1, b"beta"));
+        assert_ne!(local_kv_aad(&s1, b"alpha"), local_kv_aad(&s2, b"alpha"));
+        assert_eq!(local_kv_aad(&s1, b"alpha"), local_kv_aad(&s1, b"alpha"));
+    }
 }

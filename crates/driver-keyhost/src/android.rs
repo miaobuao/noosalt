@@ -18,26 +18,13 @@ use rustix::fs::{
 use zeroize::Zeroizing;
 
 use crate::InstallationId;
+use crate::android_blob::{
+    ANDROID_GCM_IV_LEN, ANDROID_GCM_TAG_LEN, AndroidGcmSealed, MAX_SEALED_BLOB_LEN,
+    decode_sealed_blob, encode_sealed_blob,
+};
 
-const MAX_SEALED_BLOB_LEN: usize = 4096;
-const ANDROID_GCM_IV_LEN: usize = 12;
-const ANDROID_GCM_TAG_LEN: usize = 16;
-const BLOB_MAGIC: &[u8; 5] = b"NSAK1";
 const AAD_PREFIX: &[u8] = b"spacekernel-android-keyport-v1:";
-
-struct AndroidGcmSealed {
-    iv: [u8; ANDROID_GCM_IV_LEN],
-    ciphertext: Vec<u8>,
-}
-
-impl AndroidGcmSealed {
-    fn from_parts(iv: [u8; ANDROID_GCM_IV_LEN], ciphertext: Vec<u8>) -> Result<Self, HalError> {
-        if ciphertext.len() < ANDROID_GCM_TAG_LEN {
-            return Err(HalError::Key("invalid android gcm output".into()));
-        }
-        Ok(Self { iv, ciphertext })
-    }
-}
+const JNI_LOCAL_FRAME_CAPACITY: i32 = 16;
 
 struct AndroidKeyHostRuntime {
     jvm: JavaVM,
@@ -46,21 +33,50 @@ struct AndroidKeyHostRuntime {
 
 static ANDROID_RUNTIME: OnceLock<AndroidKeyHostRuntime> = OnceLock::new();
 
+struct AndroidJniErr(HalError);
+
+impl From<JniError> for AndroidJniErr {
+    fn from(_: JniError) -> Self {
+        Self(HalError::Key("android jni local frame failed".into()))
+    }
+}
+
+impl From<HalError> for AndroidJniErr {
+    fn from(err: HalError) -> Self {
+        Self(err)
+    }
+}
+
+fn jni_err_clear(env: &mut JNIEnv<'_>, msg: &str) -> HalError {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "ensure JVM thread has no pending exception before returning error"
+    )]
+    let _ = env.exception_clear();
+    HalError::Key(msg.into())
+}
+
 /// Initializes the Android Keystore JNI bridge from the app's main JVM classloader
 /// so Rust background threads can invoke `AndroidKeystoreHelper`.
 pub fn init_android_keyhost(
     env: &mut JNIEnv<'_>,
     helper_class: JClass<'_>,
 ) -> Result<(), HalError> {
+    if helper_class.is_null() {
+        return Err(HalError::Key("android helper class is null".into()));
+    }
     if ANDROID_RUNTIME.get().is_some() {
         return Ok(());
     }
     let jvm = env
         .get_java_vm()
-        .map_err(|_| HalError::Key("android jvm unavailable".into()))?;
+        .map_err(|_| jni_err_clear(env, "android jvm unavailable"))?;
     let helper_ref = env
         .new_global_ref(helper_class)
-        .map_err(|_| HalError::Key("android helper global ref failed".into()))?;
+        .map_err(|_| jni_err_clear(env, "android helper global ref failed"))?;
+    if helper_ref.as_obj().is_null() {
+        return Err(jni_err_clear(env, "android helper global ref is null"));
+    }
     #[expect(
         clippy::let_underscore_must_use,
         reason = "OnceLock::set returns Err only if another thread already initialized the JVM runtime"
@@ -247,51 +263,6 @@ impl KeyPort for AndroidKeystoreKeyPort {
     }
 }
 
-fn encode_sealed_blob(sealed: &AndroidGcmSealed) -> Result<Vec<u8>, HalError> {
-    let header_len = BLOB_MAGIC.len() + 1 + ANDROID_GCM_IV_LEN + 4;
-    let total = header_len
-        .checked_add(sealed.ciphertext.len())
-        .filter(|n| *n <= MAX_SEALED_BLOB_LEN)
-        .ok_or_else(|| HalError::Key("sealed blob too large".into()))?;
-    let ct_len = u32::try_from(sealed.ciphertext.len())
-        .map_err(|_| HalError::Key("ct len overflow".into()))?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(BLOB_MAGIC);
-    out.push(u8::try_from(ANDROID_GCM_IV_LEN).map_err(|_| HalError::Key("iv len".into()))?);
-    out.extend_from_slice(&sealed.iv);
-    out.extend_from_slice(&ct_len.to_be_bytes());
-    out.extend_from_slice(&sealed.ciphertext);
-    Ok(out)
-}
-
-fn decode_sealed_blob(bytes: &[u8]) -> Result<AndroidGcmSealed, HalError> {
-    let header_len = BLOB_MAGIC.len() + 1 + ANDROID_GCM_IV_LEN + 4;
-    if bytes.len() > MAX_SEALED_BLOB_LEN || bytes.len() < header_len + ANDROID_GCM_TAG_LEN {
-        return Err(HalError::Key("corrupt android sealed blob length".into()));
-    }
-    if &bytes[..BLOB_MAGIC.len()] != BLOB_MAGIC {
-        return Err(HalError::Key("invalid android sealed blob magic".into()));
-    }
-    if usize::from(bytes[BLOB_MAGIC.len()]) != ANDROID_GCM_IV_LEN {
-        return Err(HalError::Key("invalid android sealed blob iv len".into()));
-    }
-    let iv_start = BLOB_MAGIC.len() + 1;
-    let iv_end = iv_start + ANDROID_GCM_IV_LEN;
-    let ct_len = u32::from_be_bytes([
-        bytes[iv_end],
-        bytes[iv_end + 1],
-        bytes[iv_end + 2],
-        bytes[iv_end + 3],
-    ]) as usize;
-    if ct_len < ANDROID_GCM_TAG_LEN || header_len.checked_add(ct_len) != Some(bytes.len()) {
-        return Err(HalError::Key("corrupt android sealed blob ct len".into()));
-    }
-    let iv: [u8; ANDROID_GCM_IV_LEN] = bytes[iv_start..iv_end]
-        .try_into()
-        .map_err(|_| HalError::Key("invalid android sealed blob iv".into()))?;
-    AndroidGcmSealed::from_parts(iv, bytes[header_len..].to_vec())
-}
-
 fn read_blob_file(parent: &File, name: &OsStr) -> Result<Option<Vec<u8>>, HalError> {
     let before = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(m) => m,
@@ -340,79 +311,87 @@ fn jni_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<AndroidGcmSealed, HalError> {
+    if rt.helper_class.as_obj().is_null() {
+        return Err(HalError::Key("android helper class ref is null".into()));
+    }
     let mut env = rt
         .jvm
         .attach_current_thread()
         .map_err(|_| HalError::Key("attach jvm thread failed".into()))?;
-    let j_alias = env
-        .new_string(alias)
-        .map_err(|_| HalError::Key("jni new_string failed".into()))?;
-    let j_aad = env
-        .byte_array_from_slice(aad)
-        .map_err(|_| HalError::Key("jni aad array failed".into()))?;
-    let j_pt = env
-        .byte_array_from_slice(plaintext)
-        .map_err(|_| HalError::Key("jni plaintext array failed".into()))?;
-    let res = env.call_static_method(
-        &rt.helper_class,
-        "encrypt",
-        "(Ljava/lang/String;[B[B)[B",
-        &[
-            JValue::Object(&j_alias),
-            JValue::Object(&j_aad),
-            JValue::Object(&j_pt),
-        ],
-    );
-    let zeros = vec![0_i8; plaintext.len()];
-    let value = match res {
-        Ok(v) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort zeroization of JNI staging buffer"
-            )]
-            let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
-            v
-        }
-        Err(JniError::JavaException) => {
-            let err = map_jni_exception(&mut env);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort zeroization of JNI staging buffer"
-            )]
-            let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
-            return Err(err);
-        }
-        Err(_) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort exception clear and zeroization"
-            )]
-            let _ = env.exception_clear();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort exception clear and zeroization"
-            )]
-            let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
-            return Err(HalError::Key("android keystore encrypt failed".into()));
-        }
-    };
-    let obj = value
-        .l()
-        .map_err(|_| HalError::Key("android encrypt return invalid".into()))?;
-    if obj.is_null() {
-        return Err(HalError::Key("android encrypt returned null".into()));
-    }
-    let out_arr = JByteArray::from(obj);
-    let bytes = env
-        .convert_byte_array(&out_arr)
-        .map_err(|_| HalError::Key("android encrypt array read failed".into()))?;
-    if bytes.len() < ANDROID_GCM_IV_LEN + ANDROID_GCM_TAG_LEN {
-        return Err(HalError::Key("android encrypt output truncated".into()));
-    }
-    let iv: [u8; ANDROID_GCM_IV_LEN] = bytes[..ANDROID_GCM_IV_LEN]
-        .try_into()
-        .map_err(|_| HalError::Key("android encrypt invalid iv".into()))?;
-    AndroidGcmSealed::from_parts(iv, bytes[ANDROID_GCM_IV_LEN..].to_vec())
+    env.with_local_frame(
+        JNI_LOCAL_FRAME_CAPACITY,
+        |env| -> Result<_, AndroidJniErr> {
+            let j_alias = env
+                .new_string(alias)
+                .map_err(|_| jni_err_clear(env, "jni new_string failed"))?;
+            let j_aad = env
+                .byte_array_from_slice(aad)
+                .map_err(|_| jni_err_clear(env, "jni aad array failed"))?;
+            let j_pt = env
+                .byte_array_from_slice(plaintext)
+                .map_err(|_| jni_err_clear(env, "jni plaintext array failed"))?;
+            let res = env.call_static_method(
+                &rt.helper_class,
+                "encrypt",
+                "(Ljava/lang/String;[B[B)[B",
+                &[
+                    JValue::Object(&j_alias),
+                    JValue::Object(&j_aad),
+                    JValue::Object(&j_pt),
+                ],
+            );
+            let zeros = vec![0_i8; plaintext.len()];
+            let value = match res {
+                Ok(v) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort zeroization of JNI staging buffer"
+                    )]
+                    let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
+                    v
+                }
+                Err(JniError::JavaException) => {
+                    let err = map_jni_exception(env);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort zeroization of JNI staging buffer"
+                    )]
+                    let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    let err = jni_err_clear(env, "android keystore encrypt failed");
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort zeroization of JNI staging buffer"
+                    )]
+                    let _ = env.set_byte_array_region(&j_pt, 0, &zeros);
+                    return Err(err.into());
+                }
+            };
+            let obj = value
+                .l()
+                .map_err(|_| jni_err_clear(env, "android encrypt return invalid"))?;
+            if obj.is_null() {
+                return Err(jni_err_clear(env, "android encrypt returned null").into());
+            }
+            let out_arr = JByteArray::from(obj);
+            let bytes = env
+                .convert_byte_array(&out_arr)
+                .map_err(|_| jni_err_clear(env, "android encrypt array read failed"))?;
+            if bytes.len() < ANDROID_GCM_IV_LEN + ANDROID_GCM_TAG_LEN {
+                return Err(HalError::Key("android encrypt output truncated".into()).into());
+            }
+            let iv: [u8; ANDROID_GCM_IV_LEN] = bytes[..ANDROID_GCM_IV_LEN]
+                .try_into()
+                .map_err(|_| HalError::Key("android encrypt invalid iv".into()))?;
+            Ok(AndroidGcmSealed::from_parts(
+                iv,
+                bytes[ANDROID_GCM_IV_LEN..].to_vec(),
+            )?)
+        },
+    )
+    .map_err(|e| e.0)
 }
 
 fn jni_decrypt(
@@ -422,90 +401,94 @@ fn jni_decrypt(
     iv: &[u8; ANDROID_GCM_IV_LEN],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, HalError> {
+    if rt.helper_class.as_obj().is_null() {
+        return Err(HalError::Key("android helper class ref is null".into()));
+    }
     let mut env = rt
         .jvm
         .attach_current_thread()
         .map_err(|_| HalError::Key("attach jvm thread failed".into()))?;
-    let j_alias = env
-        .new_string(alias)
-        .map_err(|_| HalError::Key("jni new_string failed".into()))?;
-    let j_aad = env
-        .byte_array_from_slice(aad)
-        .map_err(|_| HalError::Key("jni aad array failed".into()))?;
-    let j_iv = env
-        .byte_array_from_slice(iv)
-        .map_err(|_| HalError::Key("jni iv array failed".into()))?;
-    let j_ct = env
-        .byte_array_from_slice(ciphertext)
-        .map_err(|_| HalError::Key("jni ct array failed".into()))?;
-    let res = env.call_static_method(
-        &rt.helper_class,
-        "decrypt",
-        "(Ljava/lang/String;[B[B[B)[B",
-        &[
-            JValue::Object(&j_alias),
-            JValue::Object(&j_aad),
-            JValue::Object(&j_iv),
-            JValue::Object(&j_ct),
-        ],
-    );
-    let value = match res {
-        Ok(v) => v,
-        Err(JniError::JavaException) => return Err(map_jni_exception(&mut env)),
-        Err(_) => {
+    env.with_local_frame(
+        JNI_LOCAL_FRAME_CAPACITY,
+        |env| -> Result<_, AndroidJniErr> {
+            let j_alias = env
+                .new_string(alias)
+                .map_err(|_| jni_err_clear(env, "jni new_string failed"))?;
+            let j_aad = env
+                .byte_array_from_slice(aad)
+                .map_err(|_| jni_err_clear(env, "jni aad array failed"))?;
+            let j_iv = env
+                .byte_array_from_slice(iv)
+                .map_err(|_| jni_err_clear(env, "jni iv array failed"))?;
+            let j_ct = env
+                .byte_array_from_slice(ciphertext)
+                .map_err(|_| jni_err_clear(env, "jni ct array failed"))?;
+            let res = env.call_static_method(
+                &rt.helper_class,
+                "decrypt",
+                "(Ljava/lang/String;[B[B[B)[B",
+                &[
+                    JValue::Object(&j_alias),
+                    JValue::Object(&j_aad),
+                    JValue::Object(&j_iv),
+                    JValue::Object(&j_ct),
+                ],
+            );
+            let value = match res {
+                Ok(v) => v,
+                Err(JniError::JavaException) => return Err(map_jni_exception(env).into()),
+                Err(_) => return Err(jni_err_clear(env, "android keystore decrypt failed").into()),
+            };
+            let obj = value
+                .l()
+                .map_err(|_| jni_err_clear(env, "android decrypt return invalid"))?;
+            if obj.is_null() {
+                return Err(HalError::Key("android keystore key not found".into()).into());
+            }
+            let out_arr = JByteArray::from(obj);
+            let plain = Zeroizing::new(
+                env.convert_byte_array(&out_arr)
+                    .map_err(|_| jni_err_clear(env, "android decrypt array read failed"))?,
+            );
+            let zeros = vec![0_i8; plain.len()];
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "best-effort JNI exception clear"
+                reason = "best-effort zeroization of JNI return byte array"
             )]
-            let _ = env.exception_clear();
-            return Err(HalError::Key("android keystore decrypt failed".into()));
-        }
-    };
-    let obj = value
-        .l()
-        .map_err(|_| HalError::Key("android decrypt return invalid".into()))?;
-    if obj.is_null() {
-        return Err(HalError::Key("android keystore key not found".into()));
-    }
-    let out_arr = JByteArray::from(obj);
-    let plain = Zeroizing::new(
-        env.convert_byte_array(&out_arr)
-            .map_err(|_| HalError::Key("android decrypt array read failed".into()))?,
-    );
-    let zeros = vec![0_i8; plain.len()];
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort zeroization of JNI return byte array"
-    )]
-    let _ = env.set_byte_array_region(&out_arr, 0, &zeros);
-    Ok(plain)
+            let _ = env.set_byte_array_region(&out_arr, 0, &zeros);
+            Ok(plain)
+        },
+    )
+    .map_err(|e| e.0)
 }
 
 fn jni_delete(rt: &'static AndroidKeyHostRuntime, alias: &str) -> Result<(), HalError> {
+    if rt.helper_class.as_obj().is_null() {
+        return Err(HalError::Key("android helper class ref is null".into()));
+    }
     let mut env = rt
         .jvm
         .attach_current_thread()
         .map_err(|_| HalError::Key("attach jvm thread failed".into()))?;
-    let j_alias = env
-        .new_string(alias)
-        .map_err(|_| HalError::Key("jni new_string failed".into()))?;
-    match env.call_static_method(
-        &rt.helper_class,
-        "delete",
-        "(Ljava/lang/String;)V",
-        &[JValue::Object(&j_alias)],
-    ) {
-        Ok(_) => Ok(()),
-        Err(JniError::JavaException) => Err(map_jni_exception(&mut env)),
-        Err(_) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort JNI exception clear"
-            )]
-            let _ = env.exception_clear();
-            Err(HalError::Key("android keystore delete failed".into()))
-        }
-    }
+    env.with_local_frame(
+        JNI_LOCAL_FRAME_CAPACITY,
+        |env| -> Result<_, AndroidJniErr> {
+            let j_alias = env
+                .new_string(alias)
+                .map_err(|_| jni_err_clear(env, "jni new_string failed"))?;
+            match env.call_static_method(
+                &rt.helper_class,
+                "delete",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&j_alias)],
+            ) {
+                Ok(_) => Ok(()),
+                Err(JniError::JavaException) => Err(map_jni_exception(env).into()),
+                Err(_) => Err(jni_err_clear(env, "android keystore delete failed").into()),
+            }
+        },
+    )
+    .map_err(|e| e.0)
 }
 
 fn map_jni_exception(env: &mut JNIEnv<'_>) -> HalError {

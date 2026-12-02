@@ -48,19 +48,21 @@ object AndroidKeystoreHelper {
     @JvmStatic
     fun encrypt(alias: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
         try {
-            val secretKey = getOrCreateKey(alias)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-            cipher.updateAAD(aad)
-            val iv = cipher.iv
-            if (iv == null || iv.size != GCM_IV_LEN_BYTES) {
-                throw InvalidKeyException("Unexpected AndroidKeyStore GCM IV length")
+            synchronized(lock) {
+                val secretKey = getOrCreateKeyLocked(alias)
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+                cipher.updateAAD(aad)
+                val iv = cipher.iv
+                if (iv == null || iv.size != GCM_IV_LEN_BYTES) {
+                    throw InvalidKeyException("Unexpected AndroidKeyStore GCM IV length")
+                }
+                val ciphertext = cipher.doFinal(plaintext)
+                val output = ByteArray(GCM_IV_LEN_BYTES + ciphertext.size)
+                System.arraycopy(iv, 0, output, 0, GCM_IV_LEN_BYTES)
+                System.arraycopy(ciphertext, 0, output, GCM_IV_LEN_BYTES, ciphertext.size)
+                return output
             }
-            val ciphertext = cipher.doFinal(plaintext)
-            val output = ByteArray(GCM_IV_LEN_BYTES + ciphertext.size)
-            System.arraycopy(iv, 0, output, 0, GCM_IV_LEN_BYTES)
-            System.arraycopy(ciphertext, 0, output, GCM_IV_LEN_BYTES, ciphertext.size)
-            return output
         } finally {
             Arrays.fill(plaintext, 0.toByte())
         }
@@ -95,26 +97,24 @@ object AndroidKeystoreHelper {
         }
     }
 
-    private fun getOrCreateKey(alias: String): SecretKey {
-        synchronized(lock) {
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            if (keyStore.containsAlias(alias)) {
-                return keyStore.getKey(alias, null) as? SecretKey
-                    ?: throw InvalidKeyException("AndroidKeyStore entry is not a SecretKey")
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                try {
-                    return generateAesKey(alias, strongBox = true)
-                } catch (_: StrongBoxUnavailableException) {
-                    // Fall through to standard TEE-backed AndroidKeyStore only.
-                } catch (_: ProviderException) {
-                    // Fall through strictly to TEE KeyStore.
-                } catch (_: KeyStoreException) {
-                    // Fall through strictly to TEE-backed AndroidKeyStore.
-                }
-            }
-            return generateAesKey(alias, strongBox = false)
+    private fun getOrCreateKeyLocked(alias: String): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (keyStore.containsAlias(alias)) {
+            return keyStore.getKey(alias, null) as? SecretKey
+                ?: throw InvalidKeyException("AndroidKeyStore entry is not a SecretKey")
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                return generateAesKey(alias, strongBox = true)
+            } catch (_: StrongBoxUnavailableException) {
+                // Fall through to standard TEE-backed AndroidKeyStore only.
+            } catch (_: ProviderException) {
+                // Fall through strictly to TEE KeyStore.
+            } catch (_: KeyStoreException) {
+                // Fall through strictly to TEE-backed AndroidKeyStore.
+            }
+        }
+        return generateAesKey(alias, strongBox = false)
     }
 
     private fun generateAesKey(alias: String, strongBox: Boolean): SecretKey {

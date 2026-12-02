@@ -2885,4 +2885,145 @@ export const CODE_SECURITY_MUTATIONS = [
       'local_origin::tests::local_origin_enforces_one_shot_boot_rpc_range_ws_and_live_http_abort',
     ],
   },
+  {
+    id: 'grants-persistent-deny-clears-session-bypass',
+    layer: 'space-os',
+    invariant: 'GrantStore persistent Deny MUST clear any conflicting per-PID session capability override for the same subject',
+    file: 'crates/space-os/src/runtime_services/grants.rs',
+    before: `                    guard
+                        .capabilities
+                        .retain(|(_, s, c), _| !(s == subject && c == &capability));`,
+    after: `                    let _ = (&guard, subject, &capability);`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::grants::tests::persistent_deny_clears_session_override_and_list_for_actor_isolates_actors',
+    ],
+  },
+  {
+    id: 'grants-list-for-actor-isolation-bypass',
+    layer: 'space-os',
+    invariant: 'GrantStore::list_for_actor MUST filter persisted grants strictly by actor_hex to prevent cross-actor grant disclosure',
+    file: 'crates/space-os/src/runtime_services/grants.rs',
+    before: `        let mut out: BTreeMap<SubjectKey, SubjectGrantSnapshot> = persisted
+            .subjects
+            .into_iter()
+            .filter(|(k, _)| k.actor_hex == actor_hex)
+            .collect();`,
+    after: `        let mut out: BTreeMap<SubjectKey, SubjectGrantSnapshot> = persisted
+            .subjects
+            .into_iter()
+            .collect();`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::grants::tests::persistent_deny_clears_session_override_and_list_for_actor_isolates_actors',
+    ],
+  },
+  {
+    id: 'driver-iroh-peer-relay-ssrf-bypass',
+    layer: 'driver-iroh',
+    invariant: 'is_safe_peer_relay_url MUST reject non-public IP literals via the canonical is_non_public_ip classifier',
+    file: 'crates/driver-iroh/src/lib.rs',
+    before: `    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        return !node_substrate::hal::is_non_public_ip(ip);
+    }`,
+    after: `    if let Ok(_ip) = stripped.parse::<std::net::IpAddr>() {
+        return true;
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'driver-iroh',
+      '--locked',
+      '--lib',
+      'peer_relay_url_ssrf_guard',
+    ],
+  },
+  {
+    id: 'driver-storage-sqlite-foreign-app-id-bypass',
+    layer: 'driver-storage',
+    invariant: 'SqliteRawStore::open MUST fail closed as Corrupt when a non-empty SQLite file has a foreign application_id',
+    file: 'crates/driver-storage/src/sqlite.rs',
+    before: `    } else if app_id != APPLICATION_ID {
+        return Err(HalError::Corrupt(format!(
+            "unexpected SQLite header (application_id={app_id:#x}, user_version={user_ver})"
+        )));`,
+    after: `    } else if false && app_id != APPLICATION_ID {
+        return Err(HalError::Corrupt(format!(
+            "unexpected SQLite header (application_id={app_id:#x}, user_version={user_ver})"
+        )));`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'driver-storage',
+      '--locked',
+      '--lib',
+      'sqlite::tests::sqlite_store_rejects_newer_user_version_as_version_too_new',
+    ],
+  },
+  {
+    id: 'space-shell-permission-fs-recursive-remove-hook-bypass',
+    layer: 'space-shell',
+    invariant: 'PermissionFsBackend::remove(recursive=true) MUST evaluate the custom permission hook on every nested child before delegating deletion',
+    file: 'crates/space-shell/src/permission_fs.rs',
+    before: `        if recursive && self.hook.is_some() {
+            let mut stack = vec![path.to_path_buf()];`,
+    after: `        if false && recursive && self.hook.is_some() {
+            let mut stack = vec![path.to_path_buf()];`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-shell',
+      '--locked',
+      '--lib',
+      'tests::permission_fs_custom_hook_and_mode_bit_stripping',
+    ],
+  },
+  {
+    id: 'node-substrate-store-schema-local-kv-aad-key-bypass',
+    layer: 'node-substrate',
+    invariant: 'local_kv_aad MUST bind the KV key into AEAD associated data to prevent cross-key ciphertext swapping',
+    file: 'crates/node-substrate/src/store_schema.rs',
+    before: `    h.extend_from_slice(store_id);
+    h.extend_from_slice(key);
+    *derive_content_hash(&h).as_bytes()`,
+    after: `    h.extend_from_slice(store_id);
+    let _ = key;
+    *derive_content_hash(&h).as_bytes()`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--lib',
+      'local_kv::tests::local_kv_aad_binds_store_id_and_key_against_row_swap',
+    ],
+  },
+  {
+    id: 'driver-keyhost-android-blob-magic-bypass',
+    layer: 'driver-keyhost',
+    invariant: 'decode_sealed_blob MUST reject Android keystore blobs whose NSAK1 magic header does not match',
+    file: 'crates/driver-keyhost/src/android_blob.rs',
+    before: `    if &bytes[..BLOB_MAGIC.len()] != BLOB_MAGIC {
+        return Err(HalError::Key("invalid android sealed blob magic".into()));
+    }`,
+    after: `    if false && &bytes[..BLOB_MAGIC.len()] != BLOB_MAGIC {
+        return Err(HalError::Key("invalid android sealed blob magic".into()));
+    }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'driver-keyhost',
+      '--locked',
+      '--lib',
+      'android_blob::tests::android_sealed_blob_codec_roundtrips_and_rejects_malformed_frames',
+    ],
+  },
 ];

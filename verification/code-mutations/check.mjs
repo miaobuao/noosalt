@@ -69,6 +69,26 @@ export function validateAllMutationAnchors(repoRoot = REPO_ROOT, mutations = COD
   }
 }
 
+export function countPassedTestsInCargoOutput(stdout, stderr) {
+  const combined = `${stdout}\n${stderr}`;
+  const matches = combined.matchAll(/test result:\s+ok\.\s+(\d+)\s+passed;/g);
+  let totalPassed = 0;
+  for (const match of matches) {
+    totalPassed += Number.parseInt(match[1], 10);
+  }
+  return totalPassed;
+}
+
+export function assertBaselineExecutedTests(suiteLabel, stdout, stderr) {
+  const passed = countPassedTestsInCargoOutput(stdout, stderr);
+  if (passed < 1) {
+    throw new Error(
+      `Clean baseline for '${suiteLabel}' exited 0 but executed 0 passing tests — check test filter name!\n${stdout}\n${stderr}`,
+    );
+  }
+  return passed;
+}
+
 /**
  * Parses standard `cargo test -p <pkg> [--locked] (--lib | --test <target>) <filter>`
  * invocations so baseline runs targeting the same binary can be coalesced.
@@ -414,7 +434,10 @@ async function runWorkerBucket({
         `[w${workerIndex}] Clean baseline failed for '${suite.label}' (${elapsedSec}s):\n${base.stdout}\n${base.stderr}`,
       );
     }
-    console.log(`[code-mutations] [w${workerIndex}] BASELINE OK: ${suite.label} (${elapsedSec}s)`);
+    const passedCount = assertBaselineExecutedTests(suite.label, base.stdout, base.stderr);
+    console.log(
+      `[code-mutations] [w${workerIndex}] BASELINE OK: ${suite.label} (${passedCount} passed, ${elapsedSec}s)`,
+    );
   }
 
   // Step 2: Apply each security mutant in isolation and verify it compiles and is KILLED by tests.

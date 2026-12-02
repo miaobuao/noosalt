@@ -933,7 +933,7 @@ mod android_jni {
         app_context: jni::objects::JObject<'local>,
     ) -> jni::sys::jboolean {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            if app_context.is_null() {
+            if app_context.is_null() || class.is_null() {
                 return jni::sys::JNI_FALSE;
             }
             match node_bootstrap::init_android_keyhost(&mut env, class) {

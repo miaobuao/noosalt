@@ -1,21 +1,27 @@
 //! Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`) implementation of [`KeyPort`].
 //!
 //! Security guarantees:
-//! - Enforces non-null `NonNull<u8>` + non-zero `NonZeroUsize` on `DpapiBuffer` before slice creation.
-//! - Rejects symlinks and bounds sealed blob reads (`<= 16 KiB`).
-//! - Uses staging file + `sync_all()` + `MoveFileExW(MOVEFILE_WRITE_THROUGH)` (no replace) so a
-//!   power loss or race can never corrupt or overwrite an existing sealed key.
+//! - Enforces non-null `NonNull<u8>` + non-zero `NonZeroUsize` (`<= isize::MAX`) on `DpapiBuffer`
+//!   before slice creation, via an explicit `unsafe fn from_output` boundary.
+//! - Opens files atomically with `FILE_FLAG_OPEN_REPARSE_POINT` and checks `FILE_ATTRIBUTE_REPARSE_POINT`
+//!   on the opened handle (closing symlink/junction TOCTOU) with bounded `<= 16 KiB` reads.
+//! - Uses exclusive-share (`share_mode(0)`) staging file + `sync_all()` +
+//!   `MoveFileExW(MOVEFILE_WRITE_THROUGH)` (no-replace) with `ERROR_ALREADY_EXISTS` concurrent
+//!   first-boot convergence.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Mutex;
 
 use node_substrate::hal::{HalError, HalFuture, KeyHostSecurityTier, KeyPort};
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, LocalFree,
+};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
@@ -27,6 +33,15 @@ use crate::{generate_master_key, random_staging_suffix};
 const ENTROPY_DOMAIN: &[u8] = b"spacekernel-dpapi-master-key-v1";
 const MAX_DPAPI_BLOB_BYTES: u64 = 16 * 1024;
 const KEY_FILE_NAME: &str = "master.key.dpapi";
+// FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): never follow symlinks/junctions atomically on open.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+// FILE_ATTRIBUTE_REPARSE_POINT (0x0400)
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+enum PublishOutcome {
+    Published,
+    AlreadyExists,
+}
 
 /// Owned non-null, non-empty Windows `LocalAlloc` buffer returned by DPAPI FFI.
 /// Zeroizes its contents and calls `LocalFree` exactly once on drop.
@@ -36,17 +51,28 @@ struct DpapiBuffer {
 }
 
 impl DpapiBuffer {
-    /// SAFETY: `blob` must be the output of a successful `CryptProtectData` or `CryptUnprotectData`
+    /// Wraps a Windows DPAPI output buffer into an owned zeroizing `LocalFree` guard.
+    ///
+    /// # Safety
+    /// `blob` must be the output of a successful `CryptProtectData` or `CryptUnprotectData`
     /// call whose `pbData` (when non-null) is owned via `LocalAlloc` with `cbData` initialized bytes.
-    fn from_output(blob: CRYPT_INTEGER_BLOB, empty_err: &str) -> Result<Self, HalError> {
+    #[allow(
+        unsafe_code,
+        reason = "Constructor assumes raw LocalAlloc ownership and initialized-length invariants from Win32 DPAPI"
+    )]
+    unsafe fn from_output(blob: CRYPT_INTEGER_BLOB, empty_err: &str) -> Result<Self, HalError> {
         let Some(ptr) = NonNull::new(blob.pbData) else {
             return Err(HalError::Key(empty_err.into()));
         };
-        let len_usize = usize::try_from(blob.cbData).unwrap_or(0);
-        let Some(len) = NonZeroUsize::new(len_usize) else {
+        let max_slice_len = usize::try_from(isize::MAX).unwrap_or(0);
+        let valid_len = usize::try_from(blob.cbData)
+            .ok()
+            .filter(|&n| n <= max_slice_len)
+            .and_then(NonZeroUsize::new);
+        let Some(len) = valid_len else {
             #[allow(
                 unsafe_code,
-                reason = "Free zero-length DPAPI LocalAlloc pointer before returning error"
+                reason = "Free zero-length or oversized DPAPI LocalAlloc pointer before returning error"
             )]
             // SAFETY: `ptr` is non-null and owned under LocalAlloc from a successful DPAPI call.
             unsafe {
@@ -60,9 +86,9 @@ impl DpapiBuffer {
     fn as_slice(&self) -> &[u8] {
         #[allow(
             unsafe_code,
-            reason = "Read validated non-null non-empty DPAPI output slice before LocalFree"
+            reason = "Read validated non-null non-empty <= isize::MAX DPAPI output slice before LocalFree"
         )]
-        // SAFETY: `self.ptr` is non-null and points to `self.len.get()` initialized bytes.
+        // SAFETY: `self.ptr` is non-null and points to `self.len.get()` (<= isize::MAX) initialized bytes.
         unsafe {
             std::slice::from_raw_parts(self.ptr.as_ptr(), self.len.get())
         }
@@ -75,7 +101,7 @@ impl Drop for DpapiBuffer {
             unsafe_code,
             reason = "Windows DPAPI output buffer must be zeroized before LocalFree"
         )]
-        // SAFETY: `self.ptr` is non-null and owns `self.len.get()` writable bytes from LocalAlloc.
+        // SAFETY: `self.ptr` is non-null and owns `self.len.get()` (<= isize::MAX) writable bytes from LocalAlloc.
         unsafe {
             std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len.get()).zeroize();
         }
@@ -98,17 +124,114 @@ pub struct WindowsDpapiKeyPort {
 
 impl WindowsDpapiKeyPort {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, HalError> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)
+        std::fs::create_dir_all(dir.as_ref())
             .map_err(|e| HalError::Key(format!("create dpapi dir: {e}")))?;
+        let canonical = dir
+            .as_ref()
+            .canonicalize()
+            .map_err(|e| HalError::Key(format!("canonicalize dpapi dir: {e}")))?;
         Ok(Self {
-            dir,
+            dir: canonical,
             gate: Mutex::new(()),
         })
     }
 
     fn key_path(&self) -> PathBuf {
         self.dir.join(KEY_FILE_NAME)
+    }
+
+    fn read_existing(&self) -> Result<Option<Zeroizing<[u8; 32]>>, HalError> {
+        let key_path = self.key_path();
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&key_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(HalError::Key(format!("open dpapi key: {e}"))),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| HalError::Key(format!("stat open dpapi key: {e}")))?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(HalError::Key(
+                "refusing symlink or reparse point DPAPI key file".into(),
+            ));
+        }
+        if !meta.is_file() || meta.len() > MAX_DPAPI_BLOB_BYTES {
+            return Err(HalError::Key(
+                "refusing non-regular or oversized DPAPI key file".into(),
+            ));
+        }
+        let mut sealed = Vec::new();
+        file.take(MAX_DPAPI_BLOB_BYTES.saturating_add(1))
+            .read_to_end(&mut sealed)
+            .map_err(|e| HalError::Key(format!("read dpapi key: {e}")))?;
+        if (sealed.len() as u64) > MAX_DPAPI_BLOB_BYTES {
+            return Err(HalError::Key("DPAPI blob exceeded max bounded size".into()));
+        }
+        let plain = dpapi_unprotect(&sealed)?;
+        let arr: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| HalError::Key("corrupt 32B dpapi key".into()))?;
+        Ok(Some(Zeroizing::new(arr)))
+    }
+
+    fn try_publish_sealed(&self, sealed: &[u8]) -> Result<PublishOutcome, HalError> {
+        let key_path = self.key_path();
+        let staging = self.dir.join(format!(
+            ".spacekernel-dpapi-master-key-v1.pending.{}",
+            random_staging_suffix()?
+        ));
+        let mut staged = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&staging)
+            .map_err(|e| HalError::Key(format!("create dpapi staging file: {e}")))?;
+        let write_res = staged.write_all(sealed).and_then(|()| staged.sync_all());
+        // Always close handle before moving or unlinking on Windows (avoids ERROR_SHARING_VIOLATION).
+        drop(staged);
+        if let Err(e) = write_res {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of dpapi staging file after handle close"
+            )]
+            let _ = std::fs::remove_file(&staging);
+            return Err(HalError::Key(format!("write/fsync dpapi staging: {e}")));
+        }
+
+        let src_w = wide_null_terminated(&staging);
+        let dst_w = wide_null_terminated(&key_path);
+        #[allow(
+            unsafe_code,
+            reason = "MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write-through no-replace publish"
+        )]
+        // SAFETY: Both pointers are NUL-terminated UTF-16 slices live for the call.
+        let moved = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if moved == 0 {
+            #[allow(
+                unsafe_code,
+                reason = "GetLastError reads thread-local Win32 error immediately after MoveFileExW"
+            )]
+            // SAFETY: GetLastError has no pointer arguments or preconditions.
+            let err_code = unsafe { GetLastError() };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of dpapi staging file"
+            )]
+            let _ = std::fs::remove_file(&staging);
+            if err_code == ERROR_ALREADY_EXISTS || err_code == ERROR_FILE_EXISTS {
+                return Ok(PublishOutcome::AlreadyExists);
+            }
+            return Err(HalError::Key(format!(
+                "MoveFileExW no-replace dpapi publish failed (win32 error {err_code})"
+            )));
+        }
+        Ok(PublishOutcome::Published)
     }
 }
 
@@ -119,6 +242,9 @@ fn wide_null_terminated(path: &Path) -> Vec<u16> {
 }
 
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
+    if plain.is_empty() {
+        return Err(HalError::Key("empty DPAPI plaintext".into()));
+    }
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plain.len()).map_err(|_| HalError::Key("dpapi len".into()))?,
         pbData: plain.as_ptr().cast_mut(),
@@ -133,7 +259,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
         pbData: null_mut(),
     };
     #[allow(unsafe_code, reason = "Windows DPAPI CryptProtectData FFI call")]
-    // SAFETY: input and entropy point to valid immutable slices for the call duration.
+    // SAFETY: input (non-empty) and entropy (non-empty) point to valid immutable slices for the call duration.
     let ok = unsafe {
         CryptProtectData(
             &input,
@@ -148,11 +274,20 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, HalError> {
     if ok == 0 {
         return Err(HalError::Key("CryptProtectData failed".into()));
     }
-    let guard = DpapiBuffer::from_output(output, "CryptProtectData returned empty blob")?;
+    #[allow(
+        unsafe_code,
+        reason = "Wrap CryptProtectData LocalAlloc output buffer in owning guard"
+    )]
+    // SAFETY: CryptProtectData succeeded and transferred LocalAlloc ownership of `output`.
+    let guard =
+        unsafe { DpapiBuffer::from_output(output, "CryptProtectData returned empty blob") }?;
     Ok(guard.as_slice().to_vec())
 }
 
 fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
+    if sealed.is_empty() {
+        return Err(HalError::Key("empty DPAPI sealed blob".into()));
+    }
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(sealed.len()).map_err(|_| HalError::Key("dpapi len".into()))?,
         pbData: sealed.as_ptr().cast_mut(),
@@ -167,7 +302,7 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
         pbData: null_mut(),
     };
     #[allow(unsafe_code, reason = "Windows DPAPI CryptUnprotectData FFI call")]
-    // SAFETY: input and entropy point to valid immutable slices for the call duration.
+    // SAFETY: input (non-empty) and entropy (non-empty) point to valid immutable slices for the call duration.
     let ok = unsafe {
         CryptUnprotectData(
             &input,
@@ -182,7 +317,13 @@ fn dpapi_unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, HalError> {
     if ok == 0 {
         return Err(HalError::Key("CryptUnprotectData failed".into()));
     }
-    let guard = DpapiBuffer::from_output(output, "CryptUnprotectData returned empty plaintext")?;
+    #[allow(
+        unsafe_code,
+        reason = "Wrap CryptUnprotectData LocalAlloc output buffer in owning guard"
+    )]
+    // SAFETY: CryptUnprotectData succeeded and transferred LocalAlloc ownership of `output`.
+    let guard =
+        unsafe { DpapiBuffer::from_output(output, "CryptUnprotectData returned empty plaintext") }?;
     Ok(Zeroizing::new(guard.as_slice().to_vec()))
 }
 
@@ -197,77 +338,17 @@ impl KeyPort for WindowsDpapiKeyPort {
                 .gate
                 .lock()
                 .map_err(|_| HalError::Key("dpapi lock poisoned".into()))?;
-            let key_path = self.key_path();
-            match std::fs::symlink_metadata(&key_path) {
-                Ok(meta) => {
-                    if !meta.is_file() || meta.len() > MAX_DPAPI_BLOB_BYTES {
-                        return Err(HalError::Key(
-                            "refusing symlink or oversized DPAPI key file".into(),
-                        ));
-                    }
-                    let file = File::open(&key_path)
-                        .map_err(|e| HalError::Key(format!("open dpapi key: {e}")))?;
-                    let mut sealed = Vec::new();
-                    file.take(MAX_DPAPI_BLOB_BYTES.saturating_add(1))
-                        .read_to_end(&mut sealed)
-                        .map_err(|e| HalError::Key(format!("read dpapi key: {e}")))?;
-                    if (sealed.len() as u64) > MAX_DPAPI_BLOB_BYTES {
-                        return Err(HalError::Key("DPAPI blob exceeded max bounded size".into()));
-                    }
-                    let plain = dpapi_unprotect(&sealed)?;
-                    let arr: [u8; 32] = plain
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| HalError::Key("corrupt 32B dpapi key".into()))?;
-                    return Ok(Zeroizing::new(arr));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(HalError::Key(format!("stat dpapi key: {e}"))),
+            if let Some(existing) = self.read_existing()? {
+                return Ok(existing);
             }
-
             let key = generate_master_key()?;
             let sealed = dpapi_protect(&*key)?;
-            let staging = self.dir.join(format!(
-                ".spacekernel-dpapi-master-key-v1.pending.{}",
-                random_staging_suffix()?
-            ));
-            let mut staged = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&staging)
-                .map_err(|e| HalError::Key(format!("create dpapi staging file: {e}")))?;
-            let write_res = staged.write_all(&sealed).and_then(|()| staged.sync_all());
-            // Always close handle before unlinking on Windows (avoids ERROR_SHARING_VIOLATION).
-            drop(staged);
-            if let Err(e) = write_res {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup of dpapi staging file after handle close"
-                )]
-                let _ = std::fs::remove_file(&staging);
-                return Err(HalError::Key(format!("write/fsync dpapi staging: {e}")));
+            match self.try_publish_sealed(&sealed)? {
+                PublishOutcome::Published => Ok(key),
+                PublishOutcome::AlreadyExists => self.read_existing()?.ok_or_else(|| {
+                    HalError::Key("dpapi key file vanished during concurrent creation".into())
+                }),
             }
-
-            let src_w = wide_null_terminated(&staging);
-            let dst_w = wide_null_terminated(&key_path);
-            #[allow(
-                unsafe_code,
-                reason = "MoveFileExW(MOVEFILE_WRITE_THROUGH) atomic write-through no-replace publish"
-            )]
-            // SAFETY: Both pointers are NUL-terminated UTF-16 slices live for the call.
-            let moved =
-                unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
-            if moved == 0 {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup of dpapi staging file"
-                )]
-                let _ = std::fs::remove_file(&staging);
-                return Err(HalError::Key(
-                    "MoveFileExW no-replace dpapi publish failed".into(),
-                ));
-            }
-            Ok(key)
         })
     }
 

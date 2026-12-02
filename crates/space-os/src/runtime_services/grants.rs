@@ -1543,4 +1543,102 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn persistent_deny_clears_session_override_and_list_for_actor_isolates_actors() {
+        let (actor_a, local_fs) = make_local_fs(3).await;
+        let actor_b = UserIdentity::from_seed([0xB9; 32]);
+        let store = GrantStore::new(local_fs);
+
+        let subj_a = SubjectKey::from_unit_subject(&UnitSubject {
+            actor: actor_a.user_id(),
+            package_ref: PackageRef::bundled("org.example.sync"),
+            unit_id: "main".to_owned(),
+        });
+        let subj_b = SubjectKey::from_unit_subject(&UnitSubject {
+            actor: actor_b.user_id(),
+            package_ref: PackageRef::bundled("org.example.sync"),
+            unit_id: "main".to_owned(),
+        });
+        let http_cap = GrantedCapability::Io(IoGrant::Http(HttpHostPattern::Any));
+        let empty = BTreeSet::new();
+
+        // 1. Session grant on PID 7 is active, then persistent Deny MUST clear the PID-7 session override.
+        store
+            .set_capability_grant(
+                &subj_a,
+                http_cap.clone(),
+                HostGrantDecision::GrantSession,
+                Some(7),
+                &empty,
+                None,
+            )
+            .await
+            .expect("session grant");
+        let snap_session = store
+            .snapshot_for_subject(&subj_a, Some(7))
+            .await
+            .expect("snap session");
+        assert_eq!(
+            snap_session.capabilities.get(&http_cap),
+            Some(&GrantState::Granted {
+                persistence: GrantPersistence::Session { pid: 7 }
+            })
+        );
+
+        store
+            .set_capability_grant(
+                &subj_a,
+                http_cap.clone(),
+                HostGrantDecision::Deny,
+                None,
+                &empty,
+                None,
+            )
+            .await
+            .expect("persistent deny");
+        let snap_after_deny = store
+            .snapshot_for_subject(&subj_a, Some(7))
+            .await
+            .expect("snap after deny");
+        assert_eq!(
+            snap_after_deny.capabilities.get(&http_cap),
+            Some(&GrantState::Denied),
+            "persistent Deny must clear any existing session override for the same subject + capability"
+        );
+
+        // 2. list_for_actor MUST isolate subjects strictly by actor (both persisted and session).
+        store
+            .set_capability_grant(
+                &subj_b,
+                http_cap.clone(),
+                HostGrantDecision::GrantPersistent,
+                None,
+                &empty,
+                None,
+            )
+            .await
+            .expect("actor_b persisted grant");
+        store
+            .set_capability_grant(
+                &subj_b,
+                http_cap,
+                HostGrantDecision::GrantSession,
+                Some(9),
+                &empty,
+                None,
+            )
+            .await
+            .expect("actor_b session grant");
+
+        let a_list = store
+            .list_for_actor(actor_a.user_id())
+            .await
+            .expect("list actor_a");
+        assert!(a_list.contains_key(&subj_a));
+        assert!(
+            !a_list.contains_key(&subj_b),
+            "list_for_actor must never leak another actor's grants"
+        );
+    }
 }

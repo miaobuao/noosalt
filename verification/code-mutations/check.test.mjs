@@ -3,7 +3,9 @@ import test from 'node:test';
 
 import {
   applyUniqueMutation,
+  assertBaselineExecutedTests,
   classifyMutantResult,
+  countPassedTestsInCargoOutput,
   evaluateMutationOutcomes,
   groupBaselineSuites,
   parseCargoTestArgs,
@@ -131,5 +133,29 @@ test('partitionMutantsIntoBuckets keeps same-file mutants together while balanci
   assert.deepEqual(
     buckets.map((b) => new Set(b.map((m) => m.file)).size),
     [1, 2],
+  );
+});
+
+test('assertBaselineExecutedTests rejects 0-test filter typos and counts multi-binary passes', () => {
+  assert.equal(
+    countPassedTestsInCargoOutput('test result: ok. 0 passed; 0 failed; 12 filtered out;', ''),
+    0,
+  );
+  assert.throws(
+    () =>
+      assertBaselineExecutedTests(
+        'demo::lib::typo_filter',
+        'test result: ok. 0 passed; 0 failed; 12 filtered out;',
+        '',
+      ),
+    /executed 0 passing tests/,
+  );
+  assert.equal(
+    assertBaselineExecutedTests(
+      'demo::lib::valid_filter',
+      'test result: ok. 2 passed; 0 failed; 0 ignored;\ntest result: ok. 1 passed; 0 failed;',
+      '',
+    ),
+    3,
   );
 });

@@ -1238,6 +1238,18 @@ mod tests {
         };
         assert!(matches!(err_zero, HalError::Corrupt(_)));
 
+        // 4. Foreign SQLite application_id with user_version = 1 MUST fail closed as Corrupt.
+        {
+            let conn = Connection::open(&db_path).expect("raw sqlite open");
+            conn.execute_batch("PRAGMA application_id = 0x12345678; PRAGMA user_version = 1;")
+                .expect("set foreign app_id");
+        }
+        let err_foreign = match SqliteRawStore::open(&dir) {
+            Ok(_) => panic!("foreign application_id must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(err_foreign, HalError::Corrupt(_)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
