@@ -22,6 +22,7 @@ pub const BLOB_MIN_COMPRESS_BYTES: usize = 4 * 1024;
 pub const BLOB_PROBE_THRESHOLD_BYTES: usize = 64 * 1024;
 pub const BLOB_PROBE_SLICE_BYTES: usize = 8 * 1024;
 pub const BLOB_PROBE_MAX_RATIO_PERCENT: usize = 92;
+pub const BLOB_PROBE_ZSTD_LEVEL: i32 = 1;
 pub const BLOB_MIN_SAVINGS_BYTES: usize = 1024;
 
 /// Strictly bounded non-zero logical chunk length in `1..=MAX_CHUNK_BYTES` (4 MiB).
@@ -156,9 +157,9 @@ pub enum BlobCompressionPreset {
 impl BlobCompressionPreset {
     pub const fn zstd_level(self) -> i32 {
         match self {
-            Self::Fast => 1,
-            Self::Balanced => 3,
-            Self::High => 9,
+            Self::Fast => 6,
+            Self::Balanced => 9,
+            Self::High => 15,
         }
     }
 }
@@ -216,9 +217,7 @@ fn early_abort_probe_passes(raw: &[u8]) -> bool {
     }
     probe.extend_from_slice(&raw[..slice]);
     probe.extend_from_slice(&raw[mid..mid + slice]);
-    let Ok(compressed) =
-        compress_zstd_single_frame(&probe, BlobCompressionPreset::Fast.zstd_level())
-    else {
+    let Ok(compressed) = compress_zstd_single_frame(&probe, BLOB_PROBE_ZSTD_LEVEL) else {
         return false;
     };
     let compressed = Zeroizing::new(compressed);
