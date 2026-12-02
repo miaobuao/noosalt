@@ -1270,6 +1270,187 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
         .expect("carol resolves Chats deterministically");
     assert_eq!(alice_stat.resource_hex, bob_stat.resource_hex);
     assert_eq!(alice_stat.resource_hex, carol_stat.resource_hex);
+
+    // 4. Offline concurrent `create_log("/data/Chats/general/messages")` + offline appends
+    //    between Alice and Bob MUST converge without `Conflict`, preserve BOTH offline messages
+    //    on `read_log`, allow `mutate_log` on events in non-primary sibling logs, and converge
+    //    subsequent `append_log` calls onto a single canonical primary log!
+    alice_backend
+        .mkdir(&VfsPath::parse("/data/Chats/general").expect("p"))
+        .await
+        .expect("alice mkdir general");
+    for (a, b) in [
+        (&alice, &bob),
+        (&bob, &alice),
+        (&carol, &alice),
+        (&carol, &bob),
+    ] {
+        a.fabric
+            .sync_with_peer(b.endpoint, domain)
+            .await
+            .expect("sync general dir");
+    }
+
+    hub.set_partition(alice.endpoint, bob.endpoint, true);
+    hub.set_partition(alice.endpoint, carol.endpoint, true);
+    hub.set_partition(bob.endpoint, carol.endpoint, true);
+
+    let msg_log = VfsPath::parse("/data/Chats/general/messages").expect("p");
+    alice_backend
+        .create_log(&msg_log, space_vfs::VfsLogFlags::default())
+        .await
+        .expect("alice offline create_log");
+    let alice_ev = alice_backend
+        .append_log(&msg_log, b"offline-from-alice")
+        .await
+        .expect("alice offline append");
+
+    bob_backend
+        .create_log(&msg_log, space_vfs::VfsLogFlags::default())
+        .await
+        .expect("bob offline create_log");
+    let bob_ev = bob_backend
+        .append_log(&msg_log, b"offline-from-bob")
+        .await
+        .expect("bob offline append");
+
+    // Also verify concurrent creation of regular Files STILL fails closed with `VfsError::Conflict`.
+    let regular_file = VfsPath::parse("/data/Chats/general/note.txt").expect("p");
+    alice_backend
+        .write(&regular_file, b"alice-file")
+        .await
+        .expect("alice offline file");
+    bob_backend
+        .write(&regular_file, b"bob-file")
+        .await
+        .expect("bob offline file");
+
+    hub.set_partition(alice.endpoint, bob.endpoint, false);
+    hub.set_partition(alice.endpoint, carol.endpoint, false);
+    hub.set_partition(bob.endpoint, carol.endpoint, false);
+
+    alice
+        .fabric
+        .sync_with_peer(bob.endpoint, domain)
+        .await
+        .expect("alice sync bob log");
+    bob.fabric
+        .sync_with_peer(alice.endpoint, domain)
+        .await
+        .expect("bob sync alice log");
+    carol
+        .fabric
+        .sync_with_peer(alice.endpoint, domain)
+        .await
+        .expect("carol sync alice log");
+    carol
+        .fabric
+        .sync_with_peer(bob.endpoint, domain)
+        .await
+        .expect("carol sync bob log");
+
+    // Regular File sibling conflict MUST still fail closed with Conflict.
+    assert_eq!(
+        alice_backend
+            .read(&regular_file)
+            .await
+            .expect_err("concurrent file creation must remain Conflict"),
+        VfsError::Conflict
+    );
+
+    // AppendLog sibling convergence: ALL 3 peers read BOTH offline messages in identical order!
+    let alice_page = alice_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("alice read merged log");
+    let bob_page = bob_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("bob read merged log");
+    let carol_page = carol_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("carol read merged log");
+    assert_eq!(alice_page.events.len(), 2);
+    assert_eq!(alice_page.events, bob_page.events);
+    assert_eq!(alice_page.events, carol_page.events);
+    let bodies: std::collections::BTreeSet<Vec<u8>> = alice_page
+        .events
+        .iter()
+        .filter_map(|e| match &e.content {
+            space_vfs::VfsLogEventContent::Active(b) => Some(b.clone()),
+            space_vfs::VfsLogEventContent::Redacted => None,
+        })
+        .collect();
+    assert!(bodies.contains(b"offline-from-alice".as_slice()));
+    assert!(bodies.contains(b"offline-from-bob".as_slice()));
+
+    // Mutate BOTH events (one is guaranteed to live in the non-primary sibling log!) + append post-sync.
+    alice_backend
+        .mutate_log(
+            &msg_log,
+            &alice_ev.subkey_owner_hex,
+            &alice_ev.subkey_nonce_hex,
+            &alice_ev.active_record_hexes,
+            space_vfs::VfsLogMutationOp::Edit(b"edited-alice".to_vec()),
+        )
+        .await
+        .expect("alice mutate own offline event");
+    bob_backend
+        .mutate_log(
+            &msg_log,
+            &bob_ev.subkey_owner_hex,
+            &bob_ev.subkey_nonce_hex,
+            &bob_ev.active_record_hexes,
+            space_vfs::VfsLogMutationOp::Edit(b"edited-bob".to_vec()),
+        )
+        .await
+        .expect("bob mutate own offline event");
+    carol_backend
+        .append_log(&msg_log, b"post-sync-from-carol")
+        .await
+        .expect("carol append post-sync");
+
+    for (a, b) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&bob, &alice),
+        (&bob, &carol),
+        (&carol, &alice),
+        (&carol, &bob),
+    ] {
+        a.fabric
+            .sync_with_peer(b.endpoint, domain)
+            .await
+            .expect("sync post-mutation");
+    }
+
+    let final_alice = alice_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("final alice read");
+    let final_bob = bob_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("final bob read");
+    let final_carol = carol_backend
+        .read_log(&msg_log, None, 50, space_vfs::VfsLogReadDirection::Forward)
+        .await
+        .expect("final carol read");
+    assert_eq!(final_alice.events.len(), 3);
+    assert_eq!(final_alice.events, final_bob.events);
+    assert_eq!(final_alice.events, final_carol.events);
+    let final_bodies: std::collections::BTreeSet<Vec<u8>> = final_alice
+        .events
+        .iter()
+        .filter_map(|e| match &e.content {
+            space_vfs::VfsLogEventContent::Active(b) => Some(b.clone()),
+            space_vfs::VfsLogEventContent::Redacted => None,
+        })
+        .collect();
+    assert!(final_bodies.contains(b"edited-alice".as_slice()));
+    assert!(final_bodies.contains(b"edited-bob".as_slice()));
+    assert!(final_bodies.contains(b"post-sync-from-carol".as_slice()));
 }
 
 /// Verifies strict package.json validation rules and permission-set expansion blocking

@@ -24,7 +24,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::StreamExt;
-#[cfg(not(target_arch = "wasm32"))]
 use iroh::RelayMode;
 use iroh::address_lookup::memory::MemoryLookup;
 #[cfg(target_os = "android")]
@@ -237,6 +236,7 @@ enum DriverState {
 pub struct IrohNetDriver {
     endpoint: Endpoint,
     local_id: EndpointId,
+    relay_enabled: bool,
     memory_lookup: MemoryLookup,
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
@@ -260,23 +260,28 @@ impl IrohNetDriver {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let builder = {
-            let mut b = match config.transport_mode {
+        let (builder, relay_enabled) = {
+            let (mut b, relay_enabled) = match config.transport_mode {
                 IrohTransportMode::DirectOnly { bind_addr } => {
                     let bind =
                         bind_addr.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-                    Endpoint::builder(presets::Minimal)
-                        .relay_mode(RelayMode::Disabled)
-                        .clear_ip_transports()
-                        .bind_addr(bind)
-                        .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?
+                    (
+                        Endpoint::builder(presets::Minimal)
+                            .relay_mode(RelayMode::Disabled)
+                            .clear_ip_transports()
+                            .bind_addr(bind)
+                            .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?,
+                        false,
+                    )
                 }
                 IrohTransportMode::RelayEnabled {
                     bind_addr,
                     ref relay_policy,
                 } => {
                     let mut b = Endpoint::builder(presets::N0);
+                    let mut relay_enabled = true;
                     if let Some(relay_mode) = relay_policy.resolve_iroh_relay_mode()? {
+                        relay_enabled = !matches!(relay_mode, RelayMode::Disabled);
                         b = b.relay_mode(relay_mode);
                     }
                     if let Some(bind) = bind_addr {
@@ -285,25 +290,27 @@ impl IrohNetDriver {
                             .bind_addr(bind)
                             .map_err(|e| HalError::Net(format!("iroh bind_addr: {e}")))?;
                     }
-                    b
+                    (b, relay_enabled)
                 }
             };
             if let Some(ref secret) = config.secret_key_bytes {
                 b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
-            b.alpns(alpn_bytes)
+            (b.alpns(alpn_bytes), relay_enabled)
         };
 
         #[cfg(target_arch = "wasm32")]
-        let builder = {
+        let (builder, relay_enabled) = {
             let mut b = Endpoint::builder(presets::N0);
+            let mut relay_enabled = true;
             if let Some(relay_mode) = config.relay_policy.resolve_iroh_relay_mode()? {
+                relay_enabled = !matches!(relay_mode, RelayMode::Disabled);
                 b = b.relay_mode(relay_mode);
             }
             if let Some(ref secret) = config.secret_key_bytes {
                 b = b.secret_key(SecretKey::from_bytes(secret.expose_secret()));
             }
-            b.alpns(alpn_bytes)
+            (b.alpns(alpn_bytes), relay_enabled)
         };
 
         let endpoint = builder
@@ -342,6 +349,7 @@ impl IrohNetDriver {
         Ok(Arc::new(Self {
             endpoint,
             local_id,
+            relay_enabled,
             memory_lookup,
             gossip,
             state,
@@ -491,6 +499,18 @@ impl RawNetPort for IrohNetDriver {
             out.push(relay.to_string());
         }
         out
+    }
+
+    fn wait_local_addrs_ready(&self, timeout: Duration) -> HalFuture<'_, ()> {
+        Box::pin(async move {
+            if !self.relay_enabled || self.endpoint.addr().relay_urls().next().is_some() {
+                return;
+            }
+            tokio::select! {
+                () = self.endpoint.online() => {}
+                () = n0_future::time::sleep(timeout) => {}
+            }
+        })
     }
 
     fn add_peer_addrs(&self, peer: EndpointId, addrs: Vec<String>) {

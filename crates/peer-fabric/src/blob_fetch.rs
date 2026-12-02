@@ -3,10 +3,15 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use node_substrate::{AccessDomainId, BlobChunkId, CanonicalSet, EndpointId, ObjectId};
+use node_substrate::{
+    AccessDomainId, BlobChunkId, BlobRef, CanonicalSet, EndpointId, KernelError, NodeError,
+    ObjectId,
+};
 
 use crate::engine::{FETCH_CHUNKS_BATCH_SIZE, FabricError, FabricNode};
 use crate::wire::{PeerLinkReq, PeerLinkResp};
+
+const ON_DEMAND_BLOB_FETCH_MAX_PEERS: usize = 8;
 
 impl FabricNode {
     pub(crate) async fn collect_blobs_for_domain(
@@ -36,6 +41,19 @@ impl FabricNode {
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
     ) -> Result<(), FabricError> {
+        let _ = self
+            .fetch_blob_closure_from_peer_counted(peer, domain, scope_objects)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn fetch_blob_closure_from_peer_counted(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<usize, FabricError> {
+        let mut total_fetched = 0usize;
         let max_rounds = usize::from(node_substrate::MAX_MANIFEST_DEPTH).saturating_add(1);
         for _ in 0..max_rounds {
             let missing = self
@@ -49,11 +67,79 @@ impl FabricNode {
             let fetched = self
                 .fetch_chunks_from_peer_counted(peer, domain, ids)
                 .await?;
+            total_fetched = total_fetched.saturating_add(fetched);
             if fetched == 0 {
                 break;
             }
         }
-        Ok(())
+        Ok(total_fetched)
+    }
+
+    /// Reads a logical byte range from `blob`, transparently pulling any missing encrypted chunks
+    /// on-demand from connected peers if the record arrived ahead of background `FetchChunks`.
+    pub(crate) async fn read_blob_range_on_demand(
+        &self,
+        blob: &BlobRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, FabricError> {
+        match self.node.read_blob_range(blob, offset, len).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(NodeError::Kernel(KernelError::MissingBlobChunk)) => {}
+            Err(other) => return Err(other.into()),
+        }
+
+        let domain = blob.domain();
+        if self.is_domain_barrier_active(domain)? {
+            return Err(NodeError::Kernel(KernelError::MissingBlobChunk).into());
+        }
+        let root_ids = blob.chunk_ids();
+        if root_ids.is_empty() {
+            return Err(NodeError::Kernel(KernelError::MissingBlobChunk).into());
+        }
+        let peers: Vec<EndpointId> = self
+            .known_peers_snapshot()
+            .into_iter()
+            .take(ON_DEMAND_BLOB_FETCH_MAX_PEERS)
+            .collect();
+        if peers.is_empty() {
+            return Err(NodeError::Kernel(KernelError::MissingBlobChunk).into());
+        }
+
+        for &peer in &peers {
+            if let Ok(bytes) = self.node.read_blob_range(blob, offset, len).await {
+                return Ok(bytes);
+            }
+            let present = self.node.has_blob_chunks(&root_ids).await?;
+            let missing: Vec<BlobChunkId> = root_ids
+                .iter()
+                .copied()
+                .filter(|cid| !present.contains(cid))
+                .collect();
+            if !missing.is_empty() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort on-demand chunk pull across peers; retries next peer on failure"
+                )]
+                let _ = self
+                    .fetch_chunks_from_peer_counted(peer, domain, missing)
+                    .await;
+            }
+            if blob.tree_root().is_some() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort on-demand Merkle tree closure pull across peers"
+                )]
+                let _ = self
+                    .fetch_blob_closure_from_peer_counted(peer, domain, None)
+                    .await;
+            }
+            if let Ok(bytes) = self.node.read_blob_range(blob, offset, len).await {
+                return Ok(bytes);
+            }
+        }
+
+        Ok(self.node.read_blob_range(blob, offset, len).await?)
     }
 
     pub async fn fetch_chunks_from_peer(
@@ -68,7 +154,7 @@ impl FabricNode {
         Ok(())
     }
 
-    async fn fetch_chunks_from_peer_counted(
+    pub(crate) async fn fetch_chunks_from_peer_counted(
         &self,
         peer: EndpointId,
         domain: AccessDomainId,

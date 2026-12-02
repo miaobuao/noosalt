@@ -73,6 +73,7 @@ export interface MessageThreadProps {
   openPickerMsgId: Accessor<string | null>;
   isDark: Accessor<boolean>;
   boardRefreshById: Accessor<Record<string, number>>;
+  syncGeneration: Accessor<number>;
   dict: Accessor<ChatDict>;
   audioLabels: Accessor<AudioCardLabels>;
   imageLabels: Accessor<ImageCardLabels>;
@@ -764,6 +765,7 @@ export function MessageThread(props: MessageThreadProps) {
                                           fileName={att.name}
                                           sizeBytes={att.size}
                                           initialMeta={att.imageMeta}
+                                          retryGeneration={props.syncGeneration()}
                                           loadBytes={(signal) =>
                                             streamReadAttachmentBytes(
                                               spacekernel.vfs,

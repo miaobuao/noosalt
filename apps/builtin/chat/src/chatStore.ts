@@ -348,6 +348,8 @@ function parseChannelMetaJson(raw: string): Partial<ChannelMetaV1> {
   }).data;
 }
 
+const inflightGeneralInitByVfs = new WeakMap<object, Map<string, Promise<void>>>();
+
 async function ensureGeneralChannel(
   vfs: ChatVfs,
   canWriteSpace: boolean,
@@ -355,33 +357,48 @@ async function ensureGeneralChannel(
   defaultChannelTitle?: string,
 ): Promise<void> {
   if (!canWriteSpace) return;
-  await ensureDir(vfs, channelsRoot);
-  const genDir = `${channelsRoot}/general`;
-  await ensureDir(vfs, genDir);
-  let shouldWriteMeta = false;
-  try {
-    await vfs.readText(`${genDir}/meta.json`);
-  } catch (err) {
-    if (isNotFoundVfsError(err)) {
-      shouldWriteMeta = true;
+  let perRoot = inflightGeneralInitByVfs.get(vfs as object);
+  if (!perRoot) {
+    perRoot = new Map();
+    inflightGeneralInitByVfs.set(vfs as object, perRoot);
+  }
+  const existing = perRoot.get(channelsRoot);
+  if (existing) {
+    return existing;
+  }
+  const task = (async () => {
+    await ensureDir(vfs, channelsRoot);
+    const genDir = `${channelsRoot}/general`;
+    await ensureDir(vfs, genDir);
+    let shouldWriteMeta = false;
+    try {
+      await vfs.readText(`${genDir}/meta.json`);
+    } catch (err) {
+      if (isNotFoundVfsError(err)) {
+        shouldWriteMeta = true;
+      }
     }
-  }
-  if (shouldWriteMeta) {
-    const meta: ChannelMetaV1 = {
-      schema_version: 1,
-      conversationId: "channel:general",
-      kind: "SpaceChannel",
-      title: normalizeDefaultChannelTitle(defaultChannelTitle),
-      createdAtMs: Date.now(),
-    };
-    await vfs
-      .writeText(
-        `${genDir}/meta.json`,
-        serializeVersionedJson(meta as unknown as Record<string, unknown>),
-      )
-      .catch(() => {});
-  }
-  await ensureLog(vfs, `${genDir}/messages`);
+    if (shouldWriteMeta) {
+      const meta: ChannelMetaV1 = {
+        schema_version: 1,
+        conversationId: "channel:general",
+        kind: "SpaceChannel",
+        title: normalizeDefaultChannelTitle(defaultChannelTitle),
+        createdAtMs: Date.now(),
+      };
+      await vfs
+        .writeText(
+          `${genDir}/meta.json`,
+          serializeVersionedJson(meta as unknown as Record<string, unknown>),
+        )
+        .catch(() => {});
+    }
+    await ensureLog(vfs, `${genDir}/messages`);
+  })().finally(() => {
+    perRoot?.delete(channelsRoot);
+  });
+  perRoot.set(channelsRoot, task);
+  return task;
 }
 
 export async function listDirectMessageSpaces(params: {
@@ -390,14 +407,13 @@ export async function listDirectMessageSpaces(params: {
   listSpaceMembers: (spaceHex: string) => Promise<MemberInfo[]>;
   defaultChannelTitle?: string;
 }): Promise<PrivateConversationSummary[]> {
-  const { vfs, spaces, listSpaceMembers, defaultChannelTitle } = params;
+  const { vfs, spaces, listSpaceMembers } = params;
   const out: PrivateConversationSummary[] = [];
   for (const sp of spaces) {
     if (sp.isPersonal || sp.memberCount !== 2) continue;
     const hex = String(sp.spaceHex || "").trim().toLowerCase();
     if (!HEX_64_RE.test(hex)) continue;
     const channelsRoot = spaceChannelsRoot(hex);
-    await ensureGeneralChannel(vfs, sp.canWrite, channelsRoot, defaultChannelTitle);
     const rootPath = `${channelsRoot}/general`;
     let createdAtMs = 0;
     try {
@@ -457,6 +473,7 @@ export async function listAllConversations(params: {
   // 1. Space Channels under <channelsRoot>/<slug>/
   try {
     const entries = await vfs.readdir(channelsRoot);
+    const seenChannelIds = new Set<string>();
     for (const entry of entries) {
       if (entry.kind !== "Directory") continue;
       if (
@@ -469,10 +486,12 @@ export async function listAllConversations(params: {
       ) {
         continue;
       }
+      const conversationId = `channel:${entry.name}`;
+      if (seenChannelIds.has(conversationId)) continue;
+      seenChannelIds.add(conversationId);
       const rootPath = `${channelsRoot}/${entry.name}`;
       let title = `#${entry.name}`;
       let createdAtMs = 0;
-      const conversationId = `channel:${entry.name}`;
       try {
         const raw = await vfs.readText(`${rootPath}/meta.json`);
         const meta = parseChannelMetaJson(raw);
@@ -807,7 +826,12 @@ export async function appendConversationMessage(
   input: AppendMessageInput,
   opts?: CallOptions,
 ): Promise<ConversationMessage> {
-  const messagesPath = `${conv.rootPath}/messages`;
+  const cleanRoot = conv.rootPath.trim().replace(/\/+$/, "");
+  if (cleanRoot.endsWith("/data/Chats/general")) {
+    await ensureDir(vfs, cleanRoot.slice(0, -"/general".length));
+    await ensureDir(vfs, cleanRoot);
+  }
+  const messagesPath = `${cleanRoot}/messages`;
   await ensureLog(vfs, messagesPath);
   const sentAtMs = Date.now();
 

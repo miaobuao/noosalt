@@ -22,11 +22,14 @@ use crate::wire::{EphemeralTarget, GossipFrameV1, ObjectScope};
 impl FabricNode {
     /// Leaves any active gossip topic for `domain`.
     pub async fn leave_domain_topic(&self, domain: AccessDomainId) {
-        let old_topic = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut st| st.topics.remove_domain(domain));
+        let old_topic = self.state.lock().ok().and_then(|mut st| {
+            st.last_emitted_digest.remove(&domain);
+            let removed = st.topics.remove_domain(domain);
+            if let Some(t) = removed {
+                st.topic_bootstrapped_peers.remove(&t);
+            }
+            removed
+        });
         if let Some(old_t) = old_topic {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -96,16 +99,25 @@ impl FabricNode {
             return Ok(());
         };
         let (topic_id, aead_key) = derive_topic_keys(domain, &secret).map_err(KernelError::from)?;
-        let peers: Vec<EndpointId> = self
-            .state
-            .lock()
-            .map(|st| st.known_peers.iter().copied().collect())
-            .unwrap_or_default();
-        let old_topic = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut st| st.topics.set(domain, topic_id, dom_state.head(), aead_key));
+        let (old_topic, already_joined, delta_peers) = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| FabricError::Transport("fabric state lock poisoned".into()))?;
+            let was_same_topic = st
+                .topics
+                .get_by_domain(domain)
+                .is_some_and(|(cur_t, _, _)| cur_t == topic_id);
+            let displaced = st.topics.set(domain, topic_id, dom_state.head(), aead_key);
+            if let Some(old_t) = displaced {
+                st.last_emitted_digest.remove(&domain);
+                st.topic_bootstrapped_peers.remove(&old_t);
+            }
+            let known: Vec<EndpointId> = st.known_peers.iter().copied().collect();
+            let seen = st.topic_bootstrapped_peers.entry(topic_id).or_default();
+            let delta: Vec<EndpointId> = known.into_iter().filter(|p| seen.insert(*p)).collect();
+            (displaced, was_same_topic, delta)
+        };
         if let Some(old_t) = old_topic {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -113,9 +125,12 @@ impl FabricNode {
             )]
             let _ = self.node.raw_net().leave_topic(old_t).await;
         }
+        if already_joined && delta_peers.is_empty() {
+            return Ok(());
+        }
         self.node
             .raw_net()
-            .join_topic(topic_id, peers)
+            .join_topic(topic_id, delta_peers)
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
         Ok(())
@@ -202,9 +217,18 @@ impl FabricNode {
 
     /// Broadcasts a lightweight E2EE `StateDigest` over Gossip carrying the full DAG frontier ID.
     pub async fn emit_state_digest(&self, domain: AccessDomainId) -> Result<(), FabricError> {
+        self.emit_state_digest_inner(domain, false).await
+    }
+
+    async fn emit_state_digest_inner(
+        &self,
+        domain: AccessDomainId,
+        skip_if_unchanged: bool,
+    ) -> Result<(), FabricError> {
         let Some(dom) = self.node.domain_state(domain)? else {
             return Ok(());
         };
+        let control_head = domain_frontier_id(&dom);
         let (aoi_version, local_aoi) = self
             .state
             .lock()
@@ -213,9 +237,21 @@ impl FabricNode {
             .unwrap_or((0, ObjectScope::All));
         let (aoi_scope_hash, scoped_sync_root) =
             self.compute_scoped_root(domain, &local_aoi).await?;
+        let stamp = crate::engine::EmittedDigestStamp {
+            control_head,
+            aoi_version,
+            aoi_scope_hash,
+            scoped_sync_root,
+        };
+        if let Ok(mut st) = self.state.lock() {
+            if skip_if_unchanged && st.last_emitted_digest.get(&domain) == Some(&stamp) {
+                return Ok(());
+            }
+            st.last_emitted_digest.insert(domain, stamp);
+        }
         let digest = GossipFrameV1::StateDigest {
             domain,
-            control_head: domain_frontier_id(&dom),
+            control_head,
             aoi_version,
             aoi_scope_hash,
             scoped_sync_root,
@@ -286,18 +322,29 @@ impl FabricNode {
             MeshFollowupAction::FetchChunks {
                 peer,
                 domain,
+                object,
+                record_id,
                 chunk_ids,
             } => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort eager fetch on gossip push; sync reconciles on failure"
-                )]
-                let _ = self.fetch_chunks_from_peer(peer, domain, chunk_ids).await;
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort recursive Merkle B-tree branch/leaf closure on gossip push"
-                )]
-                let _ = self.fetch_blob_closure_from_peer(peer, domain, None).await;
+                let fetched_direct = self
+                    .fetch_chunks_from_peer_counted(peer, domain, chunk_ids)
+                    .await
+                    .unwrap_or(0);
+                let fetched_closure = self
+                    .fetch_blob_closure_from_peer_counted(peer, domain, None)
+                    .await
+                    .unwrap_or(0);
+                if fetched_direct.saturating_add(fetched_closure) > 0 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "watch channel may have no subscribers"
+                    )]
+                    let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                        domain,
+                        object,
+                        record_id,
+                    });
+                }
             }
         }
     }
@@ -336,6 +383,8 @@ impl FabricNode {
             MeshFollowupAction::FetchChunks {
                 peer,
                 domain,
+                object,
+                record_id,
                 chunk_ids,
             } => {
                 let Ok(permit) = Arc::clone(&self.mesh_sync_semaphore).try_acquire_owned() else {
@@ -344,18 +393,25 @@ impl FabricNode {
                 let fabric = Arc::clone(self);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort background mesh chunk fetch"
-                    )]
-                    let _ = fabric.fetch_chunks_from_peer(peer, domain, chunk_ids).await;
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort recursive Merkle B-tree branch/leaf closure"
-                    )]
-                    let _ = fabric
-                        .fetch_blob_closure_from_peer(peer, domain, None)
-                        .await;
+                    let fetched_direct = fabric
+                        .fetch_chunks_from_peer_counted(peer, domain, chunk_ids)
+                        .await
+                        .unwrap_or(0);
+                    let fetched_closure = fabric
+                        .fetch_blob_closure_from_peer_counted(peer, domain, None)
+                        .await
+                        .unwrap_or(0);
+                    if fetched_direct.saturating_add(fetched_closure) > 0 {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ = fabric.events_tx.send(FabricEvent::RecordAccepted {
+                            domain,
+                            object,
+                            record_id,
+                        });
+                    }
                 });
             }
         }
@@ -390,6 +446,14 @@ impl FabricNode {
                         if rec.context.domain != domain {
                             return Ok(followups);
                         }
+                        if self
+                            .node
+                            .get_record_async(domain, rec.record_id())
+                            .await?
+                            .is_some()
+                        {
+                            return Ok(followups);
+                        }
                         let obj_id = rec.context.object;
                         match self
                             .node
@@ -420,6 +484,8 @@ impl FabricNode {
                                         followups.push(MeshFollowupAction::FetchChunks {
                                             peer: from,
                                             domain,
+                                            object: obj_id,
+                                            record_id,
                                             chunk_ids: missing,
                                         });
                                     }
@@ -538,7 +604,7 @@ impl FabricNode {
                         clippy::let_underscore_must_use,
                         reason = "best-effort neighbor-up digest hint"
                     )]
-                    let _ = self.emit_state_digest(domain).await;
+                    let _ = self.emit_state_digest_inner(domain, true).await;
                 }
             }
             MeshEvent::Lagged { topic } => {
@@ -548,6 +614,9 @@ impl FabricNode {
                     .ok()
                     .and_then(|st| st.topics.get_by_topic(topic))
                 {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.last_emitted_digest.remove(&domain);
+                    }
                     let peers: Vec<EndpointId> = self
                         .state
                         .lock()
@@ -558,7 +627,18 @@ impl FabricNode {
                     }
                 }
             }
-            MeshEvent::NeighborDown { .. } | MeshEvent::NetworkChanged => {}
+            MeshEvent::NeighborDown { topic, .. } => {
+                if let Ok(mut st) = self.state.lock()
+                    && let Some((domain, _, _)) = st.topics.get_by_topic(topic)
+                {
+                    st.last_emitted_digest.remove(&domain);
+                }
+            }
+            MeshEvent::NetworkChanged => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_emitted_digest.clear();
+                }
+            }
         }
         Ok(followups)
     }

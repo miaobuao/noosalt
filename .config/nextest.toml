@@ -9,11 +9,15 @@ leak-timeout = "5s"
 status-level = "pass"
 final-status-level = "flaky"
 
+[[profile.default.overrides]]
+filter = "binary(multi_node_dst_chaos) & test(/scale_100/)"
+slow-timeout = { period = "90s", terminate-after = 3 }
+
 [profile.fast]
 inherits = "default"
 fail-fast = true
 slow-timeout = { period = "10s", terminate-after = 3 }
-default-filter = "not (binary(multi_node_dst_chaos) | binary(real_drivers_integration) | test(/soak|scale_260/))"
+default-filter = "not (binary(multi_node_dst_chaos) | binary(real_drivers_integration) | test(/soak|scale_260|scale_100/))"
 
 [profile.adversarial]
 inherits = "default"
@@ -33,3 +37,7 @@ slow-timeout = { period = "90s", terminate-after = 4 }
 inherits = "default"
 retries = { backoff = "fixed", count = 1, delay = "1s" }
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.ci.overrides]]
+filter = "binary(multi_node_dst_chaos) & test(/scale_100/)"
+slow-timeout = { period = "90s", terminate-after = 3 }

@@ -639,21 +639,78 @@ async fn barrier_blocks_ephemeral_and_sync_backfills_missing_blobs() {
         .await
         .expect("bob admits record without chunk");
     assert!(
-        bob_fab
+        bob_local
             .read_blob_range(&blob, 0, payload.len() as u64)
             .await
-            .is_err()
+            .is_err(),
+        "local store must lack blob chunk prior to sync_with_peer"
     );
 
     bob_fab
         .sync_with_peer(alice_ep, root)
         .await
         .expect("bob syncs missing blob chunk");
-    let got = bob_fab
+    let got = bob_local
         .read_blob_range(&blob, 0, payload.len() as u64)
         .await
-        .expect("bob now has blob chunk");
+        .expect("sync_with_peer must backfill blob chunk into local store");
     assert_eq!(got.as_slice(), payload);
+
+    // Also prove FabricDataPlane::read_blob_range transparently pulls a missing blob chunk on demand
+    // when a record arrives ahead of background FetchChunks, without waiting for a separate sync pass!
+    let payload2 = b"on-demand-blob-range-pull-before-bg-fetch";
+    let sess2 = alice_fab
+        .begin_blob_write(root, BlobCompressionPolicy::Off)
+        .await
+        .expect("sess2");
+    alice_fab
+        .write_blob_chunk(sess2, Bytes::from_static(payload2))
+        .await
+        .expect("write2");
+    let blob2 = alice_fab.commit_blob_write(sess2).await.expect("commit2");
+    let spec2 = ObjectGenesisV1 {
+        type_id: node_substrate::TypeId::new("core.file").expect("t2"),
+        dag_policy: DagPolicy::mergeable(16).expect("cap2"),
+        write_policy: WritePolicy::Direct(BaseWritePolicy::DomainEditors),
+        flags: ObjectFlags::NONE,
+        creator_user: alice_u.user_id(),
+        creation_nonce: [0xE4; 32],
+        initial_content_root: Some(RecordPayloadV1::External(blob2.clone()).content_root()),
+    };
+    let (_oid2, rid2) = alice_fab
+        .create_object(
+            root,
+            spec2,
+            Some(RecordPayloadV1::External(blob2.clone())),
+            BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(blob2.clone())]).expect("refs2"),
+        )
+        .await
+        .expect("create obj2");
+    let (signed_rec2, _, _, _) = alice_local
+        .get_record_async(root, rid2)
+        .await
+        .expect("g2")
+        .expect("rec2");
+    bob_local
+        .admit_record_with_fabric_ops(
+            signed_rec2,
+            node_substrate::AdmissionOrigin::Remote,
+            Vec::new(),
+        )
+        .await
+        .expect("bob admits rec2 without chunk");
+    assert!(
+        bob_local
+            .read_blob_range(&blob2, 0, payload2.len() as u64)
+            .await
+            .is_err(),
+        "local store lacks blob2 chunk before on-demand read"
+    );
+    let pulled = bob_fab
+        .read_blob_range(&blob2, 0, payload2.len() as u64)
+        .await
+        .expect("FabricDataPlane::read_blob_range must pull missing chunk on demand");
+    assert_eq!(pulled.as_slice(), payload2);
 
     // Child domain immediately revokes Bob's live effective role when parent removes Bob -> publish_ephemeral MUST fail closed!
     let child = AccessDomainId::from_bytes([0xE3; 32]);

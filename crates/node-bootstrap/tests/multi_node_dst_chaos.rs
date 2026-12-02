@@ -24,11 +24,15 @@ use node_substrate::{
 };
 use peer_fabric::{
     AppendRecordRequest, DomainGenesisSpec, DropEnvelopeV1, DropTtlMs, EphemeralChannel,
-    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, FabricEvent,
-    FabricNode, PeerCaps, ProtocolFlags, StorageClass, derive_domain_drop_bucket,
+    EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies, FabricDataPlane,
+    FabricEvent, FabricNode, GrantAudience, PeerCaps, ProtocolFlags, SpaceId, StorageClass,
+    derive_domain_drop_bucket,
 };
 use space_os::SpaceOs;
-use space_vfs::{VfsLogFlags, VfsLogReadDirection, VfsPath};
+use space_os::vfs::SpaceVfsBackend;
+use space_vfs::{
+    VfsBackend, VfsLogEventContent, VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsPath,
+};
 
 struct SimNode {
     user: UserIdentity,
@@ -1525,4 +1529,676 @@ async fn dst_adversarial_revocation_policy_and_oracle_soak() {
         !d1.is_empty(),
         "Adversarial DST scenario must produce non-empty causal history"
     );
+}
+
+async fn sync_all_honest_via_hub(
+    nodes: &[SimNode],
+    honest_indices: &[usize],
+    domain: AccessDomainId,
+    rng: &mut ChaCha20Rng,
+) {
+    // O(N) hub-and-spoke transitive closure in bounded parallel waves, followed by parallel
+    // per-node mesh event draining (keeps all 100 nodes exercising real production sync + gossip
+    // paths across all CPU cores cleanly within CI budgets).
+    const WAVE: usize = 16;
+    let hub = honest_indices[0];
+    let hub_ep = nodes[hub].endpoint;
+    let mut order: Vec<usize> = honest_indices[1..].to_vec();
+    for i in (1..order.len()).rev() {
+        let j = (rng.next_u32() as usize) % (i + 1);
+        order.swap(i, j);
+    }
+
+    for chunk in order.chunks(WAVE) {
+        let mut js = tokio::task::JoinSet::new();
+        for &idx in chunk {
+            let hub_fab = Arc::clone(&nodes[hub].fabric);
+            let peer_ep = nodes[idx].endpoint;
+            js.spawn(async move {
+                hub_fab
+                    .sync_with_peer(peer_ep, domain)
+                    .await
+                    .expect("hub pull from peer");
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            res.expect("hub pull task panicked");
+        }
+    }
+
+    for chunk in order.chunks(WAVE) {
+        let mut js = tokio::task::JoinSet::new();
+        for &idx in chunk {
+            let peer_fab = Arc::clone(&nodes[idx].fabric);
+            js.spawn(async move {
+                peer_fab
+                    .sync_with_peer(hub_ep, domain)
+                    .await
+                    .expect("peer pull from hub");
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            res.expect("peer pull task panicked");
+        }
+    }
+
+    // Drain & process queued gossip mesh events in parallel per node (exercises real decryption,
+    // NeighborUp digest dedupe, and duplicate RecordPush admission across all 100 nodes).
+    for chunk in honest_indices.chunks(WAVE) {
+        let mut js = tokio::task::JoinSet::new();
+        for &idx in chunk {
+            let fab = Arc::clone(&nodes[idx].fabric);
+            let mut events = Vec::new();
+            while let Some(ev) = nodes[idx].net.try_pop_mesh_event() {
+                events.push(ev);
+            }
+            js.spawn(async move {
+                for ev in events {
+                    let _ = fab.process_mesh_event(ev).await;
+                }
+            });
+        }
+        while let Some(res) = js.join_next().await {
+            res.expect("mesh drain task panicked");
+        }
+    }
+}
+
+/// 100-client production-kernel chaos stress test exercising real application concurrency patterns:
+/// 1. 100 independent users join a shared Space via a real open invitation ceremony.
+/// 2. Cold-start concurrent races (NO pre-created `/data/Chats` or `#general`):
+///    - Partitioned islands race `mkdir("/data/Chats")` + `mkdir("/data/Chats/general")`;
+///    - Partitioned islands race `create_log(".../messages")` + offline messages and
+///      `create_log(".../boards/.../ops")` + offline whiteboard strokes.
+/// 3. All 100 clients concurrently exchange text messages, encrypted multimodal Blob attachments
+///    (PNG, WAV, and multi-chunk 160 KB binary), hot-message emoji reactions (including concurrent
+///    `create_log`, `Edit`, and `Redact`), and >64 concurrent collaborative whiteboard strokes
+///    (triggering grouped `Mergeable(64)` tip reduction) under seeded partitions + mid-storm
+///    member revocation & mandatory key rotation.
+/// 4. Verifies ZERO panics, ZERO `Conflict` lockouts, 100% honest message/reaction/board survival,
+///    100% byte-identical convergence across all 99 surviving honest clients, 100% Blob fidelity,
+///    and strict exclusion of post-revocation writes from the revoked client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn scale_100_clients_concurrent_join_multimodal_chat_and_board_chaos() {
+    const TOTAL_CLIENTS: usize = 100;
+    const REVOKED_IDX: usize = TOTAL_CLIENTS - 1;
+    let mut rng = ChaCha20Rng::seed_from_u64(0x0100_C4A7_B0A8_2026);
+    let hub = InMemoryNetHub::new();
+
+    // 1. Boot 100 completely independent production nodes.
+    let mut nodes: Vec<SimNode> = Vec::with_capacity(TOTAL_CLIENTS);
+    for idx in 0..TOTAL_CLIENTS {
+        let mut user_seed = [0u8; 32];
+        let mut dev_seed = [0u8; 32];
+        let mut key_seed = [0u8; 32];
+        rng.fill_bytes(&mut user_seed);
+        rng.fill_bytes(&mut dev_seed);
+        rng.fill_bytes(&mut key_seed);
+        let user = UserIdentity::from_seed(user_seed);
+        let device = DeviceIdentity::from_seed(user.user_id(), dev_seed);
+        let env = Arc::new(DeterministicEnv::new(
+            0x1000_0000 + idx as u64,
+            1_750_000_000_000 + (idx as u64) * 3,
+        ));
+        let idx_u8 = u8::try_from(idx).expect("TOTAL_CLIENTS fits in u8");
+        let endpoint = EndpointId::from_bytes([idx_u8.wrapping_add(1); 32]);
+        let net = hub.register_endpoint(endpoint);
+        let store = InMemoryRawStore::new();
+        let (local, fabric, os, stream_task) = boot_dst_sim_node(
+            device.clone(),
+            if idx == 0 {
+                StorageClass::AlwaysOn
+            } else {
+                StorageClass::Durable
+            },
+            Arc::clone(&net),
+            store.clone(),
+            key_seed,
+            Arc::clone(&env),
+        )
+        .await;
+        let root_uc = UserControlRecordV1::sign_genesis(
+            &user,
+            UserControlOp::AuthorizeDevice {
+                device: device.device_id(),
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        local
+            .apply_user_control(root_uc)
+            .await
+            .expect("admit root uc");
+
+        nodes.push(SimNode {
+            user,
+            device,
+            endpoint: net.local_endpoint_id(),
+            env,
+            net,
+            store,
+            local,
+            fabric,
+            os,
+            _stream_task: stream_task,
+        });
+    }
+
+    // 2. Owner (node 0) creates the Space and mints a real Open Invitation.
+    let mut dom_bytes = [0u8; 32];
+    let mut space_nonce = [0u8; 32];
+    rng.fill_bytes(&mut dom_bytes);
+    rng.fill_bytes(&mut space_nonce);
+    let domain = AccessDomainId::from_bytes(dom_bytes);
+    let space = SpaceId::from_domain(domain);
+    nodes[0]
+        .os
+        .create_space(
+            domain,
+            "Hundred-Client Chaos Space",
+            "/space",
+            BTreeMap::new(),
+            space_nonce,
+        )
+        .await
+        .expect("owner create space");
+
+    let (_inv_id, invite_bundle) = nodes[0]
+        .fabric
+        .create_invitation(
+            domain,
+            Some(space),
+            GrantableRole::Editor,
+            GrantAudience::Open { max_uses: None },
+            None,
+            Some("Hundred-Client Chaos Space".to_owned()),
+        )
+        .await
+        .expect("owner create open invitation");
+
+    // 3. Real 99-way thundering-herd concurrent invitation join: launch ALL 99 clients at once!
+    //    The Owner's `ceremony_semaphore` (16 slots) intentionally backpressures excess concurrent
+    //    unauthenticated streams into `PendingHost` rather than starving authenticated traffic;
+    //    retrying pending clients must admit all 99/99 cleanly with zero errors or lost grants.
+    let mut pending_joiners: Vec<usize> = (1..TOTAL_CLIENTS).collect();
+    let mut saw_backpressure = false;
+    for round in 0..16 {
+        let mut join_set = tokio::task::JoinSet::new();
+        for &idx in &pending_joiners {
+            let fabric = Arc::clone(&nodes[idx].fabric);
+            let bundle = invite_bundle.clone();
+            join_set.spawn(async move {
+                let snap = fabric
+                    .claim_invitation(bundle)
+                    .await
+                    .expect("claim invitation must not error");
+                (idx, snap.phase)
+            });
+        }
+        let mut next_pending = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            let (idx, phase) = res.expect("join task panicked");
+            match phase {
+                peer_fabric::InvitationClaimPhase::Admitted => {}
+                peer_fabric::InvitationClaimPhase::PendingHost => {
+                    saw_backpressure = true;
+                    next_pending.push(idx);
+                }
+                other => panic!(
+                    "unexpected invitation phase for client {idx} in round {round}: {other:?}"
+                ),
+            }
+        }
+        next_pending.sort_unstable();
+        pending_joiners = next_pending;
+        if pending_joiners.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        pending_joiners.is_empty(),
+        "all 99 clients must eventually be Admitted after thundering-herd backpressure; still pending: {pending_joiners:?}"
+    );
+    assert!(
+        saw_backpressure,
+        "99-way simultaneous join should exercise ceremony_semaphore backpressure"
+    );
+
+    let all_indices: Vec<usize> = (0..TOTAL_CLIENTS).collect();
+    sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
+
+    let backends: Vec<SpaceVfsBackend> = nodes
+        .iter()
+        .map(|n| {
+            SpaceVfsBackend::for_space(Arc::clone(&n.fabric) as Arc<dyn FabricDataPlane>, space)
+        })
+        .collect();
+
+    let chats_dir = VfsPath::parse("/data/Chats").expect("p");
+    let general_dir = VfsPath::parse("/data/Chats/general").expect("p");
+    let messages_log = VfsPath::parse("/data/Chats/general/messages").expect("p");
+    let attachments_dir = VfsPath::parse("/data/Chats/general/attachments").expect("p");
+    let reactions_root = VfsPath::parse("/data/Chats/general/reactions").expect("p");
+    let reactions_month = VfsPath::parse("/data/Chats/general/reactions/2026-12").expect("p");
+    let hot_reaction_log =
+        VfsPath::parse("/data/Chats/general/reactions/2026-12/msg-hot").expect("p");
+    let boards_root = VfsPath::parse("/data/Chats/general/boards").expect("p");
+    let boards_month = VfsPath::parse("/data/Chats/general/boards/2026-12").expect("p");
+    let board0_dir = VfsPath::parse("/data/Chats/general/boards/2026-12/b0").expect("p");
+    let board0_ops = VfsPath::parse("/data/Chats/general/boards/2026-12/b0/ops").expect("p");
+
+    // 4. Cold-start Phase A: Partition into 4 isolated islands; 12 clients concurrently mkdir
+    //    `/data/Chats` + `/data/Chats/general` with ZERO prior directory initialization!
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            if (i % 4) != (j % 4) {
+                hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, true);
+            }
+        }
+    }
+    for idx in (0..12).step_by(1) {
+        let _ = backends[idx].mkdir(&chats_dir).await;
+        let _ = backends[idx].mkdir(&general_dir).await;
+    }
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, false);
+        }
+    }
+    sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
+
+    let canonical_general = backends[0]
+        .stat(&general_dir)
+        .await
+        .expect("canonical /data/Chats/general must resolve without Conflict")
+        .resource_hex;
+    for (idx, b) in backends.iter().enumerate() {
+        assert_eq!(
+            b.stat(&general_dir)
+                .await
+                .expect("peer stat general")
+                .resource_hex,
+            canonical_general,
+            "client {idx} diverged on /data/Chats/general"
+        );
+    }
+
+    // Also pre-race the subdirectory trees (`attachments`, `reactions/2026-12`, `boards/2026-12/b0`)
+    // concurrently across multiple clients, then sync so we directly hit sibling AppendLog races next!
+    for idx in [0usize, 17, 42, 73] {
+        let _ = backends[idx].mkdir(&attachments_dir).await;
+        let _ = backends[idx].mkdir(&reactions_root).await;
+        let _ = backends[idx].mkdir(&reactions_month).await;
+        let _ = backends[idx].mkdir(&boards_root).await;
+        let _ = backends[idx].mkdir(&boards_month).await;
+        let _ = backends[idx].mkdir(&board0_dir).await;
+    }
+    sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
+
+    // 5. Cold-start Phase B: Partition again; 16 clients across all 4 islands concurrently
+    //    `create_log("messages")` + append offline messages AND `create_log("b0/ops")` + append
+    //    offline whiteboard strokes!
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            if (i % 4) != (j % 4) {
+                hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, true);
+            }
+        }
+    }
+
+    let mut expected_honest_msgs: BTreeSet<String> = BTreeSet::new();
+    let mut expected_honest_board_ops: BTreeSet<String> = BTreeSet::new();
+    let mut offline_chat_events: Vec<(usize, space_vfs::VfsLogEvent)> = Vec::new();
+
+    for (idx, backend) in backends.iter().enumerate().take(16) {
+        let _ = backend
+            .create_log(&messages_log, VfsLogFlags::default())
+            .await;
+        let body = format!("msg:offline-c{idx:03}");
+        let ev = backend
+            .append_log(&messages_log, body.as_bytes())
+            .await
+            .expect("offline append_log chat");
+        expected_honest_msgs.insert(body);
+        offline_chat_events.push((idx, ev));
+
+        let _ = backend
+            .create_log(&board0_ops, VfsLogFlags::default())
+            .await;
+        let op = format!("stroke:offline-c{idx:03}:pts=0,0-100,80");
+        backend
+            .append_log(&board0_ops, op.as_bytes())
+            .await
+            .expect("offline append_log board");
+        expected_honest_board_ops.insert(op);
+    }
+
+    // Heal & verify ALL 16 offline chat messages + ALL 16 offline board strokes survived!
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, false);
+        }
+    }
+    sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
+
+    let phase_b_msgs = backends[50]
+        .read_log(&messages_log, None, 200, VfsLogReadDirection::Forward)
+        .await
+        .expect("merged read_log after 16-way concurrent create_log");
+    assert_eq!(phase_b_msgs.events.len(), 16);
+
+    // 6. Phase C: 100-client concurrent multimodal chat + reactions + whiteboard storm!
+    //    Includes:
+    //    - All 100 clients appending concurrently (>64 tips => grouped Mergeable(64) tip reduce!)
+    //    - Multimodal encrypted Blob attachments (PNG, WAV, and multi-chunk 160 KB binary)
+    //    - 30 clients racing `create_log` + `append_log` + `Edit`/`Redact` on the hot reaction shard
+    //    - 100 clients concurrently drawing on the shared whiteboard `b0/ops` (>64 tips!)
+    //    - Edit of an offline message that landed in a non-primary sibling AppendLog!
+    let mut expected_attachments: Vec<(VfsPath, Vec<u8>)> = Vec::new();
+    let mut expected_active_reactions: BTreeSet<String> = BTreeSet::new();
+    let mut expected_redacted_count = 0usize;
+
+    // Mutate one offline message from each island (guarantees mutating inside non-primary sibling logs!).
+    for &(idx, ref ev) in &offline_chat_events[..4] {
+        let old_body = format!("msg:offline-c{idx:03}");
+        let new_body = format!("msg:offline-edited-c{idx:03}");
+        backends[idx]
+            .mutate_log(
+                &messages_log,
+                &ev.subkey_owner_hex,
+                &ev.subkey_nonce_hex,
+                &ev.active_record_hexes,
+                VfsLogMutationOp::Edit(new_body.as_bytes().to_vec()),
+            )
+            .await
+            .expect("mutate offline chat event in sibling log");
+        expected_honest_msgs.remove(&old_body);
+        expected_honest_msgs.insert(new_body);
+    }
+
+    // Partition half the clients temporarily during the 100-client storm to force >64 concurrent tips!
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            if (i % 2) != (j % 2) {
+                hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, true);
+            }
+        }
+    }
+
+    for (idx, backend) in backends.iter().enumerate().take(TOTAL_CLIENTS) {
+        let idx_u8 = u8::try_from(idx).expect("TOTAL_CLIENTS fits in u8");
+        // Every honest client (0..99) + soon-to-be-revoked client 99 sends multimodal content.
+        let payload_body = match idx % 4 {
+            0 => {
+                // Multimodal PNG image attachment (12 KB)
+                let att_path =
+                    VfsPath::parse(&format!("/data/Chats/general/attachments/c{idx:03}.png"))
+                        .expect("p");
+                let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                bytes.resize(12 * 1024, idx_u8.wrapping_mul(17).wrapping_add(3));
+                backend
+                    .write(&att_path, &bytes)
+                    .await
+                    .expect("write png attachment");
+                if idx < REVOKED_IDX {
+                    expected_attachments.push((att_path.clone(), bytes));
+                }
+                format!("msg:png:c{idx:03}:{}", att_path.as_str())
+            }
+            1 => {
+                // Multimodal WAV voice note attachment (24 KB)
+                let att_path = VfsPath::parse(&format!(
+                    "/data/Chats/general/attachments/voice-{idx:03}.wav"
+                ))
+                .expect("p");
+                let mut bytes = b"RIFF\x00\x60\x00\x00WAVEfmt ".to_vec();
+                bytes.resize(24 * 1024, idx_u8.wrapping_mul(31).wrapping_add(7));
+                backend
+                    .write(&att_path, &bytes)
+                    .await
+                    .expect("write wav attachment");
+                if idx < REVOKED_IDX {
+                    expected_attachments.push((att_path.clone(), bytes));
+                }
+                format!("msg:wav:c{idx:03}:{}", att_path.as_str())
+            }
+            2 if idx < 12 => {
+                // Multi-chunk encrypted binary file attachment (160 KB -> exercises FastCDC + Merkle tree!)
+                let att_path = VfsPath::parse(&format!(
+                    "/data/Chats/general/attachments/blob-{idx:03}.bin"
+                ))
+                .expect("p");
+                let mut bytes = vec![0u8; 160 * 1024];
+                rng.fill_bytes(&mut bytes);
+                backend
+                    .write(&att_path, &bytes)
+                    .await
+                    .expect("write 160kb binary attachment");
+                if idx < REVOKED_IDX {
+                    expected_attachments.push((att_path.clone(), bytes));
+                }
+                format!("msg:bin160k:c{idx:03}:{}", att_path.as_str())
+            }
+            _ => format!("msg:text:c{idx:03}:hello-from-100-client-chaos"),
+        };
+
+        backend
+            .append_log(&messages_log, payload_body.as_bytes())
+            .await
+            .expect("100-client chat append_log");
+        expected_honest_msgs.insert(payload_body);
+
+        // All 100 clients draw concurrently on the SAME whiteboard `ops` log!
+        let board_op = match idx % 3 {
+            0 => format!("board:stroke:c{idx:03}:w=3"),
+            1 => format!("board:sticker:c{idx:03}:rocket"),
+            _ => format!("board:text:c{idx:03}:hi"),
+        };
+        backend
+            .append_log(&board0_ops, board_op.as_bytes())
+            .await
+            .expect("100-client board append_log");
+        expected_honest_board_ops.insert(board_op);
+
+        // First 30 clients concurrently race `create_log` + `append_log` + `Edit`/`Redact` on hot reaction shard!
+        if idx < 30 {
+            let _ = backend
+                .create_log(&hot_reaction_log, VfsLogFlags::default())
+                .await;
+            let initial_rx = format!("react:c{idx:03}:thumbsup");
+            let rx_ev = backend
+                .append_log(&hot_reaction_log, initial_rx.as_bytes())
+                .await
+                .expect("hot reaction append");
+            if idx % 3 == 0 {
+                let edited_rx = format!("react:c{idx:03}:fire");
+                backend
+                    .mutate_log(
+                        &hot_reaction_log,
+                        &rx_ev.subkey_owner_hex,
+                        &rx_ev.subkey_nonce_hex,
+                        &rx_ev.active_record_hexes,
+                        VfsLogMutationOp::Edit(edited_rx.as_bytes().to_vec()),
+                    )
+                    .await
+                    .expect("edit reaction");
+                expected_active_reactions.insert(edited_rx);
+            } else if idx % 3 == 1 {
+                backend
+                    .mutate_log(
+                        &hot_reaction_log,
+                        &rx_ev.subkey_owner_hex,
+                        &rx_ev.subkey_nonce_hex,
+                        &rx_ev.active_record_hexes,
+                        VfsLogMutationOp::Redact,
+                    )
+                    .await
+                    .expect("redact reaction");
+                expected_redacted_count += 1;
+            } else {
+                expected_active_reactions.insert(initial_rx);
+            }
+        }
+    }
+
+    // Heal all partitions and converge all 100 clients before revocation.
+    for i in 0..TOTAL_CLIENTS {
+        for j in (i + 1)..TOTAL_CLIENTS {
+            hub.set_partition(nodes[i].endpoint, nodes[j].endpoint, false);
+        }
+    }
+    sync_all_honest_via_hub(&nodes, &all_indices, domain, &mut rng).await;
+
+    // 7. Phase D: Owner revokes client #99 (`RemoveMember` + mandatory key rotation).
+    //    Honest clients #0 and #50 write post-rotation messages & board ops (triggers Mergeable(64)
+    //    grouped tip-reduce over the ~100 concurrent tips!), while revoked client #99 attempts
+    //    post-revocation writes that MUST NEVER enter honest state!
+    let revoked_user = nodes[REVOKED_IDX].user.user_id();
+    nodes[0]
+        .fabric
+        .apply_domain_control(domain, DomainControlOp::RemoveMember { user: revoked_user })
+        .await
+        .expect("owner remove client 99");
+    let honest_indices: Vec<usize> = (0..REVOKED_IDX).collect();
+    sync_all_honest_via_hub(&nodes, &honest_indices, domain, &mut rng).await;
+
+    for &idx in &[0usize, 50] {
+        let post_msg = format!("msg:post-rotation-c{idx:03}");
+        backends[idx]
+            .append_log(&messages_log, post_msg.as_bytes())
+            .await
+            .expect("honest post-rotation append must reduce >64 tips cleanly");
+        expected_honest_msgs.insert(post_msg);
+
+        let post_board = format!("board:post-rotation-c{idx:03}");
+        backends[idx]
+            .append_log(&board0_ops, post_board.as_bytes())
+            .await
+            .expect("honest post-rotation board append must reduce >64 tips cleanly");
+        expected_honest_board_ops.insert(post_board);
+    }
+
+    // Revoked client #99 attempts a stale-epoch write & tries to sync into honest hub #0.
+    let _ = backends[REVOKED_IDX]
+        .append_log(&messages_log, b"EVIL_POST_REVOCATION_MSG")
+        .await;
+    let _ = backends[REVOKED_IDX]
+        .append_log(&board0_ops, b"EVIL_POST_REVOCATION_BOARD")
+        .await;
+    let _ = nodes[0]
+        .fabric
+        .sync_with_peer(nodes[REVOKED_IDX].endpoint, domain)
+        .await;
+
+    // Final full convergence across all 99 surviving honest clients!
+    sync_all_honest_via_hub(&nodes, &honest_indices, domain, &mut rng).await;
+
+    // 8. Exhaustive convergence & integrity verification across ALL 99 surviving honest clients!
+    let ref_msgs = backends[0]
+        .read_log(&messages_log, None, 500, VfsLogReadDirection::Forward)
+        .await
+        .expect("hub read messages");
+    let ref_board = backends[0]
+        .read_log(&board0_ops, None, 500, VfsLogReadDirection::Forward)
+        .await
+        .expect("hub read board ops");
+    let ref_rx = backends[0]
+        .read_log(&hot_reaction_log, None, 200, VfsLogReadDirection::Forward)
+        .await
+        .expect("hub read hot reactions");
+
+    let observed_msgs: BTreeSet<String> = ref_msgs
+        .events
+        .iter()
+        .filter_map(|e| match &e.content {
+            VfsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            VfsLogEventContent::Redacted => None,
+        })
+        .collect();
+    assert!(
+        !observed_msgs.contains("EVIL_POST_REVOCATION_MSG"),
+        "post-revocation chat write MUST NOT enter honest state"
+    );
+    assert_eq!(
+        observed_msgs, expected_honest_msgs,
+        "every single honest chat message across 100 clients must survive with zero loss"
+    );
+
+    let observed_board: BTreeSet<String> = ref_board
+        .events
+        .iter()
+        .filter_map(|e| match &e.content {
+            VfsLogEventContent::Active(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            VfsLogEventContent::Redacted => None,
+        })
+        .collect();
+    assert!(
+        !observed_board.contains("EVIL_POST_REVOCATION_BOARD"),
+        "post-revocation board stroke MUST NOT enter honest state"
+    );
+    assert_eq!(
+        observed_board, expected_honest_board_ops,
+        "every single honest whiteboard op across 100 clients must survive with zero loss"
+    );
+
+    let mut observed_active_rx = BTreeSet::new();
+    let mut observed_redacted_rx = 0usize;
+    for ev in &ref_rx.events {
+        match &ev.content {
+            VfsLogEventContent::Active(b) => {
+                observed_active_rx.insert(String::from_utf8_lossy(b).into_owned());
+            }
+            VfsLogEventContent::Redacted => {
+                observed_redacted_rx += 1;
+            }
+        }
+    }
+    assert_eq!(observed_active_rx, expected_active_reactions);
+    assert_eq!(observed_redacted_rx, expected_redacted_count);
+
+    // Verify ALL 99 surviving honest clients converged bit-identically!
+    for &idx in &honest_indices[1..] {
+        let m = backends[idx]
+            .read_log(&messages_log, None, 500, VfsLogReadDirection::Forward)
+            .await
+            .expect("peer read messages");
+        assert_eq!(
+            m.events, ref_msgs.events,
+            "honest client {idx} diverged on #general/messages"
+        );
+        let b = backends[idx]
+            .read_log(&board0_ops, None, 500, VfsLogReadDirection::Forward)
+            .await
+            .expect("peer read board ops");
+        assert_eq!(
+            b.events, ref_board.events,
+            "honest client {idx} diverged on collaborative whiteboard ops"
+        );
+        let r = backends[idx]
+            .read_log(&hot_reaction_log, None, 200, VfsLogReadDirection::Forward)
+            .await
+            .expect("peer read hot reactions");
+        assert_eq!(
+            r.events, ref_rx.events,
+            "honest client {idx} diverged on hot reaction shard"
+        );
+    }
+
+    // Verify multimodal encrypted Blob attachments (PNG, WAV, and 160 KB multi-chunk binary)
+    // byte-for-byte from a non-author reader client (#98)!
+    assert!(
+        expected_attachments.len() >= 50,
+        "expected >= 50 multimodal attachments"
+    );
+    for (att_path, expected_bytes) in &expected_attachments {
+        let fetched = backends[98]
+            .read(att_path)
+            .await
+            .expect("non-author honest client must fetch and decrypt multimodal blob");
+        assert_eq!(
+            fetched.as_slice(),
+            expected_bytes.as_slice(),
+            "byte mismatch on multimodal attachment {}",
+            att_path.as_str()
+        );
+    }
 }
