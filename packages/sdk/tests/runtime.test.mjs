@@ -758,7 +758,7 @@ test("connect() routes connectionId calls, binary frames, srv-event isolation, A
       subkeyNonceHex: "00".repeat(16),
       subkeyIdHex: "22".repeat(32),
       authorUserHex: "aa".repeat(32),
-      storageEpoch: 1,
+      latestCausalHeight: 1,
       latestRecordHex: "33".repeat(32),
       activeRecordHexes: ["33".repeat(32)],
       body: new Uint8Array([104, 101, 108, 108, 111]),

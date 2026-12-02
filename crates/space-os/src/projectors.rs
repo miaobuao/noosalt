@@ -20,8 +20,8 @@ use std::ops::Deref;
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, BlobRef, CanonicalSet, DecodeError, Decoder, DeviceId,
     DomainControlId, Encoder, ObjectFlags, ObjectGenesisV1, ObjectId, OpenedRecord, RecordBodyV1,
-    RecordId, RecordPayloadV1, RefScope, RetentionRef, SchemaVersion, StorageEpoch, SubkeyClaimV1,
-    SubkeyId, UserId, WireValue, WritePolicy,
+    RecordId, RecordPayloadV1, RefScope, RetentionRef, SchemaVersion, SubkeyClaimV1, SubkeyId,
+    UserId, WireValue, WritePolicy,
 };
 
 pub const TYPE_CORE_FILE: &str = "core.file@1";
@@ -866,75 +866,40 @@ pub fn project_dir(
 
 // ==================== 3. core.log@1 Projector (Monotonic Redact-Wins) ====================
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LogMutationOp {
-    Edit(Vec<u8>),
-    Redact,
-}
-
-/// Redundant `observed` field removed — superseded predecessors are uniquely defined by
-/// `same_scope_parents(record)` identically in both L1 and L4!
+/// Compact `core.log@1` record payload.
+/// Subkey identity comes uniquely from kernel-verified `RecordPlaintextV1.subkey()`, and
+/// superseded predecessors come uniquely from `same_scope_parents(record)` identically across
+/// kernel admission and log projection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LogPayloadV1 {
-    AppendEvent {
-        event_subkey: SubkeyClaimV1,
-        body: Vec<u8>,
-    },
-    MutateEvent {
-        target_subkey: SubkeyClaimV1,
-        op: LogMutationOp,
-    },
+    Put(Vec<u8>),
+    Redact,
 }
 
 impl WireValue for LogPayloadV1 {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::AppendEvent { event_subkey, body } => {
-                encoder.array(4);
+            Self::Put(body) => {
+                encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
-                event_subkey.encode(encoder);
                 encoder.bytes(body);
             }
-            Self::MutateEvent { target_subkey, op } => {
-                encoder.array(4);
+            Self::Redact => {
+                encoder.array(2);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
-                target_subkey.encode(encoder);
-                match op {
-                    LogMutationOp::Edit(body) => {
-                        encoder.array(2);
-                        encoder.unsigned(0);
-                        encoder.bytes(body);
-                    }
-                    LogMutationOp::Redact => {
-                        encoder.array(1);
-                        encoder.unsigned(1);
-                    }
-                }
             }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(4)?;
+        let len = decoder.bounded_array_len_max(3)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
-            (0, 4) => Ok(Self::AppendEvent {
-                event_subkey: SubkeyClaimV1::decode(decoder)?,
-                body: decoder.bounded_bytes(60 * 1024)?,
-            }),
-            (1, 4) => {
-                let target_subkey = SubkeyClaimV1::decode(decoder)?;
-                let op_len = decoder.bounded_array_len_max(2)?;
-                let op = match (decoder.unsigned()?, op_len) {
-                    (0, 2) => LogMutationOp::Edit(decoder.bounded_bytes(60 * 1024)?),
-                    (1, 1) => LogMutationOp::Redact,
-                    _ => return Err(DecodeError::InvalidValue),
-                };
-                Ok(Self::MutateEvent { target_subkey, op })
-            }
+            (0, 3) => Ok(Self::Put(decoder.bounded_bytes(60 * 1024)?)),
+            (1, 2) => Ok(Self::Redact),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -958,7 +923,8 @@ pub struct LogEventView {
     pub event_subkey: SubkeyClaimV1,
     pub subkey_id: SubkeyId,
     pub author: UserId,
-    pub storage_epoch: StorageEpoch,
+    pub origin_causal_height: u64,
+    pub origin_record: RecordId,
     pub latest_causal_height: u64,
     pub latest_record: RecordId,
     /// All un-superseded records for this event subkey.
@@ -998,238 +964,199 @@ pub struct LogProjection {
     pub events: Vec<LogEventView>,
 }
 
+/// Streaming single-subkey `core.log@1` Monotonic Redact-Wins reducer (single source of truth
+/// shared by incremental paginated `read_log` and full-slice `project_log`).
+///
+/// Records belonging to `RefScope::Subkey(subkey_id)` MUST be fed in descending
+/// `(causal_height, record_id)` order via [`Self::feed_desc`] so every child is processed before
+/// its strictly lower-height same-scope parents, keeping body RAM strictly O(1).
+pub struct LogSubkeyReducer {
+    domain: AccessDomainId,
+    log_object: ObjectId,
+    subkey_id: SubkeyId,
+    claim: Option<SubkeyClaimV1>,
+    origin: Option<(u64, RecordId)>,
+    max_valid_height: u64,
+    has_valid: bool,
+    superseded_candidates: BTreeSet<RecordId>,
+    active_records: Vec<RecordId>,
+    best_redact: Option<(u64, RecordId)>,
+    winner_put: Option<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)>,
+    live_put_count: usize,
+}
+
+impl LogSubkeyReducer {
+    pub fn new(domain: AccessDomainId, log_object: ObjectId, subkey_id: SubkeyId) -> Self {
+        Self {
+            domain,
+            log_object,
+            subkey_id,
+            claim: None,
+            origin: None,
+            max_valid_height: 0,
+            has_valid: false,
+            superseded_candidates: BTreeSet::new(),
+            active_records: Vec::new(),
+            best_redact: None,
+            winner_put: None,
+            live_put_count: 0,
+        }
+    }
+
+    /// Feeds one admitted record of `RefScope::Subkey(self.subkey_id)` in descending
+    /// `(causal_height, record_id)` order.
+    pub fn feed_desc(&mut self, rec: &OpenedRecord) {
+        if rec.scope != RefScope::Subkey(self.subkey_id) {
+            return;
+        }
+        let h = rec.causal_height;
+        let origin_cand = (h, rec.record_id);
+        if self.origin.is_none_or(|cur| origin_cand < cur) {
+            self.origin = Some(origin_cand);
+        }
+
+        // Unconditionally mirror Same-Scope Parent Supersession BEFORE decoding `LogPayloadV1`
+        // or checking `Put` ownership so corrupt/unauthorized records in `RefScope::Subkey(sid)`
+        // still consume their same-scope parents and guarantee `visible ⊆ retained`.
+        let is_superseded = self.superseded_candidates.remove(&rec.record_id);
+        for &p in rec.signed.context.parents.iter() {
+            self.superseded_candidates.insert(p);
+        }
+
+        let Some(claim) = rec.plaintext.subkey() else {
+            return;
+        };
+        if claim.subkey_id(self.domain, self.log_object) != self.subkey_id {
+            return;
+        }
+        let RecordBodyV1::Append {
+            payload: RecordPayloadV1::Inline(bytes),
+        } = rec.plaintext.body()
+        else {
+            return;
+        };
+        let Ok(payload) = LogPayloadV1::from_canonical_bytes(bytes.as_slice()) else {
+            return;
+        };
+
+        // Only the subkey's true owner may write or edit event content via `LogPayloadV1::Put`;
+        // non-owner admins (Managers/Owners) may ONLY redact via `LogPayloadV1::Redact`.
+        if matches!(payload, LogPayloadV1::Put(_))
+            && claim.owner_user != rec.signed.context.author.user
+        {
+            return;
+        }
+
+        let _ = self.claim.get_or_insert(claim);
+        if !self.has_valid || h > self.max_valid_height {
+            self.max_valid_height = h;
+        }
+        self.has_valid = true;
+        if !is_superseded {
+            self.active_records.push(rec.record_id);
+        }
+
+        match payload {
+            LogPayloadV1::Put(body) => {
+                if !is_superseded {
+                    self.live_put_count = self.live_put_count.saturating_add(1);
+                    if self
+                        .winner_put
+                        .as_ref()
+                        .is_none_or(|(wh, wrid, _, _)| (h, rec.record_id) > (*wh, *wrid))
+                    {
+                        self.winner_put = Some((
+                            h,
+                            rec.record_id,
+                            body,
+                            rec.plaintext.retained_refs().as_slice().to_vec(),
+                        ));
+                    }
+                }
+            }
+            LogPayloadV1::Redact => {
+                if self.best_redact.is_none_or(|cur| (h, rec.record_id) > cur) {
+                    self.best_redact = Some((h, rec.record_id));
+                }
+            }
+        }
+    }
+
+    pub fn finish(self) -> Option<LogEventView> {
+        let claim = self.claim?;
+        let (origin_causal_height, origin_record) = self.origin?;
+        let active_records = CanonicalSet::new(self.active_records);
+
+        if let Some((_, redact_rid)) = self.best_redact {
+            // Monotonic Redact-Wins: ANY valid Redact permanently wins over concurrent/late Puts!
+            Some(LogEventView {
+                event_subkey: claim,
+                subkey_id: self.subkey_id,
+                author: claim.owner_user,
+                origin_causal_height,
+                origin_record,
+                latest_causal_height: self.max_valid_height,
+                latest_record: redact_rid,
+                active_records,
+                content: LogEventContent::Redacted,
+            })
+        } else {
+            let (_, winner_rid, winner_body, winner_refs) = self.winner_put?;
+            Some(LogEventView {
+                event_subkey: claim,
+                subkey_id: self.subkey_id,
+                author: claim.owner_user,
+                origin_causal_height,
+                origin_record,
+                latest_causal_height: self.max_valid_height,
+                latest_record: winner_rid,
+                active_records,
+                content: LogEventContent::Active {
+                    body: winner_body,
+                    retained_refs: winner_refs,
+                    has_conflict: self.live_put_count > 1,
+                },
+            })
+        }
+    }
+}
+
 /// Deterministic, order-independent `core.log@1` Monotonic Redact-Wins reducer:
 /// - Any valid `Redact` permanently forces `LogEventContent::Redacted`;
-///   a late or concurrent `Edit` NEVER resurrects `body` or overwrites `retained_refs`!
-/// - Non-redacted concurrent `Edit`s select winner deterministically by `(causal_height DESC, RecordId DESC)`
+///   a late or concurrent `Put` NEVER resurrects `body` or overwrites `retained_refs`!
+/// - Non-redacted concurrent `Put`s select winner deterministically by `(causal_height DESC, RecordId DESC)`
 ///   and expose `active_records` + `has_conflict = true`.
+/// - Events are canonically ordered by `(origin_causal_height, origin_record)`.
 pub fn project_log(
     domain: AccessDomainId,
     log_object: ObjectId,
     records: &[OpenedRecord],
 ) -> LogProjection {
-    struct EventBucket {
-        claim: SubkeyClaimV1,
-        has_append_origin: bool,
-        origin_epoch: StorageEpoch,
-        origin_height: u64,
-        origin_rid: RecordId,
-        max_height: u64,
-        /// Content-bearing versions (`AppendEvent` / `Edit`): `(height, record_id, body, retained_refs)`
-        content_versions: Vec<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)>,
-        /// Redact versions: `(height, record_id)`
-        redact_versions: Vec<(u64, RecordId)>,
-        /// All valid record IDs in this event subkey
-        all_rids: BTreeSet<RecordId>,
-        /// Same-scope superseded record IDs
-        superseded: BTreeSet<RecordId>,
-    }
-
-    let heights = compute_dag_heights(records);
-    let scope_by_rid: BTreeMap<RecordId, RefScope> =
-        records.iter().map(|r| (r.record_id, r.scope)).collect();
-
-    let mut buckets: BTreeMap<SubkeyId, EventBucket> = BTreeMap::new();
-    let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
-
+    let mut by_subkey: BTreeMap<SubkeyId, Vec<&OpenedRecord>> = BTreeMap::new();
     for rec in records {
-        // Unconditionally mirror Same-Scope Parent Supersession BEFORE decoding `LogPayloadV1`
-        // so corrupt/mismatched records in `RefScope::Subkey(sid)` still consume their same-scope
-        // parents and guarantee `visible ⊆ retained`.
         if let RefScope::Subkey(sid) = rec.scope {
-            let expected_scope = RefScope::Subkey(sid);
-            let sup = superseded_by_subkey.entry(sid).or_default();
-            for &p in rec.signed.context.parents.iter() {
-                if scope_by_rid.get(&p) == Some(&expected_scope) {
-                    sup.insert(p);
-                }
-            }
-        }
-
-        let RecordBodyV1::Append {
-            payload: RecordPayloadV1::Inline(bytes),
-        } = rec.plaintext.body()
-        else {
-            continue;
-        };
-        let Ok(payload) = LogPayloadV1::from_canonical_bytes(bytes.as_slice()) else {
-            continue;
-        };
-        let h = heights.get(&rec.record_id).copied().unwrap_or(0);
-
-        match payload {
-            LogPayloadV1::AppendEvent { event_subkey, body } => {
-                if rec.plaintext.subkey() != Some(event_subkey)
-                    || event_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }
-                let sid = event_subkey.subkey_id(domain, log_object);
-                let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
-                    claim: event_subkey,
-                    has_append_origin: true,
-                    origin_epoch: rec.plaintext.storage_epoch(),
-                    origin_height: h,
-                    origin_rid: rec.record_id,
-                    max_height: h,
-                    content_versions: Vec::new(),
-                    redact_versions: Vec::new(),
-                    all_rids: BTreeSet::new(),
-                    superseded: BTreeSet::new(),
-                });
-                if h > bucket.max_height {
-                    bucket.max_height = h;
-                }
-                let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
-                if !bucket.has_append_origin
-                    || candidate_origin
-                        < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
-                {
-                    bucket.has_append_origin = true;
-                    bucket.origin_epoch = rec.plaintext.storage_epoch();
-                    bucket.origin_height = h;
-                    bucket.origin_rid = rec.record_id;
-                }
-                bucket.all_rids.insert(rec.record_id);
-                bucket.content_versions.push((
-                    h,
-                    rec.record_id,
-                    body,
-                    rec.plaintext.retained_refs().as_slice().to_vec(),
-                ));
-            }
-            LogPayloadV1::MutateEvent { target_subkey, op } => {
-                if rec.plaintext.subkey() != Some(target_subkey) {
-                    continue;
-                }
-                // Only the subkey's true owner may edit active message text; non-owner admins
-                // (Managers/Owners) may ONLY redact via `LogMutationOp::Redact`.
-                if matches!(op, LogMutationOp::Edit(_))
-                    && target_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }
-                let sid = target_subkey.subkey_id(domain, log_object);
-                let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
-                    claim: target_subkey,
-                    has_append_origin: false,
-                    origin_epoch: rec.plaintext.storage_epoch(),
-                    origin_height: h,
-                    origin_rid: rec.record_id,
-                    max_height: h,
-                    content_versions: Vec::new(),
-                    redact_versions: Vec::new(),
-                    all_rids: BTreeSet::new(),
-                    superseded: BTreeSet::new(),
-                });
-                if h > bucket.max_height {
-                    bucket.max_height = h;
-                }
-                if !bucket.has_append_origin {
-                    let candidate_origin = (rec.plaintext.storage_epoch(), h, rec.record_id);
-                    if candidate_origin
-                        < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
-                    {
-                        bucket.origin_epoch = rec.plaintext.storage_epoch();
-                        bucket.origin_height = h;
-                        bucket.origin_rid = rec.record_id;
-                    }
-                }
-                bucket.all_rids.insert(rec.record_id);
-                match op {
-                    LogMutationOp::Edit(new_body) => {
-                        bucket.content_versions.push((
-                            h,
-                            rec.record_id,
-                            new_body,
-                            rec.plaintext.retained_refs().as_slice().to_vec(),
-                        ));
-                    }
-                    LogMutationOp::Redact => {
-                        bucket.redact_versions.push((h, rec.record_id));
-                    }
-                }
-            }
+            by_subkey.entry(sid).or_default().push(rec);
         }
     }
 
-    let mut ordered: Vec<(StorageEpoch, u64, RecordId, LogEventView)> = Vec::new();
-    for (sid, mut bucket) in buckets {
-        if let Some(sup) = superseded_by_subkey.get(&sid) {
-            bucket.superseded.extend(sup.iter().copied());
+    let mut events = Vec::with_capacity(by_subkey.len());
+    for (sid, mut recs) in by_subkey {
+        recs.sort_by(|a, b| {
+            b.causal_height
+                .cmp(&a.causal_height)
+                .then_with(|| b.record_id.cmp(&a.record_id))
+        });
+        let mut reducer = LogSubkeyReducer::new(domain, log_object, sid);
+        for rec in recs {
+            reducer.feed_desc(rec);
         }
-        let active_ids: Vec<RecordId> = bucket
-            .all_rids
-            .iter()
-            .filter(|rid| !bucket.superseded.contains(rid))
-            .copied()
-            .collect();
-        let active_records = CanonicalSet::new(active_ids);
-
-        if !bucket.redact_versions.is_empty() {
-            // Monotonic Redact-Wins: ANY valid Redact permanently wins over concurrent/late Edits!
-            let Some((_, redact_rid)) = bucket
-                .redact_versions
-                .iter()
-                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                .copied()
-            else {
-                continue;
-            };
-            ordered.push((
-                bucket.origin_epoch,
-                bucket.origin_height,
-                bucket.origin_rid,
-                LogEventView {
-                    event_subkey: bucket.claim,
-                    subkey_id: sid,
-                    author: bucket.claim.owner_user,
-                    storage_epoch: bucket.origin_epoch,
-                    latest_causal_height: bucket.max_height,
-                    latest_record: redact_rid,
-                    active_records,
-                    content: LogEventContent::Redacted,
-                },
-            ));
-        } else {
-            let mut live_edits: Vec<(u64, RecordId, Vec<u8>, Vec<RetentionRef>)> = bucket
-                .content_versions
-                .into_iter()
-                .filter(|(_, rid, _, _)| !bucket.superseded.contains(rid))
-                .collect();
-            if live_edits.is_empty() {
-                continue;
-            }
-            live_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            let has_conflict = live_edits.len() > 1;
-            let (_, winner_rid, winner_body, winner_refs) = live_edits.remove(0);
-            ordered.push((
-                bucket.origin_epoch,
-                bucket.origin_height,
-                bucket.origin_rid,
-                LogEventView {
-                    event_subkey: bucket.claim,
-                    subkey_id: sid,
-                    author: bucket.claim.owner_user,
-                    storage_epoch: bucket.origin_epoch,
-                    latest_causal_height: bucket.max_height,
-                    latest_record: winner_rid,
-                    active_records,
-                    content: LogEventContent::Active {
-                        body: winner_body,
-                        retained_refs: winner_refs,
-                        has_conflict,
-                    },
-                },
-            ));
+        if let Some(ev) = reducer.finish() {
+            events.push(ev);
         }
     }
 
-    ordered.sort_by_key(|(ep, h, origin_rid, _)| (*ep, *h, *origin_rid));
-
-    LogProjection {
-        events: ordered.into_iter().map(|(_, _, _, v)| v).collect(),
-    }
+    events.sort_by_key(|ev| (ev.origin_causal_height, ev.origin_record));
+    LogProjection { events }
 }
 
 #[cfg(test)]
@@ -1259,7 +1186,6 @@ mod tests {
             nonce_byte: u8,
         ) -> OpenedRecord {
             let pt = RecordPlaintextV1::append(
-                StorageEpoch(100 + u32::from(nonce_byte)),
                 Some(subkey),
                 RecordPayloadV1::Inline(InlinePayload::new(inline_bytes).expect("inline")),
                 BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(
@@ -1452,11 +1378,7 @@ mod tests {
         let append_rec = fix.open_append(
             vec![],
             claim,
-            LogPayloadV1::AppendEvent {
-                event_subkey: claim,
-                body: b"hello with attachment".to_vec(),
-            }
-            .to_canonical_bytes(),
+            LogPayloadV1::Put(b"hello with attachment".to_vec()).to_canonical_bytes(),
             vec![attach_ref],
             1,
         );

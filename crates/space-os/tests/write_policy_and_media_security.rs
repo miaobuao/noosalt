@@ -1217,10 +1217,7 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
     let ev_root_parent = BoundedCanonicalSet::singleton(ev_root).expect("p");
     let mut edit_tips = Vec::new();
     for i in 0u8..20 {
-        let payload = space_os::projectors::LogPayloadV1::MutateEvent {
-            target_subkey: ev_subkey,
-            op: space_os::projectors::LogMutationOp::Edit(format!("edit-{i}").into_bytes()),
-        };
+        let payload = space_os::projectors::LogPayloadV1::Put(format!("edit-{i}").into_bytes());
         let rid = alice
             .facade
             .append_record(AppendRecordRequest {
@@ -1268,4 +1265,369 @@ async fn mergeable_8_and_64_reduce_concurrent_tips_without_panic_or_parent_cap_e
         .append_log(&log_path, b"second-msg")
         .await
         .expect("append second msg");
+}
+
+#[tokio::test]
+async fn incremental_read_log_handles_tail_edit_storm_remote_redact_corrupt_cbor_and_siblings() {
+    use bytes::Bytes;
+    use node_substrate::hal::{
+        BlobChunkId, BlobChunkPage, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
+        PageCursor, RawStorePort, ScanDirection,
+    };
+    use space_os::projectors::{LogPayloadV1, project_log};
+    use space_vfs::{VfsLogEventContent, VfsLogMutationOp, VfsLogReadDirection};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MeteringRawStore {
+        inner: InMemoryRawStore,
+        kv_reads: Arc<AtomicUsize>,
+    }
+
+    impl RawStorePort for MeteringRawStore {
+        fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.commit_batch(ops)
+        }
+        fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.flush_durable()
+        }
+        fn get(
+            &self,
+            ns: KvNamespace,
+            key: &[u8],
+        ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+            self.kv_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(ns, key)
+        }
+        fn multi_get(
+            &self,
+            ns: KvNamespace,
+            keys: &[Vec<u8>],
+        ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
+            self.kv_reads.fetch_add(keys.len(), Ordering::Relaxed);
+            self.inner.multi_get(ns, keys)
+        }
+        fn scan_range_dir(
+            &self,
+            ns: KvNamespace,
+            range: KeyRange,
+            direction: ScanDirection,
+            cursor: Option<PageCursor>,
+            limit: NonZeroU32,
+        ) -> HalFuture<'_, Result<KvPage, HalError>> {
+            self.kv_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .scan_range_dir(ns, range, direction, cursor, limit)
+        }
+        fn put_blob_chunk(
+            &self,
+            id: BlobChunkId,
+            bytes: Bytes,
+        ) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.put_blob_chunk(id, bytes)
+        }
+        fn get_blob_chunk(
+            &self,
+            id: BlobChunkId,
+        ) -> HalFuture<'_, Result<Option<Bytes>, HalError>> {
+            self.inner.get_blob_chunk(id)
+        }
+        fn has_blob_chunks(
+            &self,
+            ids: &[BlobChunkId],
+        ) -> HalFuture<'_, Result<std::collections::BTreeSet<BlobChunkId>, HalError>> {
+            self.inner.has_blob_chunks(ids)
+        }
+        fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>> {
+            self.inner.delete_blob_chunks(ids)
+        }
+        fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>> {
+            self.inner.list_blob_chunk_ids()
+        }
+        fn list_blob_chunks_page(
+            &self,
+            cursor: Option<BlobChunkId>,
+            limit: NonZeroU32,
+        ) -> HalFuture<'_, Result<BlobChunkPage, HalError>> {
+            self.inner.list_blob_chunks_page(cursor, limit)
+        }
+    }
+
+    let hub = InMemoryNetHub::new();
+    let env = Arc::new(DeterministicEnv::new(0x55, 1_750_000_000_000));
+    let kv_reads = Arc::new(AtomicUsize::new(0));
+    let metered_store = Arc::new(MeteringRawStore {
+        inner: InMemoryRawStore::new(),
+        kv_reads: Arc::clone(&kv_reads),
+    });
+
+    let user = UserIdentity::from_seed([0xA1; 32]);
+    let device = DeviceIdentity::from_seed(user.user_id(), [0xA2; 32]);
+    let endpoint = EndpointId::from_bytes([0xA3; 32]);
+    let raw_net = hub.register_endpoint(endpoint);
+    let key = Arc::new(InMemoryKey::from_seed([0xA4; 32]));
+    let local = LocalNode::boot_from_store(
+        device.clone(),
+        raw_net.clone(),
+        metered_store,
+        key,
+        env as Arc<dyn node_substrate::EnvPort>,
+    )
+    .await
+    .expect("boot metered node");
+    let user_ctrl = UserControlRecordV1::sign_genesis(
+        &user,
+        UserControlOp::AuthorizeDevice {
+            device: device.device_id(),
+            hpke_pubkey: device.hpke_public_key(),
+        },
+    );
+    local.apply_user_control(user_ctrl).await.expect("uc");
+    let fabric = FabricNode::boot(
+        Arc::clone(&local),
+        PeerCaps::new(
+            StorageClass::Durable,
+            NonZeroU32::new(48 * 1024).expect("nz"),
+            ProtocolFlags::V1,
+        ),
+    )
+    .await
+    .expect("boot fabric");
+    let facade: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
+    let os = SpaceOs::new(Arc::clone(&facade));
+    let space = SpaceId::from_bytes([0xA5; 32]);
+    let domain = space.default_domain();
+    os.create_space(
+        domain,
+        "Incremental Log Space",
+        "/space",
+        BTreeMap::new(),
+        [0xA5; 32],
+    )
+    .await
+    .expect("create space");
+    let vfs = SpaceVfsBackend::for_space(Arc::clone(&facade), space);
+    let log_path = VfsPath::parse("/data/incremental-log").expect("p");
+    vfs.create_log(&log_path, VfsLogFlags::default())
+        .await
+        .expect("create log");
+
+    // 1. Append 120 events.
+    let mut appended = Vec::new();
+    for i in 0..120usize {
+        let ev = vfs
+            .append_log(&log_path, format!("msg-{i:03}").as_bytes())
+            .await
+            .expect("append");
+        appended.push(ev);
+    }
+
+    // 2. Append 200 tail mutations on event #0 and #1 (simulating a tail edit storm!),
+    //    plus redact event #3 at the very tail!
+    let mut cur_p0 = appended[0].latest_record_hex.clone();
+    for i in 0..100usize {
+        cur_p0 = vfs
+            .mutate_log(
+                &log_path,
+                &appended[0].subkey_owner_hex,
+                &appended[0].subkey_nonce_hex,
+                &[cur_p0],
+                VfsLogMutationOp::Edit(format!("msg-000-edited-{i}").as_bytes().to_vec()),
+            )
+            .await
+            .expect("edit 0");
+    }
+    let mut cur_p1 = appended[1].latest_record_hex.clone();
+    for i in 0..100usize {
+        cur_p1 = vfs
+            .mutate_log(
+                &log_path,
+                &appended[1].subkey_owner_hex,
+                &appended[1].subkey_nonce_hex,
+                &[cur_p1],
+                VfsLogMutationOp::Edit(format!("msg-001-edited-{i}").as_bytes().to_vec()),
+            )
+            .await
+            .expect("edit 1");
+    }
+    let redact3 = vfs
+        .mutate_log(
+            &log_path,
+            &appended[3].subkey_owner_hex,
+            &appended[3].subkey_nonce_hex,
+            &[appended[3].latest_record_hex.clone()],
+            VfsLogMutationOp::Redact,
+        )
+        .await
+        .expect("redact 3");
+    // Late Edit built on top of Redact MUST NEVER resurrect event #3!
+    let _ = vfs
+        .mutate_log(
+            &log_path,
+            &appended[3].subkey_owner_hex,
+            &appended[3].subkey_nonce_hex,
+            &[redact3],
+            VfsLogMutationOp::Edit(b"resurrect-attempt".to_vec()),
+        )
+        .await
+        .expect("late edit after redact");
+
+    // 3. Inject 5 corrupt-CBOR subkeys at the very tail of the log!
+    let log_ref = vfs.resolve_object_ref(&log_path).await.expect("resolve");
+    let mut tip = peer_fabric::RecordId::from_hex(&appended[119].latest_record_hex).expect("rid");
+    for c in 0u8..5 {
+        let bad_sk = SubkeyClaimV1 {
+            owner_user: user.user_id(),
+            nonce: [0xC0 + c; 32],
+        };
+        tip = facade
+            .append_record(AppendRecordRequest {
+                domain,
+                object: log_ref.object,
+                parents: BoundedCanonicalSet::singleton(tip).expect("p"),
+                subkey: Some(bad_sk),
+                payload: RecordPayloadV1::Inline(
+                    InlinePayload::from_slice(&[0xFF, 0xFE, 0xFD]).expect("in"),
+                ),
+                retained_refs: BoundedCanonicalSet::empty(),
+            })
+            .await
+            .expect("corrupt subkey");
+    }
+    // Also verify valid `LogPayloadV1::Put` directly appended after corrupt subkeys is readable.
+    let valid_tail_sk = SubkeyClaimV1 {
+        owner_user: user.user_id(),
+        nonce: [0xDD; 32],
+    };
+    let _ = facade
+        .append_record(AppendRecordRequest {
+            domain,
+            object: log_ref.object,
+            parents: BoundedCanonicalSet::singleton(tip).expect("p"),
+            subkey: Some(valid_tail_sk),
+            payload: RecordPayloadV1::Inline(
+                InlinePayload::new(
+                    LogPayloadV1::Put(b"msg-tail-valid".to_vec()).to_canonical_bytes(),
+                )
+                .expect("in"),
+            ),
+            retained_refs: BoundedCanonicalSet::empty(),
+        })
+        .await
+        .expect("valid tail");
+
+    // 4. Measure KV reads for `read_log(Backward, limit=10)`!
+    //    Total admitted records in the log = 1 + 120 + 202 + 6 = 329 records, including 200+ tail
+    //    mutations. O(limit) pagination MUST NOT scan the full 329-record log!
+    // Warm directory path resolution cache once so we measure `read_log` itself cleanly.
+    let _ = vfs.stat(&log_path).await.expect("warm stat");
+    kv_reads.store(0, Ordering::SeqCst);
+    let tail_page = vfs
+        .read_log(&log_path, None, 10, VfsLogReadDirection::Backward)
+        .await
+        .expect("backward tail page");
+    let tail_reads = kv_reads.load(Ordering::SeqCst);
+    assert_eq!(tail_page.events.len(), 10);
+    assert!(tail_page.next_cursor.is_some());
+    assert_eq!(
+        tail_page.events[0].body(),
+        Some(b"msg-tail-valid".as_slice())
+    );
+    assert_eq!(tail_page.events[1].body(), Some(b"msg-119".as_slice()));
+    assert!(
+        tail_reads < 80,
+        "O(limit=10) backward read_log performed {tail_reads} KV reads (must not scan 329 records!)"
+    );
+
+    // 5. `read_log(Forward, limit=5)` on the earliest page MUST see edited #0/#1 and redacted #3!
+    let head_page = vfs
+        .read_log(&log_path, None, 5, VfsLogReadDirection::Forward)
+        .await
+        .expect("forward head page");
+    assert_eq!(head_page.events.len(), 5);
+    assert_eq!(
+        head_page.events[0].body(),
+        Some(b"msg-000-edited-99".as_slice())
+    );
+    assert_eq!(
+        head_page.events[1].body(),
+        Some(b"msg-001-edited-99".as_slice())
+    );
+    assert_eq!(head_page.events[2].body(), Some(b"msg-002".as_slice()));
+    assert!(
+        matches!(head_page.events[3].content, VfsLogEventContent::Redacted),
+        "remote tail redact MUST make early event #3 Redacted even on head-only page read"
+    );
+    assert_eq!(head_page.events[4].body(), Some(b"msg-004".as_slice()));
+
+    // 6. Full Forward and Backward pagination across small page size (limit=7) MUST match
+    //    reference `project_log` bit-for-bit with zero duplicates, zero drops, and clean termination!
+    let all_recs = facade
+        .list_object_records(domain, log_ref.object)
+        .await
+        .expect("all recs");
+    let ref_proj = project_log(domain, log_ref.object, &all_recs);
+    assert_eq!(ref_proj.events.len(), 121);
+
+    let mut fwd_all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let p = vfs
+            .read_log(
+                &log_path,
+                cursor.as_deref(),
+                7,
+                VfsLogReadDirection::Forward,
+            )
+            .await
+            .expect("fwd page");
+        fwd_all.extend(p.events);
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(fwd_all.len(), ref_proj.events.len());
+    for (got, exp) in fwd_all.iter().zip(ref_proj.events.iter()) {
+        assert_eq!(got.subkey_id_hex, hex::encode(exp.subkey_id.as_bytes()));
+        assert_eq!(
+            got.latest_record_hex,
+            hex::encode(exp.latest_record.as_bytes())
+        );
+        assert_eq!(got.latest_causal_height, exp.latest_causal_height);
+        assert_eq!(got.body(), exp.body());
+        assert_eq!(got.is_redacted(), exp.is_redacted());
+    }
+
+    let mut bwd_all = Vec::new();
+    let mut bcursor: Option<String> = None;
+    loop {
+        let p = vfs
+            .read_log(
+                &log_path,
+                bcursor.as_deref(),
+                7,
+                VfsLogReadDirection::Backward,
+            )
+            .await
+            .expect("bwd page");
+        bwd_all.extend(p.events);
+        match p.next_cursor {
+            Some(c) => bcursor = Some(c),
+            None => break,
+        }
+    }
+    bwd_all.reverse();
+    assert_eq!(bwd_all, fwd_all);
+
+    // 7. Malformed cursor MUST fail closed with `VfsError::InvalidInput`.
+    assert!(matches!(
+        vfs.read_log(
+            &log_path,
+            Some("not-a-valid-cursor"),
+            5,
+            VfsLogReadDirection::Forward
+        )
+        .await,
+        Err(VfsError::InvalidInput(_))
+    ));
 }

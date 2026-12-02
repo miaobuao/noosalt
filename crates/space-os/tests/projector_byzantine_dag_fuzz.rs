@@ -6,7 +6,7 @@
 //! conflicts, `HistorySeal` rotations, and conservative GC:
 //! 1. **100% arrival-order convergence**: forward, reverse, and random permutations of `OpenedRecord`s
 //!    produce bit-identical `FileProjection`, `DirProjection`, and `LogProjection`.
-//! 2. **Zero author impersonation**: a Manager/Editor can NEVER use `MutateEvent::Edit` to forge or
+//! 2. **Zero author impersonation**: a Manager/Editor can NEVER use `LogPayloadV1::Put` to forge or
 //!    overwrite another user's active log message body while attributing `LogEventView.author` to the
 //!    victim; Managers may ONLY `Redact`.
 //! 3. **Monotonic Redact-Wins**: any valid `Redact` permanently forces `LogEventContent::Redacted`
@@ -30,17 +30,16 @@ use node_substrate::{
     GcStepOutcome, GrantableRole, InlinePayload, LocalNode, MAX_MERGEABLE_PARENTS,
     MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret,
     RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SchemaVersion,
-    SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WireValue, WritePolicy,
+    SignedRecordV1, SubkeyClaimV1, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WireValue, WritePolicy,
 };
 use peer_fabric::{
     DomainGenesisSpec, FabricDataPlane, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
     StorageClass,
 };
 use space_os::{
-    DirEntryName, DirOpV1, FileContentView, LogEventContent, LogMutationOp, LogPayloadV1,
-    NodeFlags, NodeKind, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
-    project_log,
+    DirEntryName, DirOpV1, FileContentView, LogEventContent, LogPayloadV1, NodeFlags, NodeKind,
+    TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file, project_log,
 };
 
 struct XorShift64(u64);
@@ -215,7 +214,6 @@ impl DomainHarness {
         };
         let oid = spec.derive_object_id(self.domain);
         let pt = RecordPlaintextV1::genesis(
-            StorageEpoch(100),
             spec,
             initial_payload,
             BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(
@@ -258,14 +256,12 @@ impl DomainHarness {
         rng: &mut XorShift64,
         object: ObjectId,
         author_dev: &DeviceIdentity,
-        epoch: StorageEpoch,
         parents: Vec<RecordId>,
         subkey: Option<SubkeyClaimV1>,
         payload: RecordPayloadV1,
         retained_refs: Vec<RetentionRef>,
     ) -> Option<RecordId> {
         let pt = RecordPlaintextV1::append(
-            epoch,
             subkey,
             payload,
             BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(
@@ -433,8 +429,6 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                 }
                 _ => vec![gen_rid],
             };
-            // Deliberately vary StorageEpoch NON-MONOTONICALLY (simulating multi-device clock skew!).
-            let epoch = StorageEpoch(50 + (rng.next_u64() % 200) as u32);
             let attach_ref = if rng.next_usize(2) == 0 {
                 vec![RetentionRef::Object {
                     domain: h.domain,
@@ -444,22 +438,17 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                 Vec::new()
             };
 
-            let action = rng.next_usize(7);
+            let action = rng.next_usize(6);
             match action {
                 0 | 1 => {
-                    // Legitimate AppendEvent by subkey owner
+                    // Legitimate initial Put by subkey owner
                     let body = format!("owner-append-s{seed}-t{step}").into_bytes();
-                    let payload = LogPayloadV1::AppendEvent {
-                        event_subkey: claim,
-                        body: body.clone(),
-                    }
-                    .to_canonical_bytes();
+                    let payload = LogPayloadV1::Put(body.clone()).to_canonical_bytes();
                     if let Some(rid) = h
                         .append_signed(
                             &mut rng,
                             log_oid,
                             owner_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(InlinePayload::new(payload).expect("i")),
@@ -475,19 +464,14 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                     }
                 }
                 2 => {
-                    // Legitimate Edit by subkey owner
+                    // Legitimate Edit (Put) by subkey owner
                     let body = format!("owner-edit-s{seed}-t{step}").into_bytes();
-                    let payload = LogPayloadV1::MutateEvent {
-                        target_subkey: claim,
-                        op: LogMutationOp::Edit(body.clone()),
-                    }
-                    .to_canonical_bytes();
+                    let payload = LogPayloadV1::Put(body.clone()).to_canonical_bytes();
                     if let Some(rid) = h
                         .append_signed(
                             &mut rng,
                             log_oid,
                             owner_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(InlinePayload::new(payload).expect("i")),
@@ -503,7 +487,7 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                     }
                 }
                 3 => {
-                    // BYZANTINE IMPERSONATION ATTACK: Manager/Owner tries to `MutateEvent::Edit`
+                    // BYZANTINE IMPERSONATION ATTACK: Manager/Owner tries to `LogPayloadV1::Put`
                     // someone ELSE'S subkey with forged text (e.g., Manager impersonating Editor/Owner)!
                     let attacker_dev = if claim.owner_user != h.manager.user_id() {
                         &h.manager_dev
@@ -511,17 +495,12 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                         &h.owner_dev
                     };
                     let forged_body = format!("FORGED-BY-ADMIN-s{seed}-t{step}").into_bytes();
-                    let payload = LogPayloadV1::MutateEvent {
-                        target_subkey: claim,
-                        op: LogMutationOp::Edit(forged_body),
-                    }
-                    .to_canonical_bytes();
+                    let payload = LogPayloadV1::Put(forged_body).to_canonical_bytes();
                     if let Some(rid) = h
                         .append_signed(
                             &mut rng,
                             log_oid,
                             attacker_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(InlinePayload::new(payload).expect("i")),
@@ -539,17 +518,12 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                     } else {
                         &h.manager_dev
                     };
-                    let payload = LogPayloadV1::MutateEvent {
-                        target_subkey: claim,
-                        op: LogMutationOp::Redact,
-                    }
-                    .to_canonical_bytes();
+                    let payload = LogPayloadV1::Redact.to_canonical_bytes();
                     if let Some(rid) = h
                         .append_signed(
                             &mut rng,
                             log_oid,
                             actor_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(InlinePayload::new(payload).expect("i")),
@@ -561,46 +535,18 @@ async fn project_log_byzantine_impersonation_and_permutation_convergence_fuzz() 
                         redacted_subkeys.insert(sk_idx);
                     }
                 }
-                5 => {
+                _ => {
                     // Byzantine corrupt CBOR payload in same subkey scope (releases parent's attach_ref!)
                     if let Some(rid) = h
                         .append_signed(
                             &mut rng,
                             log_oid,
                             owner_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
                                 InlinePayload::from_slice(&[0xFF, 0xFE, 0x01, 0x02]).expect("i"),
                             ),
-                            Vec::new(),
-                        )
-                        .await
-                    {
-                        records_by_subkey.entry(sk_idx).or_default().push(rid);
-                    }
-                }
-                _ => {
-                    // Byzantine mismatched inner target_subkey
-                    let wrong_claim = SubkeyClaimV1 {
-                        owner_user: claim.owner_user,
-                        nonce: rng.next_bytes32(),
-                    };
-                    let payload = LogPayloadV1::MutateEvent {
-                        target_subkey: wrong_claim,
-                        op: LogMutationOp::Edit(b"mismatched-subkey".to_vec()),
-                    }
-                    .to_canonical_bytes();
-                    if let Some(rid) = h
-                        .append_signed(
-                            &mut rng,
-                            log_oid,
-                            owner_dev,
-                            epoch,
-                            parents,
-                            Some(claim),
-                            RecordPayloadV1::Inline(InlinePayload::new(payload).expect("i")),
                             Vec::new(),
                         )
                         .await
@@ -717,14 +663,12 @@ async fn project_file_alternate_genesis_and_gc_retention_differential_fuzz() {
         };
         let file_oid = spec.derive_object_id(h.domain);
         let pt1 = RecordPlaintextV1::genesis(
-            StorageEpoch(100),
             spec.clone(),
             Some(RecordPayloadV1::External(init_blob.clone())),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(init_blob.clone())).expect("r"),
         )
         .expect("pt1");
         let pt2 = RecordPlaintextV1::genesis(
-            StorageEpoch(101),
             spec,
             Some(RecordPayloadV1::External(init_blob.clone())),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(init_blob.clone())).expect("r"),
@@ -816,16 +760,7 @@ async fn project_file_alternate_genesis_and_gc_retention_differential_fuzz() {
                 )
             };
             if let Some(rid) = h
-                .append_signed(
-                    &mut rng,
-                    file_oid,
-                    actor,
-                    StorageEpoch(110 + step),
-                    parents,
-                    None,
-                    payload,
-                    refs,
-                )
+                .append_signed(&mut rng, file_oid, actor, parents, None, payload, refs)
                 .await
             {
                 known_rids.push(rid);
@@ -956,8 +891,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                 }
                 _ => vec![gen_rid],
             };
-            let epoch = StorageEpoch(100 + step);
-
             match rng.next_usize(7) {
                 0 | 1 => {
                     // CreateEntry
@@ -974,7 +907,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
@@ -998,7 +930,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
@@ -1021,7 +952,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
@@ -1045,7 +975,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
@@ -1071,7 +1000,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(
@@ -1100,7 +1028,6 @@ async fn project_dir_byzantine_dag_rename_remove_and_gc_retention_fuzz() {
                             &mut rng,
                             dir_oid,
                             &h.owner_dev,
-                            epoch,
                             parents,
                             Some(claim),
                             RecordPayloadV1::Inline(

@@ -14,8 +14,8 @@ use node_substrate::{
     DomainGenesisV1, DomainTopology, EndpointId, GrantAudience, GrantableRole, HistorySealV1,
     InlinePayload, InvitationId, JoinGrantSpec, KernelError, LocalNode, NodeError, ObjectFlags,
     ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1,
-    RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
+    RetentionRef, SealChunkCoord, SealChunkCount, SignedRecordV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
     derive_parents_digest, derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
@@ -913,13 +913,8 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
             policy_phase: node_substrate::DomainControlId::from_bytes([0xFA; 32]),
             author: outsider_d.device_ref(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(0),
-            fake_spec,
-            None,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("fake pt"),
+        &RecordPlaintextV1::genesis(fake_spec, None, BoundedCanonicalSet::default())
+            .expect("fake pt"),
         &sec0,
         ObjectNonce::from_bytes([0x81; 24]),
         &outsider_d,
@@ -976,13 +971,7 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
             policy_phase: c2,
             author: owner_d.device_ref(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(0),
-            obj_spec,
-            None,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("r0 pt"),
+        &RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::default()).expect("r0 pt"),
         &sec0,
         ObjectNonce::from_bytes([0x82; 24]),
         &owner_d,
@@ -999,13 +988,7 @@ async fn pending_dep_pruning_historical_seal_snapshot_and_role_guards() {
             policy_phase: c2,
             author: viewer_d.device_ref(),
         },
-        &RecordPlaintextV1::append(
-            StorageEpoch(0),
-            None,
-            payload1,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("r1 pt"),
+        &RecordPlaintextV1::append(None, payload1, BoundedCanonicalSet::default()).expect("r1 pt"),
         &sec0,
         ObjectNonce::from_bytes([0x83; 24]),
         &viewer_d,

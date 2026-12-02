@@ -15,7 +15,33 @@ use zeroize::Zeroizing;
 use crate::hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, KeyHostSecurityTier, KeyPort, KeyRange,
     KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection, RawNetPort, RawStorePort,
+    ScanDirection,
 };
+
+fn mem_prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut upper = prefix.to_vec();
+    for i in (0..upper.len()).rev() {
+        if upper[i] < 0xFF {
+            upper[i] += 1;
+            upper.truncate(i + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
+const fn next_kv_namespace(ns: KvNamespace) -> Option<KvNamespace> {
+    match ns {
+        KvNamespace::Kernel(b) if b < u8::MAX => Some(KvNamespace::Kernel(b + 1)),
+        KvNamespace::Kernel(_) => Some(KvNamespace::Fabric(0)),
+        KvNamespace::Fabric(b) if b < u8::MAX => Some(KvNamespace::Fabric(b + 1)),
+        KvNamespace::Fabric(_) => Some(KvNamespace::TransportSecret),
+        KvNamespace::TransportSecret => None,
+    }
+}
 
 // ==================== In-Memory ByteStream Pair & Bidirectional RawConnection ====================
 
@@ -807,10 +833,11 @@ impl RawStorePort for InMemoryRawStore {
         })
     }
 
-    fn scan_range(
+    fn scan_range_dir(
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        direction: ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
@@ -820,87 +847,200 @@ impl RawStorePort for InMemoryRawStore {
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
             let max_items = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-            let start = match &cursor {
-                Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
-                    std::ops::Bound::Excluded((ns, c.0.clone()))
+            let prefix_upper = mem_prefix_upper_bound(&range.prefix);
+            let default_upper = match &prefix_upper {
+                Some(hi) => std::ops::Bound::Excluded((ns, hi.clone())),
+                None => match next_kv_namespace(ns) {
+                    Some(next_ns) => std::ops::Bound::Excluded((next_ns, Vec::new())),
+                    None => std::ops::Bound::Unbounded,
+                },
+            };
+            let (lower, upper) = match direction {
+                ScanDirection::Forward => {
+                    let start = match &cursor {
+                        Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
+                            if !c.0.starts_with(&range.prefix) {
+                                return Ok(KvPage::new(Vec::new(), false));
+                            }
+                            std::ops::Bound::Excluded((ns, c.0.clone()))
+                        }
+                        _ => std::ops::Bound::Included((ns, range.prefix.clone())),
+                    };
+                    (start, default_upper)
                 }
-                _ => std::ops::Bound::Included((ns, range.prefix.clone())),
+                ScanDirection::Backward => {
+                    let end = match &cursor {
+                        Some(c) => {
+                            if c.0.as_slice() <= range.prefix.as_slice() {
+                                return Ok(KvPage::new(Vec::new(), false));
+                            }
+                            match &prefix_upper {
+                                Some(hi) if c.0.as_slice() >= hi.as_slice() => default_upper,
+                                _ => std::ops::Bound::Excluded((ns, c.0.clone())),
+                            }
+                        }
+                        None => default_upper,
+                    };
+                    (std::ops::Bound::Included((ns, range.prefix.clone())), end)
+                }
             };
             let mut entries = Vec::new();
             let mut has_more = false;
             if st.unflushed_kv.is_empty() {
-                for ((entry_ns, key), val) in
-                    st.durable.kv.range((start, std::ops::Bound::Unbounded))
-                {
-                    if *entry_ns != ns || !key.starts_with(&range.prefix) {
-                        break;
+                match direction {
+                    ScanDirection::Forward => {
+                        for ((entry_ns, key), val) in st.durable.kv.range((lower, upper)) {
+                            if *entry_ns != ns || !key.starts_with(&range.prefix) {
+                                break;
+                            }
+                            if entries.len() == max_items {
+                                has_more = true;
+                                break;
+                            }
+                            entries.push((key.clone(), val.clone()));
+                        }
                     }
-                    if entries.len() == max_items {
-                        has_more = true;
-                        break;
+                    ScanDirection::Backward => {
+                        for ((entry_ns, key), val) in st.durable.kv.range((lower, upper)).rev() {
+                            if *entry_ns != ns || !key.starts_with(&range.prefix) {
+                                break;
+                            }
+                            if entries.len() == max_items {
+                                has_more = true;
+                                break;
+                            }
+                            entries.push((key.clone(), val.clone()));
+                        }
                     }
-                    entries.push((key.clone(), val.clone()));
                 }
             } else {
-                let mut base = st
-                    .durable
-                    .kv
-                    .range((start.clone(), std::ops::Bound::Unbounded))
-                    .take_while(|((entry_ns, key), _)| {
-                        *entry_ns == ns && key.starts_with(&range.prefix)
-                    })
-                    .peekable();
-                let mut ov = st
-                    .unflushed_kv
-                    .range((start, std::ops::Bound::Unbounded))
-                    .take_while(|((entry_ns, key), _)| {
-                        *entry_ns == ns && key.starts_with(&range.prefix)
-                    })
-                    .peekable();
-                loop {
-                    let next_item: Option<(&Vec<u8>, Option<&Bytes>)> =
-                        match (base.peek(), ov.peek()) {
-                            (Some((bk, bv)), Some((ok, ov_val))) => match bk.cmp(ok) {
-                                std::cmp::Ordering::Less => {
-                                    let ((_, k), v) = (*bk, *bv);
-                                    base.next();
-                                    Some((k, Some(v)))
-                                }
-                                std::cmp::Ordering::Greater => {
-                                    let ((_, k), v) = (*ok, ov_val.as_ref());
-                                    ov.next();
-                                    Some((k, v))
-                                }
-                                std::cmp::Ordering::Equal => {
-                                    let ((_, k), v) = (*ok, ov_val.as_ref());
-                                    base.next();
-                                    ov.next();
-                                    Some((k, v))
-                                }
-                            },
-                            (Some((bk, bv)), None) => {
-                                let ((_, k), v) = (*bk, *bv);
-                                base.next();
-                                Some((k, Some(v)))
+                match direction {
+                    ScanDirection::Forward => {
+                        let mut base = st
+                            .durable
+                            .kv
+                            .range((lower.clone(), upper.clone()))
+                            .take_while(|((entry_ns, key), _)| {
+                                *entry_ns == ns && key.starts_with(&range.prefix)
+                            })
+                            .peekable();
+                        let mut ov = st
+                            .unflushed_kv
+                            .range((lower, upper))
+                            .take_while(|((entry_ns, key), _)| {
+                                *entry_ns == ns && key.starts_with(&range.prefix)
+                            })
+                            .peekable();
+                        loop {
+                            let next_item: Option<(&Vec<u8>, Option<&Bytes>)> =
+                                match (base.peek(), ov.peek()) {
+                                    (Some((bk, bv)), Some((ok, ov_val))) => match bk.cmp(ok) {
+                                        std::cmp::Ordering::Less => {
+                                            let ((_, k), v) = (*bk, *bv);
+                                            base.next();
+                                            Some((k, Some(v)))
+                                        }
+                                        std::cmp::Ordering::Greater => {
+                                            let ((_, k), v) = (*ok, ov_val.as_ref());
+                                            ov.next();
+                                            Some((k, v))
+                                        }
+                                        std::cmp::Ordering::Equal => {
+                                            let ((_, k), v) = (*ok, ov_val.as_ref());
+                                            base.next();
+                                            ov.next();
+                                            Some((k, v))
+                                        }
+                                    },
+                                    (Some((bk, bv)), None) => {
+                                        let ((_, k), v) = (*bk, *bv);
+                                        base.next();
+                                        Some((k, Some(v)))
+                                    }
+                                    (None, Some((ok, ov_val))) => {
+                                        let ((_, k), v) = (*ok, ov_val.as_ref());
+                                        ov.next();
+                                        Some((k, v))
+                                    }
+                                    (None, None) => None,
+                                };
+                            let Some((k, v_opt)) = next_item else {
+                                break;
+                            };
+                            let Some(v) = v_opt else {
+                                continue;
+                            };
+                            if entries.len() == max_items {
+                                has_more = true;
+                                break;
                             }
-                            (None, Some((ok, ov_val))) => {
-                                let ((_, k), v) = (*ok, ov_val.as_ref());
-                                ov.next();
-                                Some((k, v))
-                            }
-                            (None, None) => None,
-                        };
-                    let Some((k, v_opt)) = next_item else {
-                        break;
-                    };
-                    let Some(v) = v_opt else {
-                        continue;
-                    };
-                    if entries.len() == max_items {
-                        has_more = true;
-                        break;
+                            entries.push((k.clone(), v.clone()));
+                        }
                     }
-                    entries.push((k.clone(), v.clone()));
+                    ScanDirection::Backward => {
+                        let mut base = st
+                            .durable
+                            .kv
+                            .range((lower.clone(), upper.clone()))
+                            .rev()
+                            .take_while(|((entry_ns, key), _)| {
+                                *entry_ns == ns && key.starts_with(&range.prefix)
+                            })
+                            .peekable();
+                        let mut ov = st
+                            .unflushed_kv
+                            .range((lower, upper))
+                            .rev()
+                            .take_while(|((entry_ns, key), _)| {
+                                *entry_ns == ns && key.starts_with(&range.prefix)
+                            })
+                            .peekable();
+                        loop {
+                            let next_item: Option<(&Vec<u8>, Option<&Bytes>)> =
+                                match (base.peek(), ov.peek()) {
+                                    (Some((bk, bv)), Some((ok, ov_val))) => match bk.cmp(ok) {
+                                        std::cmp::Ordering::Greater => {
+                                            let ((_, k), v) = (*bk, *bv);
+                                            base.next();
+                                            Some((k, Some(v)))
+                                        }
+                                        std::cmp::Ordering::Less => {
+                                            let ((_, k), v) = (*ok, ov_val.as_ref());
+                                            ov.next();
+                                            Some((k, v))
+                                        }
+                                        std::cmp::Ordering::Equal => {
+                                            let ((_, k), v) = (*ok, ov_val.as_ref());
+                                            base.next();
+                                            ov.next();
+                                            Some((k, v))
+                                        }
+                                    },
+                                    (Some((bk, bv)), None) => {
+                                        let ((_, k), v) = (*bk, *bv);
+                                        base.next();
+                                        Some((k, Some(v)))
+                                    }
+                                    (None, Some((ok, ov_val))) => {
+                                        let ((_, k), v) = (*ok, ov_val.as_ref());
+                                        ov.next();
+                                        Some((k, v))
+                                    }
+                                    (None, None) => None,
+                                };
+                            let Some((k, v_opt)) = next_item else {
+                                break;
+                            };
+                            let Some(v) = v_opt else {
+                                continue;
+                            };
+                            if entries.len() == max_items {
+                                has_more = true;
+                                break;
+                            }
+                            entries.push((k.clone(), v.clone()));
+                        }
+                    }
                 }
             }
             Ok(KvPage::new(entries, has_more))

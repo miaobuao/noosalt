@@ -586,7 +586,6 @@ pub struct VfsLogEventInfo {
     pub subkey_nonce_hex: String,
     pub subkey_id_hex: String,
     pub author_user_hex: String,
-    pub storage_epoch: u64,
     pub latest_causal_height: u64,
     pub latest_record_hex: String,
     pub active_record_hexes: Vec<String>,

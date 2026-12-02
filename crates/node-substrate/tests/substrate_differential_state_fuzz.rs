@@ -31,10 +31,10 @@ use node_substrate::{
     GroupId, HistorySealV1, InlinePayload, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS,
     MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret,
     RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionRef, Role, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch,
-    SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WritePolicy, derive_history_seal_root, derive_parents_digest,
-    derive_phase_secret_commit, seal_sharded_key_distribution,
+    RetentionRef, Role, SealChunkCoord, SealChunkCount, SignedRecordV1, SubkeyClaimV1,
+    TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WritePolicy, derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
 };
 
 #[expect(
@@ -419,8 +419,7 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                     };
                     let oid = spec_final.derive_object_id(dom_id);
                     let pt =
-                        RecordPlaintextV1::genesis(StorageEpoch(1), spec_final, init_payload, refs)
-                            .expect("pt");
+                        RecordPlaintextV1::genesis(spec_final, init_payload, refs).expect("pt");
                     let mut enc_n = [0u8; 24];
                     rng.fill_bytes(&mut enc_n);
                     let rec = SignedRecordV1::seal_and_sign(
@@ -479,7 +478,6 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                         }),
                     };
                     let pt = RecordPlaintextV1::append(
-                        StorageEpoch(1),
                         subkey,
                         RecordPayloadV1::External(blob.clone()),
                         BoundedCanonicalSet::singleton(RetentionRef::Blob(blob)).expect("ref"),
@@ -921,8 +919,7 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
             policy_phase: c0,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
-            .expect("pt"),
+        &RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("pt"),
         &c_sec0,
         ObjectNonce::from_bytes([1; 24]),
         &member_d,
@@ -937,7 +934,6 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
             parents: BoundedCanonicalSet::singleton(r_gen.record_id()).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::Inline(InlinePayload::new(b"mid".to_vec()).expect("p")),
             BoundedCanonicalSet::empty(),
@@ -957,7 +953,6 @@ fn managed_child_parent_sovereignty_cascade_and_pending_seal_eviction() {
             parents: BoundedCanonicalSet::singleton(r_mid.record_id()).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::Inline(InlinePayload::new(b"leaf".to_vec()).expect("p")),
             BoundedCanonicalSet::empty(),
@@ -1208,8 +1203,7 @@ fn parent_preemption_refresh_atomically_evicts_managed_child_records_across_rebo
             policy_phase: c1,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
-            .expect("pt"),
+        &RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("pt"),
         &c_sec,
         ObjectNonce::from_bytes([0xE7; 24]),
         &mgr_d,

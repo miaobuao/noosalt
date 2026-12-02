@@ -46,7 +46,7 @@ pub use ids::{
     ChunkFingerprint, ContentHash, DeviceId, DeviceRef, DomainControlId, Ed25519Signature,
     Ed25519VerifyingId, EndpointId, GroupId, HpkePublicKey, IdentityProfileId, InvitationId,
     ObjectId, ObjectNonce, OperationId, PairingCeremonyId, ProtocolProfileId, RecordId,
-    RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId,
+    RecoveryCardId, RecoveryPublicKey, SpaceId, SubkeyId, TopicId, TypeId, UserId,
 };
 pub use reconcile::{
     MAX_RECONCILE_IDS_PER_RANGE, MAX_RECONCILE_OFFER_IDS_PER_STEP, MAX_RECONCILE_RANGES_PER_FRAME,

@@ -327,7 +327,6 @@ async fn export_append_log(
             let line_obj = serde_json::json!({
                 "subkey_id_hex": ev.subkey_id_hex,
                 "author_user_hex": ev.author_user_hex,
-                "storage_epoch": ev.storage_epoch,
                 "latest_causal_height": ev.latest_causal_height,
                 "latest_record_hex": ev.latest_record_hex,
                 "redacted": ev.is_redacted(),

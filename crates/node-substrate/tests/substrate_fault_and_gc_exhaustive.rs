@@ -22,8 +22,8 @@ use node_substrate::{
     DomainControlRecordV1, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, KernelError,
     LocalNode, MAX_RETENTION_PIN_CHUNKS, NodeError, ObjectFlags, ObjectGenesisV1, ObjectLease,
     ObjectNonce, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionPinRequest, RetentionRef, SignedRecordV1, StorageEpoch, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WireValue, WritePolicy,
 };
 
 /// Deterministic synchronous executor for `LocalNode` futures (which only use in-memory
@@ -153,7 +153,6 @@ fn make_external_genesis_record(h: &TestHarness, tag: u8) -> (SignedRecordV1, Bl
     };
     let oid = spec.derive_object_id(h.dom_id);
     let pt = RecordPlaintextV1::genesis(
-        StorageEpoch(1),
         spec,
         Some(payload),
         BoundedCanonicalSet::singleton(RetentionRef::Blob(blob)).expect("ref"),
@@ -691,8 +690,7 @@ fn pending_deps_isolated_per_domain_and_cleared_on_register_phase_secret() {
             policy_phase: stalled_phase,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(StorageEpoch(1), spec, None, BoundedCanonicalSet::empty())
-            .expect("pt"),
+        &RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("pt"),
         &stalled_secret,
         ObjectNonce::from_bytes([0x8C; 24]),
         &h.device,

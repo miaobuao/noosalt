@@ -505,7 +505,6 @@ impl VfsBackend for MemoryBackend {
                 subkey_nonce_hex: nonce_hex.clone(),
                 subkey_id_hex: nonce_hex.clone(),
                 author_user_hex: "00".repeat(32),
-                storage_epoch: 0,
                 latest_causal_height: seq,
                 latest_record_hex: nonce_hex.clone(),
                 active_record_hexes: vec![nonce_hex],

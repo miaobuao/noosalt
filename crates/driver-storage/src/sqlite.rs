@@ -21,8 +21,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use node_substrate::hal::{
     BlobChunkId, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp, PageCursor,
-    RawStorePort, STORAGE_VERSION_V1, StorageGateAction, evaluate_numeric_storage_gate,
-    storage_gate_error_to_hal,
+    RawStorePort, STORAGE_VERSION_V1, ScanDirection, StorageGateAction,
+    evaluate_numeric_storage_gate, storage_gate_error_to_hal,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -595,10 +595,11 @@ impl RawStorePort for SqliteRawStore {
         })
     }
 
-    fn scan_range(
+    fn scan_range_dir(
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        direction: ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
@@ -613,86 +614,169 @@ impl RawStorePort for SqliteRawStore {
             let upper = prefix_upper_bound(&range.prefix);
 
             let mut entries: Vec<(Vec<u8>, Bytes)> = Vec::new();
-            match (&cursor, &upper) {
-                (Some(cur), Some(hi)) => {
-                    let mut stmt = guard
-                        .conn
-                        .prepare(
-                            "SELECT key, value FROM kv_store
-                             WHERE ns_kind = ?1 AND ns_bucket = ?2
-                               AND key >= ?3 AND key > ?4 AND key < ?5
-                             ORDER BY key ASC LIMIT ?6",
-                        )
-                        .map_err(map_sql_err)?;
-                    let rows = stmt
-                        .query_map(params![k, b, range.prefix, cur.0, hi, fetch_limit], |row| {
-                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                        })
-                        .map_err(map_sql_err)?;
-                    for r in rows {
-                        let (rk, rv) = r.map_err(map_sql_err)?;
-                        entries.push((rk, Bytes::from(rv)));
+            match direction {
+                ScanDirection::Forward => match (&cursor, &upper) {
+                    (Some(cur), Some(hi)) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key > ?4 AND key < ?5
+                                 ORDER BY key ASC LIMIT ?6",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, cur.0, hi, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
                     }
-                }
-                (Some(cur), None) => {
-                    let mut stmt = guard
-                        .conn
-                        .prepare(
-                            "SELECT key, value FROM kv_store
-                             WHERE ns_kind = ?1 AND ns_bucket = ?2
-                               AND key >= ?3 AND key > ?4
-                             ORDER BY key ASC LIMIT ?5",
-                        )
-                        .map_err(map_sql_err)?;
-                    let rows = stmt
-                        .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
-                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                        })
-                        .map_err(map_sql_err)?;
-                    for r in rows {
-                        let (rk, rv) = r.map_err(map_sql_err)?;
-                        entries.push((rk, Bytes::from(rv)));
+                    (Some(cur), None) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key > ?4
+                                 ORDER BY key ASC LIMIT ?5",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
                     }
-                }
-                (None, Some(hi)) => {
-                    let mut stmt = guard
-                        .conn
-                        .prepare(
-                            "SELECT key, value FROM kv_store
-                             WHERE ns_kind = ?1 AND ns_bucket = ?2
-                               AND key >= ?3 AND key < ?4
-                             ORDER BY key ASC LIMIT ?5",
-                        )
-                        .map_err(map_sql_err)?;
-                    let rows = stmt
-                        .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
-                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                        })
-                        .map_err(map_sql_err)?;
-                    for r in rows {
-                        let (rk, rv) = r.map_err(map_sql_err)?;
-                        entries.push((rk, Bytes::from(rv)));
+                    (None, Some(hi)) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key < ?4
+                                 ORDER BY key ASC LIMIT ?5",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
                     }
-                }
-                (None, None) => {
-                    let mut stmt = guard
-                        .conn
-                        .prepare(
-                            "SELECT key, value FROM kv_store
-                             WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
-                             ORDER BY key ASC LIMIT ?4",
-                        )
-                        .map_err(map_sql_err)?;
-                    let rows = stmt
-                        .query_map(params![k, b, range.prefix, fetch_limit], |row| {
-                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                        })
-                        .map_err(map_sql_err)?;
-                    for r in rows {
-                        let (rk, rv) = r.map_err(map_sql_err)?;
-                        entries.push((rk, Bytes::from(rv)));
+                    (None, None) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
+                                 ORDER BY key ASC LIMIT ?4",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
                     }
-                }
+                },
+                ScanDirection::Backward => match (&cursor, &upper) {
+                    (Some(cur), Some(hi)) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key < ?4 AND key < ?5
+                                 ORDER BY key DESC LIMIT ?6",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, cur.0, hi, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
+                    }
+                    (Some(cur), None) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key < ?4
+                                 ORDER BY key DESC LIMIT ?5",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, cur.0, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
+                    }
+                    (None, Some(hi)) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2
+                                   AND key >= ?3 AND key < ?4
+                                 ORDER BY key DESC LIMIT ?5",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, hi, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
+                    }
+                    (None, None) => {
+                        let mut stmt = guard
+                            .conn
+                            .prepare(
+                                "SELECT key, value FROM kv_store
+                                 WHERE ns_kind = ?1 AND ns_bucket = ?2 AND key >= ?3
+                                 ORDER BY key DESC LIMIT ?4",
+                            )
+                            .map_err(map_sql_err)?;
+                        let rows = stmt
+                            .query_map(params![k, b, range.prefix, fetch_limit], |row| {
+                                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for r in rows {
+                            let (rk, rv) = r.map_err(map_sql_err)?;
+                            entries.push((rk, Bytes::from(rv)));
+                        }
+                    }
+                },
             }
 
             let has_more = entries.len() > lim;
@@ -1233,5 +1317,111 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_scan_range_backward_pagination_and_boundaries() {
+        let store = SqliteRawStore::open_in_memory().expect("mem sqlite");
+        let ns = KvNamespace::Kernel(21);
+        let mut ops = Vec::new();
+        // Normal prefix, 0xFF edge prefix, and sibling prefixes.
+        for i in 0u8..12 {
+            ops.push(KvWriteOp::Put {
+                ns,
+                key: vec![0xAA, i],
+                value: Bytes::from(vec![i]),
+            });
+            ops.push(KvWriteOp::Put {
+                ns,
+                key: vec![0xFF, i],
+                value: Bytes::from(vec![100 + i]),
+            });
+        }
+        ops.push(KvWriteOp::Put {
+            ns,
+            key: vec![0xAB, 0x00],
+            value: Bytes::from_static(b"after"),
+        });
+        store.commit_batch(ops).await.expect("commit");
+
+        for prefix in [vec![0xAA], vec![0xFF], Vec::new()] {
+            let mut fwd = Vec::new();
+            let mut cur = None;
+            loop {
+                let page = store
+                    .scan_range_dir(
+                        ns,
+                        KeyRange {
+                            prefix: prefix.clone(),
+                        },
+                        ScanDirection::Forward,
+                        cur,
+                        NonZeroU32::new(3).expect("nz"),
+                    )
+                    .await
+                    .expect("fwd");
+                let (items, next) = page.into_parts();
+                fwd.extend(items);
+                match next {
+                    Some(c) => cur = Some(c),
+                    None => break,
+                }
+            }
+
+            let mut bwd = Vec::new();
+            let mut cur = None;
+            loop {
+                let page = store
+                    .scan_range_dir(
+                        ns,
+                        KeyRange {
+                            prefix: prefix.clone(),
+                        },
+                        ScanDirection::Backward,
+                        cur,
+                        NonZeroU32::new(3).expect("nz"),
+                    )
+                    .await
+                    .expect("bwd");
+                let (items, next) = page.into_parts();
+                bwd.extend(items);
+                match next {
+                    Some(c) => cur = Some(c),
+                    None => break,
+                }
+            }
+            bwd.reverse();
+            assert_eq!(bwd, fwd, "backward pagination must exactly reverse forward");
+        }
+
+        // Cursor <= prefix MUST return empty page cleanly.
+        let empty = store
+            .scan_range_dir(
+                ns,
+                KeyRange { prefix: vec![0xAA] },
+                ScanDirection::Backward,
+                Some(PageCursor(vec![0xAA])),
+                NonZeroU32::new(4).expect("nz"),
+            )
+            .await
+            .expect("empty");
+        assert!(empty.entries().is_empty());
+        assert!(empty.next_cursor().is_none());
+
+        // Cursor beyond prefix upper bound MUST still stay clamped within prefix.
+        let clamped = store
+            .scan_range_dir(
+                ns,
+                KeyRange { prefix: vec![0xAA] },
+                ScanDirection::Backward,
+                Some(PageCursor(vec![0xFF, 0xFF])),
+                NonZeroU32::new(20).expect("nz"),
+            )
+            .await
+            .expect("clamped");
+        assert_eq!(clamped.entries().len(), 12);
+        assert_eq!(clamped.entries()[0].0, vec![0xAA, 11]);
+        assert_eq!(clamped.entries()[11].0, vec![0xAA, 0]);
+        assert!(clamped.next_cursor().is_none());
     }
 }

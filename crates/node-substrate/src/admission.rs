@@ -3,6 +3,7 @@
 //! normalized ACID KV rows (`RawStorePort`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 
 use bytes::Bytes;
 use replica_kernel::{
@@ -11,27 +12,28 @@ use replica_kernel::{
     DomainControlRecordV1, DomainState, JoinGrantSpec, KernelError, LocalWorkEntry,
     MAX_MERGEABLE_PARENTS, ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadCoreV1, ObjectId,
     PhaseSecret, RecordAdmissionState, RecordId, RecordMetaV1, RefScope, RetentionRef, Role,
-    SignedRecordV1, UserControlOp, UserControlRecordV1, UserId, WireValue,
+    SignedRecordV1, SubkeyId, UserControlOp, UserControlRecordV1, UserId, WireValue,
     certified_replay_prefix_ids, open_manifest_branch, plan_object_eviction, validate_phase_secret,
     verify_and_plan_accept,
 };
 use tokio::sync::oneshot;
 
-use crate::hal::{HalError, KvWriteOp};
+use crate::hal::{HalError, KeyRange, KvWriteOp, ScanDirection};
 use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
 use crate::local_kv::FabricKvOp;
 use crate::store_schema::{
     MAX_COALESCED_ADMIT_BATCH, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_LOCAL_WORKS,
     NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS,
-    NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_HEIGHT_INDEX,
-    NS_RECORD_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_TREE_BLOB_OWNERS, NS_USERS,
-    StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key, compute_object_genesis_mac,
-    compute_object_tip_mac, decode_u64_meta, domain_control_key, encode_local_work,
-    encode_u64_meta, object_active_ref_key, object_head_key, parse_phase_record_key,
-    pending_manifest_key, phase_record_key, phase_record_prefix, phase_secret_key,
-    record_height_index_key, record_index_key, record_object_prefix, record_row_key,
-    seal_active_refs_row, seal_object_head_row, seal_pending_manifest_row, seal_phase_secret_row,
-    tree_blob_owner_key, unseal_active_refs_row, user_control_key,
+    NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS, NS_RECORD_INDEX,
+    NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_SCOPE_ORIGIN_INDEX,
+    NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1, blob_refcount_key,
+    compute_object_genesis_mac, compute_object_tip_mac, decode_u64_meta, domain_control_key,
+    encode_local_work, encode_scope_origin_value, encode_u64_meta, object_active_ref_key,
+    object_head_key, parse_phase_record_key, parse_record_scope_index_key, pending_manifest_key,
+    phase_record_key, phase_record_prefix, phase_secret_key, record_index_key,
+    record_object_prefix, record_row_key, record_scope_index_key, record_scope_prefix,
+    scope_origin_index_key, seal_active_refs_row, seal_object_head_row, seal_pending_manifest_row,
+    seal_phase_secret_row, tree_blob_owner_key, unseal_active_refs_row, user_control_key,
 };
 
 pub(crate) struct QueuedAdmitItem {
@@ -635,8 +637,14 @@ impl LocalNode {
                         key: phase_record_key(domain_id, meta.policy_phase, obj_id, rid),
                     });
                     kv_ops.push(KvWriteOp::Delete {
-                        ns: NS_RECORD_HEIGHT_INDEX,
-                        key: record_height_index_key(domain_id, obj_id, meta.causal_height, rid),
+                        ns: NS_RECORD_SCOPE_INDEX,
+                        key: record_scope_index_key(
+                            domain_id,
+                            obj_id,
+                            meta.scope,
+                            meta.causal_height,
+                            rid,
+                        ),
                     });
                 }
                 kv_ops.push(KvWriteOp::Put {
@@ -644,6 +652,49 @@ impl LocalNode {
                     key: rid.as_bytes().to_vec(),
                     value: Bytes::from_static(&[1]),
                 });
+            }
+
+            let mut old_subkey_origins: BTreeMap<SubkeyId, (u64, RecordId)> = BTreeMap::new();
+            let mut new_subkey_origins: BTreeMap<SubkeyId, (u64, RecordId)> = BTreeMap::new();
+            for (&rid, meta) in &all_metas {
+                if let RefScope::Subkey(sid) = meta.scope {
+                    let origin = (meta.causal_height, rid);
+                    old_subkey_origins
+                        .entry(sid)
+                        .and_modify(|cur| {
+                            if origin < *cur {
+                                *cur = origin;
+                            }
+                        })
+                        .or_insert(origin);
+                    if !evict.evicted_record_ids.contains(&rid) {
+                        new_subkey_origins
+                            .entry(sid)
+                            .and_modify(|cur| {
+                                if origin < *cur {
+                                    *cur = origin;
+                                }
+                            })
+                            .or_insert(origin);
+                    }
+                }
+            }
+            for (sid, old_origin) in &old_subkey_origins {
+                if new_subkey_origins.get(sid) != Some(old_origin) {
+                    kv_ops.push(KvWriteOp::Delete {
+                        ns: NS_SCOPE_ORIGIN_INDEX,
+                        key: scope_origin_index_key(domain_id, obj_id, old_origin.0, old_origin.1),
+                    });
+                    if let Some(&(new_h, new_rid)) = new_subkey_origins.get(sid) {
+                        kv_ops.push(KvWriteOp::Put {
+                            ns: NS_SCOPE_ORIGIN_INDEX,
+                            key: scope_origin_index_key(domain_id, obj_id, new_h, new_rid),
+                            value: encode_scope_origin_value(
+                                master_key, store_id, domain_id, obj_id, new_h, new_rid, *sid,
+                            ),
+                        });
+                    }
+                }
             }
 
             match evict.updated_head {
@@ -1663,15 +1714,56 @@ impl LocalNode {
                     value: Bytes::copy_from_slice(object_id.as_bytes()),
                 });
                 overlay.kv_ops.push(KvWriteOp::Put {
-                    ns: NS_RECORD_HEIGHT_INDEX,
-                    key: record_height_index_key(
+                    ns: NS_RECORD_SCOPE_INDEX,
+                    key: record_scope_index_key(
                         domain_id,
                         object_id,
+                        scope,
                         delta.meta.causal_height,
                         rid,
                     ),
                     value: Bytes::new(),
                 });
+                if let RefScope::Subkey(sid) = scope {
+                    let origin_key = (domain_id, object_id, sid);
+                    let entry = match overlay.scope_origins.entry(origin_key) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let first_page = self
+                                .store
+                                .scan_range_dir(
+                                    NS_RECORD_SCOPE_INDEX,
+                                    KeyRange {
+                                        prefix: record_scope_prefix(domain_id, object_id, scope),
+                                    },
+                                    ScanDirection::Forward,
+                                    None,
+                                    NonZeroU32::MIN,
+                                )
+                                .await?;
+                            let persisted = match first_page.entries().first() {
+                                Some((k, _)) => {
+                                    let (d, o, sc, h, r) = parse_record_scope_index_key(k)?;
+                                    if d != domain_id || o != object_id || sc != scope {
+                                        return Err(NodeError::Hal(HalError::Corrupt(
+                                            "corrupt record scope index prefix binding".into(),
+                                        )));
+                                    }
+                                    Some((h, r))
+                                }
+                                None => None,
+                            };
+                            e.insert(ScopeOriginEntry {
+                                persisted,
+                                staged: persisted,
+                            })
+                        }
+                    };
+                    let candidate = (delta.meta.causal_height, rid);
+                    if entry.staged.is_none_or(|cur| candidate < cur) {
+                        entry.staged = Some(candidate);
+                    }
+                }
 
                 if let Some(gid) = delta.genesis_added {
                     overlay.genesis_added.insert((domain_id, object_id, gid));
@@ -1796,6 +1888,26 @@ impl LocalNode {
                     overlay.kv_ops.push(KvWriteOp::Delete {
                         ns: NS_OBJECT_ACTIVE_REFS,
                         key,
+                    });
+                }
+            }
+        }
+
+        for ((dom, obj, sid), entry) in overlay.scope_origins {
+            if entry.persisted != entry.staged {
+                if let Some((old_h, old_rid)) = entry.persisted {
+                    overlay.kv_ops.push(KvWriteOp::Delete {
+                        ns: NS_SCOPE_ORIGIN_INDEX,
+                        key: scope_origin_index_key(dom, obj, old_h, old_rid),
+                    });
+                }
+                if let Some((new_h, new_rid)) = entry.staged {
+                    overlay.kv_ops.push(KvWriteOp::Put {
+                        ns: NS_SCOPE_ORIGIN_INDEX,
+                        key: scope_origin_index_key(dom, obj, new_h, new_rid),
+                        value: encode_scope_origin_value(
+                            master_key, store_id, dom, obj, new_h, new_rid, sid,
+                        ),
                     });
                 }
             }
@@ -2096,6 +2208,11 @@ impl LocalNode {
     }
 }
 
+struct ScopeOriginEntry {
+    persisted: Option<(u64, RecordId)>,
+    staged: Option<(u64, RecordId)>,
+}
+
 #[derive(Default)]
 struct BatchOverlay {
     cores: BTreeMap<(AccessDomainId, ObjectId), ObjectHeadCoreV1>,
@@ -2103,6 +2220,7 @@ struct BatchOverlay {
     tips: BTreeMap<(AccessDomainId, ObjectId, RecordId), bool>,
     active_refs:
         BTreeMap<(AccessDomainId, ObjectId, RefScope, RecordId), Option<Vec<RetentionRef>>>,
+    scope_origins: BTreeMap<(AccessDomainId, ObjectId, SubkeyId), ScopeOriginEntry>,
     tree_roots_by_chunk: BTreeMap<(AccessDomainId, BlobChunkId), ManifestBranchRef>,
     record_metas: BTreeMap<(AccessDomainId, ObjectId, RecordId), RecordMetaV1>,
     record_states: BTreeMap<RecordId, (RecordAdmissionState, Option<RefScope>)>,

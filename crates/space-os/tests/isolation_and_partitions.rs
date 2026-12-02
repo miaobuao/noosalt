@@ -1451,6 +1451,69 @@ async fn two_root_cryptographic_isolation_offline_mkdir_convergence_and_space_bi
     assert!(final_bodies.contains(b"edited-alice".as_slice()));
     assert!(final_bodies.contains(b"edited-bob".as_slice()));
     assert!(final_bodies.contains(b"post-sync-from-carol".as_slice()));
+
+    // Verify k-way incremental pagination (`limit = 1`) in BOTH Forward and Backward directions
+    // across concurrent offline sibling logs converges identically to the full merged order.
+    for (name, backend) in [
+        ("alice", &alice_backend),
+        ("bob", &bob_backend),
+        ("carol", &carol_backend),
+    ] {
+        let mut fwd_events = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let page = backend
+                .read_log(
+                    &msg_log,
+                    cursor.as_deref(),
+                    1,
+                    space_vfs::VfsLogReadDirection::Forward,
+                )
+                .await
+                .expect("forward sibling page");
+            fwd_events.extend(page.events);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(
+            cursor.is_none(),
+            "{name}: forward sibling pagination must terminate"
+        );
+        assert_eq!(
+            fwd_events, final_alice.events,
+            "{name}: forward limit=1 sibling pagination must match full order"
+        );
+
+        let mut bwd_events = Vec::new();
+        let mut bwd_cursor: Option<String> = None;
+        for _ in 0..10 {
+            let page = backend
+                .read_log(
+                    &msg_log,
+                    bwd_cursor.as_deref(),
+                    1,
+                    space_vfs::VfsLogReadDirection::Backward,
+                )
+                .await
+                .expect("backward sibling page");
+            bwd_events.extend(page.events);
+            bwd_cursor = page.next_cursor;
+            if bwd_cursor.is_none() {
+                break;
+            }
+        }
+        assert!(
+            bwd_cursor.is_none(),
+            "{name}: backward sibling pagination must terminate"
+        );
+        bwd_events.reverse();
+        assert_eq!(
+            bwd_events, final_alice.events,
+            "{name}: backward limit=1 sibling pagination reversed must match full order"
+        );
+    }
 }
 
 /// Verifies strict package.json validation rules and permission-set expansion blocking

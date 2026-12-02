@@ -2118,19 +2118,19 @@ export const CODE_SECURITY_MUTATIONS = [
   {
     id: 'projector-log-edit-impersonation-bypass',
     layer: 'space-os',
-    invariant: 'project_log MUST reject MutateEvent::Edit from non-owner users to prevent author impersonation',
+    invariant: 'LogSubkeyReducer MUST reject LogPayloadV1::Put from non-owner users to prevent author impersonation',
     file: 'crates/space-os/src/projectors.rs',
-    before: `                if matches!(op, LogMutationOp::Edit(_))
-                    && target_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }`,
-    after: `                if false
-                    && matches!(op, LogMutationOp::Edit(_))
-                    && target_subkey.owner_user != rec.signed.context.author.user
-                {
-                    continue;
-                }`,
+    before: `        if matches!(payload, LogPayloadV1::Put(_))
+            && claim.owner_user != rec.signed.context.author.user
+        {
+            return;
+        }`,
+    after: `        if false
+            && matches!(payload, LogPayloadV1::Put(_))
+            && claim.owner_user != rec.signed.context.author.user
+        {
+            return;
+        }`,
     cargoArgs: [
       'test',
       '-p',

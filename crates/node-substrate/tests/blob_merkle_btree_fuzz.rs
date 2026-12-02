@@ -24,8 +24,8 @@ use node_substrate::{
     MANIFEST_BRANCH_FANOUT, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ManifestBranchNodeV1, ManifestBranchRef, ObjectFlags, ObjectGenesisV1, ObjectNonce,
     PhaseSecret, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1,
-    StorageEpoch, SymmetricKey, TypeId, UserControlOp, UserControlRecordV1, UserIdentity,
-    WireValue, WritePolicy, aead_encrypt, open_manifest_branch, seal_manifest_branch,
+    SymmetricKey, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+    aead_encrypt, open_manifest_branch, seal_manifest_branch,
 };
 use replica_kernel::seal_chunk;
 
@@ -94,14 +94,16 @@ impl RawStorePort for CountingRawStore {
     ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>> {
         self.inner.multi_get(ns, keys)
     }
-    fn scan_range(
+    fn scan_range_dir(
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        direction: node_substrate::ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
-        self.inner.scan_range(ns, range, cursor, limit)
+        self.inner
+            .scan_range_dir(ns, range, direction, cursor, limit)
     }
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {
         self.inner.put_blob_chunk(id, bytes)
@@ -230,8 +232,7 @@ fn make_object_with_blob(
             blob,
         )])
         .expect("refs");
-    let pt = RecordPlaintextV1::genesis(StorageEpoch(1), genesis, Some(payload), refs)
-        .expect("plaintext");
+    let pt = RecordPlaintextV1::genesis(genesis, Some(payload), refs).expect("plaintext");
     SignedRecordV1::seal_and_sign(
         ctx,
         &pt,
@@ -542,12 +543,7 @@ fn manifest_branch_tamper_kind_confusion_no_compression_and_fail_closed_gc() {
         ])
         .expect("refs");
         assert_eq!(
-            RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                no_comp_genesis,
-                Some(no_comp_payload),
-                no_comp_refs,
-            ),
+            RecordPlaintextV1::genesis(no_comp_genesis, Some(no_comp_payload), no_comp_refs,),
             Err(KernelError::CompressionForbiddenForObject)
         );
 

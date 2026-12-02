@@ -13,10 +13,10 @@ use std::sync::Arc;
 use protocol_core::{
     AccessDomainId, AeadBox, BlobChunkId, BoundedCanonicalSet, ContentHash, DecodeError, Decoder,
     DeviceRef, DomainControlId, Ed25519Signature, Encoder, GroupId, ObjectId, ObjectNonce,
-    PhaseSecret, RecordId, SchemaVersion, StorageEpoch, SubkeyId, TypeId, UserId, WireValue,
-    aead_decrypt, aead_encrypt, derive_content_hash, derive_content_hash_wire,
-    derive_object_id_wire, derive_phase_secret_commit, derive_record_aad_wire,
-    derive_record_id_wire, derive_record_sig_msg_wire, derive_subkey_id, verify_ed25519,
+    PhaseSecret, RecordId, SchemaVersion, SubkeyId, TypeId, UserId, WireValue, aead_decrypt,
+    aead_encrypt, derive_content_hash, derive_content_hash_wire, derive_object_id_wire,
+    derive_phase_secret_commit, derive_record_aad_wire, derive_record_id_wire,
+    derive_record_sig_msg_wire, derive_subkey_id, verify_ed25519,
 };
 
 use crate::authority::{DomainState, Role};
@@ -534,7 +534,6 @@ impl WireValue for RecordBodyV1 {
 /// at construction AND wire decode time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordPlaintextV1 {
-    storage_epoch: StorageEpoch,
     subkey: Option<SubkeyClaimV1>,
     content_root: ContentHash,
     body: RecordBodyV1,
@@ -543,7 +542,6 @@ pub struct RecordPlaintextV1 {
 
 impl RecordPlaintextV1 {
     pub fn genesis(
-        storage_epoch: StorageEpoch,
         spec: ObjectGenesisV1,
         initial_payload: Option<RecordPayloadV1>,
         retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
@@ -577,7 +575,6 @@ impl RecordPlaintextV1 {
             retained_refs.as_slice(),
         )?;
         Ok(Self {
-            storage_epoch,
             subkey: None,
             content_root,
             body: RecordBodyV1::Genesis {
@@ -589,7 +586,6 @@ impl RecordPlaintextV1 {
     }
 
     pub fn append(
-        storage_epoch: StorageEpoch,
         subkey: Option<SubkeyClaimV1>,
         payload: RecordPayloadV1,
         retained_refs: BoundedCanonicalSet<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>,
@@ -597,16 +593,11 @@ impl RecordPlaintextV1 {
         let content_root = payload.content_root();
         validate_external_payload_retention(Some(&payload), retained_refs.as_slice())?;
         Ok(Self {
-            storage_epoch,
             subkey,
             content_root,
             body: RecordBodyV1::Append { payload },
             retained_refs,
         })
-    }
-
-    pub const fn storage_epoch(&self) -> StorageEpoch {
-        self.storage_epoch
     }
 
     pub const fn subkey(&self) -> Option<SubkeyClaimV1> {
@@ -634,9 +625,8 @@ impl RecordPlaintextV1 {
 
 impl WireValue for RecordPlaintextV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(5);
         SchemaVersion.encode(encoder);
-        self.storage_epoch.encode(encoder);
         encoder.option(self.subkey.as_ref());
         self.content_root.encode(encoder);
         self.body.encode(encoder);
@@ -644,9 +634,8 @@ impl WireValue for RecordPlaintextV1 {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(5)?;
         SchemaVersion::decode(decoder)?;
-        let storage_epoch = StorageEpoch::decode(decoder)?;
         let subkey: Option<SubkeyClaimV1> = decoder.option()?;
         let content_root = ContentHash::decode(decoder)?;
         let body = RecordBodyV1::decode(decoder)?;
@@ -704,7 +693,6 @@ impl WireValue for RecordPlaintextV1 {
             }
         }
         Ok(Self {
-            storage_epoch,
             subkey,
             content_root,
             body,
@@ -713,8 +701,8 @@ impl WireValue for RecordPlaintextV1 {
     }
 }
 
-/// Authenticated outer plaintext context of a `SignedRecordV1` (strictly free of `storage_epoch`,
-/// `type_id`, or application payload metadata).
+/// Authenticated outer plaintext context of a `SignedRecordV1` (strictly free of `type_id` or
+/// application payload metadata).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordContextV1 {
     pub domain: AccessDomainId,
@@ -2304,13 +2292,8 @@ mod tests {
                 initial_content_root: None,
             };
             let oid = spec.derive_object_id(dom);
-            let pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("pt");
+            let pt =
+                RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("pt");
             let rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain: dom,
@@ -2509,13 +2492,8 @@ mod tests {
                 policy_phase: phase0,
                 parents: BoundedCanonicalSet::empty(),
             },
-            &RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                spec.clone(),
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("pt0"),
+            &RecordPlaintextV1::genesis(spec.clone(), None, BoundedCanonicalSet::empty())
+                .expect("pt0"),
             &sec,
             ObjectNonce::from_bytes([1; 24]),
             &owner_d,
@@ -2530,7 +2508,6 @@ mod tests {
                 parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("p"),
             },
             &RecordPlaintextV1::append(
-                StorageEpoch(1),
                 None,
                 RecordPayloadV1::Inline(InlinePayload::from_slice(b"at-phase1").expect("in")),
                 BoundedCanonicalSet::empty(),
@@ -2551,7 +2528,6 @@ mod tests {
                 parents: BoundedCanonicalSet::singleton(r1.record_id()).expect("p"),
             },
             &RecordPlaintextV1::append(
-                StorageEpoch(1),
                 None,
                 RecordPayloadV1::Inline(InlinePayload::from_slice(b"inverted").expect("in")),
                 BoundedCanonicalSet::empty(),

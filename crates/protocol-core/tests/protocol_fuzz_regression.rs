@@ -8,9 +8,8 @@
 use protocol_core::{
     AeadBox, BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, BoundedCanonicalSet,
     CanonicalSet, ChunkLogicalLen, CoreError, Decoder, Encoder, HpkeBox, HpkeKeyPair,
-    MAX_CHUNK_BYTES, ObjectNonce, SchemaVersion, StorageEpoch, SymmetricKey, TypeId, WireValue,
-    aead_decrypt, aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact, hpke_seal,
-    split_fastcdc,
+    MAX_CHUNK_BYTES, ObjectNonce, SchemaVersion, SymmetricKey, TypeId, WireValue, aead_decrypt,
+    aead_encrypt, compress_blob_chunk, decompress_blob_chunk_exact, hpke_seal, split_fastcdc,
 };
 
 struct SplitMix64(u64);
@@ -205,14 +204,14 @@ fn cbor_primitives_and_canonical_sets_anti_malleability_fuzz() {
         rng.fill_bytes(&mut buf[..len]);
         let slice = &buf[..len];
 
-        if let Ok(set) = CanonicalSet::<StorageEpoch>::from_canonical_bytes(slice) {
+        if let Ok(set) = CanonicalSet::<ChunkLogicalLen>::from_canonical_bytes(slice) {
             assert_eq!(set.to_canonical_bytes().as_slice(), slice);
             let items = set.as_slice();
             for i in 1..items.len() {
                 assert!(items[i - 1] < items[i]);
             }
         }
-        if let Ok(bset) = BoundedCanonicalSet::<StorageEpoch, 4>::from_canonical_bytes(slice) {
+        if let Ok(bset) = BoundedCanonicalSet::<ChunkLogicalLen, 4>::from_canonical_bytes(slice) {
             assert!(bset.len() <= 4);
             assert_eq!(bset.to_canonical_bytes().as_slice(), slice);
         }

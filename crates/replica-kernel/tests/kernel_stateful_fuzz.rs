@@ -19,7 +19,7 @@ use replica_kernel::{
     HistorySealV1, IdentityProfileId, MAX_INLINE_SEAL_RECORDS, MAX_RETAINED_REFS_PER_RECORD,
     MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, OperationId, PhaseSecret,
     RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RecoveryCard, RetentionRef, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp,
+    RecoveryCard, RetentionRef, SignedRecordV1, SubkeyClaimV1, TypeId, UserControlOp,
     UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
     derive_phase_secret_commit, seal_sharded_key_distribution,
 };
@@ -313,13 +313,9 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                             .map(RecordPayloadV1::content_root),
                     };
                     let oid = spec.derive_object_id(dom_id);
-                    let pt = RecordPlaintextV1::genesis(
-                        StorageEpoch(1),
-                        spec.clone(),
-                        initial_payload.clone(),
-                        refs,
-                    )
-                    .expect("pt");
+                    let pt =
+                        RecordPlaintextV1::genesis(spec.clone(), initial_payload.clone(), refs)
+                            .expect("pt");
                     let rec = SignedRecordV1::seal_and_sign(
                         RecordContextV1 {
                             domain: dom_id,
@@ -363,13 +359,8 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                         initial_content_root: None,
                     };
                     let oid = spec.derive_object_id(dom_id);
-                    let pt = RecordPlaintextV1::genesis(
-                        StorageEpoch(1),
-                        spec,
-                        None,
-                        BoundedCanonicalSet::empty(),
-                    )
-                    .expect("pt");
+                    let pt = RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty())
+                        .expect("pt");
                     let rec = SignedRecordV1::seal_and_sign(
                         RecordContextV1 {
                             domain: dom_id,
@@ -429,7 +420,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                     let (blob, cid) = make_chunk_blob(dom_id, next_tag, zstd);
                     stored_chunks.insert(cid);
                     let pt = RecordPlaintextV1::append(
-                        StorageEpoch(1),
                         subkey,
                         RecordPayloadV1::External(blob.clone()),
                         BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(
@@ -473,7 +463,6 @@ fn stateful_kernel_random_operation_sequence_fuzz() {
                         _ => BoundedCanonicalSet::empty(),
                     };
                     let pt = RecordPlaintextV1::genesis(
-                        StorageEpoch(2),
                         obj.spec.clone(),
                         obj.initial_payload.clone(),
                         refs,

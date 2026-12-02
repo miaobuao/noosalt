@@ -1856,7 +1856,7 @@ fn record_plaintext_genesis_write_policy_and_retention_laws() {
     use crate::causal::{
         DagPolicy, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, RecordPlaintextV1,
     };
-    use protocol_core::{BoundedCanonicalSet, ContentHash, ObjectId, StorageEpoch, TypeId, UserId};
+    use protocol_core::{BoundedCanonicalSet, ContentHash, ObjectId, TypeId, UserId};
 
     let dom = AccessDomainId::from_bytes([1; 32]);
     let Ok(type_id) = TypeId::new("a") else {
@@ -1942,7 +1942,7 @@ fn record_plaintext_genesis_write_policy_and_retention_laws() {
         initial_content_root,
     };
 
-    match RecordPlaintextV1::genesis(StorageEpoch(1), spec, initial_payload, retained_refs) {
+    match RecordPlaintextV1::genesis(spec, initial_payload, retained_refs) {
         Ok(pt) => {
             assert!(pt.subkey().is_none());
             assert!(root_matches);

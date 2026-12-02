@@ -9,20 +9,22 @@ use replica_kernel::{
     AccessDomainId, BlobChunkId, CanonicalSet, CipherObjectV1, DeviceId, DeviceRef, DeviceStatus,
     DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState, EndpointId,
     HpkePublicKey, KernelError, KeyShardInclusionProofV1, KeyShardV1, LocalWorkEntry,
-    ManifestBranchNodeV1, ManifestBranchRef, ObjectHeadStateV1, ObjectId, PhaseSecret, RecordId,
-    RecordPlaintextV1, RefScope, Role, SignedRecordV1, UserControlRecordV1, UserId, WireValue,
-    can_user_edit_object, open_manifest_branch,
+    ManifestBranchNodeV1, ManifestBranchRef, ObjectGenesisV1, ObjectHeadStateV1, ObjectId,
+    PhaseSecret, RecordId, RecordPlaintextV1, RefScope, Role, SignedRecordV1, SubkeyId,
+    UserControlRecordV1, UserId, WireValue, can_user_edit_object, open_manifest_branch,
 };
 
-use crate::hal::{HalError, KeyRange, KvWriteOp, PageCursor};
+use crate::hal::{HalError, KeyRange, KvWriteOp, PageCursor, ScanDirection};
 use crate::lifecycle::{CachedObjectHead, LocalNode, MAX_CACHED_TIPS_PER_OBJECT, NodeError};
 use crate::store_schema::{
     NS_BLOB_REFCOUNTS, NS_KEY_SHARDS, NS_OBJECT_TIPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
-    NS_RECORD_HEIGHT_INDEX, NS_RECORD_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_TREE_BLOB_OWNERS,
-    StoredRecordRowV1, blob_refcount_key, decode_key_shard_bundle, encode_key_shard_bundle,
-    key_shard_key, key_shard_prefix, parse_phase_record_key, parse_record_height_index_key,
-    phase_record_prefix, record_height_index_key, record_index_key, record_object_prefix,
-    record_row_key, tree_blob_owner_key, unseal_pending_manifest_row, verify_object_tip_mac,
+    NS_RECORD_INDEX, NS_RECORD_SCOPE_INDEX, NS_RECORDS, NS_REJECTED_RECORDS, NS_SCOPE_ORIGIN_INDEX,
+    NS_TREE_BLOB_OWNERS, StoredRecordRowV1, blob_refcount_key,
+    decode_and_verify_scope_origin_value, decode_key_shard_bundle, encode_key_shard_bundle,
+    key_shard_key, key_shard_prefix, parse_phase_record_key, parse_record_scope_index_key,
+    parse_scope_origin_index_key, phase_record_prefix, record_index_key, record_object_prefix,
+    record_row_key, record_scope_index_key, record_scope_prefix, scope_origin_index_key,
+    tree_blob_owner_key, unseal_pending_manifest_row, verify_object_tip_mac,
 };
 
 /// Bounded pagination limit (`1..=256`, default `64`) for `LocalNode::read_tips`.
@@ -164,6 +166,16 @@ impl Default for ObjectRecordPageLimit {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectHeadSummary {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub genesis: ObjectGenesisV1,
+    pub canonical_genesis_id: RecordId,
+    pub genesis_policy_phase: DomainControlId,
+    pub admitted_count: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ObjectRecordCursor {
     pub causal_height: u64,
@@ -174,8 +186,67 @@ pub struct ObjectRecordCursor {
 pub struct ObjectRecordQuery {
     pub domain: AccessDomainId,
     pub object: ObjectId,
+    pub scope: RefScope,
+    pub direction: ScanDirection,
     pub cursor: Option<ObjectRecordCursor>,
     pub limit: ObjectRecordPageLimit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubkeyOriginSummary {
+    pub subkey_id: SubkeyId,
+    pub origin_causal_height: u64,
+    pub origin_record_id: RecordId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubkeyOriginQuery {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub direction: ScanDirection,
+    pub cursor: Option<ObjectRecordCursor>,
+    pub limit: ObjectRecordPageLimit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubkeyOriginPage {
+    items: Vec<SubkeyOriginSummary>,
+    next_cursor: Option<ObjectRecordCursor>,
+    snapshot_rev: u64,
+}
+
+impl SubkeyOriginPage {
+    pub fn new(items: Vec<SubkeyOriginSummary>, has_more: bool, snapshot_rev: u64) -> Self {
+        let next_cursor = if has_more {
+            items.last().map(|s| ObjectRecordCursor {
+                causal_height: s.origin_causal_height,
+                record_id: s.origin_record_id,
+            })
+        } else {
+            None
+        };
+        Self {
+            items,
+            next_cursor,
+            snapshot_rev,
+        }
+    }
+
+    pub fn items(&self) -> &[SubkeyOriginSummary] {
+        &self.items
+    }
+
+    pub const fn next_cursor(&self) -> Option<ObjectRecordCursor> {
+        self.next_cursor
+    }
+
+    pub const fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
+    }
+
+    pub fn into_parts(self) -> (Vec<SubkeyOriginSummary>, Option<ObjectRecordCursor>, u64) {
+        (self.items, self.next_cursor, self.snapshot_rev)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1213,6 +1284,32 @@ impl LocalNode {
         Ok(out)
     }
 
+    pub async fn object_head_async(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<Option<ObjectHeadSummary>, NodeError> {
+        let Some(core) = self.load_object_core_cached(domain, object).await? else {
+            return Ok(None);
+        };
+        let Some(gen_meta) = self
+            .load_record_meta_cached(domain, object, core.canonical_genesis_id)
+            .await?
+        else {
+            return Err(NodeError::Hal(HalError::Corrupt(
+                "object head references missing canonical genesis record".into(),
+            )));
+        };
+        Ok(Some(ObjectHeadSummary {
+            domain: core.domain,
+            object: core.object,
+            genesis: core.genesis,
+            canonical_genesis_id: core.canonical_genesis_id,
+            genesis_policy_phase: gen_meta.policy_phase,
+            admitted_count: core.admitted_count,
+        }))
+    }
+
     pub async fn query_object_records_async(
         &self,
         query: ObjectRecordQuery,
@@ -1229,11 +1326,12 @@ impl LocalNode {
                 .collect();
             (guard.snapshot_rev, guard.store_id, mk, secrets)
         };
-        let prefix = record_object_prefix(query.domain, query.object);
+        let prefix = record_scope_prefix(query.domain, query.object, query.scope);
         let cursor = query.cursor.map(|cur| {
-            PageCursor(record_height_index_key(
+            PageCursor(record_scope_index_key(
                 query.domain,
                 query.object,
+                query.scope,
                 cur.causal_height,
                 cur.record_id,
             ))
@@ -1241,9 +1339,10 @@ impl LocalNode {
         let page_limit = NonZeroU32::new(u32::from(query.limit.get())).unwrap_or(NonZeroU32::MIN);
         let (entries, next_cursor) = self
             .store
-            .scan_range(
-                NS_RECORD_HEIGHT_INDEX,
+            .scan_range_dir(
+                NS_RECORD_SCOPE_INDEX,
                 KeyRange { prefix },
+                query.direction,
                 cursor,
                 page_limit,
             )
@@ -1261,10 +1360,10 @@ impl LocalNode {
         let mut indexed: Vec<(u64, RecordId)> = Vec::with_capacity(entries.len());
         let mut row_keys: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
         for (key, _) in entries {
-            let (d, o, height, rid) = parse_record_height_index_key(&key)?;
-            if d != query.domain || o != query.object {
+            let (d, o, sc, height, rid) = parse_record_scope_index_key(&key)?;
+            if d != query.domain || o != query.object || sc != query.scope {
                 return Err(NodeError::Hal(HalError::Corrupt(
-                    "corrupt record height index prefix binding".into(),
+                    "corrupt record scope index prefix binding".into(),
                 )));
             }
             indexed.push((height, rid));
@@ -1276,14 +1375,14 @@ impl LocalNode {
         for ((expected_height, rid), raw_opt) in indexed.into_iter().zip(raw_rows) {
             let Some(raw) = raw_opt else {
                 return Err(NodeError::Hal(HalError::Corrupt(
-                    "record height index references missing record row".into(),
+                    "record scope index references missing record row".into(),
                 )));
             };
             let row = StoredRecordRowV1::from_canonical_bytes(&raw).map_err(KernelError::from)?;
             row.verify_authenticated(&master_key, &store_id, query.domain, query.object, rid)?;
-            if row.meta.causal_height != expected_height {
+            if row.meta.causal_height != expected_height || row.meta.scope != query.scope {
                 return Err(NodeError::Hal(HalError::Corrupt(
-                    "record height index causal_height mismatch".into(),
+                    "record scope index metadata mismatch".into(),
                 )));
             }
             let phase = row.signed.context.policy_phase;
@@ -1306,6 +1405,63 @@ impl LocalNode {
             });
         }
         Ok(AdmittedObjectRecordPage::new(items, has_more, snapshot_rev))
+    }
+
+    pub async fn query_subkey_origins_async(
+        &self,
+        query: SubkeyOriginQuery,
+    ) -> Result<SubkeyOriginPage, NodeError> {
+        let (snapshot_rev, store_id, master_key) = {
+            let guard = self.lock_inner()?;
+            let mk = guard.unlocked()?.master_key.clone();
+            (guard.snapshot_rev, guard.store_id, mk)
+        };
+        let prefix = record_object_prefix(query.domain, query.object);
+        let cursor = query.cursor.map(|cur| {
+            PageCursor(scope_origin_index_key(
+                query.domain,
+                query.object,
+                cur.causal_height,
+                cur.record_id,
+            ))
+        });
+        let page_limit = NonZeroU32::new(u32::from(query.limit.get())).unwrap_or(NonZeroU32::MIN);
+        let (entries, next_cursor) = self
+            .store
+            .scan_range_dir(
+                NS_SCOPE_ORIGIN_INDEX,
+                KeyRange { prefix },
+                query.direction,
+                cursor,
+                page_limit,
+            )
+            .await?
+            .into_parts();
+        let has_more = next_cursor.is_some();
+        let mut items = Vec::with_capacity(entries.len());
+        for (key, raw_val) in entries {
+            let (d, o, origin_height, origin_rid) = parse_scope_origin_index_key(&key)?;
+            if d != query.domain || o != query.object {
+                return Err(NodeError::Hal(HalError::Corrupt(
+                    "corrupt scope origin index prefix binding".into(),
+                )));
+            }
+            let subkey_id = decode_and_verify_scope_origin_value(
+                &master_key,
+                &store_id,
+                query.domain,
+                query.object,
+                origin_height,
+                origin_rid,
+                &raw_val,
+            )?;
+            items.push(SubkeyOriginSummary {
+                subkey_id,
+                origin_causal_height: origin_height,
+                origin_record_id: origin_rid,
+            });
+        }
+        Ok(SubkeyOriginPage::new(items, has_more, snapshot_rev))
     }
 
     pub async fn domain_records_async(

@@ -12,12 +12,13 @@ use node_substrate::{
     HistorySealV1, InvitationBundleV1, InvitationId, JoinGrantState,
     KEY_DIST_INLINE_MAX_RECIPIENTS, KernelError, LeaseId, MAX_INLINE_SEAL_RECORDS,
     MAX_RETAINED_REFS_PER_RECORD, NodeLifecycleStatus, NodeStorageAccounting, ObjectGenesisV1,
-    ObjectId, ObjectLease, ObjectRecordQuery, PairingBundleV1, PairingCeremonyId, PhaseSecret,
-    RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RecoveryAssistBundleV1,
-    RetentionRef, Role, RosterPageQuery, SealChunkCoord, SealChunkCount, SpaceId, StorageEpoch,
-    StorageReclaimReport, TipsQuery, TopicScope, UserControlOp, UserControlRecordV1,
-    UserDeviceSummary, UserId, UserIdentity, derive_history_seal_root, derive_parents_digest,
-    derive_phase_secret_commit, seal_sharded_key_distribution,
+    ObjectHeadSummary, ObjectId, ObjectLease, ObjectRecordQuery, PairingBundleV1,
+    PairingCeremonyId, PhaseSecret, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RecordSummaryPage, RecoveryAssistBundleV1, RetentionRef, Role, RosterPageQuery, SealChunkCoord,
+    SealChunkCount, SpaceId, StorageReclaimReport, SubkeyOriginPage, SubkeyOriginQuery, TipsQuery,
+    TopicScope, UserControlOp, UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
+    derive_history_seal_root, derive_parents_digest, derive_phase_secret_commit,
+    seal_sharded_key_distribution,
 };
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
@@ -857,9 +858,7 @@ impl FabricDataPlane for FabricNode {
     ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>> {
         Box::pin(async move {
             let object_id = spec.derive_object_id(domain);
-            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
-            let plaintext =
-                RecordPlaintextV1::genesis(storage_epoch, spec, initial, retained_refs)?;
+            let plaintext = RecordPlaintextV1::genesis(spec, initial, retained_refs)?;
             let obj_lease_id = self.node.acquire_object_lease(ObjectLease {
                 objects: [(domain, object_id)].into_iter().collect(),
                 chunks: BTreeSet::new(),
@@ -899,16 +898,18 @@ impl FabricDataPlane for FabricNode {
         req: AppendRecordRequest,
     ) -> FabricFuture<'_, Result<RecordId, FabricError>> {
         Box::pin(async move {
-            let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
-            let plaintext = RecordPlaintextV1::append(
-                storage_epoch,
-                req.subkey,
-                req.payload,
-                req.retained_refs,
-            )?;
+            let plaintext = RecordPlaintextV1::append(req.subkey, req.payload, req.retained_refs)?;
             self.commit_local_record(req.domain, req.object, req.parents, plaintext)
                 .await
         })
+    }
+
+    fn get_object_head(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> FabricFuture<'_, Result<Option<ObjectHeadSummary>, FabricError>> {
+        Box::pin(async move { Ok(self.node.object_head_async(domain, object).await?) })
     }
 
     fn read_tips(
@@ -954,6 +955,33 @@ impl FabricDataPlane for FabricNode {
                 })
                 .collect();
             Ok(ObjectRecordPage::new(opened, next_cursor, snapshot_rev))
+        })
+    }
+
+    fn query_subkey_origins(
+        &self,
+        query: SubkeyOriginQuery,
+    ) -> FabricFuture<'_, Result<SubkeyOriginPage, FabricError>> {
+        Box::pin(async move { Ok(self.node.query_subkey_origins_async(query).await?) })
+    }
+
+    fn list_object_records(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
+        Box::pin(async move {
+            let items = self.node.object_records_async(domain, object).await?;
+            Ok(items
+                .into_iter()
+                .map(|r| OpenedRecord {
+                    record_id: r.record_id,
+                    signed: r.signed,
+                    plaintext: r.plaintext,
+                    scope: r.scope,
+                    causal_height: r.causal_height,
+                })
+                .collect())
         })
     }
 

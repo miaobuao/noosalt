@@ -16,11 +16,12 @@ use node_substrate::{
     DeviceId, DeviceRef, DomainControlId, DomainControlOp, DomainRosterPage, EndpointId,
     GrantAudience, GrantableRole, InvitationBundleV1, InvitationId, JoinGrantState,
     MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, NodeStorageAccounting, ObjectGenesisV1,
-    ObjectId, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, PairingBundleV1,
+    ObjectHeadSummary, ObjectId, ObjectRecordCursor, ObjectRecordQuery, PairingBundleV1,
     PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
     RecoveryAssistBundleV1, RefScope, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
-    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, TipsQuery, TopicScope,
-    UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
+    SignedRecordV1, SpaceId, StorageReclaimReport, SubkeyClaimV1, SubkeyOriginPage,
+    SubkeyOriginQuery, TipsQuery, TopicScope, UserControlRecordV1, UserDeviceSummary, UserId,
+    UserIdentity,
 };
 use tokio::sync::broadcast;
 
@@ -408,6 +409,11 @@ pub trait FabricDataPlane: Send + Sync {
         &self,
         req: AppendRecordRequest,
     ) -> FabricFuture<'_, Result<RecordId, FabricError>>;
+    fn get_object_head(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> FabricFuture<'_, Result<Option<ObjectHeadSummary>, FabricError>>;
     fn read_tips(
         &self,
         query: TipsQuery,
@@ -421,33 +427,15 @@ pub trait FabricDataPlane: Send + Sync {
         &self,
         query: ObjectRecordQuery,
     ) -> FabricFuture<'_, Result<ObjectRecordPage, FabricError>>;
+    fn query_subkey_origins(
+        &self,
+        query: SubkeyOriginQuery,
+    ) -> FabricFuture<'_, Result<SubkeyOriginPage, FabricError>>;
     fn list_object_records(
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
-        Box::pin(async move {
-            let mut out = Vec::new();
-            let mut cursor = None;
-            loop {
-                let page = self
-                    .query_object_records(ObjectRecordQuery {
-                        domain,
-                        cursor,
-                        object,
-                        limit: ObjectRecordPageLimit::clamped(ObjectRecordPageLimit::MAX),
-                    })
-                    .await?;
-                let (items, next, _) = page.into_parts();
-                out.extend(items);
-                match next {
-                    Some(c) => cursor = Some(c),
-                    None => break,
-                }
-            }
-            Ok(out)
-        })
-    }
+    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>>;
 
     fn can_user_edit_object(
         &self,
