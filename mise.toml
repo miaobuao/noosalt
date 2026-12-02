@@ -138,10 +138,10 @@ run = [
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
 
 [tasks.check-web-storage]
-description = "Run IndexedDB, Web Locks and keyhost durability tests in a real browser (requires WebDriver)"
+description = "Run IndexedDB, OPFS Dedicated Worker, Web Locks, and keyhost durability tests in a real browser (requires WebDriver)"
 run = [
-  "cargo test -p driver-storage --target wasm32-unknown-unknown --locked --lib",
-  "cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p driver-storage --target wasm32-unknown-unknown --locked --test browser_idb_storage --test worker_opfs_blobs",
+  "cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --test browser_web_keyhost",
   "cargo test -p host-wasm --target wasm32-unknown-unknown --locked --lib",
 ]
 

@@ -284,6 +284,18 @@ jobs:
           ! cargo tree -p host-wasm --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked | grep -Eq '\b(bashkit|space-shell|loro)\b'
           node verification/wasm/run-tests.mjs -p driver-keyhost -p driver-storage -p host-wasm -p space-os -p space-shell -p space-shell-wasm -p space-vfs --lib --target wasm32-unknown-unknown --locked
 
+      - name: Run real-browser Web storage (IndexedDB, OPFS Dedicated Worker, Web Locks & Keyhost) tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${CHROMEWEBDRIVER:-}" ] && [ -x "${CHROMEWEBDRIVER}/chromedriver" ]; then
+            export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
+          fi
+          export WASM_BINDGEN_USE_BROWSER=1
+          cargo test -p driver-storage --target wasm32-unknown-unknown --locked --test browser_idb_storage --test worker_opfs_blobs
+          cargo test -p driver-keyhost --target wasm32-unknown-unknown --locked --test browser_web_keyhost
+          cargo test -p host-wasm --target wasm32-unknown-unknown --locked --lib
+
   check-web-browser:
     name: Build Web PWA & Run Playwright E2E Suite
     needs: prepare
