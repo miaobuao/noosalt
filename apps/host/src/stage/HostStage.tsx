@@ -158,7 +158,6 @@ export function HostStage(props: HostStageProps) {
 
   let workbenchPid: number | null = null;
   let wmSeq = 0;
-  let spaceChangeSeq = 0;
   let packagesChangeSeq = 0;
   let disposed = false;
   let sdkJsText = "";
@@ -242,6 +241,31 @@ export function HostStage(props: HostStageProps) {
     return surfacesByPid.get(pid)?.process ?? workersByPid.get(pid)?.process ?? null;
   }
 
+  function collectEventTransferables(payload: Record<string, unknown>): Transferable[] {
+    const seen = new Set<Transferable>();
+    const out: Transferable[] = [];
+    for (const key of Object.keys(payload)) {
+      const val = payload[key];
+      if (val instanceof ArrayBuffer) {
+        if (!seen.has(val)) {
+          seen.add(val);
+          out.push(val);
+        }
+      } else if (val instanceof Uint8Array) {
+        const owned =
+          val.byteOffset === 0 && val.byteLength === val.buffer.byteLength ? val : val.slice();
+        if (owned !== val) {
+          payload[key] = owned;
+        }
+        if (owned.buffer instanceof ArrayBuffer && !seen.has(owned.buffer)) {
+          seen.add(owned.buffer);
+          out.push(owned.buffer);
+        }
+      }
+    }
+    return out;
+  }
+
   function pushEventToPid(pid: number, eventName: string, payload: Record<string, unknown>): void {
     if (disposed) return;
     const surface = surfacesByPid.get(pid);
@@ -252,7 +276,13 @@ export function HostStage(props: HostStageProps) {
       }
       if (surface.port) {
         try {
-          surface.port.postMessage({ type: "spacekernel:event", event: eventName, ...payload });
+          const msg = { type: "spacekernel:event", event: eventName, ...payload };
+          const transfers = collectEventTransferables(msg);
+          if (transfers.length > 0) {
+            surface.port.postMessage(msg, transfers);
+          } else {
+            surface.port.postMessage(msg);
+          }
         } catch {
           // Ignore closed port.
         }
@@ -262,7 +292,13 @@ export function HostStage(props: HostStageProps) {
     const worker = workersByPid.get(pid);
     if (worker?.rpcPort) {
       try {
-        worker.rpcPort.postMessage({ event: eventName, ...payload });
+        const msg = { event: eventName, ...payload };
+        const transfers = collectEventTransferables(msg);
+        if (transfers.length > 0) {
+          worker.rpcPort.postMessage(msg, transfers);
+        } else {
+          worker.rpcPort.postMessage(msg);
+        }
       } catch {
         // Ignore closed worker port.
       }
@@ -754,7 +790,6 @@ export function HostStage(props: HostStageProps) {
 
   async function broadcastSpacesChanged(): Promise<void> {
     const latestSpaces = await props.onSpacesDirty();
-    spaceChangeSeq += 1;
     const wireSpaces = latestSpaces.map((s) => ({
       spaceHex: s.spaceHex,
       name: s.name,
@@ -768,7 +803,6 @@ export function HostStage(props: HostStageProps) {
       if (surface.process.capabilities.includes("srv:connect:kernel.spaces.read@1")) {
         pushEventToPid(surface.pid, "spaces-changed", { spaces: wireSpaces });
       }
-      pushEventToPid(surface.pid, "space-changed", { seq: spaceChangeSeq });
     }
   }
 
@@ -1516,12 +1550,11 @@ export function HostStage(props: HostStageProps) {
 
   function handleWatchBatch(batch: WatchBatch): void {
     if (disposed) return;
-    let spacesNeedRefresh = false;
+    let spacesNeedRefresh = Boolean(batch.lagged);
     for (const ev of batch.events) {
       if (
         ev.kind === "spaceChanged" ||
         ev.kind === "domainConverged" ||
-        ev.kind === "resourceUpdated" ||
         ev.kind === "invitationUpdated"
       ) {
         spacesNeedRefresh = true;
@@ -1529,6 +1562,14 @@ export function HostStage(props: HostStageProps) {
     }
     if (spacesNeedRefresh) {
       void broadcastSpacesChanged();
+    }
+
+    for (const wev of batch.vfsWatchEvents ?? []) {
+      pushEventToPid(wev.pid, "vfs-watch", {
+        watchId: wev.watchId,
+        path: wev.path,
+        lagged: wev.lagged,
+      });
     }
 
     for (const sev of batch.serviceEvents) {
@@ -1547,11 +1588,17 @@ export function HostStage(props: HostStageProps) {
       } else if (srvKind === "srv.cancel") {
         workerPool.endCall(sev.pid);
       }
+      const binary =
+        sev.binaryPayload instanceof Uint8Array
+          ? sev.binaryPayload
+          : sev.binaryPayload
+            ? new Uint8Array(sev.binaryPayload)
+            : null;
       pushEventToPid(sev.pid, "srv-event", {
         connectionId: sev.connectionId,
         serviceId: sev.serviceId,
         data: parsedData,
-        ...(sev.binaryPayload ? { payload: new Uint8Array(sev.binaryPayload) } : {}),
+        ...(binary ? { payload: binary } : {}),
       });
     }
 

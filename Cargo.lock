@@ -5775,7 +5775,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
- "webkit2gtk",
 ]
 
 [[package]]

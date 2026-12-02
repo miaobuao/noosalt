@@ -2258,6 +2258,7 @@ export function useAgentState() {
     let disposed = false;
     let bootPromise: Promise<Kernel> | null = null;
     const unsubs: Array<() => void> = [];
+    const watchAbort = new AbortController();
 
     bootPromise = bootstrapAgentKernel({
       api,
@@ -2523,18 +2524,60 @@ export function useAgentState() {
           .refreshCatalogAndLogos(false)
           .then(() => syncConfigSignals(k)),
       ]);
+      const activeWatches = new Map<string, () => Promise<void>>();
+      const reconcileWatches = (mounts: ReadonlyArray<{ mountPoint: string }>) => {
+        const desired = new Set<string>();
+        for (const m of mounts) {
+          if (m.mountPoint.startsWith("/spaces/") || m.mountPoint.startsWith("/open/")) {
+            desired.add(m.mountPoint);
+          }
+        }
+        for (const [p, unwatch] of Array.from(activeWatches.entries())) {
+          if (!desired.has(p)) {
+            activeWatches.delete(p);
+            void unwatch().catch(() => {});
+          }
+        }
+        for (const watchPath of desired) {
+          if (activeWatches.has(watchPath) || disposed) continue;
+          void api.vfs
+            .watch(
+              watchPath,
+              () => {
+                const curK = kernel();
+                if (curK) {
+                  void curK
+                    .require(TOKENS.threads)
+                    .reconcileFromDisk()
+                    .then(() => refreshThreads(curK));
+                }
+                void scanMountedFilesAndInstructions(curK);
+              },
+              { recursive: true, signal: watchAbort.signal },
+            )
+            .then((unwatch) => {
+              if (disposed || !desired.has(watchPath)) {
+                void unwatch().catch(() => {});
+                return;
+              }
+              activeWatches.set(watchPath, unwatch);
+            })
+            .catch(() => {});
+        }
+      };
+      reconcileWatches(initMeta.mounts);
+      unsubs.push(
+        api.onEnvChange((nextMeta) => {
+          reconcileWatches(nextMeta.mounts);
+        }),
+      );
+      unsubs.push(() => {
+        for (const unwatch of activeWatches.values()) {
+          void unwatch().catch(() => {});
+        }
+        activeWatches.clear();
+      });
     })();
-
-    const offSpace = api.onSpaceChange(() => {
-      const k = kernel();
-      if (k) {
-        void k
-          .require(TOKENS.threads)
-          .reconcileFromDisk()
-          .then(() => refreshThreads(k));
-      }
-      void scanMountedFilesAndInstructions(k);
-    });
 
     const shellResizeObserver =
       typeof ResizeObserver !== "undefined" && shellEl
@@ -2615,7 +2658,7 @@ export function useAgentState() {
 
     onCleanup(() => {
       disposed = true;
-      offSpace();
+      watchAbort.abort();
       for (const u of unsubs) u();
       shellResizeObserver?.disconnect();
       window.removeEventListener("resize", onWinResize);

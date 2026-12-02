@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use peer_fabric::{
-    DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus, SpaceId,
+    AccessDomainId, DeviceRef, FabricDataPlane, FabricEvent, FabricFacade, NodeIdentityStatus,
+    ObjectId, SpaceId,
 };
 
 use super::mappers::map_sync_phase;
@@ -11,7 +12,8 @@ use super::mappers::map_sync_phase;
 use super::tokio_rt;
 use super::{
     NEXT_NODE_ID, NodeEntry, get_node, get_node_event_parts, get_node_service_bus,
-    get_node_streaming, has_recorded_subject, mark_recorded_subject, nodes_map, run_on_runtime,
+    get_node_streaming, get_node_vfs_watches, has_recorded_subject, mark_recorded_subject,
+    nodes_map, run_on_runtime,
 };
 use crate::runtime_services::accounts::{AccountBinding, record_bound_identity};
 use crate::runtime_services::driver::{OpenNodeRequest, platform_driver};
@@ -25,6 +27,8 @@ use crate::runtime_services::service_bus::ServiceBusState;
 use crate::runtime_services::shell::ShellRuntimeState;
 use crate::runtime_services::space_meta::SpaceIconCache;
 use crate::runtime_services::streaming::StreamingSessionRegistry;
+use crate::runtime_services::vfs_watch::VfsWatchRegistry;
+use crate::vfs::SpaceVfsBackend;
 
 pub async fn open_node(
     data_dir: String,
@@ -67,6 +71,7 @@ pub(crate) async fn open_node_with_binding(
                 )),
                 service_bus: Arc::new(ServiceBusState::new()),
                 streaming: Arc::new(StreamingSessionRegistry::new()),
+                vfs_watches: Arc::new(VfsWatchRegistry::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 shell_state: Arc::new(ShellRuntimeState::new()),
                 space_icon_cache: Arc::new(SpaceIconCache::default()),
@@ -105,6 +110,7 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         entry.pairing_poll_cancel.notify_waiters();
         entry.vfs_apps.invalidate_all();
         entry.service_bus.clear();
+        entry.vfs_watches.clear();
         #[cfg(not(target_arch = "wasm32"))]
         entry.shell_state.try_clear();
         entry.streaming.abort_all(entry.fabric.as_ref()).await;
@@ -203,7 +209,7 @@ pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
 
 pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
     run_on_runtime(async move {
-        let (_, _, _, cursor, _) = get_node_event_parts(node_id)?;
+        let (_, _, _, _, cursor, _) = get_node_event_parts(node_id)?;
         Ok(cursor.load(Ordering::Relaxed))
     })
     .await
@@ -298,15 +304,16 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
         return;
     }
     let service_bus = get_node_service_bus(node_id).ok();
+    let vfs_watches = get_node_vfs_watches(node_id).ok();
     let streaming = get_node_streaming(node_id).ok().map(|(_, _, s)| s);
     for pid in updated_pids {
         if let Some(ref sb) = service_bus {
             let dropped = sb.prune_for_pid(pid, pm);
-            crate::runtime_services::service_bus::release_ephemeral_object_subs(
-                fabric.as_ref(),
-                dropped,
-            )
-            .await;
+            crate::runtime_services::service_bus::release_bus_resources(fabric.as_ref(), dropped)
+                .await;
+        }
+        if let Some(ref watches) = vfs_watches {
+            watches.prune_for_pid(pid, pm);
         }
         if let Some(ref st) = streaming
             && let Ok(proc_ref) = pm.process(pid)
@@ -321,12 +328,62 @@ pub(super) async fn refresh_cross_space_mounts_and_prune(
     }
 }
 
+#[derive(Default)]
+struct SpaceMetaObjectTracker {
+    /// Per-domain set of Space metadata objects (`domain_roots`, `/.meta`, `/.meta/info.json`,
+    /// `/.meta/icon.*`). Managed child domains cache an empty set so steady-state non-metadata
+    /// file/log edits resolve in O(1) RAM with zero storage I/O.
+    tracked: BTreeMap<AccessDomainId, BTreeSet<ObjectId>>,
+}
+
+impl SpaceMetaObjectTracker {
+    fn invalidate_domain(&mut self, domain: AccessDomainId) {
+        self.tracked.remove(&domain);
+    }
+
+    async fn refresh_domain(
+        &mut self,
+        data_plane: &Arc<dyn FabricDataPlane>,
+        domain: AccessDomainId,
+    ) {
+        let backend = SpaceVfsBackend::for_domain(Arc::clone(data_plane), domain);
+        let objs = backend.space_metadata_watch_objects().await;
+        self.tracked.insert(domain, objs);
+    }
+
+    async fn record_affects_space_metadata(
+        &mut self,
+        data_plane: &Arc<dyn FabricDataPlane>,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> bool {
+        if !self.tracked.contains_key(&domain) {
+            self.refresh_domain(data_plane, domain).await;
+            return self
+                .tracked
+                .get(&domain)
+                .is_some_and(|set| set.contains(&object));
+        }
+        if !self
+            .tracked
+            .get(&domain)
+            .is_some_and(|set| set.contains(&object))
+        {
+            return false;
+        }
+        self.refresh_domain(data_plane, domain).await;
+        true
+    }
+}
+
 pub fn subscribe_events(
     node_id: u64,
     _cursor: u64,
     mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
 ) -> Result<(), ClientError> {
-    let (fabric, pm, service_bus, cursor_counter, mut close_rx) = get_node_event_parts(node_id)?;
+    let (fabric, pm, service_bus, vfs_watches, cursor_counter, mut close_rx) =
+        get_node_event_parts(node_id)?;
+    let data_plane: Arc<dyn FabricDataPlane> = Arc::clone(&fabric) as Arc<dyn FabricDataPlane>;
     let task_fut = async move {
         if *close_rx.borrow() {
             return;
@@ -334,6 +391,7 @@ pub fn subscribe_events(
         let mut fabric_rx = fabric.watch();
         let mut local_rx = service_bus.subscribe_local_events();
         let mut directive_rx = service_bus.subscribe_directives();
+        let mut space_meta_tracker = SpaceMetaObjectTracker::default();
         loop {
             enum NextPoll {
                 Closed,
@@ -364,6 +422,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives,
+                        vfs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: false,
                         fault: None,
@@ -390,6 +449,7 @@ pub fn subscribe_events(
                         events: Vec::new(),
                         service_events,
                         service_directives: Vec::new(),
+                        vfs_watch_events: Vec::new(),
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: false,
                         fault: None,
@@ -412,29 +472,63 @@ pub fn subscribe_events(
                     }
                     let mut watch_events = Vec::new();
                     let mut service_events = Vec::new();
+                    let mut vfs_watch_seen: BTreeSet<(u64, String)> = BTreeSet::new();
+                    let mut vfs_watch_events = Vec::new();
                     let mut vfs_trigger_domains = BTreeSet::new();
-                    let mut refresh_mounts = false;
                     for fev in &raw_events {
                         let cur = cursor_counter.fetch_add(1, Ordering::Relaxed) + 1;
                         if let Some(we) = map_fabric_event_to_watch(cur, fev) {
                             watch_events.push(we);
                         }
+                        if let FabricEvent::DomainControlUpdated { domain, .. } = fev {
+                            space_meta_tracker.invalidate_domain(*domain);
+                        } else if let FabricEvent::RecordAccepted {
+                            domain,
+                            object,
+                            record_id,
+                        } = fev
+                            && space_meta_tracker
+                                .record_affects_space_metadata(&data_plane, *domain, *object)
+                                .await
+                        {
+                            let d_hex = hex::encode(domain.as_bytes());
+                            watch_events.push(WatchEvent {
+                                cursor: cur,
+                                kind: WatchEventKind::SpaceChanged,
+                                domain_hex: Some(d_hex.clone()),
+                                space_hex: Some(d_hex),
+                                resource_hex: Some(hex::encode(object.as_bytes())),
+                                detail: hex::encode(record_id.as_bytes()),
+                            });
+                        }
+                        // Refresh mounts & prune revoked watches/pubsub/streams IMMEDIATELY
+                        // mid-batch on DomainControlUpdated / InvitationUpdated / LocalRetired
+                        // so subsequent events in the same batch can NEVER leak past a revocation!
                         if matches!(
                             fev,
                             FabricEvent::DomainControlUpdated { .. }
                                 | FabricEvent::InvitationUpdated
+                                | FabricEvent::LocalRetired
                         ) {
-                            refresh_mounts = true;
+                            refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
                         }
+                        let dead_resources = service_bus.reap_dead_pids(&pm);
+                        crate::runtime_services::service_bus::release_bus_resources(
+                            fabric.as_ref(),
+                            dead_resources,
+                        )
+                        .await;
                         if let FabricEvent::RecordAccepted { domain, .. }
                         | FabricEvent::DomainControlUpdated { domain, .. } = fev
                         {
                             vfs_trigger_domains.insert(*domain);
                         }
                         service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
-                    }
-                    if refresh_mounts {
-                        refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                        for vwe in vfs_watches.match_fabric_event(&data_plane, &pm, fev).await {
+                            if vfs_watch_seen.insert((vwe.pid, vwe.watch_id.clone())) {
+                                vfs_watch_events.push(vwe);
+                            }
+                        }
                     }
                     for domain in vfs_trigger_domains {
                         if let Ok(Some(info)) = fabric.domain_info(domain).await
@@ -463,13 +557,17 @@ pub fn subscribe_events(
                             }
                         }
                     }
-                    if watch_events.is_empty() && service_events.is_empty() {
+                    if watch_events.is_empty()
+                        && service_events.is_empty()
+                        && vfs_watch_events.is_empty()
+                    {
                         continue;
                     }
                     let batch = WatchBatch {
                         events: watch_events,
                         service_events,
                         service_directives: Vec::new(),
+                        vfs_watch_events,
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: false,
                         fault: None,
@@ -479,10 +577,14 @@ pub fn subscribe_events(
                     }
                 }
                 NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    space_meta_tracker.tracked.clear();
+                    refresh_cross_space_mounts_and_prune(node_id, &fabric, &pm).await;
+                    let vfs_watch_events = vfs_watches.emit_lagged_for_all_valid(&pm);
                     let batch = WatchBatch {
                         events: Vec::new(),
                         service_events: Vec::new(),
                         service_directives: Vec::new(),
+                        vfs_watch_events,
                         next_cursor: cursor_counter.load(Ordering::Relaxed),
                         lagged: true,
                         fault: None,

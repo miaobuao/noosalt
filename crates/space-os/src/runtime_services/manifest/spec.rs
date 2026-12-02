@@ -93,9 +93,6 @@ pub enum UnitTrigger {
     Timer {
         interval_secs: NonZeroU64,
     },
-    Topic {
-        topic: String,
-    },
 }
 
 // =============================================================================

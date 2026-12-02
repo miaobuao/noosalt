@@ -107,14 +107,6 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
-                "kernel.pubsub.watch@1"
-              ]
-            }
-          },
-          {
-            "id": "srv:connect",
-            "arguments": {
-              "contracts": [
                 "kernel.portal.open@1"
               ]
             }

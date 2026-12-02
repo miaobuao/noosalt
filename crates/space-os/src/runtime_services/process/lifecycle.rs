@@ -25,8 +25,8 @@ use crate::runtime_services::instances::{
 use crate::runtime_services::manifest::{
     CONTRACT_SURFACE_WM, GrantedCapability, KernelContract, PackageRef, UnitKind, UnitSpec,
     UnitSubject, UnitTrigger, VfsGrant, collect_tree_entries, guess_bundle_mime,
-    load_safe_icon_data_url, parse_capability_set, topic_pattern_matches,
-    validate_capability_invariants, validate_event_topic, validate_package_id,
+    load_safe_icon_data_url, parse_capability_set, validate_capability_invariants,
+    validate_package_id,
 };
 use crate::runtime_services::package::{
     ResolvedRunnablePackage, list_installed_unit_sources, ready_personal_space,
@@ -547,7 +547,7 @@ impl ProcessManager {
         workbench_pid: u64,
         instance_id: &str,
         reason: InstanceCloseReason,
-    ) -> Result<Option<(Option<u64>, WmEvent)>, VfsError> {
+    ) -> Result<Option<(Vec<u64>, WmEvent)>, VfsError> {
         let _ = self.ensure_wm(workbench_pid)?;
         let closed = {
             let mut guard = self
@@ -556,14 +556,15 @@ impl ProcessManager {
                 .map_err(|_| VfsError::Backend("instance registry lock poisoned".into()))?;
             guard.close_instance(instance_id, reason)
         };
-        if let Some((Some(pid), _)) = &closed {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort process teardown after instance close"
-            )]
-            let _ = self.kill_process(*pid);
-        }
-        Ok(closed)
+        let Some((maybe_pid, ev)) = closed else {
+            return Ok(None);
+        };
+        let killed = if let Some(pid) = maybe_pid {
+            self.kill_process(pid).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(Some((killed, ev)))
     }
 
     pub fn suspend_instance(&self, instance_id: &str) -> Result<Option<WmEvent>, VfsError> {
@@ -609,7 +610,10 @@ impl ProcessManager {
         Ok(guard.on_surface_hidden(surface_id))
     }
 
-    pub fn report_surface_crashed(&self, pid: u64) -> Result<Option<WmEvent>, VfsError> {
+    pub fn report_surface_crashed(
+        &self,
+        pid: u64,
+    ) -> Result<(Vec<u64>, Option<WmEvent>), VfsError> {
         let is_compositor = self
             .processes
             .read()
@@ -625,10 +629,13 @@ impl ProcessManager {
                 .processes
                 .write()
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
-            if let Some(proc_ref) = map.remove(&pid) {
+            let killed = if let Some(proc_ref) = map.remove(&pid) {
                 proc_ref.namespace.invalidate();
-            }
-            return Ok(None);
+                vec![pid]
+            } else {
+                Vec::new()
+            };
+            return Ok((killed, None));
         }
         // Mark Crashed in InstanceRegistry BEFORE kill_process so InstanceCloseReason::Crashed is preserved.
         let crashed_event = {
@@ -640,12 +647,8 @@ impl ProcessManager {
                 .close_by_pid(pid, InstanceCloseReason::Crashed)
                 .map(|(_, _, ev)| ev)
         };
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort process teardown after recording Crashed instance state"
-        )]
-        let _ = self.kill_process(pid);
-        Ok(crashed_event)
+        let killed = self.kill_process(pid).unwrap_or_default();
+        Ok((killed, crashed_event))
     }
 
     pub fn instance_id_for_pid(&self, pid: u64) -> Option<String> {
@@ -742,18 +745,6 @@ impl ProcessManager {
             }
         }
         Ok(out)
-    }
-
-    pub async fn resolve_matching_topic_triggers(
-        &self,
-        topic: &str,
-    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
-        validate_event_topic(topic, false)?;
-        let all = self.list_unit_triggers().await?;
-        Ok(all
-            .into_iter()
-            .filter(|m| matches!(&m.trigger, UnitTrigger::Topic { topic: pat } if topic_pattern_matches(pat, topic)))
-            .collect())
     }
 
     pub async fn resolve_matching_vfs_triggers(

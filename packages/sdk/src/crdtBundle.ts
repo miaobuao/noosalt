@@ -350,22 +350,42 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
   }
 
   let offPubsub: (() => void) | null = null;
+  let pubsubSubId: string | null = null;
+  let disposed = false;
   if (pubsub) {
     offPubsub = pubsub.onEvent((ev) => {
       if (ev.raw.kind !== "ephemeral") return;
       if (ev.raw.channel !== channel) return;
-      if (ev.raw.class === "EditDelta" && ev.payload.byteLength > 0) {
+      if (ev.raw.path !== opsPath) return;
+      if (pubsubSubId !== null && ev.raw.subId !== pubsubSubId) return;
+      if (ev.raw.mode === "write" && ev.payload.byteLength > 0) {
         try {
           const decoded = codec.decodeDelta(ev.payload);
           for (const fn of deltaListeners) fn(decoded, ev);
         } catch {
           // Ignore malformed advisory ephemeral delta.
         }
-      } else if (ev.raw.class === "Presence") {
+      } else if (ev.raw.mode === "read") {
         for (const fn of presenceListeners) fn(ev.payload, ev);
       }
     });
-    pubsub.call("subscribe", { channel, path: opsPath }).catch(() => {});
+    pubsub
+      .call("subscribe", { channel, path: opsPath })
+      .then((res) => {
+        if (disposed) {
+          if (res?.subId) {
+            pubsub.call("unsubscribe", { subId: res.subId }).catch(() => {});
+          }
+          return;
+        }
+        if (res && typeof res.subId === "string") {
+          pubsubSubId = res.subId;
+        }
+      })
+      .catch(() => {
+        offPubsub?.();
+        offPubsub = null;
+      });
   }
 
   await enqueue(() => reloadUnlocked());
@@ -394,7 +414,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
           pubsub
             .call("publish", {
               channel,
-              class: "EditDelta",
+              mode: "write",
               path: opsPath,
               payload: encoded.slice(),
             })
@@ -412,7 +432,7 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
       const bytes = typeof payload === "string" ? textEncoder.encode(payload) : payload.slice();
       await pubsub.call(
         "publish",
-        { channel, class: "Presence", path: opsPath, payload: bytes },
+        { channel, mode: "read", path: opsPath, payload: bytes },
         opts,
       );
     },
@@ -425,10 +445,13 @@ export async function openCrdtBundle<TState, TDelta, TSnapshot = TState>(
       return () => presenceListeners.delete(fn);
     },
     dispose() {
+      disposed = true;
       offPubsub?.();
       offPubsub = null;
-      if (pubsub) {
-        pubsub.call("unsubscribe", { channel }).catch(() => {});
+      if (pubsub && pubsubSubId) {
+        const subId = pubsubSubId;
+        pubsubSubId = null;
+        pubsub.call("unsubscribe", { subId }).catch(() => {});
       }
       deltaListeners.clear();
       presenceListeners.clear();

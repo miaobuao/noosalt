@@ -375,7 +375,7 @@ pub(super) async fn handle_domains_call(
                 .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
             if let Some(domain) = unmounted_domain {
                 let dropped = service_bus.prune_unmounted_domain_for_pid(conn.pid, domain, pm);
-                super::state::release_ephemeral_object_subs(fabric, dropped).await;
+                super::state::release_bus_resources(fabric, dropped).await;
                 if let Ok(proc_ref) = pm.process(conn.pid) {
                     let epoch = proc_ref.namespace.mount_revocation_epoch();
                     streaming

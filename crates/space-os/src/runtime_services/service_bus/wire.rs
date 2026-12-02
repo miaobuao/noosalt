@@ -1,4 +1,4 @@
-use peer_fabric::{DomainInfoSnapshot, EphemeralClass, EphemeralMessage, Role, SpaceId};
+use peer_fabric::{DomainInfoSnapshot, EphemeralClass, EphemeralMessage, Role};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -7,7 +7,7 @@ use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::{ClientError, ClientErrorCode};
 use crate::runtime_services::grants::HandleResourceKind;
 use crate::runtime_services::kernel_services::{DomainHex, UserHex};
-use crate::runtime_services::manifest::{SRV_DOMAINS, SRV_PUBSUB, UnitKind};
+use crate::runtime_services::manifest::{SRV_DOMAINS, SRV_PUBSUB, SRV_STREAM, UnitKind};
 use crate::runtime_services::model::{InboundHandleScopeKind, ServiceCallerIdentity, UnitKindInfo};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +15,7 @@ pub(crate) enum ServiceKind {
     Domains,
     DomainsGovernance,
     Pubsub,
+    Stream,
     Pkg,
     Spaces,
     HostAssets,
@@ -33,9 +34,8 @@ impl ServiceKind {
             | "kernel.domains.read@1"
             | "kernel.domains.all.read@1" => Some(Self::Domains),
             "kernel.domains.governance@1" => Some(Self::DomainsGovernance),
-            SRV_PUBSUB | "kernel.pubsub.watch@1" | "kernel.pubsub.ephemeral@1" => {
-                Some(Self::Pubsub)
-            }
+            SRV_PUBSUB | "kernel.pubsub@1" => Some(Self::Pubsub),
+            SRV_STREAM | "kernel.stream@1" => Some(Self::Stream),
             "kernel.pkg.read@1" | "kernel.pkg.manage@1" => Some(Self::Pkg),
             "kernel.spaces.read@1" => Some(Self::Spaces),
             "kernel.host.assets.read@1" | "kernel.host.assets.write@1" => Some(Self::HostAssets),
@@ -58,8 +58,6 @@ pub(crate) enum ServiceEndpoint {
 pub(crate) struct ServiceConnectionRecord {
     pub connection_id: String,
     pub pid: u64,
-    pub space: SpaceId,
-    pub app_id: String,
     pub endpoint: ServiceEndpoint,
 }
 
@@ -100,21 +98,6 @@ pub(super) struct ReplyHandleWire {
     pub(super) writable: bool,
 }
 
-#[derive(Clone, Copy, Serialize)]
-pub(super) enum EphemeralClassWire {
-    Presence,
-    EditDelta,
-}
-
-impl From<EphemeralClass> for EphemeralClassWire {
-    fn from(class: EphemeralClass) -> Self {
-        match class {
-            EphemeralClass::Presence => Self::Presence,
-            EphemeralClass::EditDelta => Self::EditDelta,
-        }
-    }
-}
-
 #[derive(Serialize)]
 #[serde(tag = "kind")]
 pub(super) enum ServiceBusEventWire<'a> {
@@ -152,35 +135,31 @@ pub(super) enum ServiceBusEventWire<'a> {
     SrvEmit { event: &'a str, data: &'a Value },
     #[serde(rename = "srv.disconnected", rename_all = "camelCase")]
     SrvDisconnected { reason: &'a str },
-    #[serde(rename = "recordAccepted", rename_all = "camelCase")]
-    RecordAccepted {
-        domain_hex: String,
-        object_hex: String,
-        record_hex: String,
-        published_at_ms: u64,
-    },
-    #[serde(rename = "domainUpdated", rename_all = "camelCase")]
-    DomainUpdated {
-        domain_hex: String,
-        control_hex: String,
-        published_at_ms: u64,
-    },
-    #[serde(rename = "domainsChanged", rename_all = "camelCase")]
-    DomainsChanged {
-        parent_domain_hex: String,
-        published_at_ms: u64,
-    },
     #[serde(rename = "ephemeral", rename_all = "camelCase")]
     Ephemeral {
-        domain_hex: String,
+        sub_id: &'a str,
+        path: &'a str,
         channel: &'a str,
-        class: EphemeralClassWire,
-        path: Option<&'a str>,
-        object_hex: Option<String>,
+        mode: &'static str,
         author_user_hex: String,
         author_device_hex: String,
         published_at_ms: u64,
     },
+    #[serde(rename = "stream.incoming", rename_all = "camelCase")]
+    StreamIncoming {
+        listener_id: &'a str,
+        stream_id: &'a str,
+        path: &'a str,
+        channel: &'a str,
+        mode: &'static str,
+        peer_user_hex: String,
+        peer_device_hex: String,
+        peer_endpoint_hex: String,
+    },
+    #[serde(rename = "stream.data", rename_all = "camelCase")]
+    StreamData { stream_id: &'a str },
+    #[serde(rename = "stream.closed", rename_all = "camelCase")]
+    StreamClosed { stream_id: &'a str, reason: &'a str },
 }
 
 pub(super) fn encode_event_wire(wire: &ServiceBusEventWire<'_>) -> String {
@@ -215,13 +194,20 @@ pub(super) fn check_payload_limits(
     Ok(json_len.saturating_add(bin_len))
 }
 
-pub(super) fn format_ephemeral_event_json(msg: &EphemeralMessage, path: Option<&str>) -> String {
+pub(super) fn format_ephemeral_event_json(
+    msg: &EphemeralMessage,
+    sub_id: &str,
+    path: &str,
+) -> String {
+    let mode = match msg.target.class() {
+        EphemeralClass::Presence => "read",
+        EphemeralClass::EditDelta => "write",
+    };
     encode_event_wire(&ServiceBusEventWire::Ephemeral {
-        domain_hex: hex::encode(msg.domain.as_bytes()),
-        channel: msg.channel.as_str(),
-        class: msg.target.class().into(),
+        sub_id,
         path,
-        object_hex: msg.target.object().map(|o| hex::encode(o.as_bytes())),
+        channel: msg.channel.as_str(),
+        mode,
         author_user_hex: hex::encode(msg.author.user.as_bytes()),
         author_device_hex: hex::encode(msg.author.device.as_bytes()),
         published_at_ms: now_epoch_ms(),

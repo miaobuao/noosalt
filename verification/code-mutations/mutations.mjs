@@ -1912,13 +1912,96 @@ export const CODE_SECURITY_MUTATIONS = [
 
   // ==================== space-os ====================
   {
-    id: 'pubsub-watch-parent-mount-bypass',
+    id: 'vfs-watch-anchor-revocation-bypass',
     layer: 'space-os',
-    invariant: 'pubsub.watch includeParent MUST require at least one active mounted space domain',
+    invariant: 'VfsWatchRegistry MUST drop and suppress watch events once the underlying VFS mount generation is revoked',
+    file: 'crates/space-os/src/runtime_services/vfs_watch.rs',
+    before: `                    if !proc_ref.is_anchor_valid(&w.anchor) {
+                        stale_ids.push(w.watch_id);
+                        continue;
+                    }
+
+                    let mut did_match = false;`,
+    after: `                    if false && !proc_ref.is_anchor_valid(&w.anchor) {
+                        stale_ids.push(w.watch_id);
+                        continue;
+                    }
+
+                    let mut did_match = false;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'vfs_watch_enforces_mounts_recursion_lazy_subtree_and_lagged_signals',
+    ],
+  },
+  {
+    id: 'pubsub-anchor-revocation-bypass',
+    layer: 'space-os',
+    invariant: 'Path-anchored kernel.pubsub@1 dispatch MUST halt immediately when the bound mount generation is revoked',
+    file: 'crates/space-os/src/runtime_services/service_bus/state.rs',
+    before: `                        || !sub.anchor.object_ids().contains(&target_object)
+                        || !proc_ref.is_anchor_valid(&sub.anchor)`,
+    after: `                        || !sub.anchor.object_ids().contains(&target_object)
+                        || (false && !proc_ref.is_anchor_valid(&sub.anchor))`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'path_anchored_pubsub_enforces_capability_mounts_and_per_mount_generation',
+    ],
+  },
+  {
+    id: 'pubsub-write-mode-object-rbac-bypass',
+    layer: 'space-os',
+    invariant: 'Path-anchored kernel.pubsub@1 publish(mode: write) MUST enforce object-level WritePolicy RBAC via can_user_edit_object',
     file: 'crates/space-os/src/runtime_services/service_bus/pubsub_builtin.rs',
-    before: 'let has_any_mounted = proc_ref.has_any_mounted_domain();',
-    after: 'let has_any_mounted = true || proc_ref.has_any_mounted_domain();',
-    cargoArgs: ['test', '-p', 'space-os', '--locked', '--lib', 'runtime_services::service_bus'],
+    before: `                let can_edit = fabric
+                    .can_user_edit_object(domain, object, local_user)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("pubsub.publish write authz", &e))?;
+                if !can_edit {`,
+    after: `                let can_edit = fabric
+                    .can_user_edit_object(domain, object, local_user)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("pubsub.publish write authz", &e))?;
+                if false && !can_edit {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation',
+    ],
+  },
+  {
+    id: 'stream-write-mode-object-rbac-bypass',
+    layer: 'space-os',
+    invariant: 'kernel.stream@1 open(mode: write) MUST enforce object-level WritePolicy RBAC via can_user_edit_object',
+    file: 'crates/space-os/src/runtime_services/service_bus/stream_builtin.rs',
+    before: `                let can_edit = fabric
+                    .can_user_edit_object(domain, object, local_user)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("stream.open write authz", &e))?;
+                if !can_edit {`,
+    after: `                let can_edit = fabric
+                    .can_user_edit_object(domain, object, local_user)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("stream.open write authz", &e))?;
+                if false && !can_edit {`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'kernel_stream_enforces_path_anchor_rbac_binary_transfer_and_revocation',
+    ],
   },
   {
     id: 'space-binding-isolation-bypass',

@@ -9,7 +9,7 @@ use super::{
     GrantedCapability, LaunchType, LocalizedText, MAX_ONESHOT_DURATION_SECS,
     MAX_SERVICE_IDLE_TIMEOUT_SECS, MIN_TIMER_TRIGGER_INTERVAL_SECS, ServiceSpec, SrvGrant,
     SurfaceRole, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
-    validate_and_normalize_localized_text, validate_capability_invariants, validate_event_topic,
+    validate_and_normalize_localized_text, validate_capability_invariants,
     validate_http_host_pattern, validate_package_id, validate_semver,
 };
 use crate::vfs::SchemaVersionV1;
@@ -526,11 +526,6 @@ impl AppManifest {
                             )));
                         }
                     }
-                    UnitTrigger::Topic { topic } => {
-                        let normalized = topic.trim().to_owned();
-                        validate_event_topic(&normalized, true)?;
-                        *topic = normalized;
-                    }
                 }
             }
         }
@@ -656,7 +651,6 @@ impl AppManifest {
                         }
                         UnitTrigger::VfsChange { mount } => format!("vfs_change:{mount}"),
                         UnitTrigger::Timer { interval_secs } => format!("timer:{interval_secs}s"),
-                        UnitTrigger::Topic { topic } => format!("topic:{topic}"),
                     })
                     .collect();
                 ServiceSpec {

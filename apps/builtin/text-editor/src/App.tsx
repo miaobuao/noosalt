@@ -522,9 +522,6 @@ export function App() {
     };
     document.addEventListener("keydown", onKeyDown);
 
-    const offSpace = spacekernel.onSpaceChange(() => {
-      void handleRemoteSync();
-    });
     const offTarget = spacekernel.onOpenTarget((nextTarget) => {
       if (nextTarget && nextTarget.path) {
         setActiveTab("content");
@@ -538,7 +535,6 @@ export function App() {
       abortPendingLoad();
       prefsSaver.dispose();
       document.removeEventListener("keydown", onKeyDown);
-      offSpace();
       offTarget();
     });
 
@@ -551,6 +547,23 @@ export function App() {
         await loadTargetFile(initial);
       }
     });
+  });
+
+  createEffect(() => {
+    if (!sdkReady()) return;
+    const path = target()?.path;
+    if (!path) return;
+    const ac = new AbortController();
+    void spacekernel.vfs
+      .watch(
+        path,
+        () => {
+          void handleRemoteSync();
+        },
+        { signal: ac.signal },
+      )
+      .catch(() => {});
+    onCleanup(() => ac.abort());
   });
 
   createEffect(() => {

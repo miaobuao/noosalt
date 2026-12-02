@@ -14,8 +14,8 @@ pub use capability_lattice::{
     Actor, CapabilitySecurityFlags, CapabilityTier, ContractId, ContractPattern, GrantedCapability,
     HttpHostPattern, IoGrant, KernelContract, MediaDeviceScope, PackageRef, SpaceMountGrant,
     SrvGrant, UnitSubject, VfsGrant, VfsMountMode, capability_tier, http_host_matches_pattern,
-    parse_capability_set, topic_pattern_matches, validate_capability_invariants,
-    validate_event_topic, validate_http_host_pattern, validate_package_id, validate_semver,
+    parse_capability_set, validate_capability_invariants, validate_http_host_pattern,
+    validate_package_id, validate_semver,
 };
 pub use i18n::{
     LocalizedText, canonicalize_bcp47_tag, resolve_localized_text,
@@ -48,6 +48,7 @@ pub const CAP_IO_SHELL: &str = "io:shell";
 // Legacy built-in `/srv` names kept until Step 5 consolidates all kernel services onto `kernel.*`:
 pub const SRV_DOMAINS: &str = "sys.domains@1";
 pub const SRV_PUBSUB: &str = "sys.pubsub@1";
+pub const SRV_STREAM: &str = "sys.stream@1";
 
 pub const MIN_TIMER_TRIGGER_INTERVAL_SECS: u64 = 300;
 pub const MAX_SERVICE_IDLE_TIMEOUT_SECS: u64 = 300;

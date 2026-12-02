@@ -290,8 +290,6 @@ impl ServiceBusState {
         let entry = ServiceConnectionEntry {
             connection_id: connection_id.clone(),
             pid: caller_proc.pid,
-            space: caller_proc.personal_space,
-            app_id: caller_proc.app_id.clone(),
             state: ServiceConnectionState::Userland(Box::new(UserlandConnectionState {
                 contract: contract.clone(),
                 caller_pid: caller_proc.pid,
@@ -577,7 +575,7 @@ impl ServiceBusState {
         service_id: String,
         kind: ServiceKind,
     ) -> Result<ServiceConnectionInfo, ClientError> {
-        let proc_ref = match kind {
+        let _proc_ref = match kind {
             ServiceKind::Domains => pm
                 .ensure_domains_any(pid)
                 .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
@@ -597,14 +595,22 @@ impl ServiceBusState {
                 let p = pm
                     .process(pid)
                     .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
-                if !(p.has_capability(&GrantedCapability::kernel_srv(KernelContract::PubsubWatch))
-                    || p.has_capability(&GrantedCapability::kernel_srv(
-                        KernelContract::PubsubEphemeral,
-                    )))
-                {
+                if !p.has_kernel_contract(KernelContract::Pubsub) {
                     return Err(ClientError::new(
                         ClientErrorCode::PermissionDenied,
-                        "process lacks pubsub capability",
+                        "process lacks kernel.pubsub@1 capability",
+                    ));
+                }
+                p
+            }
+            ServiceKind::Stream => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect stream", &e))?;
+                if !p.has_kernel_contract(KernelContract::Stream) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "process lacks kernel.stream@1 capability",
                     ));
                 }
                 p
@@ -682,13 +688,7 @@ impl ServiceBusState {
                 .ensure_security_action(pid, KernelContract::PortalSecurityAccount)
                 .map_err(|e| ClientError::from_vfs("srv.connect portal.security.account", &e))?,
         };
-        let rec = self.insert(
-            fabric,
-            pid,
-            proc_ref.personal_space,
-            proc_ref.app_id.clone(),
-            kind,
-        )?;
+        let rec = self.insert(fabric, pid, kind)?;
         Ok(ServiceConnectionInfo {
             connection_id: rec.connection_id,
             service_id,

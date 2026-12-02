@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
+use peer_fabric::FabricDataPlane;
 use space_vfs::{VfsLogFlags, VfsLogMutationOp, VfsLogReadDirection, VfsPath};
 
 use super::mappers::{
     from_model_write_policy, map_log_event, map_mounts, map_vfs_kind, map_vfs_write_policy,
 };
-use super::{get_node_streaming, get_node_vfs, run_on_runtime};
+use super::{get_node_streaming, get_node_vfs, get_node_vfs_watches, run_on_runtime};
 use crate::runtime_services::accounts::now_epoch_ms;
 use crate::runtime_services::error::ClientError;
 use crate::runtime_services::model::*;
@@ -714,6 +717,36 @@ pub async fn vfs_read_log(
             events: page.events.into_iter().map(map_log_event).collect(),
             next_cursor: page.next_cursor,
         })
+    })
+    .await
+}
+
+pub async fn vfs_watch(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    recursive: bool,
+) -> Result<VfsWatchInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let watches = get_node_vfs_watches(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs watch pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs watch path", &e))?;
+        let data_plane: Arc<dyn FabricDataPlane> = fabric;
+        watches
+            .register_watch(&data_plane, &proc_ref, &vfs_path, recursive)
+            .await
+    })
+    .await
+}
+
+pub async fn vfs_unwatch(node_id: u64, pid: u64, watch_id: String) -> Result<bool, ClientError> {
+    run_on_runtime(async move {
+        let watches = get_node_vfs_watches(node_id)?;
+        watches.unwatch(pid, &watch_id)
     })
     .await
 }

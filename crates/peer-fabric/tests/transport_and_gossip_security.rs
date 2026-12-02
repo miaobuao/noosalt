@@ -685,7 +685,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         0,
         "responder opening a stream back to initiator MUST reuse the existing PeerSession (0 reverse connects!)"
     );
-    let mut bob_accepted = bob_rev_listener
+    let bob_accepted = bob_rev_listener
         .accept()
         .await
         .expect("bob accept reverse stream");
@@ -744,7 +744,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("Viewer allowed on DirectStreamMode::Read");
-    let mut alice_carol_read = alice_rbac_listener
+    let alice_carol_read = alice_rbac_listener
         .accept()
         .await
         .expect("accept carol read");
@@ -916,7 +916,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
             channel: ch_rbac.clone(),
         })
         .expect("alice b listen");
-    let mut bob_stream_a = bob
+    let bob_stream_a = bob
         .fab
         .open_direct_stream(DirectStreamSpec {
             peer: alice.ep,
@@ -927,7 +927,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("bob open dom_a write");
-    let mut alice_stream_a = alice_rbac_listener.accept().await.expect("alice accept a");
+    let alice_stream_a = alice_rbac_listener.accept().await.expect("alice accept a");
 
     let bob_stream_b = bob
         .fab
@@ -940,7 +940,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("bob open dom_b read");
-    let mut alice_stream_b = alice_b_listener.accept().await.expect("alice accept b");
+    let alice_stream_b = alice_b_listener.accept().await.expect("alice accept b");
 
     // Tier 1a: Demote Bob on dom_a from Editor -> Viewer -> dom_a Write stream cancels IMMEDIATELY!
     alice
@@ -1027,7 +1027,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("bob open managers-only write stream");
-    let mut alice_mgr_write = alice_mgr_listener.accept().await.expect("accept mgr write");
+    let alice_mgr_write = alice_mgr_listener.accept().await.expect("accept mgr write");
     alice
         .fab
         .apply_domain_control(
@@ -1058,7 +1058,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("bob open dom_a read");
-    let mut alice_stream_a_read = alice_rbac_listener
+    let alice_stream_a_read = alice_rbac_listener
         .accept()
         .await
         .expect("alice accept a read");
@@ -1113,7 +1113,7 @@ async fn direct_stream_symmetric_reverse_open_rbac_and_three_tier_revocation_tea
         })
         .await
         .expect("carol open");
-    let mut alice_carol_s = alice_rbac_listener.accept().await.expect("accept carol");
+    let alice_carol_s = alice_rbac_listener.accept().await.expect("accept carol");
     alice.fab.lock().await.expect("lock alice");
     assert!(
         alice_carol_s.is_cancelled(),

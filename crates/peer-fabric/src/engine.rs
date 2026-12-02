@@ -68,7 +68,11 @@ pub(crate) const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"spacekernel/sync-phase
 pub(crate) const PURPOSE_SYNC_PIN_ID: &[u8] = b"spacekernel/sync-retention-pin/v1";
 
 /// Tight pre-classification timeout for Stream #0 preamble/handshake (blocks slowloris attacks).
-pub(crate) const PREAMBLE_TIMEOUT_MS: u64 = 3_000;
+pub(crate) const PREAMBLE_TIMEOUT_MS: u64 = 5_000;
+/// Bounded wait for a ceremony or version-mismatch client to read the final response frame and
+/// close its side before emitting QUIC `CONNECTION_CLOSE` (prevents aborting in-flight frames
+/// over high-latency relay paths while capping slot hold time for stalled peers).
+const CEREMONY_DRAIN_TIMEOUT_MS: u64 = 5_000;
 const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
 /// Maximum concurrent pre-classification Stream #0 handshakes.
 const MAX_CONCURRENT_PREAUTH_CONNS: usize = 64;
@@ -1585,6 +1589,19 @@ impl FabricNode {
         self.recv_frame_timed_ms(stream, STREAM_IO_TIMEOUT_MS).await
     }
 
+    /// Waits briefly for the remote peer to finish reading our final response frame and close its
+    /// stream/connection before we call `stream.close()` / `conn.close()`. Prevents QUIC
+    /// `CONNECTION_CLOSE` from aborting unacknowledged final response frames over relay links.
+    pub(crate) async fn drain_before_conn_close(&self, stream: &dyn node_substrate::ByteStream) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort peer close drain before connection teardown"
+        )]
+        let _ = self
+            .recv_frame_timed_ms(stream, CEREMONY_DRAIN_TIMEOUT_MS)
+            .await;
+    }
+
     /// Spawns background connection-accept and mesh-event loops (native `tokio::spawn`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn_handlers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
@@ -1758,6 +1775,7 @@ impl FabricNode {
                                 PREAMBLE_TIMEOUT_MS,
                             )
                             .await;
+                        self.drain_before_conn_close(stream0.as_ref()).await;
                         stream0.close().await;
                         conn.close().await;
                         return Err(FabricError::VersionMismatch(mismatch));

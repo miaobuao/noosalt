@@ -146,11 +146,29 @@ mod wasm_api {
             }
         };
         let wrapped = SendWrapper::new(on_batch);
-        match host::subscribe_events(node_id, cursor, move |batch| {
+        match host::subscribe_events(node_id, cursor, move |mut batch| {
+            let binaries = Array::new();
+            let mut has_binary = false;
+            for (idx, sev) in batch.service_events.iter_mut().enumerate() {
+                let Ok(slot) = u32::try_from(idx) else {
+                    break;
+                };
+                if let Some(bytes) = sev.binary_payload.take() {
+                    has_binary = true;
+                    binaries.set(slot, Uint8Array::from(bytes.as_slice()).into());
+                } else {
+                    binaries.set(slot, JsValue::NULL);
+                }
+            }
             let Ok(encoded) = serde_json::to_string(&batch) else {
                 return true;
             };
-            match wrapped.call1(&JsValue::NULL, &JsValue::from_str(&encoded)) {
+            let bin_arg = if has_binary {
+                JsValue::from(binaries)
+            } else {
+                JsValue::NULL
+            };
+            match wrapped.call2(&JsValue::NULL, &JsValue::from_str(&encoded), &bin_arg) {
                 Ok(val) => val.as_bool().unwrap_or(true),
                 Err(_) => false,
             }

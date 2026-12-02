@@ -50,7 +50,6 @@ import {
 } from "@spacekernel/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
-  conversationDomainHex,
   findExistingUnblockedDm,
   findLatestPeerMessage,
   findOwnReactionEvent,
@@ -231,7 +230,8 @@ export function App() {
 
   let domainsConn: DomainsServiceConnection | null = null;
   let pubsubConn: PubsubServiceConnection | null = null;
-  const watchedChildDomains = new Set<string>();
+  const activeVfsWatches = new Map<string, () => Promise<void>>();
+  const activeTypingSubs = new Map<string, string>();
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshInFlightPromise: Promise<void> | null = null;
@@ -941,36 +941,78 @@ export function App() {
     pubsubSyncQueue = pubsubSyncQueue
       .catch(() => {})
       .then(async () => {
-        if (!pubsubConn || disposed) return;
+        if (disposed) return;
         const spHex = activeSpaceHex().trim().toLowerCase();
-        const domainSet = new Set<string>();
-        if (spHex) domainSet.add(spHex);
+        const desiredWatchPaths = new Set<string>();
+        const desiredTypingPaths = new Set<string>();
+        if (spHex) {
+          desiredWatchPaths.add(`/spaces/${spHex}/data/Chats`);
+          desiredWatchPaths.add(`/spaces/${spHex}/.meta/members`);
+        }
         for (const c of items) {
-          if (c.kind !== "SpaceChannel" && c.domainHex) {
-            domainSet.add(c.domainHex.trim().toLowerCase());
+          const root = c.rootPath.trim().replace(/\/+$/, "");
+          if (!root) continue;
+          if (c.kind !== "SpaceChannel") {
+            desiredWatchPaths.add(root);
+          }
+          if (!isConversationBlocked(c)) {
+            desiredTypingPaths.add(root);
           }
         }
-        const targetDomains = Array.from(domainSet);
-        const newlyAdded = targetDomains.filter((d) => !watchedChildDomains.has(d));
-        if (newlyAdded.length === 0) return;
-        try {
-          await pubsubConn.call("watch", {
-            includeParent: false,
-            domains: targetDomains,
-          });
-        } catch {
-          return;
+
+        // Remove stale VFS watches
+        for (const [path, unwatch] of Array.from(activeVfsWatches.entries())) {
+          if (!desiredWatchPaths.has(path)) {
+            activeVfsWatches.delete(path);
+            await unwatch().catch(() => {});
+          }
         }
-        for (const dh of newlyAdded) {
-          if (disposed || !pubsubConn) return;
+        // Register new VFS watches
+        for (const path of desiredWatchPaths) {
+          if (disposed) return;
+          if (activeVfsWatches.has(path)) continue;
           try {
-            await pubsubConn.call("subscribe", {
-              channel: "chat.typing",
-              domainHex: dh,
-            });
-            watchedChildDomains.add(dh);
+            const unwatch = await spacekernel.vfs.watch(
+              path,
+              () => {
+                scheduleRefresh();
+              },
+              { recursive: true, signal: lifecycleAbort.signal },
+            );
+            if (disposed) {
+              await unwatch().catch(() => {});
+              return;
+            }
+            activeVfsWatches.set(path, unwatch);
           } catch {
-            // Retry on next sync pass instead of marking watched prematurely.
+            // Retry on next sync pass if mount or directory is not yet ready.
+          }
+        }
+
+        if (!pubsubConn || disposed) return;
+        // Remove stale path-anchored typing subscriptions
+        for (const [path, subId] of Array.from(activeTypingSubs.entries())) {
+          if (!desiredTypingPaths.has(path)) {
+            activeTypingSubs.delete(path);
+            await pubsubConn.call("unsubscribe", { subId }).catch(() => {});
+          }
+        }
+        // Subscribe to path-anchored chat.typing ephemeral channels
+        for (const path of desiredTypingPaths) {
+          if (disposed || !pubsubConn) return;
+          if (activeTypingSubs.has(path)) continue;
+          try {
+            const res = await pubsubConn.call("subscribe", {
+              path,
+              channel: "chat.typing",
+            });
+            if (disposed) {
+              await pubsubConn.call("unsubscribe", { subId: res.subId }).catch(() => {});
+              return;
+            }
+            activeTypingSubs.set(path, res.subId);
+          } catch {
+            // Retry on next sync pass instead of marking subscribed prematurely.
           }
         }
       });
@@ -1104,60 +1146,54 @@ export function App() {
   }
 
   function handlePubsubEvent(ev: PubsubServiceEvent) {
-    if (ev.raw.kind === "ephemeral") {
-      if (ev.raw.channel === "chat.typing") {
-        let parsed: { conversationId?: unknown } = {};
-        if (ev.payload && ev.payload.byteLength > 0) {
-          try {
-            parsed = JSON.parse(textDecoder.decode(ev.payload)) as {
-              conversationId?: unknown;
-            };
-          } catch {
-            // Ignore malformed advisory JSON.
-          }
-        }
-        const convId =
-          typeof parsed.conversationId === "string" ? parsed.conversationId : "";
-        const evDomainHex = ev.raw.domainHex.trim().toLowerCase();
-        const sender = (ev.raw.authorUserHex || ev.senderUserHex || "")
-          .trim()
-          .toLowerCase();
-        const targetConv = convId
-          ? conversations().find((c) => c.conversationId === convId)
-          : undefined;
-        const domainMatches =
-          targetConv !== undefined &&
-          evDomainHex.length > 0 &&
-          conversationDomainHex(targetConv).trim().toLowerCase() === evDomainHex;
-        if (convId && domainMatches && sender && sender !== selfHex()) {
-          setTypingByConv((prev) => ({
-            ...prev,
-            [convId]: {
-              ...prev[convId],
-              [sender]: Date.now(),
-            },
-          }));
+    if (ev.raw.kind === "ephemeral" && ev.raw.channel === "chat.typing") {
+      let parsed: { conversationId?: unknown } = {};
+      if (ev.payload && ev.payload.byteLength > 0) {
+        try {
+          parsed = JSON.parse(textDecoder.decode(ev.payload)) as {
+            conversationId?: unknown;
+          };
+        } catch {
+          // Ignore malformed advisory JSON.
         }
       }
-      return;
+      const convId =
+        typeof parsed.conversationId === "string" ? parsed.conversationId : "";
+      const evPath = ev.raw.path.trim().replace(/\/+$/, "");
+      const sender = (ev.raw.authorUserHex || ev.senderUserHex || "")
+        .trim()
+        .toLowerCase();
+      const targetConv = convId
+        ? conversations().find((c) => c.conversationId === convId)
+        : undefined;
+      const pathMatches =
+        targetConv !== undefined &&
+        evPath.length > 0 &&
+        targetConv.rootPath.trim().replace(/\/+$/, "") === evPath;
+      if (convId && pathMatches && sender && sender !== selfHex()) {
+        setTypingByConv((prev) => ({
+          ...prev,
+          [convId]: {
+            ...prev[convId],
+            [sender]: Date.now(),
+          },
+        }));
+      }
     }
-    scheduleRefresh();
   }
 
   function publishTypingSignal(conv: ConversationSummary) {
     if (!pubsubConn || isConversationBlocked(conv)) return;
+    const rootPath = conv.rootPath.trim().replace(/\/+$/, "");
+    if (!rootPath) return;
     const payload = textEncoder.encode(
       JSON.stringify({ conversationId: conv.conversationId }),
     );
     pubsubConn
       .call("publish", {
+        path: rootPath,
         channel: "chat.typing",
-        class: "Presence",
-        ...(conv.kind !== "SpaceChannel" && conv.domainHex
-          ? { domainHex: conv.domainHex }
-          : activeSpaceHex()
-            ? { domainHex: activeSpaceHex() }
-            : {}),
+        mode: "read",
         payload,
       })
       .catch(() => {});
@@ -1888,9 +1924,6 @@ export function App() {
 
   onMount(() => {
     let offPubsubEvent: (() => void) | null = null;
-    const offSpace = spacekernel.onSpaceChange(() => {
-      scheduleRefresh();
-    });
     const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       setSpaces(nextSpaces);
       const cur = selectedSpaceHex().trim().toLowerCase();
@@ -2026,7 +2059,11 @@ export function App() {
       document.removeEventListener("keydown", handleDocumentKeyDown);
       if (refreshTimer) clearTimeout(refreshTimer);
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
-      offSpace();
+      for (const unwatch of activeVfsWatches.values()) {
+        void unwatch().catch(() => {});
+      }
+      activeVfsWatches.clear();
+      activeTypingSubs.clear();
       offSpacesList();
       offPubsubEvent?.();
       domainsConn?.close().catch(() => {});

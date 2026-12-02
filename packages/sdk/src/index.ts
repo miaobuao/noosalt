@@ -25,6 +25,7 @@ export const CONTRACT_BUILDER_TSX = "sys.builder.tsx@1" as const;
 
 export const SRV_DOMAINS = "sys.domains@1" as const;
 export const SRV_PUBSUB = "sys.pubsub@1" as const;
+export const SRV_STREAM = "sys.stream@1" as const;
 
 export const SLOT_WORKBENCH_BACKDROP = "workbench.backdrop" as const;
 
@@ -59,8 +60,8 @@ export const CAP_SRV_DOMAINS_READ = "srv:connect:kernel.domains.read@1" as const
 export const CAP_SRV_DOMAINS_ALL_READ = "srv:connect:kernel.domains.all.read@1" as const;
 export const CAP_SRV_DOMAINS_GOVERNANCE =
   "srv:connect:kernel.domains.governance@1" as const;
-export const CAP_SRV_PUBSUB_WATCH = "srv:connect:kernel.pubsub.watch@1" as const;
-export const CAP_SRV_PUBSUB_EPHEMERAL = "srv:connect:kernel.pubsub.ephemeral@1" as const;
+export const CAP_SRV_PUBSUB = "srv:connect:kernel.pubsub@1" as const;
+export const CAP_SRV_STREAM = "srv:connect:kernel.stream@1" as const;
 export const CAP_SRV_PORTAL_OPEN = "srv:connect:kernel.portal.open@1" as const;
 export const CAP_SRV_PORTAL_PICK = "srv:connect:kernel.portal.pick@1" as const;
 export const CAP_SRV_PORTAL_SAVE_AS = "srv:connect:kernel.portal.save_as@1" as const;

@@ -1,4 +1,4 @@
-//! Deterministic wire anti-malleability, icon/SVG magic-byte, and manifest/HTTP/topic
+//! Deterministic wire anti-malleability, icon/SVG magic-byte, and manifest/HTTP
 //! policy fuzz regression suite for `space-os`.
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -9,8 +9,8 @@ use proptest::prelude::*;
 use space_os::runtime_services::manifest::{
     AppManifest, ContractId, ContractPattern, GrantedCapability, HttpHostPattern, IoGrant,
     KernelContract, SrvGrant, VfsGrant, VfsMountMode, http_host_matches_pattern,
-    topic_pattern_matches, validate_capability_invariants, validate_event_topic,
-    validate_http_host_pattern, validate_package_id, validate_semver,
+    validate_capability_invariants, validate_http_host_pattern, validate_package_id,
+    validate_semver,
 };
 use space_os::runtime_services::model::{
     ClientLocale, ClientPreferences, ClientThemeMode, ClientUiScaleMode, UiScalePct,
@@ -285,28 +285,6 @@ proptest! {
                 prop_assert!(!http_host_matches_pattern(&pat, base));
                 prop_assert!(http_host_matches_pattern(&pat, &single_sub));
                 prop_assert!(!http_host_matches_pattern(&pat, &nested_sub));
-            }
-        }
-    }
-
-    #[test]
-    fn proptest_event_topic_and_matching_invariants(
-        raw in "[a-zA-Z0-9.*:\\-_/ \t\x00]{0,64}",
-        topic in "[a-z0-9\\-_]{1,10}(\\.[a-z0-9\\-_]{1,10}){0,3}"
-    ) {
-        if validate_event_topic(&raw, false).is_ok() {
-            prop_assert!(!raw.contains('*'));
-            prop_assert!(validate_event_topic(&raw, true).is_ok());
-            prop_assert!(topic_pattern_matches(&raw, &raw));
-        }
-        if validate_event_topic(&raw, true).is_ok() {
-            let _ = topic_pattern_matches(&raw, &topic);
-            if let Some(prefix) = raw.strip_suffix(".*") {
-                let child = format!("{prefix}.child");
-                let evil = format!("{prefix}evil");
-                prop_assert!(topic_pattern_matches(&raw, prefix));
-                prop_assert!(topic_pattern_matches(&raw, &child));
-                prop_assert!(!topic_pattern_matches(&raw, &evil));
             }
         }
     }

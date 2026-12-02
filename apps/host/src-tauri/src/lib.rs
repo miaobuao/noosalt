@@ -43,7 +43,7 @@ mod native_app {
 
     struct HostState {
         ports: Arc<AllowedLoopbackPorts>,
-        origins: Mutex<HashMap<u64, LocalOriginServerHandle>>,
+        origins: Arc<Mutex<HashMap<u64, LocalOriginServerHandle>>>,
         event_subs: Mutex<HashMap<String, Arc<AtomicBool>>>,
         pending_ui_rpcs: PendingUiRpcMap,
         next_sub_id: AtomicU64,
@@ -55,7 +55,7 @@ mod native_app {
         fn new(selftest_path: Option<PathBuf>) -> Self {
             Self {
                 ports: Arc::new(AllowedLoopbackPorts::default()),
-                origins: Mutex::new(HashMap::new()),
+                origins: Arc::new(Mutex::new(HashMap::new())),
                 event_subs: Mutex::new(HashMap::new()),
                 pending_ui_rpcs: Arc::new(Mutex::new(HashMap::new())),
                 next_sub_id: AtomicU64::new(1),
@@ -204,29 +204,13 @@ mod native_app {
         "tauri://localhost http://tauri.localhost https://tauri.localhost".to_owned()
     }
 
-    fn clear_webview_origin_data(app: &AppHandle, _origin: &str) {
-        #[cfg(target_os = "linux")]
-        {
-            use webkit2gtk::{
-                WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes, gio, glib,
-            };
-            if let Some(win) = app.get_webview_window("main") {
-                drop(win.with_webview(|wv| {
-                    let inner_wv = wv.inner();
-                    if let Some(mgr) = inner_wv.website_data_manager() {
-                        mgr.clear(
-                            WebsiteDataTypes::ALL,
-                            glib::TimeSpan::from_seconds(0),
-                            Option::<&gio::Cancellable>::None,
-                            |_| {},
-                        );
-                    }
-                }));
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = app;
+    /// Clears WebView browsing data across all platforms via Tauri's native API. Invoked on
+    /// app startup (before any L7 surface mounts) and full account-switch teardown so residual
+    /// storage from prior sessions or OS-reused loopback ports can never cross accounts/restarts.
+    /// Individual surface closes stay isolated in-session via non-reused ephemeral ports.
+    fn clear_webview_browsing_data(app: &AppHandle) {
+        if let Some(win) = app.get_webview_window("main") {
+            drop(win.clear_all_browsing_data());
         }
     }
 
@@ -276,9 +260,7 @@ mod native_app {
             guard.insert(pid, handle)
         };
         if let Some(old) = prev {
-            let old_origin = old.origin.clone();
             old.shutdown();
-            clear_webview_origin_data(app, &old_origin);
         }
         Ok(wire)
     }
@@ -416,9 +398,61 @@ mod native_app {
             guard.insert(sub_id.clone(), Arc::clone(&active));
         }
         let emit_sub_id = sub_id.clone();
-        host::subscribe_events(node_id, cursor, move |batch| {
+        let origins = Arc::clone(&state.origins);
+        host::subscribe_events(node_id, cursor, move |mut batch| {
             if !active.load(Ordering::Acquire) {
                 return false;
+            }
+            // Fast path: push service events (including true binary WebSocket frames) and
+            // VFS watch events directly to native `LocalOriginServer` handles in Rust so
+            // binary payloads never cross Tauri IPC or get JSON-serialized as byte arrays.
+            {
+                let guard = origins.lock().unwrap_or_else(|e| e.into_inner());
+                batch.service_events.retain(|sev| {
+                    let Some(handle) = guard.get(&sev.pid) else {
+                        return true;
+                    };
+                    let data: Value = if sev.event_json.trim().is_empty() {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_str(&sev.event_json)
+                            .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+                    };
+                    let header = json!({
+                        "connectionId": sev.connection_id,
+                        "serviceId": sev.service_id,
+                        "data": data,
+                    });
+                    if let Some(bytes) = sev.binary_payload.as_deref() {
+                        handle.push_binary_event("srv-event", header, "payload", bytes);
+                    } else {
+                        handle.push_event("srv-event", header);
+                    }
+                    false
+                });
+                batch.vfs_watch_events.retain(|wev| {
+                    let Some(handle) = guard.get(&wev.pid) else {
+                        return true;
+                    };
+                    handle.push_event(
+                        "vfs-watch",
+                        json!({
+                            "watchId": wev.watch_id,
+                            "path": wev.path,
+                            "lagged": wev.lagged,
+                        }),
+                    );
+                    false
+                });
+            }
+            if batch.events.is_empty()
+                && batch.vfs_watch_events.is_empty()
+                && batch.service_events.is_empty()
+                && batch.service_directives.is_empty()
+                && !batch.lagged
+                && batch.fault.is_none()
+            {
+                return true;
             }
             app.emit(
                 "host://batch",
@@ -509,15 +543,13 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn origin_close_surface(app: AppHandle, state: State<'_, HostState>, pid: u64) {
+    fn origin_close_surface(_app: AppHandle, state: State<'_, HostState>, pid: u64) {
         let removed = {
             let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&pid)
         };
         if let Some(handle) = removed {
-            let origin = handle.origin.clone();
             handle.shutdown();
-            clear_webview_origin_data(&app, &origin);
         }
     }
 
@@ -550,8 +582,8 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn host_clear_origin_data(app: AppHandle, origin: String) {
-        clear_webview_origin_data(&app, &origin);
+    fn host_clear_origin_data(app: AppHandle, _origin: String) {
+        clear_webview_browsing_data(&app);
     }
 
     #[tauri::command]
@@ -569,11 +601,11 @@ mod native_app {
             guard.drain().map(|(_, h)| h).collect()
         };
         for handle in handles {
-            let origin = handle.origin.clone();
             handle.shutdown();
-            clear_webview_origin_data(&app, &origin);
         }
-        // 3. Cancel any pending UI RPC waiters
+        // 3. Wipe shared WebView browsing data once all L7 surfaces are shut down.
+        clear_webview_browsing_data(&app);
+        // 4. Cancel any pending UI RPC waiters
         {
             let mut pending = state
                 .pending_ui_rpcs
@@ -830,37 +862,10 @@ mod native_app {
                     .inner_size(1280.0, 800.0)
                     .min_inner_size(360.0, 560.0)
                     .on_navigation(move |url| nav_ports_main.is_allowed_navigation_url(url))
+                    .on_new_window(|_url, _| tauri::webview::NewWindowResponse::Deny)
                     .build()?;
-
-                #[cfg(target_os = "linux")]
-                {
-                    use webkit2gtk::{
-                        NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType,
-                        URIRequestExt, WebViewExt, glib::object::Cast,
-                    };
-                    let subframe_ports = Arc::clone(&nav_ports);
-                    drop(win.with_webview(move |wv| {
-                        let inner_wv = wv.inner();
-                        inner_wv.connect_decide_policy(move |_webview, decision, decision_type| {
-                            if matches!(
-                                decision_type,
-                                PolicyDecisionType::NavigationAction
-                                    | PolicyDecisionType::NewWindowAction
-                            ) && let Some(nav_decision) =
-                                decision.dynamic_cast_ref::<webkit2gtk::NavigationPolicyDecision>()
-                                && let Some(action) = nav_decision.navigation_action()
-                                && let Some(req) = action.request()
-                                && let Some(uri) = req.uri()
-                                && let Ok(parsed) = url::Url::parse(uri.as_str())
-                                && !subframe_ports.is_allowed_navigation_url(&parsed)
-                            {
-                                decision.ignore();
-                                return true;
-                            }
-                            false
-                        });
-                    }));
-                }
+                // Clear any residual WebView storage from prior sessions before mounting L7 apps.
+                drop(win.clear_all_browsing_data());
 
                 let _ = win;
                 Ok(())

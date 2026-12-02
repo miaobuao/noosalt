@@ -949,6 +949,25 @@ export async function dispatchKernelRpc(
     const raw = (await bridge.invoke<VfsMountInfo[]>("vfs_list_mounts", { nodeId, pid })).result;
     return mountsToWire(raw);
   }
+  if (method === "vfs.watch") {
+    return (
+      await bridge.invoke("vfs_watch", {
+        nodeId,
+        pid,
+        path: requireString(params, "path"),
+        recursive: Boolean(params.recursive),
+      })
+    ).result;
+  }
+  if (method === "vfs.unwatch") {
+    return (
+      await bridge.invoke("vfs_unwatch", {
+        nodeId,
+        pid,
+        watchId: requireString(params, "watchId"),
+      })
+    ).result;
+  }
   if (method === "vfs.history") {
     return (
       await bridge.invoke("vfs_file_history", { nodeId, pid, path: String(params.path ?? "/") })

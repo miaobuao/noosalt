@@ -3,8 +3,8 @@
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use space_os::runtime_services::manifest::{
-    AppManifest, GrantedCapability, http_host_matches_pattern, topic_pattern_matches,
-    validate_event_topic, validate_http_host_pattern, validate_package_id, validate_semver,
+    AppManifest, GrantedCapability, http_host_matches_pattern, validate_http_host_pattern,
+    validate_package_id, validate_semver,
 };
 use space_os::runtime_services::process::is_loopback_or_private_literal;
 use space_os::runtime_services::space_meta::{
@@ -62,9 +62,6 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         let _ = is_loopback_or_private_literal(text);
-        let _ = validate_event_topic(text, false);
-        let _ = validate_event_topic(text, true);
-        let _ = topic_pattern_matches(text, text);
         let _ = validate_package_id(text);
         let _ = validate_semver(text);
         let _ = GrantedCapability::parse_key(text);

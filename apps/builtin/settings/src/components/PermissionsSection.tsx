@@ -118,10 +118,10 @@ function formatCapabilityLabel(dict: SettingsDict, key: string): string {
       return dict.permCapDomainsChildrenRead;
     case "srv:connect:kernel.domains.children.manage@1":
       return dict.permCapDomainsChildrenManage;
-    case "srv:connect:kernel.pubsub.watch@1":
-      return dict.permCapPubsubWatch;
-    case "srv:connect:kernel.pubsub.ephemeral@1":
-      return dict.permCapPubsubEphemeral;
+    case "srv:connect:kernel.pubsub@1":
+      return dict.permCapPubsub;
+    case "srv:connect:kernel.stream@1":
+      return dict.permCapStream;
     case "srv:connect:kernel.portal.security.space@1":
       return dict.permCapSecuritySpace;
     case "srv:connect:kernel.portal.security.account@1":

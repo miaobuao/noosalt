@@ -150,8 +150,18 @@ export class WasmHostBridge implements HostBridge {
           const handler = this.subscriptions.get(subId);
           if (!handler) return;
           const batchJson = typeof rec.batchJson === "string" ? rec.batchJson : "";
+          const binaries = Array.isArray(rec.binaries) ? rec.binaries : null;
           try {
             const batch = JSON.parse(batchJson) as WatchBatch;
+            if (binaries && Array.isArray(batch.serviceEvents)) {
+              for (let i = 0; i < batch.serviceEvents.length && i < binaries.length; i++) {
+                const bin = binaries[i];
+                const sev = batch.serviceEvents[i];
+                if (sev && bin instanceof Uint8Array) {
+                  sev.binaryPayload = bin;
+                }
+              }
+            }
             handler(batch);
           } catch {
             // Ignore malformed event batch.

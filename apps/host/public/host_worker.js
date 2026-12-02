@@ -64,11 +64,27 @@ function handleSubscribe(msg) {
   const { subId, nodeId, cursor } = msg;
   activeSubs.add(subId);
   try {
-    const resJson = bridge.host_subscribe_events(nodeId, cursor, function onBatch(batchJson) {
+    const resJson = bridge.host_subscribe_events(nodeId, cursor, function onBatch(batchJson, binaries) {
       if (!activeSubs.has(subId)) {
         return false;
       }
-      self.postMessage({ type: 'event', subId, batchJson });
+      if (Array.isArray(binaries) && binaries.length > 0) {
+        const transfers = [];
+        const owned = binaries.map((b) => {
+          if (b instanceof Uint8Array) {
+            const arr =
+              b.byteOffset === 0 && b.byteLength === b.buffer.byteLength
+                ? b
+                : b.slice();
+            transfers.push(arr.buffer);
+            return arr;
+          }
+          return null;
+        });
+        self.postMessage({ type: 'event', subId, batchJson, binaries: owned }, transfers);
+      } else {
+        self.postMessage({ type: 'event', subId, batchJson });
+      }
       return true;
     });
     self.postMessage({ type: 'subscribe-ack', subId, resultJson: resJson });

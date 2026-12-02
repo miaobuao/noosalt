@@ -96,7 +96,10 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
     connectionId: "ps-1",
     async call(method, params) {
       published.push({ method, params });
-      return { ok: true };
+      if (method === "subscribe") {
+        return { subId: "sub-roadmap-1", path: params.path, channel: params.channel };
+      }
+      return { published: true, unsubscribed: true };
     },
     onEvent(fn) {
       listeners.add(fn);
@@ -146,7 +149,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   await docA.publishPresence("cursor:42");
   assert.ok(
     published.some(
-      (p) => p.method === "publish" && p.params.class === "Presence" && p.params.channel === "crdt:roadmap",
+      (p) => p.method === "publish" && p.params.mode === "read" && p.params.channel === "crdt:roadmap",
     ),
   );
   for (const fn of listeners) {
@@ -155,14 +158,26 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
       serviceId: "sys.pubsub@1",
       channel: "crdt:roadmap",
       payload: lwwMapCrdtCodec.encodeDelta({ key: "cursor", value: 99, hlc: 31 }),
-      raw: { kind: "ephemeral", channel: "crdt:roadmap", class: "EditDelta" },
+      raw: {
+        kind: "ephemeral",
+        subId: "sub-roadmap-1",
+        path: "/space/docs/roadmap.crdt/ops",
+        channel: "crdt:roadmap",
+        mode: "write",
+      },
     });
     fn({
       connectionId: "ps-1",
       serviceId: "sys.pubsub@1",
       channel: "crdt:roadmap",
       payload: new TextEncoder().encode("alice:line5"),
-      raw: { kind: "ephemeral", channel: "crdt:roadmap", class: "Presence" },
+      raw: {
+        kind: "ephemeral",
+        subId: "sub-roadmap-1",
+        path: "/space/docs/roadmap.crdt/ops",
+        channel: "crdt:roadmap",
+        mode: "read",
+      },
     });
   }
   assert.equal(seenDeltas.length, 1);
@@ -180,7 +195,7 @@ test("pure user-space CRDT Bundle replays AppendLog deltas, compacts CausalFront
   docA.dispose();
   assert.ok(
     published.some(
-      (p) => p.method === "unsubscribe" && p.params.channel === "crdt:roadmap",
+      (p) => p.method === "unsubscribe" && p.params.subId === "sub-roadmap-1",
     ),
   );
   docB.dispose();

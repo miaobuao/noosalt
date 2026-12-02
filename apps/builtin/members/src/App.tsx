@@ -666,9 +666,6 @@ export function App() {
     };
     window.addEventListener("resize", onResize);
 
-    const offSpace = spacekernel.onSpaceChange(() => {
-      refreshMembers().catch(() => {});
-    });
     const offSpacesList = spacekernel.spaces.subscribe((nextSpaces) => {
       applySpaceList(nextSpaces);
     });
@@ -679,13 +676,40 @@ export function App() {
       if (copyTimer) clearTimeout(copyTimer);
       resizeObs?.disconnect();
       window.removeEventListener("resize", onResize);
-      offSpace();
       offSpacesList();
     });
-    spacekernel.ready().then(async () => {
+    spacekernel.ready().then(async (readyMeta) => {
       const list = await spacekernel.spaces.list().catch(() => [] as SpaceStatusSummary[]);
       applySpaceList(Array.isArray(list) ? list : []);
+      const personalHex = (readyMeta?.personalSpaceHex ?? spacekernel.info().personalSpaceHex ?? "").trim();
+      if (personalHex && !disposed) {
+        void spacekernel.vfs
+          .watch(
+            `/spaces/${personalHex}/data/.config/members`,
+            () => {
+              refreshMembers().catch(() => {});
+            },
+            { recursive: true, signal: lifecycleAbort.signal },
+          )
+          .catch(() => {});
+      }
     });
+  });
+
+  createEffect(() => {
+    const sp = activeSpace();
+    if (!sp) return;
+    const ac = new AbortController();
+    void spacekernel.vfs
+      .watch(
+        `/spaces/${sp.spaceHex}/.meta/members`,
+        () => {
+          refreshMembers().catch(() => {});
+        },
+        { recursive: true, signal: ac.signal },
+      )
+      .catch(() => {});
+    onCleanup(() => ac.abort());
   });
 
   return (

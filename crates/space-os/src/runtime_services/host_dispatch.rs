@@ -692,6 +692,24 @@ struct VfsCloseParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VfsWatchParams {
+    node_id: u64,
+    pid: u64,
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VfsUnwatchParams {
+    node_id: u64,
+    pid: u64,
+    watch_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct VfsWriteCasParams {
     node_id: u64,
     pid: u64,
@@ -1601,6 +1619,18 @@ async fn dispatch_vfs_and_shell(
             let p: VfsCloseParams = parse_params(params)?;
             host::vfs_close(p.node_id, p.pid, p.handle_id).await?;
             Ok(Some(HostDispatchResponse::empty()))
+        }
+        "vfs_watch" => {
+            let p: VfsWatchParams = parse_params(params)?;
+            let out = host::vfs_watch(p.node_id, p.pid, p.path, p.recursive).await?;
+            Ok(Some(HostDispatchResponse::json(out)?))
+        }
+        "vfs_unwatch" => {
+            let p: VfsUnwatchParams = parse_params(params)?;
+            let unwatched = host::vfs_unwatch(p.node_id, p.pid, p.watch_id).await?;
+            Ok(Some(HostDispatchResponse::json(
+                json!({ "unwatched": unwatched }),
+            )?))
         }
         "vfs_write_cas" => {
             let p: VfsWriteCasParams = parse_params(params)?;

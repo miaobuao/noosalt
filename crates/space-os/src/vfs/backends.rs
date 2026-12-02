@@ -1029,6 +1029,147 @@ impl SpaceVfsBackend {
         self.walk(path).await.map(|(r, _)| r)
     }
 
+    /// Resolves `path` to its canonical primary object AND all concurrent offline sibling objects
+    /// (for identically-named concurrent `Dir` or `AppendLog` nodes).
+    pub async fn resolve_object_refs_with_siblings(
+        &self,
+        path: &VfsPath,
+    ) -> Result<(ResolvedObjectRef, Vec<ObjectId>), VfsError> {
+        let (primary, _, siblings) = self.walk_with_siblings(path).await?;
+        let mut ids: Vec<ObjectId> = Vec::with_capacity(siblings.len().max(1));
+        ids.push(primary.object);
+        for sib in siblings {
+            if !ids.contains(&sib.object) {
+                ids.push(sib.object);
+            }
+        }
+        Ok((primary, ids))
+    }
+
+    /// Lists authorized direct child `(target_object, kind)` entries inside `dir_obj` (same domain
+    /// only) for lightweight VFS subtree watch indexing. Returns `Ok(None)` when `dir_obj` is not
+    /// a `core.dir@1` object, and applies the exact same Byzantine structural-root and quarantine
+    /// filters as `walk_with_siblings` so unauthorized hard-links can never leak watch activity.
+    pub async fn dir_child_objects(
+        &self,
+        dir_obj: ObjectId,
+    ) -> Result<Option<Vec<(ObjectId, NodeKind)>>, VfsError> {
+        let (proj, cur_policy, _, genesis) = self.load_dir_cached(self.domain, dir_obj).await?;
+        let Some((spec, _)) = genesis else {
+            return Ok(None);
+        };
+        if spec.type_id.as_str() != TYPE_CORE_DIR {
+            return Ok(None);
+        }
+        let domain_info = self
+            .fabric
+            .domain_info(self.domain)
+            .await
+            .map_err(map_fabric_err)?;
+        let domain_roots: BTreeSet<ObjectId> = domain_info
+            .as_ref()
+            .map(|i| i.domain_roots.iter().copied().collect())
+            .unwrap_or_default();
+        let primary_domain_root = domain_info
+            .as_ref()
+            .and_then(|i| i.domain_roots.first().copied());
+        let mut protected_top_level_roots: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut meta_dir_root: Option<ObjectId> = None;
+        if let Some(root_id) = primary_domain_root
+            && let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_id).await
+        {
+            for e in &root_proj.entries {
+                if matches!(
+                    e.name.as_str(),
+                    crate::vfs::DATA_DIR_NAME | crate::vfs::META_DIR_NAME
+                ) {
+                    protected_top_level_roots.insert(e.target_object);
+                    if e.name.as_str() == crate::vfs::META_DIR_NAME {
+                        meta_dir_root = Some(e.target_object);
+                    }
+                }
+            }
+        }
+        let mut protected_meta_entries: BTreeSet<ObjectId> = BTreeSet::new();
+        if let Some(meta_id) = meta_dir_root
+            && let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_id).await
+        {
+            for e in &meta_proj.entries {
+                protected_meta_entries.insert(e.target_object);
+            }
+        }
+
+        let cur_base_policy = cur_policy.map(vfs_policy_to_base);
+        let mut out = Vec::with_capacity(proj.entries.len());
+        for entry in &proj.entries {
+            if entry.target_domain != self.domain {
+                continue;
+            }
+            if entry.target_object == dir_obj || domain_roots.contains(&entry.target_object) {
+                continue;
+            }
+            if protected_top_level_roots.contains(&entry.target_object)
+                && !domain_roots.contains(&dir_obj)
+            {
+                continue;
+            }
+            if protected_meta_entries.contains(&entry.target_object)
+                && Some(dir_obj) != meta_dir_root
+            {
+                continue;
+            }
+            if matches!(
+                self.classify_dir_entry(cur_base_policy, entry).await,
+                Ok(EntryVerdict::Visible)
+            ) {
+                out.push((entry.target_object, entry.kind));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Collects the domain's root directory objects, `/.meta` directory targets, and direct
+    /// non-directory file targets under `/.meta/` (such as `info.json` and `icon.*`) for
+    /// trusted host-side `SpaceChanged` event dispatch.
+    ///
+    /// Inspects raw directory entries without requiring child genesis records to have arrived
+    /// yet so out-of-order sync arrival of `(root, .meta, info.json)` always triggers a
+    /// `SpaceChanged` refresh hint once the final piece arrives. All actual reads of Space
+    /// metadata still go through full Byzantine-verified `SpaceVfsBackend::read`.
+    pub(crate) async fn space_metadata_watch_objects(&self) -> BTreeSet<ObjectId> {
+        let mut out = BTreeSet::new();
+        let Ok(Some(info)) = self.fabric.domain_info(self.domain).await else {
+            return out;
+        };
+        if info.parent_domain.is_some() {
+            return out;
+        }
+        let mut meta_dirs = BTreeSet::new();
+        for root_obj in info.domain_roots {
+            out.insert(root_obj);
+            if let Ok((root_proj, _, _, _)) = self.load_dir_cached(self.domain, root_obj).await {
+                for entry in &root_proj.entries {
+                    if entry.target_domain == self.domain
+                        && entry.name.as_str() == crate::vfs::META_DIR_NAME
+                    {
+                        out.insert(entry.target_object);
+                        meta_dirs.insert(entry.target_object);
+                    }
+                }
+            }
+        }
+        for meta_obj in meta_dirs {
+            if let Ok((meta_proj, _, _, _)) = self.load_dir_cached(self.domain, meta_obj).await {
+                for entry in &meta_proj.entries {
+                    if entry.target_domain == self.domain && entry.kind == NodeKind::File {
+                        out.insert(entry.target_object);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     async fn resolve_parent(
         &self,
         path: &VfsPath,

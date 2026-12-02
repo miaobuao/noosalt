@@ -89,15 +89,7 @@
             "id": "srv:connect",
             "arguments": {
               "contracts": [
-                "kernel.pubsub.watch@1"
-              ]
-            }
-          },
-          {
-            "id": "srv:connect",
-            "arguments": {
-              "contracts": [
-                "kernel.pubsub.ephemeral@1"
+                "kernel.pubsub@1"
               ]
             }
           },

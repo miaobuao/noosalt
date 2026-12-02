@@ -177,6 +177,12 @@ pub struct LocalOriginConfig {
     pub http_auth: TargetAuthorizer,
 }
 
+#[derive(Clone, Debug)]
+enum OriginWsEvent {
+    Text(String),
+    Binary(Bytes),
+}
+
 struct ServerInner {
     node_id: u64,
     pid: u64,
@@ -195,7 +201,7 @@ struct ServerInner {
     csp_header: String,
     boot_phase: Mutex<BootPhase>,
     design: RwLock<OriginDesignState>,
-    events_tx: broadcast::Sender<String>,
+    events_tx: broadcast::Sender<OriginWsEvent>,
     ui_rpc: UiRpcCallback,
     http_auth: TargetAuthorizer,
     http_cancel_tx: Mutex<watch::Sender<bool>>,
@@ -245,7 +251,29 @@ impl LocalOriginServerHandle {
         };
         obj.insert("event".to_owned(), Value::String(event_name.to_owned()));
         if let Ok(encoded) = serde_json::to_string(&Value::Object(obj)) {
-            drop(self.inner.events_tx.send(encoded));
+            drop(self.inner.events_tx.send(OriginWsEvent::Text(encoded)));
+        }
+    }
+
+    pub fn push_binary_event(
+        &self,
+        event_name: &str,
+        extra: Value,
+        binary_key: &str,
+        payload: &[u8],
+    ) {
+        let mut obj = match extra {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("event".to_owned(), Value::String(event_name.to_owned()));
+        obj.insert("binaryKey".to_owned(), Value::String(binary_key.to_owned()));
+        if let Ok(frame) = encode_spacekernel_frame(&Value::Object(obj), payload) {
+            drop(
+                self.inner
+                    .events_tx
+                    .send(OriginWsEvent::Binary(Bytes::from(frame))),
+            );
         }
     }
 
@@ -1310,12 +1338,22 @@ fn handle_events_ws(inner: Arc<ServerInner>, mut req: Request<Incoming>) -> Resp
                 }
                 evt = events_rx.recv() => {
                     match evt {
-                        Ok(payload) => {
+                        Ok(OriginWsEvent::Text(payload)) => {
                             if ws.send(WsMessage::Text(payload.into())).await.is_err() {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Ok(OriginWsEvent::Binary(payload)) => {
+                            if ws.send(WsMessage::Binary(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let notice = json!({ "event": "vfs-watch", "lagged": true }).to_string();
+                            if ws.send(WsMessage::Text(notice.into())).await.is_err() {
+                                break;
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1518,6 +1556,25 @@ fn extract_inline_bytes(params: &Value, binary: Option<Vec<u8>>) -> Option<Vec<u
     None
 }
 
+fn is_srv_control_method(method: &str) -> bool {
+    matches!(
+        method,
+        "sys.connect"
+            | "sys.disconnect"
+            | "srv.connect"
+            | "srv.disconnect"
+            | "srv.ready"
+            | "srv.unready"
+            | "srv.listInstances"
+            | "srv.callChunk"
+            | "srv.callReply"
+            | "srv.callError"
+            | "srv.callCancel"
+            | "srv.emit"
+            | "srv.ack"
+    )
+}
+
 async fn dispatch_native_origin_rpc(
     inner: &ServerInner,
     method: &str,
@@ -1527,6 +1584,76 @@ async fn dispatch_native_origin_rpc(
 ) -> Result<NativeRpcOutput, ClientError> {
     let node_id = inner.node_id;
     let pid = inner.pid;
+
+    // 0. Zero-copy in-process connected /srv call fast-path (preserves binary tail payloads
+    //    for `kernel.pubsub@1::publish`, `kernel.stream@1::send`, userland /srv calls, etc.).
+    if let Some(conn_id) = connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !is_srv_control_method(method)
+    {
+        let mut forwarded = match params {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        let handles = forwarded
+            .remove("__srvHandles")
+            .filter(Value::is_array)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let params_json =
+            serde_json::to_string(&Value::Object(forwarded)).unwrap_or_else(|_| "{}".to_owned());
+        let resp = dispatch_host_command(
+            "srv_call_with_handles",
+            json!({
+                "nodeId": node_id,
+                "pid": pid,
+                "connectionId": conn_id,
+                "method": method,
+                "paramsJson": params_json,
+                "handles": handles,
+            }),
+            binary,
+        )
+        .await?;
+        if resp
+            .result
+            .get("pendingApproval")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "host confirmation required",
+            ));
+        }
+        let result_json = resp
+            .result
+            .get("resultJson")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let decoded: Value = if result_json.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(result_json).unwrap_or(Value::Null)
+        };
+        if let (Some(key), Some(bytes)) = (
+            resp.result.get("binaryKey").and_then(Value::as_str),
+            resp.binary,
+        ) {
+            let binary_key = match key {
+                "bytes" => "bytes",
+                "output" => "output",
+                "payload" => "payload",
+                _ => "data",
+            };
+            return Ok(NativeRpcOutput::Binary {
+                scalar: decoded,
+                binary_key,
+                payload: bytes,
+            });
+        }
+        return Ok(NativeRpcOutput::Json(decoded));
+    }
 
     // 1. Zero-copy in-process VFS & kernel service dispatch (never crosses WebView IPC)
     match method {
@@ -1704,6 +1831,36 @@ async fn dispatch_native_origin_rpc(
             let resp = dispatch_host_command(
                 "vfs_list_mounts",
                 json!({ "nodeId": node_id, "pid": pid }),
+                None,
+            )
+            .await?;
+            return Ok(NativeRpcOutput::Json(resp.result));
+        }
+        "vfs.watch" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ClientError::invalid_input("path is required"))?;
+            let recursive = params
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let resp = dispatch_host_command(
+                "vfs_watch",
+                json!({ "nodeId": node_id, "pid": pid, "path": path, "recursive": recursive }),
+                None,
+            )
+            .await?;
+            return Ok(NativeRpcOutput::Json(resp.result));
+        }
+        "vfs.unwatch" => {
+            let watch_id = params
+                .get("watchId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ClientError::invalid_input("watchId is required"))?;
+            let resp = dispatch_host_command(
+                "vfs_unwatch",
+                json!({ "nodeId": node_id, "pid": pid, "watchId": watch_id }),
                 None,
             )
             .await?;
@@ -2120,7 +2277,10 @@ mod tests {
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        handle.push_event("space-changed", json!({ "seq": 99 }));
+        handle.push_event(
+            "vfs-watch",
+            json!({ "watchId": "watch-1", "path": "/spaces/aa/data", "lagged": false }),
+        );
         let pushed = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
             .expect("ws recv timeout")
@@ -2130,8 +2290,34 @@ mod tests {
             panic!("expected text ws frame");
         };
         let pushed_json: Value = serde_json::from_str(txt.as_str()).unwrap();
-        assert_eq!(pushed_json["event"], "space-changed");
-        assert_eq!(pushed_json["seq"], 99);
+        assert_eq!(pushed_json["event"], "vfs-watch");
+        assert_eq!(pushed_json["watchId"], "watch-1");
+
+        // 5b. True binary WebSocket frame push (no JSON array or base64 serialization)
+        handle.push_binary_event(
+            "srv-event",
+            json!({
+                "connectionId": "srv-1",
+                "serviceId": "sys.stream@1",
+                "data": { "kind": "stream.data", "streamId": "s-1" },
+            }),
+            "payload",
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+        );
+        let bin_pushed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("ws bin recv timeout")
+            .expect("ws bin frame")
+            .expect("ws bin ok");
+        let WsMessage::Binary(bin_bytes) = bin_pushed else {
+            panic!("expected binary ws frame");
+        };
+        let (bin_header, bin_payload) =
+            decode_spacekernel_frame(&bin_bytes).expect("decode ws binary frame");
+        assert_eq!(bin_header["event"], "srv-event");
+        assert_eq!(bin_header["binaryKey"], "payload");
+        assert_eq!(bin_header["serviceId"], "sys.stream@1");
+        assert_eq!(bin_payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
 
         // 6. Live SSE stream hot-revocation abort
         let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

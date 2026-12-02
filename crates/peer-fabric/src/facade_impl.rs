@@ -1013,6 +1013,15 @@ impl FabricDataPlane for FabricNode {
         Box::pin(async move { self.read_blob_range_on_demand(&blob, offset, len).await })
     }
 
+    fn can_user_edit_object(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        user: UserId,
+    ) -> FabricFuture<'_, Result<bool, FabricError>> {
+        Box::pin(async move { Ok(self.node.can_user_edit_object(domain, object, user).await?) })
+    }
+
     fn watch(&self) -> broadcast::Receiver<FabricEvent> {
         self.events_tx.subscribe()
     }
