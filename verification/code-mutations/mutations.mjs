@@ -2763,4 +2763,126 @@ export const CODE_SECURITY_MUTATIONS = [
       'host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_errors',
     ],
   },
+  {
+    id: 'host-http-proxy-dns-pinning-bypass',
+    layer: 'space-host',
+    invariant: 'Native HTTP proxy MUST pin validated DNS SocketAddrs onto the per-hop reqwest client to prevent TOCTOU DNS rebinding',
+    file: 'apps/host/src-tauri/src/http_proxy.rs',
+    before: `        if let Some(pinned) = pinned_dns {
+            builder = builder.dns_resolver(Arc::new(pinned));
+        }`,
+    after: `        if let Some(pinned) = pinned_dns {
+            let _ = pinned;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'http_proxy::tests::dns_pinning_blocks_rebinding_and_non_public_ip_resolution',
+    ],
+  },
+  {
+    id: 'host-http-proxy-cross-origin-auth-strip-bypass',
+    layer: 'space-host',
+    invariant: 'Native HTTP proxy MUST strip Authorization headers on cross-origin redirects',
+    file: 'apps/host/src-tauri/src/http_proxy.rs',
+    before: `            if next_url.origin() != prev_origin {
+                effective_headers.retain(|k, _| !is_cross_origin_sensitive_header(k));
+            }`,
+    after: `            if false && next_url.origin() != prev_origin {
+                effective_headers.retain(|k, _| !is_cross_origin_sensitive_header(k));
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'http_proxy::tests::cross_origin_redirect_strips_authorization_while_same_origin_preserves_it',
+    ],
+  },
+  {
+    id: 'host-local-origin-stream-error-eof-bypass',
+    layer: 'space-host',
+    invariant: 'LocalOriginServer HTTP proxy streaming body MUST propagate stream errors to abort the HTTP response instead of sending clean EOF',
+    file: 'apps/host/src-tauri/src/local_origin.rs',
+    before: `        match rx.recv().await {
+            Some(Ok(bytes)) => Some((Ok(Frame::data(bytes)), (rx, false))),
+            Some(Err(err)) => Some((Err(StreamBodyError(err.to_string())), (rx, true))),
+            None => None,
+        }`,
+    after: `        match rx.recv().await {
+            Some(Ok(bytes)) => Some((Ok(Frame::data(bytes)), (rx, false))),
+            Some(Err(_)) | None => None,
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'local_origin::tests::local_origin_enforces_one_shot_boot_rpc_range_ws_and_live_http_abort',
+    ],
+  },
+  {
+    id: 'host-local-origin-invalid-base64-truncate-bypass',
+    layer: 'space-host',
+    invariant: 'LocalOriginServer extract_inline_bytes MUST reject malformed base64 payloads instead of silently truncating writes to 0 bytes',
+    file: 'apps/host/src-tauri/src/local_origin.rs',
+    before: `        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| ClientError::invalid_input(format!("invalid base64 payload: {e}")));`,
+    after: `        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            return Ok(decoded);
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'local_origin::tests::local_origin_security_boundaries_csp_head_base64_host_origin_svg_ws_and_poison',
+    ],
+  },
+  {
+    id: 'host-local-origin-head-tag-boundary-bypass',
+    layer: 'space-host',
+    invariant: 'LocalOriginServer SDK head injection MUST enforce a tag-name boundary after <head so <header> tags are never corrupted',
+    file: 'apps/host/src-tauri/src/local_origin.rs',
+    before: `        let is_tag_boundary = bytes
+            .get(after_idx)
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\\t' | b'\\n' | b'\\r' | b'\\x0c'));`,
+    after: `        let _ = bytes;
+        let is_tag_boundary = true;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'local_origin::tests::local_origin_security_boundaries_csp_head_base64_host_origin_svg_ws_and_poison',
+    ],
+  },
+  {
+    id: 'host-local-origin-retired-port-reuse-bypass',
+    layer: 'space-host',
+    invariant: 'AllowedLoopbackPorts MUST reject re-registering a retired loopback port within the same session',
+    file: 'apps/host/src-tauri/src/local_origin.rs',
+    before: `        if guard.active.contains(&port) || guard.retired.contains(&port) {
+            return false;
+        }`,
+    after: `        if guard.active.contains(&port) {
+            return false;
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-host',
+      '--locked',
+      '--lib',
+      'local_origin::tests::local_origin_enforces_one_shot_boot_rpc_range_ws_and_live_http_abort',
+    ],
+  },
 ];

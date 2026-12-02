@@ -78,7 +78,9 @@ mod native_app {
                     let request_id = format!("ui-rpc-{id_num}");
                     let (tx, rx) = oneshot::channel();
                     {
-                        let mut guard = pending_map.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = pending_map.lock().map_err(|_| {
+                            ClientError::internal("pending UI RPC registry lock poisoned")
+                        })?;
                         guard.insert(request_id.clone(), tx);
                     }
                     let params_json =
@@ -93,6 +95,7 @@ mod native_app {
                             "connectionId": connection_id,
                         }),
                     ) {
+                        // Best-effort cleanup of the pending waiter entry on emit failure.
                         let mut guard = pending_map.lock().unwrap_or_else(|e| e.into_inner());
                         guard.remove(&request_id);
                         return Err(ClientError::internal(format!("emit UI RPC: {err}")));
@@ -206,13 +209,15 @@ mod native_app {
     }
 
     /// Clears WebView browsing data across all platforms via Tauri's native API. Invoked on
-    /// app startup (before any L7 surface mounts) and full account-switch teardown so residual
+    /// app startup (before any app surface mounts) and full account-switch teardown so residual
     /// storage from prior sessions or OS-reused loopback ports can never cross accounts/restarts.
     /// Individual surface closes stay isolated in-session via non-reused ephemeral ports.
-    fn clear_webview_browsing_data(app: &AppHandle) {
-        if let Some(win) = app.get_webview_window("main") {
-            drop(win.clear_all_browsing_data());
-        }
+    fn clear_webview_browsing_data(app: &AppHandle) -> Result<(), String> {
+        let Some(win) = app.get_webview_window("main") else {
+            return Ok(());
+        };
+        win.clear_all_browsing_data()
+            .map_err(|err| format!("clear webview browsing data: {err}"))
     }
 
     async fn mount_origin_for_process(
@@ -256,9 +261,12 @@ mod native_app {
             port: handle.port,
         };
 
-        let prev = {
-            let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(pid, handle)
+        let prev = match state.origins.lock() {
+            Ok(mut guard) => guard.insert(pid, handle),
+            Err(_) => {
+                handle.shutdown();
+                return Err("origin server registry lock poisoned".to_owned());
+            }
         };
         if let Some(old) = prev {
             old.shutdown();
@@ -395,7 +403,10 @@ mod native_app {
         let sub_id = format!("sub-{}", state.next_sub_id.fetch_add(1, Ordering::Relaxed));
         let active = Arc::new(AtomicBool::new(true));
         {
-            let mut guard = state.event_subs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state
+                .event_subs
+                .lock()
+                .map_err(|_| "event subscription registry lock poisoned".to_owned())?;
             guard.insert(sub_id.clone(), Arc::clone(&active));
         }
         let emit_sub_id = sub_id.clone();
@@ -407,8 +418,7 @@ mod native_app {
             // Fast path: push service events (including true binary WebSocket frames) and
             // VFS watch events directly to native `LocalOriginServer` handles in Rust so
             // binary payloads never cross Tauri IPC or get JSON-serialized as byte arrays.
-            {
-                let guard = origins.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(guard) = origins.lock() {
                 batch.service_events.retain(|sev| {
                     let Some(handle) = guard.get(&sev.pid) else {
                         return true;
@@ -563,7 +573,9 @@ mod native_app {
     ) {
         let payload: Value = serde_json::from_str(&payload_json)
             .unwrap_or_else(|_| Value::Object(Default::default()));
-        let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(guard) = state.origins.lock() else {
+            return;
+        };
         if let Some(handle) = guard.get(&pid) {
             handle.push_event(&event_name, payload);
         }
@@ -576,27 +588,32 @@ mod native_app {
             is_dark: req.is_dark,
             env: req.env,
         };
-        let guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(guard) = state.origins.lock() else {
+            return;
+        };
         for handle in guard.values() {
             handle.update_design(design.clone());
         }
     }
 
     #[tauri::command]
-    fn host_clear_origin_data(app: AppHandle, _origin: String) {
-        clear_webview_browsing_data(&app);
+    fn host_clear_origin_data(app: AppHandle, _origin: String) -> Result<(), String> {
+        clear_webview_browsing_data(&app)
     }
 
     #[tauri::command]
-    fn host_switch_account_teardown(app: AppHandle, state: State<'_, HostState>) {
-        // 1. Stop all event subscriptions
+    fn host_switch_account_teardown(
+        app: AppHandle,
+        state: State<'_, HostState>,
+    ) -> Result<(), String> {
+        // 1. Stop all event subscriptions (best-effort teardown proceeds even across lock poison).
         {
             let mut subs = state.event_subs.lock().unwrap_or_else(|e| e.into_inner());
             for (_, flag) in subs.drain() {
                 flag.store(false, Ordering::Release);
             }
         }
-        // 2. Shutdown all per-PID LocalOriginServer instances & abort active HTTP/SSE streams
+        // 2. Shutdown all per-PID LocalOriginServer instances & abort active HTTP/SSE streams.
         let handles: Vec<LocalOriginServerHandle> = {
             let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain().map(|(_, h)| h).collect()
@@ -604,9 +621,9 @@ mod native_app {
         for handle in handles {
             handle.shutdown();
         }
-        // 3. Wipe shared WebView browsing data once all L7 surfaces are shut down.
-        clear_webview_browsing_data(&app);
-        // 4. Cancel any pending UI RPC waiters
+        // 3. Wipe shared WebView browsing data once all surfaces are shut down.
+        let wipe_res = clear_webview_browsing_data(&app);
+        // 4. Cancel any pending UI RPC waiters.
         {
             let mut pending = state
                 .pending_ui_rpcs
@@ -614,6 +631,7 @@ mod native_app {
                 .unwrap_or_else(|e| e.into_inner());
             pending.clear();
         }
+        wipe_res
     }
 
     #[tauri::command]
@@ -786,8 +804,15 @@ mod native_app {
             "origin": handle.origin,
             "port": handle.port,
         });
-        let mut guard = state.origins.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(999_001, handle);
+        match state.origins.lock() {
+            Ok(mut guard) => {
+                guard.insert(999_001, handle);
+            }
+            Err(_) => {
+                handle.shutdown();
+                return Err("origin server registry lock poisoned".to_owned());
+            }
+        }
         Ok(out)
     }
 
@@ -869,8 +894,8 @@ mod native_app {
                     .on_navigation(move |url| nav_ports_main.is_allowed_navigation_url(url))
                     .on_new_window(|_url, _| tauri::webview::NewWindowResponse::Deny)
                     .build()?;
-                // Clear any residual WebView storage from prior sessions before mounting L7 apps.
-                drop(win.clear_all_browsing_data());
+                // Clear any residual WebView storage from prior sessions before mounting app surfaces.
+                win.clear_all_browsing_data()?;
 
                 let _ = win;
                 Ok(())
