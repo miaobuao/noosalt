@@ -26,9 +26,9 @@ use node_substrate::{
     EndpointId, FabricKvOp, InlinePayload, LocalNode, ManifestBranchNodeV1, MemoryReplica,
     NodeError, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, ObjectRecordPageLimit,
     ObjectRecordQuery, PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionRef, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
-    seal_manifest_branch,
+    RefScope, RetentionRef, ScanDirection, SignedRecordV1, SubkeyClaimV1, SubkeyOriginQuery,
+    TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
+    WritePolicy, seal_chunk, seal_manifest_branch,
 };
 use replica_kernel::SealedChunk;
 
@@ -169,13 +169,8 @@ fn make_inline_genesis(f: &NodeFixture, seq: u32) -> (ObjectId, SignedRecordV1) 
         initial_content_root: Some(payload.content_root()),
     };
     let oid = spec.derive_object_id(f.dom_id);
-    let pt = RecordPlaintextV1::genesis(
-        StorageEpoch(1),
-        spec,
-        Some(payload),
-        BoundedCanonicalSet::empty(),
-    )
-    .expect("pt");
+    let pt =
+        RecordPlaintextV1::genesis(spec, Some(payload), BoundedCanonicalSet::empty()).expect("pt");
     let mut enc_nonce = [0u8; 24];
     enc_nonce[..4].copy_from_slice(&seq.to_le_bytes());
     let rec = SignedRecordV1::seal_and_sign(
@@ -204,9 +199,7 @@ fn make_inline_append(
     let payload = RecordPayloadV1::Inline(
         InlinePayload::new(format!("append-{seq}").into_bytes()).expect("inline"),
     );
-    let pt =
-        RecordPlaintextV1::append(StorageEpoch(1), None, payload, BoundedCanonicalSet::empty())
-            .expect("pt");
+    let pt = RecordPlaintextV1::append(None, payload, BoundedCanonicalSet::empty()).expect("pt");
     let mut enc_nonce = [0xA5u8; 24];
     enc_nonce[..4].copy_from_slice(&seq.to_le_bytes());
     SignedRecordV1::seal_and_sign(
@@ -770,7 +763,7 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
     let f = setup_fixture(0xB3);
 
     // 1. SubkeyAuthorOnly object with 120 concurrent subkey tips (tests sharded NS_OBJECT_TIPS,
-    //    NS_OBJECT_ACTIVE_REFS, and NS_RECORD_HEIGHT_INDEX pagination & tamper detection).
+    //    NS_OBJECT_ACTIVE_REFS, and NS_RECORD_SCOPE_INDEX pagination & tamper detection).
     let dir_spec = ObjectGenesisV1 {
         type_id: TypeId::new("core.dir@1").expect("tid"),
         write_policy: WritePolicy::SubkeyAuthorOnly {
@@ -791,13 +784,8 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
             policy_phase: f.phase0,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            dir_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("dir gen pt"),
+        &RecordPlaintextV1::genesis(dir_spec, None, BoundedCanonicalSet::empty())
+            .expect("dir gen pt"),
         &f.secret0,
         ObjectNonce::from_bytes([1; 24]),
         &f.device,
@@ -835,7 +823,6 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
                 parents: BoundedCanonicalSet::singleton(gen_rid).expect("p"),
             },
             &RecordPlaintextV1::append(
-                StorageEpoch(1),
                 Some(claim),
                 RecordPayloadV1::Inline(
                     InlinePayload::from_slice(format!("entry-{i}").as_bytes()).expect("in"),
@@ -878,26 +865,76 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
     }
     assert_eq!(paged_tips, expected_tips);
 
-    // Paginate `query_object_records_async` across page size 19 and verify exact height order.
+    // Paginate `query_subkey_origins_async` forward & backward across page size 19, and verify
+    // `query_object_records_async` scoped lookups & O(1) `object_head_async`.
+    let head_summary = block_on(f.node.object_head_async(f.dom_id, dir_oid))
+        .expect("object_head_async")
+        .expect("head present");
+    assert_eq!(head_summary.admitted_count, 121);
+    assert_eq!(head_summary.genesis_policy_phase, f.phase0);
+
     let all_recs = block_on(f.node.object_records_async(f.dom_id, dir_oid)).expect("all recs");
     assert_eq!(all_recs.len(), 121);
-    let mut paged_recs = Vec::new();
+    let expected_origins: Vec<(u64, RecordId)> = all_recs
+        .iter()
+        .filter(|r| matches!(r.scope, RefScope::Subkey(_)))
+        .map(|r| (r.causal_height, r.record_id))
+        .collect();
+    assert_eq!(expected_origins.len(), 120);
+
+    let mut fwd_origins = Vec::new();
     let mut rec_cursor = None;
     loop {
-        let page = block_on(f.node.query_object_records_async(ObjectRecordQuery {
+        let page = block_on(f.node.query_subkey_origins_async(SubkeyOriginQuery {
             domain: f.dom_id,
             object: dir_oid,
+            direction: ScanDirection::Forward,
             cursor: rec_cursor,
             limit: ObjectRecordPageLimit::new(19).expect("19"),
         }))
-        .expect("query_object_records_async page");
-        paged_recs.extend(page.items().iter().cloned());
+        .expect("query_subkey_origins_async forward");
+        for item in page.items() {
+            fwd_origins.push((item.origin_causal_height, item.origin_record_id));
+            let scoped = block_on(f.node.query_object_records_async(ObjectRecordQuery {
+                domain: f.dom_id,
+                object: dir_oid,
+                scope: RefScope::Subkey(item.subkey_id),
+                direction: ScanDirection::Backward,
+                cursor: None,
+                limit: ObjectRecordPageLimit::new(4).expect("4"),
+            }))
+            .expect("scoped subkey records");
+            assert_eq!(scoped.items().len(), 1);
+            assert_eq!(scoped.items()[0].record_id, item.origin_record_id);
+        }
         match page.next_cursor() {
             Some(c) => rec_cursor = Some(c),
             None => break,
         }
     }
-    assert_eq!(paged_recs, all_recs);
+    assert_eq!(fwd_origins, expected_origins);
+
+    let mut bwd_origins = Vec::new();
+    let mut bwd_cursor = None;
+    loop {
+        let page = block_on(f.node.query_subkey_origins_async(SubkeyOriginQuery {
+            domain: f.dom_id,
+            object: dir_oid,
+            direction: ScanDirection::Backward,
+            cursor: bwd_cursor,
+            limit: ObjectRecordPageLimit::new(19).expect("19"),
+        }))
+        .expect("query_subkey_origins_async backward");
+        for item in page.items() {
+            bwd_origins.push((item.origin_causal_height, item.origin_record_id));
+        }
+        match page.next_cursor() {
+            Some(c) => bwd_cursor = Some(c),
+            None => break,
+        }
+    }
+    bwd_origins.reverse();
+    assert_eq!(bwd_origins, expected_origins);
 
     // 2. Out-of-order Merkle B-tree manifest indexing: admit record BEFORE branch chunk arrives,
     //    then deliver branch chunk via `put_raw_blob_chunk` -> `domain_owns_blob_chunk_async`
@@ -948,13 +985,8 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
             policy_phase: f.phase0,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            file_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("file gen pt"),
+        &RecordPlaintextV1::genesis(file_spec, None, BoundedCanonicalSet::empty())
+            .expect("file gen pt"),
         &f.secret0,
         ObjectNonce::from_bytes([0x61; 24]),
         &f.device,
@@ -970,7 +1002,6 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
             parents: BoundedCanonicalSet::singleton(file_gen_rid).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::External(tree_blob.clone()),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(tree_blob)).expect("ret"),
@@ -1059,7 +1090,6 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
             parents: BoundedCanonicalSet::singleton(file_v1_rid).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"replaced").expect("in")),
             BoundedCanonicalSet::empty(),
@@ -1152,4 +1182,293 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
     let ref_err = block_on(tampered_ref_node.load_object_head_async(f.dom_id, dir_oid))
         .expect_err("tampered active_refs AEAD row must fail closed");
     assert!(matches!(ref_err, NodeError::Hal(HalError::Corrupt(_))));
+
+    // 4. Tampering a `NS_SCOPE_ORIGIN_INDEX` MAC row MUST fail closed!
+    const NS_SCOPE_ORIGIN_INDEX: KvNamespace = KvNamespace::Kernel(21);
+    let mut origin_prefix = Vec::with_capacity(64);
+    origin_prefix.extend_from_slice(f.dom_id.as_bytes());
+    origin_prefix.extend_from_slice(dir_oid.as_bytes());
+    let store_origin_tamper = f.store.crash_and_recover();
+    let origin_rows = block_on(store_origin_tamper.scan_range(
+        NS_SCOPE_ORIGIN_INDEX,
+        KeyRange {
+            prefix: origin_prefix,
+        },
+        None,
+        NonZeroU32::new(1).expect("nz"),
+    ))
+    .expect("scan scope origins");
+    let (orig_k, orig_v) = origin_rows.entries()[0].clone();
+    let mut corrupt_orig = orig_v.to_vec();
+    let orig_last = corrupt_orig.len() - 1;
+    corrupt_orig[orig_last] ^= 0xFF;
+    block_on(store_origin_tamper.commit_batch(vec![KvWriteOp::Put {
+        ns: NS_SCOPE_ORIGIN_INDEX,
+        key: orig_k,
+        value: Bytes::from(corrupt_orig),
+    }]))
+    .expect("tamper scope origin");
+    block_on(store_origin_tamper.flush_durable()).expect("flush");
+    let tampered_origin_node = block_on(LocalNode::boot_from_store(
+        f.device.clone(),
+        f.net_hub
+            .register_endpoint(EndpointId::from_bytes([0xB6; 32])) as Arc<dyn RawNetPort>,
+        Arc::new(store_origin_tamper) as Arc<dyn RawStorePort>,
+        Arc::new(InMemoryKey::from_seed(f.key_seed)) as Arc<dyn KeyPort>,
+        Arc::clone(&f.env) as Arc<dyn EnvPort>,
+    ))
+    .expect("boot tampered origin node");
+    let orig_err = block_on(
+        tampered_origin_node.query_subkey_origins_async(SubkeyOriginQuery {
+            domain: f.dom_id,
+            object: dir_oid,
+            direction: ScanDirection::Forward,
+            cursor: None,
+            limit: ObjectRecordPageLimit::DEFAULT,
+        }),
+    )
+    .expect_err("tampered scope origin MAC must fail closed on forward scan");
+    assert!(matches!(orig_err, NodeError::Hal(HalError::Corrupt(_))));
+
+    // Paginating backward until the tampered earliest row MUST also fail closed.
+    let mut bwd_cursor = None;
+    let mut saw_corrupt = false;
+    for _ in 0..4 {
+        match block_on(
+            tampered_origin_node.query_subkey_origins_async(SubkeyOriginQuery {
+                domain: f.dom_id,
+                object: dir_oid,
+                direction: ScanDirection::Backward,
+                cursor: bwd_cursor,
+                limit: ObjectRecordPageLimit::DEFAULT,
+            }),
+        ) {
+            Ok(page) => {
+                bwd_cursor = page.next_cursor();
+                if bwd_cursor.is_none() {
+                    break;
+                }
+            }
+            Err(NodeError::Hal(HalError::Corrupt(_))) => {
+                saw_corrupt = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error on backward scan: {other:?}"),
+        }
+    }
+    assert!(
+        saw_corrupt,
+        "tampered scope origin MAC must fail closed when reached via backward pagination"
+    );
+}
+
+#[test]
+fn scope_origin_index_handles_tail_mutations_out_of_order_roots_and_seal_eviction() {
+    use node_substrate::{DomainControlOp, HistorySealV1, MAX_INLINE_SEAL_RECORDS};
+    let f = setup_fixture(0xE1);
+
+    let log_spec = ObjectGenesisV1 {
+        type_id: TypeId::new("core.log@1").expect("tid"),
+        write_policy: WritePolicy::SubkeyAuthorOnly {
+            base: BaseWritePolicy::DomainEditors,
+        },
+        dag_policy: DagPolicy::mergeable(8).expect("dag"),
+        flags: ObjectFlags::NONE,
+        creator_user: f.user.user_id(),
+        creation_nonce: [0xE2; 32],
+        initial_content_root: None,
+    };
+    let log_oid = log_spec.derive_object_id(f.dom_id);
+    let gen_rec = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: log_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::empty(),
+        },
+        &RecordPlaintextV1::genesis(log_spec, None, BoundedCanonicalSet::empty()).expect("gen"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0xE3; 24]),
+        &f.device,
+    )
+    .expect("seal gen");
+    let gen_rid = gen_rec.record_id();
+    block_on(
+        f.node
+            .admit_record_with_fabric_ops(gen_rec, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("admit gen");
+
+    // 1. Admit a higher-height record first for subkey S1 (height=2 via chain), THEN admit an
+    //    out-of-order lower-height concurrent root for S1 (height=1) -> origin MUST shift down to height=1!
+    let claim_s0 = SubkeyClaimV1 {
+        owner_user: f.user.user_id(),
+        nonce: [0x10; 32],
+    };
+    let s0_rec = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: log_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::singleton(gen_rid).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            Some(claim_s0),
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"s0").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x10; 24]),
+        &f.device,
+    )
+    .expect("s0");
+    let s0_rid = s0_rec.record_id();
+    block_on(
+        f.node
+            .admit_record_with_fabric_ops(s0_rec, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("admit s0");
+
+    let claim_s1 = SubkeyClaimV1 {
+        owner_user: f.user.user_id(),
+        nonce: [0x11; 32],
+    };
+    let sid_s1 = claim_s1.subkey_id(f.dom_id, log_oid);
+    let s1_high = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: log_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::singleton(s0_rid).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            Some(claim_s1),
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"s1-h2").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x11; 24]),
+        &f.device,
+    )
+    .expect("s1_high");
+    let s1_high_rid = s1_high.record_id();
+    let s1_low = SignedRecordV1::seal_and_sign(
+        RecordContextV1 {
+            domain: f.dom_id,
+            object: log_oid,
+            author: f.device.device_ref(),
+            policy_phase: f.phase0,
+            parents: BoundedCanonicalSet::singleton(gen_rid).expect("p"),
+        },
+        &RecordPlaintextV1::append(
+            Some(claim_s1),
+            RecordPayloadV1::Inline(InlinePayload::from_slice(b"s1-h1").expect("in")),
+            BoundedCanonicalSet::empty(),
+        )
+        .expect("pt"),
+        &f.secret0,
+        ObjectNonce::from_bytes([0x12; 24]),
+        &f.device,
+    )
+    .expect("s1_low");
+    let s1_low_rid = s1_low.record_id();
+
+    // Admit BOTH in a coalesced batch (s1_high first, then s1_low) AND append 40 tail mutations on s0.
+    let mut batch = vec![s1_high, s1_low];
+    let mut prev_mut = s0_rid;
+    for i in 0u8..40 {
+        let mut n = [0x30; 24];
+        n[0] = i;
+        let m = SignedRecordV1::seal_and_sign(
+            RecordContextV1 {
+                domain: f.dom_id,
+                object: log_oid,
+                author: f.device.device_ref(),
+                policy_phase: f.phase0,
+                parents: BoundedCanonicalSet::singleton(prev_mut).expect("p"),
+            },
+            &RecordPlaintextV1::append(
+                Some(claim_s0),
+                RecordPayloadV1::Inline(
+                    InlinePayload::from_slice(format!("s0-mut-{i}").as_bytes()).expect("in"),
+                ),
+                BoundedCanonicalSet::empty(),
+            )
+            .expect("pt"),
+            &f.secret0,
+            ObjectNonce::from_bytes(n),
+            &f.device,
+        )
+        .expect("mut");
+        prev_mut = m.record_id();
+        batch.push(m);
+    }
+    block_on(
+        f.node
+            .admit_record_batch(batch, AdmissionOrigin::Local, Vec::new()),
+    )
+    .expect("batch admit");
+
+    // NS_SCOPE_ORIGIN_INDEX MUST contain ONLY 2 rows (s0 at h=1, s1 at h=1), zero bloat from 40 mutations!
+    let origins = block_on(f.node.query_subkey_origins_async(SubkeyOriginQuery {
+        domain: f.dom_id,
+        object: log_oid,
+        direction: ScanDirection::Forward,
+        cursor: None,
+        limit: ObjectRecordPageLimit::DEFAULT,
+    }))
+    .expect("origins");
+    assert_eq!(origins.items().len(), 2);
+    let s1_entry = origins
+        .items()
+        .iter()
+        .find(|o| o.subkey_id == sid_s1)
+        .expect("s1 present");
+    assert_eq!(s1_entry.origin_causal_height, 1);
+    assert_eq!(s1_entry.origin_record_id, s1_low_rid);
+
+    // 2. Retroactive HistorySeal evicting `s1_low` while preserving `gen_rid`, `s0_rid`, and `s1_high`
+    //    MUST promote `s1`'s origin in `NS_SCOPE_ORIGIN_INDEX` from `(1, s1_low_rid)` to `(2, s1_high_rid)`!
+    let seal_allowed = BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(vec![
+        gen_rid,
+        s0_rid,
+        s1_high_rid,
+    ])
+    .expect("seal set");
+    let dc_seal = DomainControlRecordV1::sign_with_seal(
+        f.dom_id,
+        BoundedCanonicalSet::singleton(f.phase0).expect("parent"),
+        1,
+        0,
+        None,
+        DomainControlOp::SetDomainMeta {
+            label: Some("sealed".into()),
+            app_tag: None,
+        },
+        Some(HistorySealV1::Inline(seal_allowed)),
+        &f.device,
+    );
+    block_on(
+        f.node
+            .apply_domain_control_with_fabric_ops(dc_seal, Vec::new()),
+    )
+    .expect("apply seal");
+
+    let post_seal_origins = block_on(f.node.query_subkey_origins_async(SubkeyOriginQuery {
+        domain: f.dom_id,
+        object: log_oid,
+        direction: ScanDirection::Backward,
+        cursor: None,
+        limit: ObjectRecordPageLimit::DEFAULT,
+    }))
+    .expect("post-seal origins");
+    assert_eq!(post_seal_origins.items().len(), 2);
+    assert_eq!(post_seal_origins.items()[0].subkey_id, sid_s1);
+    assert_eq!(post_seal_origins.items()[0].origin_causal_height, 2);
+    assert_eq!(post_seal_origins.items()[0].origin_record_id, s1_high_rid);
 }

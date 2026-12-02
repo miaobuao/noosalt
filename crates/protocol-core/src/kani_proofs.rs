@@ -6,7 +6,7 @@
 //! 1. **Canonical Bijection / Anti-Malleability (`decode(b) == Ok(v) => encode(v) == b`)**:
 //!    Proves no two distinct byte strings can ever decode to the same `u64`, `i64`, `bool`,
 //!    byte string, UTF-8 text, `Option`, `SchemaVersion`, `BlobCompressionV1`, `TypeId`,
-//!    `StorageEpoch`, `ChunkLogicalLen`, `CanonicalSet`, or `BoundedCanonicalSet` — eliminating
+//!    `ChunkLogicalLen`, `CanonicalSet`, or `BoundedCanonicalSet` — eliminating
 //!    CBOR signature/hash malleability across all content-addressed protocol IDs.
 //! 2. **Bounded Allocation, Strict Set Ordering, & Zero-Panic Wire Parsing**:
 //!    Proves arbitrary untrusted wire bytes can never panic, trigger unbounded `Vec` preallocation,
@@ -17,7 +17,24 @@ use crate::cbor::{Decoder, Encoder, MAX_DECODE_PREALLOC_BYTES, SchemaVersion, Wi
 use crate::crypto::{
     AEAD_TAG_BYTES, AeadBox, HpkeBox, MAX_AEAD_CIPHERTEXT_BYTES, MAX_HPKE_CIPHERTEXT_BYTES,
 };
-use crate::ids::{BoundedCanonicalSet, CanonicalSet, ObjectId, ObjectNonce, StorageEpoch, TypeId};
+use crate::error::DecodeError;
+use crate::ids::{BoundedCanonicalSet, CanonicalSet, ObjectId, ObjectNonce, TypeId};
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct ProofU32(u32);
+
+impl WireValue for ProofU32 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(u64::from(self.0));
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let raw = decoder.unsigned()?;
+        u32::try_from(raw)
+            .map(Self)
+            .map_err(|_| DecodeError::InvalidValue)
+    }
+}
 
 /// Mathematically equivalent universal slice equality without CBMC `memcmp` loop blowup.
 #[inline]
@@ -160,7 +177,7 @@ fn canonical_set_ordering_dedup_and_bijection() {
     let a_byte: u8 = kani::any();
     let b_byte: u8 = kani::any();
     let wire_two = [0x82u8, a_byte, b_byte];
-    match CanonicalSet::<StorageEpoch>::from_canonical_bytes(&wire_two) {
+    match CanonicalSet::<ProofU32>::from_canonical_bytes(&wire_two) {
         Ok(set) => {
             assert_eq!(set.len(), 2);
             assert!(set.as_slice()[0] < set.as_slice()[1]);
@@ -173,9 +190,9 @@ fn canonical_set_ordering_dedup_and_bijection() {
         }
     }
 
-    // 2. Constructor sorting & dedup over full 32-bit `StorageEpoch` space.
-    let a = StorageEpoch(kani::any());
-    let b = StorageEpoch(kani::any());
+    // 2. Constructor sorting & dedup over full 32-bit unsigned space.
+    let a = ProofU32(kani::any());
+    let b = ProofU32(kani::any());
     let constructed = CanonicalSet::new(vec![a, b]);
     if a == b {
         assert_eq!(constructed.len(), 1);
@@ -194,20 +211,20 @@ fn bounded_canonical_set_capacity_and_bijection() {
     let b_byte: u8 = kani::any();
     // 2-element array MUST always be rejected by `BoundedCanonicalSet<_, 1>`.
     let wire_two = [0x82u8, a_byte, b_byte];
-    assert!(BoundedCanonicalSet::<StorageEpoch, 1>::from_canonical_bytes(&wire_two).is_err());
+    assert!(BoundedCanonicalSet::<ProofU32, 1>::from_canonical_bytes(&wire_two).is_err());
 
     // 1-element array `[a]` must preserve canonical bijection when valid.
     let wire_one = [0x81u8, a_byte];
-    if let Ok(bset) = BoundedCanonicalSet::<StorageEpoch, 1>::from_canonical_bytes(&wire_one) {
+    if let Ok(bset) = BoundedCanonicalSet::<ProofU32, 1>::from_canonical_bytes(&wire_one) {
         assert_eq!(bset.len(), 1);
         assert_eq!(bset.to_canonical_bytes().as_slice(), &wire_one);
     }
 }
 
-/// Proves canonical bijection for `Decoder::option` and `StorageEpoch`.
+/// Proves canonical bijection for `Decoder::option`.
 #[kani::proof]
 #[kani::unwind(8)]
-fn cbor_option_and_storage_epoch_malleability() {
+fn cbor_option_malleability() {
     let buf: [u8; 5] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= buf.len());
@@ -220,10 +237,6 @@ fn cbor_option_and_storage_epoch_malleability() {
         let mut re = Encoder::with_capacity(8);
         re.option(opt.as_ref());
         assert_slice_eq_universal(re.into_bytes().as_slice(), slice);
-    }
-
-    if let Ok(epoch) = StorageEpoch::from_canonical_bytes(slice) {
-        assert_slice_eq_universal(epoch.to_canonical_bytes().as_slice(), slice);
     }
 }
 
@@ -269,10 +282,10 @@ fn type_id_charset_and_malleability_freedom() {
     }
 }
 
-/// Proves 64-bit boundary safety on `ChunkLogicalLen` and `StorageEpoch::from_unix_ms`.
+/// Proves 64-bit boundary safety on `ChunkLogicalLen`.
 #[kani::proof]
 #[kani::unwind(8)]
-fn chunk_logical_len_and_storage_epoch_64bit_boundaries() {
+fn chunk_logical_len_64bit_boundaries() {
     let raw_u64: u64 = kani::any();
     match ChunkLogicalLen::try_from_u64(raw_u64) {
         Ok(valid) => {
@@ -293,13 +306,6 @@ fn chunk_logical_len_and_storage_epoch_64bit_boundaries() {
     if let Ok(clen) = ChunkLogicalLen::from_canonical_bytes(slice) {
         assert!(clen.as_u32() >= 1 && clen.as_u32() <= MAX_CHUNK_BYTES_U32);
         assert_slice_eq_universal(clen.to_canonical_bytes().as_slice(), slice);
-    }
-
-    // Verify zero-panic saturation at extreme 64-bit timestamps.
-    let ts: u64 = kani::any();
-    let epoch = StorageEpoch::from_unix_ms(ts);
-    if ts < 86_400_000 {
-        assert_eq!(epoch.0, 0);
     }
 }
 

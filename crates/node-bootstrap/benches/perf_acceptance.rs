@@ -43,8 +43,8 @@ mod native {
         AccessDomainId, AdmissionOrigin, BlobCompressionPolicy, BlobCompressionPreset,
         BoundedCanonicalSet, CachePolicy, DeviceIdentity, EndpointId, EnvPort, GrantableRole,
         InlinePayload, LocalNode, ObjectFlags, ObjectGenesisV1, PhaseSecret, RecordContextV1,
-        RecordId, RecordPayloadV1, RecordPlaintextV1, SignedRecordV1, StorageEpoch, SubkeyClaimV1,
-        TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
+        RecordId, RecordPayloadV1, RecordPlaintextV1, SignedRecordV1, SubkeyClaimV1, TypeId,
+        UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy,
     };
     use peer_fabric::{
         DropTtlMs, FabricDataPlane, FabricNode, OpenedRecord, PeerCaps, ProtocolFlags,
@@ -515,13 +515,9 @@ mod native {
                 initial_content_root: None,
             };
             let obj_id = gen_spec.derive_object_id(domain);
-            let genesis_pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                gen_spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("gen pt");
+            let genesis_pt =
+                RecordPlaintextV1::genesis(gen_spec, None, BoundedCanonicalSet::empty())
+                    .expect("gen pt");
             let gen_rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain,
@@ -545,13 +541,9 @@ mod native {
                     owner_user: owner.user_id(),
                     nonce: seed32(32, i as u64),
                 };
-                let body = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: format!("message payload #{i}").into_bytes(),
-                }
-                .to_canonical_bytes();
+                let body = LogPayloadV1::Put(format!("message payload #{i}").into_bytes())
+                    .to_canonical_bytes();
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     Some(subkey),
                     RecordPayloadV1::Inline(InlinePayload::new(body).expect("inline")),
                     BoundedCanonicalSet::empty(),
@@ -659,13 +651,8 @@ mod native {
                 initial_content_root: None,
             };
             let obj_id = obj_spec.derive_object_id(domain);
-            let gen_pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                obj_spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("pt");
+            let gen_pt = RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::empty())
+                .expect("pt");
             let gen_rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain,
@@ -691,13 +678,8 @@ mod native {
                     owner_user: owner.user_id(),
                     nonce: seed32(61, i as u64),
                 };
-                let body = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: vec![b'x'; 256],
-                }
-                .to_canonical_bytes();
+                let body = LogPayloadV1::Put(vec![b'x'; 256]).to_canonical_bytes();
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     Some(subkey),
                     RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
                     BoundedCanonicalSet::empty(),
@@ -886,13 +868,8 @@ mod native {
                 initial_content_root: None,
             };
             let obj_id = obj_spec.derive_object_id(domain);
-            let gen_pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                obj_spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("pt");
+            let gen_pt = RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::empty())
+                .expect("pt");
             let gen_rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain,
@@ -918,13 +895,8 @@ mod native {
                     owner_user: owner.user_id(),
                     nonce: seed32(63, i as u64),
                 };
-                let body = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: vec![b'y'; 512],
-                }
-                .to_canonical_bytes();
+                let body = LogPayloadV1::Put(vec![b'y'; 512]).to_canonical_bytes();
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     Some(subkey),
                     RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
                     BoundedCanonicalSet::empty(),
@@ -1205,13 +1177,8 @@ mod native {
             creation_nonce: seed32(75, n as u64),
             initial_content_root: None,
         };
-        let gen_pt = RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            gen_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("gen pt");
+        let gen_pt = RecordPlaintextV1::genesis(gen_spec, None, BoundedCanonicalSet::empty())
+            .expect("gen pt");
         let gen_rec = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain,
@@ -1262,14 +1229,10 @@ mod native {
                     .expect("ret"),
                 )
             } else {
-                let op = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: format!("log body #{i}").into_bytes(),
-                };
+                let op = LogPayloadV1::Put(format!("log body #{i}").into_bytes());
                 (op.to_canonical_bytes(), BoundedCanonicalSet::empty())
             };
             let pt = RecordPlaintextV1::append(
-                StorageEpoch(1),
                 Some(subkey),
                 RecordPayloadV1::Inline(InlinePayload::new(payload_bytes).expect("in")),
                 retained,
@@ -1349,13 +1312,8 @@ mod native {
         };
         let fobj = gen_spec.derive_object_id(domain);
         let mut frecs = Vec::with_capacity(1_001);
-        let gpt = RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            gen_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("gpt");
+        let gpt =
+            RecordPlaintextV1::genesis(gen_spec, None, BoundedCanonicalSet::empty()).expect("gpt");
         let grec = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain,
@@ -1380,7 +1338,6 @@ mod native {
         });
         for i in 0..1_000usize {
             let pt = RecordPlaintextV1::append(
-                StorageEpoch(1),
                 None,
                 RecordPayloadV1::Inline(InlinePayload::new(vec![b'a'; 1024]).expect("in")),
                 BoundedCanonicalSet::empty(),
@@ -1673,13 +1630,8 @@ mod native {
                 initial_content_root: None,
             };
             let obj_id = obj_spec.derive_object_id(domain);
-            let gen_pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                obj_spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("gen pt");
+            let gen_pt = RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::empty())
+                .expect("gen pt");
             let gen_rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain,
@@ -1712,13 +1664,8 @@ mod native {
                     owner_user: owner.user_id(),
                     nonce: seed32(0xB4, i),
                 };
-                let body = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: vec![b'z'; 512],
-                }
-                .to_canonical_bytes();
+                let body = LogPayloadV1::Put(vec![b'z'; 512]).to_canonical_bytes();
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     Some(subkey),
                     RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
                     BoundedCanonicalSet::empty(),
@@ -1763,13 +1710,8 @@ mod native {
                     owner_user: owner.user_id(),
                     nonce: seed32(0xB4, i),
                 };
-                let body = LogPayloadV1::AppendEvent {
-                    event_subkey: subkey,
-                    body: vec![b'z'; 512],
-                }
-                .to_canonical_bytes();
+                let body = LogPayloadV1::Put(vec![b'z'; 512]).to_canonical_bytes();
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     Some(subkey),
                     RecordPayloadV1::Inline(InlinePayload::new(body).expect("in")),
                     BoundedCanonicalSet::empty(),
@@ -2019,13 +1961,8 @@ mod native {
                 initial_content_root: None,
             };
             let oid = spec.derive_object_id(domain);
-            let gen_pt = RecordPlaintextV1::genesis(
-                StorageEpoch(1),
-                spec,
-                None,
-                BoundedCanonicalSet::empty(),
-            )
-            .expect("gen");
+            let gen_pt =
+                RecordPlaintextV1::genesis(spec, None, BoundedCanonicalSet::empty()).expect("gen");
             let gen_rec = SignedRecordV1::seal_and_sign(
                 RecordContextV1 {
                     domain,
@@ -2045,7 +1982,6 @@ mod native {
             all_recs.push(gen_rec);
             for i in 1u64..4_512 {
                 let pt = RecordPlaintextV1::append(
-                    StorageEpoch(1),
                     None,
                     RecordPayloadV1::Inline(
                         InlinePayload::from_slice(format!("rbsr-bench-{i}").as_bytes())

@@ -14,9 +14,8 @@ use node_substrate::{
     DomainControlRecordV1, DomainGenesisV1, DomainIndexKey, DomainTopology, EndpointId,
     GrantableRole, LocalNode, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD,
     ManifestBranchNodeV1, ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret, RecordContextV1,
-    RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1, StorageEpoch, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk,
-    seal_manifest_branch,
+    RecordPayloadV1, RecordPlaintextV1, RetentionRef, SignedRecordV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WireValue, WritePolicy, seal_chunk, seal_manifest_branch,
 };
 use peer_fabric::{FabricDataPlane, FabricNode, PeerCaps, ProtocolFlags, StorageClass};
 
@@ -230,7 +229,7 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
             tree_blob.clone(),
         )])
         .expect("refs");
-    let pt = RecordPlaintextV1::genesis(StorageEpoch(1), genesis, Some(payload), refs).expect("pt");
+    let pt = RecordPlaintextV1::genesis(genesis, Some(payload), refs).expect("pt");
     let rec = SignedRecordV1::seal_and_sign(
         ctx,
         &pt,
@@ -426,7 +425,6 @@ async fn multi_peer_merkle_btree_recursive_backfill_converges_end_to_end() {
     let mut supersede_nonce = [0x99u8; 24];
     supersede_nonce[0] = 0x77;
     let supersede_pt = RecordPlaintextV1::append(
-        StorageEpoch(2),
         None,
         RecordPayloadV1::Inline(
             node_substrate::InlinePayload::from_slice(b"superseded-tree-blob").expect("in"),
@@ -657,7 +655,7 @@ async fn range_selective_on_demand_merkle_btree_pull_fetches_only_intersecting_p
             tree_blob.clone(),
         )])
         .expect("refs");
-    let pt = RecordPlaintextV1::genesis(StorageEpoch(1), genesis, Some(payload), refs).expect("pt");
+    let pt = RecordPlaintextV1::genesis(genesis, Some(payload), refs).expect("pt");
     let rec = SignedRecordV1::seal_and_sign(
         ctx,
         &pt,
@@ -857,7 +855,6 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
             parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::default(),
         },
         &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
             inline_gen,
             Some(inline_payload),
             BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(inline_blob.clone())]).expect("r"),
@@ -959,7 +956,6 @@ async fn intermittent_peer_sync_skips_full_tree_closure_and_pulls_range_on_deman
             parents: BoundedCanonicalSet::<_, { MAX_MERGEABLE_PARENTS as usize }>::default(),
         },
         &RecordPlaintextV1::genesis(
-            StorageEpoch(2),
             tree_gen,
             Some(tree_payload),
             BoundedCanonicalSet::try_new(vec![RetentionRef::Blob(tree_blob.clone())]).expect("r"),

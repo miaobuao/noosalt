@@ -26,8 +26,8 @@ use node_substrate::{
     MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectNonce, PhaseSecret,
     RangeFingerprint, ReconcileBound, ReconcileIndex, ReconcileMessageV1, ReconcileRangePayload,
     ReconcileRangeV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    SignedRecordV1, StorageEpoch, TopicId, TypeId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WireValue, WritePolicy, reconcile_step,
+    SignedRecordV1, TopicId, TypeId, UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
+    WritePolicy, reconcile_step,
 };
 use peer_fabric::{
     AreaOfInterest, ConnectionPreambleV1, FabricDataPlane, FabricNode, ObjectScope, PeerCaps,
@@ -271,7 +271,6 @@ fn make_genesis_and_chain(
     let obj_id = spec.derive_object_id(dom);
     let mut out = Vec::with_capacity(count);
     let gen_pt = RecordPlaintextV1::genesis(
-        StorageEpoch(1),
         spec,
         None,
         BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new()).expect("refs"),
@@ -304,7 +303,6 @@ fn make_genesis_and_chain(
         let payload =
             RecordPayloadV1::Inline(InlinePayload::new(idx_bytes.to_vec()).expect("inline"));
         let pt = RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             payload,
             BoundedCanonicalSet::<_, MAX_RETAINED_REFS_PER_RECORD>::try_new(Vec::new())

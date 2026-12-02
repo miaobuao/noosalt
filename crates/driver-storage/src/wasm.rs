@@ -27,7 +27,7 @@ use bytes::Bytes;
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use node_substrate::hal::{
     BlobChunkId, BlobChunkPage, HalError, HalFuture, KeyRange, KvNamespace, KvPage, KvWriteOp,
-    PageCursor, RawStorePort, STORAGE_VERSION_V1,
+    PageCursor, RawStorePort, STORAGE_VERSION_V1, ScanDirection,
 };
 use send_wrapper::SendWrapper;
 use tokio::sync::Mutex as AsyncMutex;
@@ -915,6 +915,103 @@ fn observe_request(
     )
 }
 
+type RawIdbKvList = Vec<(String, Vec<u8>)>;
+
+fn observe_backward_cursor_request(
+    req: IdbRequest,
+    fetch_limit: usize,
+) -> (
+    ReqGuard,
+    impl std::future::Future<Output = Result<RawIdbKvList, HalError>>,
+) {
+    let (slot, fut) = oneshot_pair::<RawIdbKvList>();
+    let collected: Rc<RefCell<RawIdbKvList>> =
+        Rc::new(RefCell::new(Vec::with_capacity(fetch_limit.min(256))));
+    let req_ok = req.clone();
+    let slot_ok = Rc::clone(&slot);
+    let col_ok = Rc::clone(&collected);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let cursor_val = match req_ok.result() {
+            Ok(v) => v,
+            Err(_) => {
+                resolve_oneshot(
+                    &slot_ok,
+                    Err(HalError::Store("idb cursor result error".into())),
+                );
+                return;
+            }
+        };
+        if cursor_val.is_null() || cursor_val.is_undefined() {
+            let out = std::mem::take(&mut *col_ok.borrow_mut());
+            resolve_oneshot(&slot_ok, Ok(out));
+            return;
+        }
+        let Some(k_str) = Reflect::get(&cursor_val, &JsValue::from_str("key"))
+            .ok()
+            .and_then(|v| v.as_string())
+        else {
+            resolve_oneshot(
+                &slot_ok,
+                Err(HalError::Corrupt(
+                    "corrupt non-string key in IDB kv_store cursor".into(),
+                )),
+            );
+            return;
+        };
+        let Some(arr) = Reflect::get(&cursor_val, &JsValue::from_str("value"))
+            .ok()
+            .and_then(|v| v.dyn_into::<Uint8Array>().ok())
+        else {
+            resolve_oneshot(
+                &slot_ok,
+                Err(HalError::Corrupt(
+                    "corrupt non-Uint8Array value in IDB kv_store cursor".into(),
+                )),
+            );
+            return;
+        };
+        let done = {
+            let mut buf = col_ok.borrow_mut();
+            buf.push((k_str, arr.to_vec()));
+            buf.len() >= fetch_limit
+        };
+        if done {
+            let out = std::mem::take(&mut *col_ok.borrow_mut());
+            resolve_oneshot(&slot_ok, Ok(out));
+            return;
+        }
+        let cont_res = Reflect::get(&cursor_val, &JsValue::from_str("continue"))
+            .and_then(|f| f.dyn_into::<Function>())
+            .and_then(|f| f.call0(&cursor_val));
+        if cont_res.is_err() {
+            resolve_oneshot(
+                &slot_ok,
+                Err(HalError::Store("idb cursor continue failed".into())),
+            );
+        }
+    });
+    let slot_err = Rc::clone(&slot);
+    let req_err = req.clone();
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let err = match dom_error_name(req_err.as_ref()).as_deref() {
+            Some("QuotaExceededError") => HalError::DiskFull("indexedDB quota exceeded".into()),
+            Some(name) => HalError::Store(format!("idb cursor error: {name}")),
+            None => HalError::Store("idb cursor error".into()),
+        };
+        resolve_oneshot(&slot_err, Err(err));
+    });
+    req.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    req.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    (
+        ReqGuard {
+            req,
+            _on_success: on_success,
+            _on_error: on_error,
+        },
+        fut,
+    )
+}
+
 fn idb_open_error_to_hal(req: &IdbOpenDbRequest, fallback: &str) -> HalError {
     if dom_error_name(req.as_ref()).as_deref() == Some("VersionError") {
         return HalError::VersionTooNew {
@@ -1280,86 +1377,161 @@ impl RawStorePort for WasmIdbRawStore {
         Box::pin(fut)
     }
 
-    fn scan_range(
+    fn scan_range_dir(
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        direction: ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
         let fut = SendWrapper::new(async move {
             ensure_open(&self.closed)?;
             let prefix_str = encode_kv_idb_key(ns, &range.prefix);
-            let upper_str = kv_prefix_exclusive_upper_bound(&prefix_str);
-            let (lower_str, lower_open) = match &cursor {
-                Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
-                    if !c.0.starts_with(&range.prefix) {
-                        return Ok(KvPage::new(Vec::new(), false));
+            let prefix_upper_str = kv_prefix_exclusive_upper_bound(&prefix_str);
+
+            match direction {
+                ScanDirection::Forward => {
+                    let (lower_str, lower_open) = match &cursor {
+                        Some(c) if c.0.as_slice() >= range.prefix.as_slice() => {
+                            if !c.0.starts_with(&range.prefix) {
+                                return Ok(KvPage::new(Vec::new(), false));
+                            }
+                            (encode_kv_idb_key(ns, &c.0), true)
+                        }
+                        _ => (prefix_str, false),
+                    };
+                    let key_range = IdbKeyRange::bound_with_lower_open_and_upper_open(
+                        &JsValue::from_str(&lower_str),
+                        &JsValue::from_str(&prefix_upper_str),
+                        lower_open,
+                        true,
+                    )
+                    .map_err(|_| HalError::Store("idb scan_range key range failed".into()))?;
+
+                    let fetch_limit = limit.get().saturating_add(1);
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+                        .map_err(|_| HalError::Store("idb readonly scan_range tx failed".into()))?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_KV)
+                        .map_err(|_| HalError::Store("kv_store missing".into()))?;
+                    let range_js: &JsValue = key_range.as_ref();
+                    let (_g1, keys_fut) = observe_request(
+                        store
+                            .get_all_keys_with_key_and_limit(range_js, fetch_limit)
+                            .map_err(|_| {
+                                HalError::Store("kv scan_range get_all_keys failed".into())
+                            })?,
+                    );
+                    let (_g2, vals_fut) = observe_request(
+                        store
+                            .get_all_with_key_and_limit(range_js, fetch_limit)
+                            .map_err(|_| HalError::Store("kv scan_range get_all failed".into()))?,
+                    );
+                    let keys_val = keys_fut.await?;
+                    let vals_val = vals_fut.await?;
+                    observed.finish().await?;
+
+                    let keys = Array::from(&keys_val);
+                    let vals = Array::from(&vals_val);
+                    if keys.length() != vals.length() {
+                        return Err(HalError::Corrupt(
+                            "corrupt IDB kv_store key/value count mismatch".into(),
+                        ));
                     }
-                    (encode_kv_idb_key(ns, &c.0), true)
+                    let max_items = limit.get();
+                    let has_more = keys.length() > max_items;
+                    let take_count = keys.length().min(max_items);
+                    let mut entries = Vec::new();
+                    for i in 0..take_count {
+                        let k_str = keys.get(i).as_string().ok_or_else(|| {
+                            HalError::Corrupt("corrupt non-string key in IDB kv_store".into())
+                        })?;
+                        let (item_ns, key) = decode_kv_idb_key(&k_str)?;
+                        if item_ns != ns || !key.starts_with(&range.prefix) {
+                            return Err(HalError::Corrupt(
+                                "IDB scan_range returned out-of-range key".into(),
+                            ));
+                        }
+                        let arr = vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
+                            HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
+                        })?;
+                        entries.push((key, Bytes::from(arr.to_vec())));
+                    }
+                    Ok(KvPage::new(entries, has_more))
                 }
-                _ => (prefix_str, false),
-            };
-            let key_range = IdbKeyRange::bound_with_lower_open_and_upper_open(
-                &JsValue::from_str(&lower_str),
-                &JsValue::from_str(&upper_str),
-                lower_open,
-                true,
-            )
-            .map_err(|_| HalError::Store("idb scan_range key range failed".into()))?;
+                ScanDirection::Backward => {
+                    let upper_str = match &cursor {
+                        Some(c) => {
+                            if c.0.as_slice() <= range.prefix.as_slice() {
+                                return Ok(KvPage::new(Vec::new(), false));
+                            }
+                            let cur_str = encode_kv_idb_key(ns, &c.0);
+                            if cur_str < prefix_upper_str {
+                                cur_str
+                            } else {
+                                prefix_upper_str
+                            }
+                        }
+                        None => prefix_upper_str,
+                    };
+                    let key_range = IdbKeyRange::bound_with_lower_open_and_upper_open(
+                        &JsValue::from_str(&prefix_str),
+                        &JsValue::from_str(&upper_str),
+                        false,
+                        true,
+                    )
+                    .map_err(|_| {
+                        HalError::Store("idb backward scan_range key range failed".into())
+                    })?;
 
-            let fetch_limit = limit.get().saturating_add(1);
-            let tx = self
-                .db
-                .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
-                .map_err(|_| HalError::Store("idb readonly scan_range tx failed".into()))?;
-            let observed = ObservedTx::new(tx);
-            let store = observed
-                .tx()
-                .object_store(STORE_KV)
-                .map_err(|_| HalError::Store("kv_store missing".into()))?;
-            let range_js: &JsValue = key_range.as_ref();
-            let (_g1, keys_fut) = observe_request(
-                store
-                    .get_all_keys_with_key_and_limit(range_js, fetch_limit)
-                    .map_err(|_| HalError::Store("kv scan_range get_all_keys failed".into()))?,
-            );
-            let (_g2, vals_fut) = observe_request(
-                store
-                    .get_all_with_key_and_limit(range_js, fetch_limit)
-                    .map_err(|_| HalError::Store("kv scan_range get_all failed".into()))?,
-            );
-            let keys_val = keys_fut.await?;
-            let vals_val = vals_fut.await?;
-            observed.finish().await?;
+                    let max_items = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                    let fetch_limit = max_items.saturating_add(1);
+                    let tx = self
+                        .db
+                        .transaction_with_str_and_mode(STORE_KV, IdbTransactionMode::Readonly)
+                        .map_err(|_| {
+                            HalError::Store("idb readonly backward scan_range tx failed".into())
+                        })?;
+                    let observed = ObservedTx::new(tx);
+                    let store = observed
+                        .tx()
+                        .object_store(STORE_KV)
+                        .map_err(|_| HalError::Store("kv_store missing".into()))?;
+                    let open_cursor_fn =
+                        Reflect::get(store.as_ref(), &JsValue::from_str("openCursor"))
+                            .and_then(|v| v.dyn_into::<Function>())
+                            .map_err(|_| HalError::Store("idb openCursor unavailable".into()))?;
+                    let req = open_cursor_fn
+                        .call2(
+                            store.as_ref(),
+                            key_range.as_ref(),
+                            &JsValue::from_str("prev"),
+                        )
+                        .and_then(|v| v.dyn_into::<IdbRequest>())
+                        .map_err(|_| HalError::Store("idb openCursor(prev) failed".into()))?;
+                    let (_g, rows_fut) = observe_backward_cursor_request(req, fetch_limit);
+                    let raw_rows = rows_fut.await?;
+                    observed.finish().await?;
 
-            let keys = Array::from(&keys_val);
-            let vals = Array::from(&vals_val);
-            if keys.length() != vals.length() {
-                return Err(HalError::Corrupt(
-                    "corrupt IDB kv_store key/value count mismatch".into(),
-                ));
-            }
-            let max_items = limit.get();
-            let has_more = keys.length() > max_items;
-            let take_count = keys.length().min(max_items);
-            let mut entries = Vec::new();
-            for i in 0..take_count {
-                let k_str = keys.get(i).as_string().ok_or_else(|| {
-                    HalError::Corrupt("corrupt non-string key in IDB kv_store".into())
-                })?;
-                let (item_ns, key) = decode_kv_idb_key(&k_str)?;
-                if item_ns != ns || !key.starts_with(&range.prefix) {
-                    return Err(HalError::Corrupt(
-                        "IDB scan_range returned out-of-range key".into(),
-                    ));
+                    let has_more = raw_rows.len() > max_items;
+                    let mut entries = Vec::with_capacity(raw_rows.len().min(max_items));
+                    for (k_str, val_vec) in raw_rows.into_iter().take(max_items) {
+                        let (item_ns, key) = decode_kv_idb_key(&k_str)?;
+                        if item_ns != ns || !key.starts_with(&range.prefix) {
+                            return Err(HalError::Corrupt(
+                                "IDB backward scan_range returned out-of-range key".into(),
+                            ));
+                        }
+                        entries.push((key, Bytes::from(val_vec)));
+                    }
+                    Ok(KvPage::new(entries, has_more))
                 }
-                let arr = vals.get(i).dyn_into::<Uint8Array>().map_err(|_| {
-                    HalError::Corrupt("corrupt non-Uint8Array value in IDB kv_store".into())
-                })?;
-                entries.push((key, Bytes::from(arr.to_vec())));
             }
-            Ok(KvPage::new(entries, has_more))
         });
         Box::pin(fut)
     }
@@ -1904,6 +2076,57 @@ mod tests {
             .await
             .expect("past prefix");
         assert!(past_prefix.into_parts().0.is_empty());
+
+        // Backward range scan via IDB openCursor(range, "prev") paginates cleanly in descending order.
+        let bpage1 = store2
+            .scan_range_dir(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                ScanDirection::Backward,
+                None,
+                NonZeroU32::new(1).expect("nonzero"),
+            )
+            .await
+            .expect("backward scan page 1");
+        let (bentries1, bcursor1) = bpage1.into_parts();
+        assert_eq!(
+            bentries1,
+            vec![(b"alpha/2".to_vec(), Bytes::from_static(b"hello-idb-2"))]
+        );
+        assert!(bcursor1.is_some());
+        let bpage2 = store2
+            .scan_range_dir(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                ScanDirection::Backward,
+                bcursor1,
+                NonZeroU32::new(4).expect("nonzero"),
+            )
+            .await
+            .expect("backward scan page 2");
+        let (bentries2, bcursor2) = bpage2.into_parts();
+        assert_eq!(
+            bentries2,
+            vec![(b"alpha/1".to_vec(), Bytes::from_static(b"hello-idb-1"))]
+        );
+        assert!(bcursor2.is_none());
+        let before_prefix = store2
+            .scan_range_dir(
+                ns,
+                KeyRange {
+                    prefix: b"alpha/".to_vec(),
+                },
+                ScanDirection::Backward,
+                Some(PageCursor(b"a".to_vec())),
+                NonZeroU32::new(4).expect("nonzero"),
+            )
+            .await
+            .expect("backward before prefix");
+        assert!(before_prefix.into_parts().0.is_empty());
 
         assert_eq!(
             store2

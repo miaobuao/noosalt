@@ -20,8 +20,8 @@ use space_os::runtime_services::space_meta::{
     SpaceManifest, validate_and_encode_icon, validate_safe_svg,
 };
 use space_os::{
-    AccessDomainId, DirEntryName, DirOpV1, LogMutationOp, LogPayloadV1, NodeFlags, NodeKind,
-    ObjectId, SubkeyClaimV1, UserId,
+    AccessDomainId, DirEntryName, DirOpV1, LogPayloadV1, NodeFlags, NodeKind, ObjectId,
+    SubkeyClaimV1, UserId,
 };
 use space_vfs::VfsPath;
 
@@ -159,18 +159,9 @@ fn projector_and_preferences_wire_malleability_fuzz() {
     }
 
     let log_ops = [
-        LogPayloadV1::AppendEvent {
-            event_subkey: subkey,
-            body: b"hello distributed log".to_vec(),
-        },
-        LogPayloadV1::MutateEvent {
-            target_subkey: subkey,
-            op: LogMutationOp::Edit(b"edited body".to_vec()),
-        },
-        LogPayloadV1::MutateEvent {
-            target_subkey: subkey,
-            op: LogMutationOp::Redact,
-        },
+        LogPayloadV1::Put(b"hello distributed log".to_vec()),
+        LogPayloadV1::Put(b"edited body".to_vec()),
+        LogPayloadV1::Redact,
     ];
     for op in &log_ops {
         mutate_and_check_canonical(op, &mut rng);

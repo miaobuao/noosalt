@@ -22,8 +22,8 @@ use replica_kernel::{
     DomainTopology, GrantableRole, GroupId, HistorySealV1, InlinePayload, MAX_INLINE_SEAL_RECORDS,
     MAX_RETAINED_REFS_PER_RECORD, MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId,
     ObjectNonce, PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RetentionRef, Role, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TypeId,
-    UserControlOp, UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
+    RecordPlaintextV1, RetentionRef, Role, SignedRecordV1, SubkeyClaimV1, TypeId, UserControlOp,
+    UserControlRecordV1, UserIdentity, WritePolicy, derive_parents_digest,
     derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
@@ -347,13 +347,7 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
     let dir_gen = seal_rec(
         dir_oid,
         vec![],
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            dir_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("dir gen"),
+        &RecordPlaintextV1::genesis(dir_spec, None, BoundedCanonicalSet::empty()).expect("dir gen"),
         0x40,
     );
     let k1 = SubkeyClaimV1 {
@@ -368,7 +362,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         dir_oid,
         vec![dir_gen.record_id()],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             Some(k1),
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"entry-k1-v1").expect("in")),
             BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::try_new(vec![
@@ -387,7 +380,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         dir_oid,
         vec![dir_gen.record_id()],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             Some(k2),
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"entry-k2").expect("in")),
             BoundedCanonicalSet::<RetentionRef, MAX_RETAINED_REFS_PER_RECORD>::singleton(
@@ -404,7 +396,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         file_oid,
         vec![],
         &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
             file_spec.clone(),
             Some(file_ext.clone()),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_gen.clone())).expect("g_a ref"),
@@ -416,7 +407,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         file_oid,
         vec![],
         &RecordPlaintextV1::genesis(
-            StorageEpoch(2),
             file_spec,
             Some(file_ext),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_gen)).expect("g_b ref"),
@@ -429,7 +419,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         file_oid,
         vec![o1_parent],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::External(blob_o1.clone()),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_o1)).expect("o1 ref"),
@@ -441,7 +430,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         file_oid,
         vec![o1.record_id()],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::External(blob_u1.clone()),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_u1)).expect("u1 ref"),
@@ -453,7 +441,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         file_oid,
         vec![u1.record_id()],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::External(blob_u2.clone()),
             BoundedCanonicalSet::singleton(RetentionRef::Blob(blob_u2)).expect("u2 ref"),
@@ -465,7 +452,6 @@ fn history_seal_retroactive_reconciliation_converges_across_all_5040_permutation
         dir_oid,
         vec![s1a.record_id(), s2a.record_id()],
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             Some(k1),
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"entry-k1-v2").expect("in")),
             BoundedCanonicalSet::singleton(RetentionRef::Object {
@@ -656,13 +642,7 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             policy_phase: phase0,
             parents: BoundedCanonicalSet::empty(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch(1),
-            obj_spec,
-            None,
-            BoundedCanonicalSet::empty(),
-        )
-        .expect("gen pt"),
+        &RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::empty()).expect("gen pt"),
         &secret0,
         ObjectNonce::from_bytes([0x10; 24]),
         &o_dev,
@@ -767,7 +747,6 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             parents: BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"rogue-mgr-write").expect("in")),
             BoundedCanonicalSet::empty(),
@@ -788,7 +767,6 @@ fn two_tier_authority_dag_concurrency_and_preemption_converge_across_all_5040_pe
             parents: BoundedCanonicalSet::singleton(obj_gen.record_id()).expect("p"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch(1),
             None,
             RecordPayloadV1::Inline(InlinePayload::from_slice(b"valid-mgr-write").expect("in")),
             BoundedCanonicalSet::empty(),

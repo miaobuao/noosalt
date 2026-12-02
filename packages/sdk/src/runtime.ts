@@ -477,7 +477,6 @@ export function installSpaceKernelRuntime(hostEnv?: RuntimeHostEnv): SpaceKernel
       subkeyNonceHex: String(raw.subkeyNonceHex ?? ""),
       subkeyIdHex: String(raw.subkeyIdHex ?? ""),
       authorUserHex: String(raw.authorUserHex ?? ""),
-      storageEpoch: Number(raw.storageEpoch ?? 0),
       latestCausalHeight: Number(raw.latestCausalHeight ?? 0),
       latestRecordHex: String(raw.latestRecordHex ?? ""),
       activeRecordHexes: Array.isArray(raw.activeRecordHexes)

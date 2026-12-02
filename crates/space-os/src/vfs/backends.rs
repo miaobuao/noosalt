@@ -2,7 +2,7 @@
 //! and `crate::projectors` (`SpaceVfsBackend`, `SpaceResourceBackend`).
 //! Strictly isolated: MUST NOT import `crate::runtime_services`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,9 +11,11 @@ use peer_fabric::{
     AccessDomainId, AppendRecordRequest, BaseWritePolicy, BlobCompressionPolicy, BlobRef,
     BlobWriteSessionId, BoundedCanonicalSet, DEFAULT_LOG_MERGEABLE_PARENTS, DagPolicy,
     DomainControlId, FabricDataPlane, FabricError, GroupId, InlinePayload, MAX_INLINE_RECORD_BYTES,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId, OpenedRecord,
-    RecordId, RecordPayloadV1, RetentionRef, Role, SpaceId, SubkeyClaimV1, SubkeyId, TipsPageLimit,
-    TipsQuery, TypeId, UserId, WireValue, WritePolicy,
+    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectGenesisV1, ObjectId,
+    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, OpenedRecord, RecordId,
+    RecordPayloadV1, RefScope, RetentionRef, Role, ScanDirection, SpaceId, SubkeyClaimV1, SubkeyId,
+    SubkeyOriginQuery, SubkeyOriginSummary, TipsPageLimit, TipsQuery, TypeId, UserId, WireValue,
+    WritePolicy,
 };
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
@@ -23,11 +25,10 @@ use space_vfs::{
 
 use crate::projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
-    LogEventContent, LogEventView, LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind,
+    LogEventContent, LogEventView, LogPayloadV1, LogSubkeyReducer, NodeFlags, NodeKind,
     TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, extract_base_write_policy,
     extract_object_genesis, extract_object_genesis_with_phase, extract_record_file_content,
-    file_content_len, project_dir, project_file, project_file_history, project_log,
-    record_content_len,
+    file_content_len, project_dir, project_file, project_file_history, record_content_len,
 };
 
 pub fn map_fabric_err(err: FabricError) -> VfsError {
@@ -101,7 +102,6 @@ fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
         subkey_nonce_hex: hex::encode(ev.event_subkey.nonce),
         subkey_id_hex: hex::encode(ev.subkey_id.as_bytes()),
         author_user_hex: hex::encode(ev.author.as_bytes()),
-        storage_epoch: u64::from(ev.storage_epoch.0),
         latest_causal_height: ev.latest_causal_height,
         latest_record_hex: hex::encode(ev.latest_record.as_bytes()),
         active_record_hexes: ev
@@ -112,6 +112,113 @@ fn map_log_event(ev: &LogEventView) -> VfsLogEvent {
             .collect(),
         content,
     }
+}
+
+fn encode_log_cursor(causal_height: u64, record_id: RecordId) -> String {
+    format!("{causal_height:016x}:{}", hex::encode(record_id.as_bytes()))
+}
+
+fn parse_log_cursor(raw: &str) -> Result<ObjectRecordCursor, VfsError> {
+    let Some((h_hex, r_hex)) = raw.split_once(':') else {
+        return Err(VfsError::InvalidInput("invalid log cursor format".into()));
+    };
+    if h_hex.len() != 16 {
+        return Err(VfsError::InvalidInput("invalid log cursor height".into()));
+    }
+    let causal_height = u64::from_str_radix(h_hex, 16)
+        .map_err(|_| VfsError::InvalidInput("invalid log cursor height".into()))?;
+    let record_id = RecordId::from_hex(r_hex)
+        .map_err(|_| VfsError::InvalidInput("invalid log cursor record id".into()))?;
+    Ok(ObjectRecordCursor {
+        causal_height,
+        record_id,
+    })
+}
+
+struct SiblingOriginStream {
+    domain: AccessDomainId,
+    object: ObjectId,
+    next_cursor: Option<ObjectRecordCursor>,
+    buffer: VecDeque<SubkeyOriginSummary>,
+    exhausted: bool,
+}
+
+impl SiblingOriginStream {
+    fn new(
+        domain: AccessDomainId,
+        object: ObjectId,
+        start_cursor: Option<ObjectRecordCursor>,
+    ) -> Self {
+        Self {
+            domain,
+            object,
+            next_cursor: start_cursor,
+            buffer: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    async fn peek(
+        &mut self,
+        fabric: &Arc<dyn FabricDataPlane>,
+        direction: ScanDirection,
+        batch_limit: ObjectRecordPageLimit,
+    ) -> Result<Option<SubkeyOriginSummary>, VfsError> {
+        if self.buffer.is_empty() && !self.exhausted {
+            let page = fabric
+                .query_subkey_origins(SubkeyOriginQuery {
+                    domain: self.domain,
+                    object: self.object,
+                    direction,
+                    cursor: self.next_cursor,
+                    limit: batch_limit,
+                })
+                .await
+                .map_err(map_fabric_err)?;
+            let (items, next_cursor, _) = page.into_parts();
+            if items.is_empty() || next_cursor.is_none() {
+                self.exhausted = true;
+            }
+            self.next_cursor = next_cursor;
+            self.buffer.extend(items);
+        }
+        Ok(self.buffer.front().copied())
+    }
+
+    fn pop(&mut self) -> Option<SubkeyOriginSummary> {
+        self.buffer.pop_front()
+    }
+}
+
+async fn project_log_subkey_incremental(
+    fabric: &Arc<dyn FabricDataPlane>,
+    domain: AccessDomainId,
+    object: ObjectId,
+    subkey_id: SubkeyId,
+) -> Result<Option<LogEventView>, VfsError> {
+    let mut reducer = LogSubkeyReducer::new(domain, object, subkey_id);
+    let mut cursor = None;
+    loop {
+        let page = fabric
+            .query_object_records(ObjectRecordQuery {
+                domain,
+                object,
+                scope: RefScope::Subkey(subkey_id),
+                direction: ScanDirection::Backward,
+                cursor,
+                limit: ObjectRecordPageLimit::clamped(ObjectRecordPageLimit::MAX),
+            })
+            .await
+            .map_err(map_fabric_err)?;
+        for rec in page.items() {
+            reducer.feed_desc(rec);
+        }
+        match page.next_cursor() {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(reducer.finish())
 }
 
 const MAX_CACHED_PROJECTIONS: usize = 256;
@@ -186,17 +293,10 @@ impl<T> CachedProjection<T> {
     }
 }
 
-struct CachedAuthorTip {
-    tips: Vec<RecordId>,
-    parent_id: RecordId,
-}
-
 #[derive(Default)]
 struct ProjectionCache {
     dirs: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<DirProjection>>,
     files: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<FileProjection>>,
-    logs: BTreeMap<(AccessDomainId, ObjectId), CachedProjection<LogProjection>>,
-    author_tips: BTreeMap<(AccessDomainId, ObjectId, UserId), CachedAuthorTip>,
 }
 
 #[derive(Clone, Debug)]
@@ -432,63 +532,6 @@ impl SpaceVfsBackend {
         Ok((proj, write_policy, creator_user_hex, genesis))
     }
 
-    async fn load_log_cached(
-        &self,
-        domain: AccessDomainId,
-        object: ObjectId,
-    ) -> Result<
-        (
-            Arc<LogProjection>,
-            Option<VfsWritePolicy>,
-            Option<String>,
-            Option<(ObjectGenesisV1, DomainControlId)>,
-        ),
-        VfsError,
-    > {
-        let exact_tips = self.fetch_exact_tips(domain, object).await?;
-        if let Some(ref tips) = exact_tips
-            && let Ok(guard) = self.cache.lock()
-            && let Some(cached) = guard.logs.get(&(domain, object))
-            && cached.tips == *tips
-        {
-            return Ok((
-                Arc::clone(&cached.proj),
-                cached.write_policy(),
-                cached.creator_user_hex(),
-                cached.genesis.clone(),
-            ));
-        }
-        let recs = self
-            .fabric
-            .list_object_records(domain, object)
-            .await
-            .map_err(map_fabric_err)?;
-        let genesis = extract_object_genesis_with_phase(&recs);
-        let write_policy = genesis
-            .as_ref()
-            .map(|(g, _)| base_policy_to_vfs(extract_base_write_policy(g.write_policy)));
-        let creator_user_hex = genesis
-            .as_ref()
-            .map(|(g, _)| hex::encode(g.creator_user.as_bytes()));
-        let proj = Arc::new(project_log(domain, object, &recs));
-        if let Some(tips) = exact_tips
-            && let Ok(mut guard) = self.cache.lock()
-        {
-            if guard.logs.len() >= MAX_CACHED_PROJECTIONS {
-                guard.logs.clear();
-            }
-            guard.logs.insert(
-                (domain, object),
-                CachedProjection {
-                    tips,
-                    proj: Arc::clone(&proj),
-                    genesis: genesis.clone(),
-                },
-            );
-        }
-        Ok((proj, write_policy, creator_user_hex, genesis))
-    }
-
     async fn resolve_root_dir(&self) -> Result<ObjectId, VfsError> {
         if let Some(root) = self.explicit_root {
             return Ok(root);
@@ -518,18 +561,16 @@ impl SpaceVfsBackend {
         &self,
         domain: AccessDomainId,
         object: ObjectId,
-        kind: NodeKind,
+        _kind: NodeKind,
     ) -> Result<Option<(ObjectGenesisV1, DomainControlId)>, VfsError> {
-        let res = match kind {
-            NodeKind::Dir => self.load_dir_cached(domain, object).await.map(|t| t.3),
-            NodeKind::File => self.load_file_cached(domain, object).await.map(|t| t.3),
-            NodeKind::AppendLog => self.load_log_cached(domain, object).await.map(|t| t.3),
-        };
-        match res {
-            Ok(genesis) => Ok(genesis),
-            // Partial replica missing the child object or its records MUST fail closed as missing genesis.
-            Err(VfsError::NotFound | VfsError::MissingObject) => Ok(None),
-            Err(err) => Err(err),
+        match self.fabric.get_object_head(domain, object).await {
+            Ok(Some(head)) => Ok(Some((head.genesis, head.genesis_policy_phase))),
+            Ok(None) => Ok(None),
+            Err(err) => match map_fabric_err(err) {
+                // Partial replica missing the child object or its records MUST fail closed as missing genesis.
+                VfsError::NotFound | VfsError::MissingObject => Ok(None),
+                other => Err(other),
+            },
         }
     }
 
@@ -964,13 +1005,13 @@ impl SpaceVfsBackend {
         if let Some(g) = known_genesis {
             return Ok(g.dag_policy.max_parents());
         }
-        let recs = self
+        let head = self
             .fabric
-            .list_object_records(domain, object)
+            .get_object_head(domain, object)
             .await
             .map_err(map_fabric_err)?;
-        Ok(extract_object_genesis(&recs)
-            .map(|g| g.dag_policy.max_parents())
+        Ok(head
+            .map(|h| h.genesis.dag_policy.max_parents())
             .unwrap_or(default_cap as usize))
     }
 
@@ -1224,18 +1265,39 @@ impl SpaceVfsBackend {
                 Ok((size, version_hex, write_policy, creator_user_hex, genesis))
             }
             NodeKind::AppendLog => {
-                let (proj, write_policy, creator_user_hex, genesis) =
-                    self.load_log_cached(domain, object).await?;
-                let version_hex = proj
-                    .events
-                    .last()
-                    .map(|e| hex::encode(e.latest_record.as_bytes()));
+                let Some(head) = self
+                    .fabric
+                    .get_object_head(domain, object)
+                    .await
+                    .map_err(map_fabric_err)?
+                else {
+                    return Err(VfsError::MissingObject);
+                };
+                let write_policy = Some(base_policy_to_vfs(extract_base_write_policy(
+                    head.genesis.write_policy,
+                )));
+                let creator_user_hex = Some(hex::encode(head.genesis.creator_user.as_bytes()));
+                let latest = self
+                    .fabric
+                    .query_subkey_origins(SubkeyOriginQuery {
+                        domain,
+                        object,
+                        direction: ScanDirection::Backward,
+                        cursor: None,
+                        limit: ObjectRecordPageLimit::clamped(1),
+                    })
+                    .await
+                    .map_err(map_fabric_err)?;
+                let version_hex = latest
+                    .items()
+                    .first()
+                    .map(|o| hex::encode(o.origin_record_id.as_bytes()));
                 Ok((
-                    proj.events.len() as u64,
+                    0,
                     version_hex,
                     write_policy,
                     creator_user_hex,
-                    genesis,
+                    Some((head.genesis, head.genesis_policy_phase)),
                 ))
             }
         }
@@ -2358,47 +2420,29 @@ impl VfsBackend for SpaceVfsBackend {
                 })
                 .await
                 .map_err(map_fabric_err)?;
-            let page_tip_ids: Vec<RecordId> =
-                tips_page.items().iter().map(|s| s.record_id).collect();
-            let exact_tips = if tips_page.next_cursor().is_none() && !page_tip_ids.is_empty() {
-                Some(page_tip_ids.clone())
-            } else {
-                None
-            };
-            let cached_parent = exact_tips.as_ref().and_then(|tips| {
-                self.cache.lock().ok().and_then(|guard| {
-                    guard
-                        .author_tips
-                        .get(&(node.domain, node.object, user))
-                        .filter(|c| c.tips == *tips)
-                        .map(|c| c.parent_id)
-                })
-            });
-            let mut chosen_parents: Vec<RecordId> = Vec::new();
-            if let Some(pid) = cached_parent {
-                chosen_parents.push(pid);
-            } else if exact_tips.is_none() {
-                let recs = self
+            let mut chosen_parents: Vec<RecordId> = Vec::with_capacity(log_max_parents);
+            if tips_page.next_cursor().is_some() {
+                let tail = self
                     .fabric
-                    .list_object_records(node.domain, node.object)
+                    .query_subkey_origins(SubkeyOriginQuery {
+                        domain: node.domain,
+                        object: node.object,
+                        direction: ScanDirection::Backward,
+                        cursor: None,
+                        limit: ObjectRecordPageLimit::clamped(1),
+                    })
                     .await
                     .map_err(map_fabric_err)?;
-                if let Some(pid) = recs
-                    .iter()
-                    .rev()
-                    .find(|r| r.signed.context.author.user == user)
-                    .or_else(|| recs.first())
-                    .map(|r| r.record_id)
-                {
-                    chosen_parents.push(pid);
+                if let Some(latest_origin) = tail.items().first() {
+                    chosen_parents.push(latest_origin.origin_record_id);
                 }
             }
-            for &tip in &page_tip_ids {
+            for item in tips_page.items() {
                 if chosen_parents.len() >= log_max_parents {
                     break;
                 }
-                if !chosen_parents.contains(&tip) {
-                    chosen_parents.push(tip);
+                if !chosen_parents.contains(&item.record_id) {
+                    chosen_parents.push(item.record_id);
                 }
             }
             if chosen_parents.is_empty() {
@@ -2408,13 +2452,10 @@ impl VfsBackend for SpaceVfsBackend {
                 owner_user: user,
                 nonce: self.next_nonce(body),
             };
-            let payload = LogPayloadV1::AppendEvent {
-                event_subkey,
-                body: body.to_vec(),
-            };
+            let payload = LogPayloadV1::Put(body.to_vec());
             let inline = InlinePayload::new(payload.to_canonical_bytes())
                 .map_err(|e| VfsError::InvalidInput(format!("log payload invalid: {e:?}")))?;
-            let parents = BoundedCanonicalSet::try_new(chosen_parents.clone())
+            let parents = BoundedCanonicalSet::try_new(chosen_parents)
                 .map_err(|_| VfsError::Backend("parent cap error".into()))?;
             let rid = self
                 .fabric
@@ -2428,24 +2469,6 @@ impl VfsBackend for SpaceVfsBackend {
                 })
                 .await
                 .map_err(map_fabric_err)?;
-            if let Some(mut next_tips) = exact_tips
-                && let Ok(mut guard) = self.cache.lock()
-            {
-                next_tips.retain(|t| !chosen_parents.contains(t));
-                next_tips.push(rid);
-                next_tips.sort();
-                next_tips.dedup();
-                if guard.author_tips.len() >= MAX_CACHED_PROJECTIONS {
-                    guard.author_tips.clear();
-                }
-                guard.author_tips.insert(
-                    (node.domain, node.object, user),
-                    CachedAuthorTip {
-                        tips: next_tips,
-                        parent_id: rid,
-                    },
-                );
-            }
             let sid = event_subkey.subkey_id(node.domain, node.object);
             let rid_hex = hex::encode(rid.as_bytes());
             Ok(VfsLogEvent {
@@ -2453,7 +2476,6 @@ impl VfsBackend for SpaceVfsBackend {
                 subkey_nonce_hex: hex::encode(event_subkey.nonce),
                 subkey_id_hex: hex::encode(sid.as_bytes()),
                 author_user_hex: hex::encode(user.as_bytes()),
-                storage_epoch: 0,
                 latest_causal_height: 0,
                 latest_record_hex: rid_hex.clone(),
                 active_record_hexes: vec![rid_hex],
@@ -2486,8 +2508,18 @@ impl VfsBackend for SpaceVfsBackend {
             if siblings.len() > 1 {
                 for sib in &siblings {
                     let expected_sid = target_subkey.subkey_id(sib.domain, sib.object);
-                    if let Ok((proj, _, _, _)) = self.load_log_cached(sib.domain, sib.object).await
-                        && proj.events.iter().any(|ev| ev.subkey_id == expected_sid)
+                    if let Ok(page) = self
+                        .fabric
+                        .query_object_records(ObjectRecordQuery {
+                            domain: sib.domain,
+                            object: sib.object,
+                            scope: RefScope::Subkey(expected_sid),
+                            direction: ScanDirection::Backward,
+                            cursor: None,
+                            limit: ObjectRecordPageLimit::clamped(1),
+                        })
+                        .await
+                        && !page.items().is_empty()
                     {
                         node = sib.clone();
                         break;
@@ -2506,13 +2538,9 @@ impl VfsBackend for SpaceVfsBackend {
                     DEFAULT_LOG_MERGEABLE_PARENTS,
                 )
                 .await?;
-            let log_op = match op {
-                VfsLogMutationOp::Edit(bytes) => LogMutationOp::Edit(bytes),
-                VfsLogMutationOp::Redact => LogMutationOp::Redact,
-            };
-            let payload = LogPayloadV1::MutateEvent {
-                target_subkey,
-                op: log_op,
+            let payload = match op {
+                VfsLogMutationOp::Edit(bytes) => LogPayloadV1::Put(bytes),
+                VfsLogMutationOp::Redact => LogPayloadV1::Redact,
             };
             let inline = InlinePayload::new(payload.to_canonical_bytes()).map_err(|e| {
                 VfsError::InvalidInput(format!("log mutation payload invalid: {e:?}"))
@@ -2544,74 +2572,110 @@ impl VfsBackend for SpaceVfsBackend {
             if primary.kind != NodeKind::AppendLog {
                 return Err(VfsError::Unsupported);
             }
-            let merged_events: Vec<LogEventView>;
-            let single_proj;
-            let events: &[LogEventView] = if siblings.len() <= 1 {
-                let (proj, _, _, _) = self.load_log_cached(primary.domain, primary.object).await?;
-                single_proj = proj;
-                &single_proj.events
-            } else {
-                let mut combined: Vec<LogEventView> = Vec::new();
-                let mut seen_objects: BTreeSet<(AccessDomainId, ObjectId)> = BTreeSet::new();
-                for sib in &siblings {
-                    if !seen_objects.insert((sib.domain, sib.object)) {
-                        continue;
-                    }
-                    let (proj, _, _, _) = self.load_log_cached(sib.domain, sib.object).await?;
-                    combined.extend(proj.events.iter().cloned());
-                }
-                combined.sort_by_key(|ev| {
-                    (
-                        ev.storage_epoch,
-                        ev.latest_causal_height,
-                        ev.latest_record,
-                        ev.subkey_id,
-                    )
-                });
-                merged_events = combined;
-                &merged_events
+            let start_cursor = match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+                Some(raw) => Some(parse_log_cursor(raw)?),
+                None => None,
+            };
+            let scan_dir = match direction {
+                VfsLogReadDirection::Forward => ScanDirection::Forward,
+                VfsLogReadDirection::Backward => ScanDirection::Backward,
             };
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
-            let cursor_sid = cursor.and_then(|c| SubkeyId::from_hex(c).ok());
-            let cursor_rid = cursor.and_then(|c| RecordId::from_hex(c).ok());
-            let matches_cursor = |ev: &LogEventView| -> bool {
-                cursor_sid.is_some_and(|sid| ev.subkey_id == sid)
-                    || cursor_rid.is_some_and(|rid| ev.latest_record == rid)
-            };
-            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(events.len()));
-            let has_more = match direction {
-                VfsLogReadDirection::Forward => {
-                    let start = match cursor {
-                        Some(_) => events
-                            .iter()
-                            .position(matches_cursor)
-                            .map_or(0, |i| i.saturating_add(1)),
-                        None => 0,
-                    };
-                    let mut iter = events.iter().skip(start);
-                    for ev in iter.by_ref().take(lim) {
-                        page_events.push(map_log_event(ev));
-                    }
-                    iter.next().is_some()
+            let batch_limit = ObjectRecordPageLimit::clamped(
+                u16::try_from(lim.saturating_add(1)).unwrap_or(ObjectRecordPageLimit::MAX),
+            );
+
+            let mut seen_objects: BTreeSet<(AccessDomainId, ObjectId)> = BTreeSet::new();
+            let mut streams: Vec<SiblingOriginStream> = Vec::new();
+            if seen_objects.insert((primary.domain, primary.object)) {
+                streams.push(SiblingOriginStream::new(
+                    primary.domain,
+                    primary.object,
+                    start_cursor,
+                ));
+            }
+            for sib in &siblings {
+                if seen_objects.insert((sib.domain, sib.object)) {
+                    streams.push(SiblingOriginStream::new(
+                        sib.domain,
+                        sib.object,
+                        start_cursor,
+                    ));
                 }
-                VfsLogReadDirection::Backward => {
-                    let start = match cursor {
-                        Some(_) => events
-                            .iter()
-                            .rev()
-                            .position(matches_cursor)
-                            .map_or(0, |i| i.saturating_add(1)),
-                        None => 0,
-                    };
-                    let mut iter = events.iter().rev().skip(start);
-                    for ev in iter.by_ref().take(lim) {
-                        page_events.push(map_log_event(ev));
+            }
+
+            let max_corrupt_skips = lim.saturating_mul(4).max(256);
+            let mut skipped_corrupt = 0usize;
+            let mut page_events: Vec<VfsLogEvent> = Vec::with_capacity(lim.min(256));
+            let mut last_origin: Option<(u64, RecordId)> = None;
+            let mut has_more = false;
+
+            loop {
+                let mut best: Option<(usize, SubkeyOriginSummary)> = None;
+                for (idx, stream) in streams.iter_mut().enumerate() {
+                    if let Some(cand) = stream.peek(&self.fabric, scan_dir, batch_limit).await? {
+                        let cand_key = (cand.origin_causal_height, cand.origin_record_id);
+                        let is_better = match best {
+                            None => true,
+                            Some((_, cur)) => {
+                                let cur_key = (cur.origin_causal_height, cur.origin_record_id);
+                                match scan_dir {
+                                    ScanDirection::Forward => cand_key < cur_key,
+                                    ScanDirection::Backward => cand_key > cur_key,
+                                }
+                            }
+                        };
+                        if is_better {
+                            best = Some((idx, cand));
+                        }
                     }
-                    iter.next().is_some()
                 }
-            };
+                let Some((best_idx, cand)) = best else {
+                    break;
+                };
+                let (dom, obj) = {
+                    let stream = &mut streams[best_idx];
+                    let _ = stream.pop();
+                    (stream.domain, stream.object)
+                };
+                if let Some(ev) =
+                    project_log_subkey_incremental(&self.fabric, dom, obj, cand.subkey_id).await?
+                {
+                    if page_events.len() < lim {
+                        last_origin = Some((cand.origin_causal_height, cand.origin_record_id));
+                        page_events.push(map_log_event(&ev));
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                } else {
+                    skipped_corrupt = skipped_corrupt.saturating_add(1);
+                    if skipped_corrupt >= max_corrupt_skips {
+                        let mut any_remaining = false;
+                        for stream in &mut streams {
+                            if stream
+                                .peek(&self.fabric, scan_dir, batch_limit)
+                                .await?
+                                .is_some()
+                            {
+                                any_remaining = true;
+                                break;
+                            }
+                        }
+                        if any_remaining {
+                            has_more = true;
+                            if last_origin.is_none() {
+                                last_origin =
+                                    Some((cand.origin_causal_height, cand.origin_record_id));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
             let next_cursor = if has_more {
-                page_events.last().map(|e| e.subkey_id_hex.clone())
+                last_origin.map(|(h, r)| encode_log_cursor(h, r))
             } else {
                 None
             };

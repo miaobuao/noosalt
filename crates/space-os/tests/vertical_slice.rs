@@ -12,10 +12,10 @@ use std::sync::Arc;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AdmissionOrigin, BoundedCanonicalSet, DecodeError, DeviceIdentity, Encoder,
-    EndpointId, EnvPort, GcStepOutcome, GrantableRole, InlinePayload, KernelError, LocalNode,
-    ObjectLease, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RetentionPinRequest, SchemaVersion, SignedRecordV1, StorageEpoch,
-    UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
+    EndpointId, GcStepOutcome, GrantableRole, InlinePayload, KernelError, LocalNode, ObjectLease,
+    PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RetentionPinRequest, SchemaVersion, SignedRecordV1, UserControlOp, UserControlRecordV1,
+    UserIdentity, WireValue,
 };
 use peer_fabric::{
     AreaOfInterest, EphemeralChannel, EphemeralPayload, EphemeralTarget, FabricDataPlane,
@@ -25,9 +25,9 @@ use space_os::vfs::SpaceVfsBackend;
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, CanonicalSet, DagPolicy, DirEntryName, DirOpV1, EphemeralPublishRequest,
-    FabricEvent, FileContentView, LogMutationOp, LogPayloadV1, NodeFlags, NodeKind, ObjectFlags,
-    ObjectGenesisV1, ObjectId, RetentionRef, Role, SpaceOs, SubkeyClaimV1, TYPE_CORE_FILE, TypeId,
-    UserId, WritePolicy, project_dir, project_file, project_log,
+    FabricEvent, FileContentView, LogPayloadV1, NodeFlags, NodeKind, ObjectFlags, ObjectGenesisV1,
+    ObjectId, RetentionRef, Role, SpaceOs, SubkeyClaimV1, TYPE_CORE_FILE, TypeId, UserId,
+    WritePolicy, project_dir, project_file, project_log,
 };
 use space_vfs::{Namespace, VfsError, VfsLogFlags, VfsLogReadDirection, VfsPath};
 
@@ -313,11 +313,7 @@ async fn append_log_with_refs(
         owner_user: node.user.user_id(),
         nonce,
     };
-    let payload_bytes = LogPayloadV1::AppendEvent {
-        event_subkey: subkey,
-        body,
-    }
-    .to_canonical_bytes();
+    let payload_bytes = LogPayloadV1::Put(body).to_canonical_bytes();
     let tips = node
         .fabric
         .read_tips(peer_fabric::TipsQuery {
@@ -352,14 +348,10 @@ async fn mutate_log_with_refs(
     log_obj: ObjectId,
     subkey: SubkeyClaimV1,
     parents: Vec<RecordId>,
-    op: LogMutationOp,
+    payload: LogPayloadV1,
     retained_refs: Vec<RetentionRef>,
 ) -> Result<RecordId, peer_fabric::FabricError> {
-    let payload_bytes = LogPayloadV1::MutateEvent {
-        target_subkey: subkey,
-        op,
-    }
-    .to_canonical_bytes();
+    let payload_bytes = payload.to_canonical_bytes();
     node.fabric
         .append_record(peer_fabric::AppendRecordRequest {
             domain,
@@ -601,7 +593,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         log_obj,
         msg1_subkey,
         vec![msg1_rid],
-        LogMutationOp::Redact,
+        LogPayloadV1::Redact,
         Vec::new(),
     )
     .await;
@@ -614,7 +606,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         log_obj,
         msg1_subkey,
         vec![msg1_rid],
-        LogMutationOp::Edit(b"edited from phone".to_vec()),
+        LogPayloadV1::Put(b"edited from phone".to_vec()),
         vec![RetentionRef::Blob(comp_blob.clone())],
     )
     .await
@@ -625,7 +617,7 @@ async fn vertical_slice_file_dir_appendlog_transparent_compression_and_off_dedup
         log_obj,
         msg1_subkey,
         vec![edit_rid],
-        LogMutationOp::Redact,
+        LogPayloadV1::Redact,
         Vec::new(),
     )
     .await
@@ -1609,7 +1601,6 @@ async fn kernel_hardening_and_persist_before_commit() {
     let forged_subkey_payload =
         RecordPayloadV1::Inline(InlinePayload::new(b"bad".to_vec()).expect("inline"));
     let forged_subkey_pt = RecordPlaintextV1::append(
-        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
         Some(SubkeyClaimV1 {
             owner_user: alice.user.user_id(),
             nonce: [9; 32],
@@ -1661,19 +1652,13 @@ async fn kernel_hardening_and_persist_before_commit() {
     })
     .expect("refs");
     assert_eq!(
-        RecordPlaintextV1::genesis(
-            StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            subkey_gen_spec.clone(),
-            None,
-            smuggled_refs.clone(),
-        ),
+        RecordPlaintextV1::genesis(subkey_gen_spec.clone(), None, smuggled_refs.clone(),),
         Err(KernelError::SubkeyGenesisRefsForbidden),
         "SubkeyAuthorOnly Genesis MUST forbid retained_refs at construction"
     );
     let mut smuggled_wire = Encoder::default();
-    smuggled_wire.array(6);
+    smuggled_wire.array(5);
     SchemaVersion.encode(&mut smuggled_wire);
-    StorageEpoch::from_unix_ms(env.wall_clock_ms()).encode(&mut smuggled_wire);
     smuggled_wire.option::<SubkeyClaimV1>(None);
     node_substrate::derive_content_hash(&[]).encode(&mut smuggled_wire);
     RecordBodyV1::Genesis {
@@ -1707,19 +1692,13 @@ async fn kernel_hardening_and_persist_before_commit() {
 
     let ext_payload = RecordPayloadV1::External(comp_blob.clone());
     assert_eq!(
-        RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-            None,
-            ext_payload.clone(),
-            BoundedCanonicalSet::empty(),
-        ),
+        RecordPlaintextV1::append(None, ext_payload.clone(), BoundedCanonicalSet::empty(),),
         Err(KernelError::MissingPayloadRetentionRef),
         "External(blob) without retained_refs entry MUST be rejected at construction"
     );
     let mut missing_ref_wire = Encoder::default();
-    missing_ref_wire.array(6);
+    missing_ref_wire.array(5);
     SchemaVersion.encode(&mut missing_ref_wire);
-    StorageEpoch::from_unix_ms(env.wall_clock_ms()).encode(&mut missing_ref_wire);
     missing_ref_wire.option::<SubkeyClaimV1>(None);
     ext_payload.content_root().encode(&mut missing_ref_wire);
     RecordBodyV1::Append {
@@ -1774,7 +1753,6 @@ async fn kernel_hardening_and_persist_before_commit() {
     );
     // Malicious writer attempting to append a Zstd-compressed BlobRef to vault_obj MUST be DeterministicallyRejected at L1!
     let downgrade_pt = RecordPlaintextV1::append(
-        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
         None,
         ext_payload,
         BoundedCanonicalSet::singleton(RetentionRef::Blob(comp_blob)).expect("refs"),
@@ -2303,7 +2281,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         log_obj,
         msg_subkey,
         vec![msg_rid],
-        LogMutationOp::Edit(b"late-edit-must-not-resurrect".to_vec()),
+        LogPayloadV1::Put(b"late-edit-must-not-resurrect".to_vec()),
         vec![RetentionRef::Object {
             domain,
             object: space.data_dir,
@@ -2317,7 +2295,7 @@ async fn order_independent_dir_rename_wins_and_log_monotonic_redact_wins() {
         log_obj,
         msg_subkey,
         vec![msg_rid],
-        LogMutationOp::Redact,
+        LogPayloadV1::Redact,
         Vec::new(),
     )
     .await
@@ -2658,13 +2636,9 @@ async fn ownership_transfer_strict_managed_child_hierarchy_and_parent_cascade() 
     let bad_payload = RecordPayloadV1::Inline(
         InlinePayload::new(b"carol post-seal injection".to_vec()).expect("inline"),
     );
-    let forged_post_seal_pt = RecordPlaintextV1::append(
-        StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-        None,
-        bad_payload,
-        BoundedCanonicalSet::empty(),
-    )
-    .expect("forged pt");
+    let forged_post_seal_pt =
+        RecordPlaintextV1::append(None, bad_payload, BoundedCanonicalSet::empty())
+            .expect("forged pt");
     let forged_post_seal = SignedRecordV1::seal_and_sign(
         RecordContextV1 {
             domain: team_id,

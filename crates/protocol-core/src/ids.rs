@@ -256,30 +256,6 @@ impl WireValue for DeviceRef {
     }
 }
 
-/// Deterministic UTC-day storage time bucket (zero authorization semantics).
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct StorageEpoch(pub u32);
-
-impl StorageEpoch {
-    pub fn from_unix_ms(unix_ms: u64) -> Self {
-        let days = unix_ms / 86_400_000;
-        Self(u32::try_from(days).unwrap_or(u32::MAX))
-    }
-}
-
-impl WireValue for StorageEpoch {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.unsigned(u64::from(self.0));
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let raw = decoder.unsigned()?;
-        u32::try_from(raw)
-            .map(Self)
-            .map_err(|_| DecodeError::InvalidValue)
-    }
-}
-
 /// Opaque versioned internal projector type tag (e.g. `core.file@1`, `core.dir@1`, `core.log@1`).
 /// L1 kernel never interprets its payload semantics.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

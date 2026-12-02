@@ -81,7 +81,6 @@ export interface VfsLogEventBase {
   subkeyNonceHex: string;
   subkeyIdHex: string;
   authorUserHex: string;
-  storageEpoch: number;
   latestCausalHeight: number;
   latestRecordHex: string;
   activeRecordHexes: string[];

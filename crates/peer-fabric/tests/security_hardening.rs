@@ -19,7 +19,7 @@ use node_substrate::{
     InvitationWireResp, JoinGrantSpec, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS, NodeError,
     ObjectFlags, ObjectGenesisV1, ObjectNonce, PairingWireReq, PairingWireResp, PhaseSecret,
     RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RecoveryWireReq, RecoveryWireResp,
-    RetentionRef, SignedRecordV1, SpaceId, StorageEpoch, SubkeyClaimV1, TypeId, UserControlOp,
+    RetentionRef, SignedRecordV1, SpaceId, SubkeyClaimV1, TypeId, UserControlOp,
     UserControlRecordV1, UserIdentity, WireValue, WritePolicy, derive_parents_digest,
     derive_phase_secret_commit, seal_sharded_key_distribution,
 };
@@ -455,13 +455,8 @@ async fn local_node_lock_blocks_reads_without_wiping_master_key_and_unlock_resto
             policy_phase: head,
             parents: BoundedCanonicalSet::default(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch::from_unix_ms(1_700_000_000_000),
-            obj_genesis,
-            Some(payload),
-            BoundedCanonicalSet::default(),
-        )
-        .expect("pt"),
+        &RecordPlaintextV1::genesis(obj_genesis, Some(payload), BoundedCanonicalSet::default())
+            .expect("pt"),
         &phase,
         ObjectNonce::from_bytes([6u8; 24]),
         &device,
@@ -870,13 +865,7 @@ async fn all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
             policy_phase: c0,
             parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
         },
-        &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_001_000),
-            None,
-            payload_bob,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("pt"),
+        &RecordPlaintextV1::append(None, payload_bob, BoundedCanonicalSet::default()).expect("pt"),
         &c0_secret,
         ObjectNonce::from_bytes([1; 24]),
         &bob_dev,
@@ -916,13 +905,8 @@ async fn all_prior_unsealed_phases_sealed_on_downgrade_and_removal() {
             policy_phase: c1,
             parents: BoundedCanonicalSet::singleton(gen_rid).expect("s"),
         },
-        &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_002_000),
-            None,
-            payload_carol,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("pt"),
+        &RecordPlaintextV1::append(None, payload_carol, BoundedCanonicalSet::default())
+            .expect("pt"),
         &c1_secret,
         ObjectNonce::from_bytes([2; 24]),
         &carol_dev,
@@ -1617,7 +1601,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_004_000),
             None,
             RecordPayloadV1::Inline(InlinePayload::new(b"no-subkey".to_vec()).expect("p")),
             BoundedCanonicalSet::default(),
@@ -1645,7 +1628,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_005_000),
             Some(alice_subkey),
             RecordPayloadV1::Inline(
                 InlinePayload::new(b"hijack-alice-subkey".to_vec()).expect("p"),
@@ -1675,7 +1657,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(editors_dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_006_000),
             Some(bob_subkey),
             RecordPayloadV1::Inline(InlinePayload::new(b"bob-own-editor".to_vec()).expect("p")),
             BoundedCanonicalSet::default(),
@@ -1708,7 +1689,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_006_500),
             Some(bob_subkey),
             RecordPayloadV1::Inline(InlinePayload::new(b"editor-blocked".to_vec()).expect("p")),
             BoundedCanonicalSet::default(),
@@ -1752,7 +1732,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(dir_gen).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_007_000),
             Some(bob_subkey),
             RecordPayloadV1::Inline(InlinePayload::new(b"bob-own-subkey".to_vec()).expect("p")),
             BoundedCanonicalSet::default(),
@@ -1796,7 +1775,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(bob_own_rid).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_008_000),
             Some(bob_subkey),
             RecordPayloadV1::Inline(
                 InlinePayload::new(b"backdated-mgr-write".to_vec()).expect("p"),
@@ -1826,7 +1804,6 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
             parents: BoundedCanonicalSet::singleton(bob_own_rid).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_009_000),
             Some(bob_subkey),
             RecordPayloadV1::Inline(InlinePayload::new(b"post-demotion".to_vec()).expect("p")),
             BoundedCanonicalSet::default(),
@@ -2132,13 +2109,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 policy_phase: c0,
                 parents: BoundedCanonicalSet::default(),
             },
-            &RecordPlaintextV1::genesis(
-                StorageEpoch::from_unix_ms(1_700_000_000_000),
-                o_spec,
-                None,
-                BoundedCanonicalSet::default(),
-            )
-            .expect("pt"),
+            &RecordPlaintextV1::genesis(o_spec, None, BoundedCanonicalSet::default()).expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([1; 24]),
             &d_mgr,
@@ -2153,13 +2124,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 policy_phase: c1,
                 parents: BoundedCanonicalSet::singleton(r0.record_id()).expect("s"),
             },
-            &RecordPlaintextV1::append(
-                StorageEpoch::from_unix_ms(1_700_000_001_000),
-                None,
-                p_in,
-                BoundedCanonicalSet::default(),
-            )
-            .expect("pt"),
+            &RecordPlaintextV1::append(None, p_in, BoundedCanonicalSet::default()).expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([2; 24]),
             &d_ed,
@@ -2175,13 +2140,7 @@ async fn protocol_hierarchy_seal_eviction_and_consistency_invariants() {
                 policy_phase: c1,
                 parents: BoundedCanonicalSet::singleton(r_in.record_id()).expect("s"),
             },
-            &RecordPlaintextV1::append(
-                StorageEpoch::from_unix_ms(1_700_000_002_000),
-                None,
-                p_out,
-                BoundedCanonicalSet::default(),
-            )
-            .expect("pt"),
+            &RecordPlaintextV1::append(None, p_out, BoundedCanonicalSet::default()).expect("pt"),
             &p_sec,
             ObjectNonce::from_bytes([3; 24]),
             &d_ed,
@@ -2593,13 +2552,7 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
             policy_phase: c0,
             parents: BoundedCanonicalSet::default(),
         },
-        &RecordPlaintextV1::genesis(
-            StorageEpoch::from_unix_ms(1_700_000_000_000),
-            obj_spec,
-            None,
-            BoundedCanonicalSet::default(),
-        )
-        .expect("pt"),
+        &RecordPlaintextV1::genesis(obj_spec, None, BoundedCanonicalSet::default()).expect("pt"),
         &phase_sec,
         ObjectNonce::from_bytes([1; 24]),
         &owner_d,
@@ -2736,7 +2689,6 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
             parents: BoundedCanonicalSet::singleton(r_owner.record_id()).expect("s"),
         },
         &RecordPlaintextV1::append(
-            StorageEpoch::from_unix_ms(1_700_000_001_000),
             None,
             RecordPayloadV1::Inline(
                 InlinePayload::new(b"preempted-mgr-write".to_vec()).expect("p"),

@@ -77,14 +77,16 @@ impl RawStorePort for CountingRawStore {
         self.inner.multi_get(ns, keys)
     }
 
-    fn scan_range(
+    fn scan_range_dir(
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        direction: node_substrate::ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>> {
-        self.inner.scan_range(ns, range, cursor, limit)
+        self.inner
+            .scan_range_dir(ns, range, direction, cursor, limit)
     }
 
     fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>> {

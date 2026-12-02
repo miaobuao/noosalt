@@ -54,7 +54,6 @@ function createInMemoryVfs(selfHex = ALICE) {
       subkeyNonceHex: nonceHex,
       subkeyIdHex: `${authorHex.slice(0, 32)}${nonceHex.slice(0, 32)}`,
       authorUserHex: authorHex,
-      storageEpoch: 1,
       latestCausalHeight: extra.latestCausalHeight ?? 1,
       latestRecordHex: extra.latestRecordHex ?? recHex,
       activeRecordHexes: extra.activeRecordHexes ?? [extra.latestRecordHex ?? recHex],
@@ -210,7 +209,6 @@ test("reduceProfileEvents enforces author-binding and arrival-order-independent 
     subkeyNonceHex: nonce,
     subkeyIdHex: `${owner.slice(0, 32)}${nonce.slice(0, 32)}`,
     authorUserHex: author,
-    storageEpoch: 1,
     latestCausalHeight: height,
     latestRecordHex: recHex,
     activeRecordHexes: [recHex],
@@ -550,7 +548,6 @@ test("memberProfiles aligns avatar bounds with Rust SafeImageBounds::AVATAR_DEFA
     subkeyIdHex: recordHex,
     latestRecordHex: recordHex,
     activeRecordHexes: [recordHex],
-    storageEpoch: 1,
     redacted: false,
     hasConflict: false,
     body: enc.encode(

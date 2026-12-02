@@ -28,13 +28,13 @@ pub use peer_fabric::{
     EphemeralMessage, EphemeralPayload, EphemeralPublishRequest, EphemeralTarget, FabricCeremonies,
     FabricDataPlane, FabricError, FabricEvent, FabricFacade, FabricStorageAdmin, GrantableRole,
     GroupId, InlinePayload, LocalWorkReason, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectScope,
-    RecordId, RecordSummaryPage, RetentionRef, Role, StorageEpoch, SubkeyClaimV1, SubkeyId,
-    TipsPageLimit, TipsQuery, TypeId, UserId, WritePolicy,
+    RecordId, RecordSummaryPage, RetentionRef, Role, SubkeyClaimV1, SubkeyId, TipsPageLimit,
+    TipsQuery, TypeId, UserId, WritePolicy,
 };
 pub use projectors::{
     DirEntryName, DirEntryView, DirOpV1, DirProjection, FileContentView, FileProjection,
-    LogEventContent, LogEventView, LogMutationOp, LogPayloadV1, LogProjection, NodeFlags, NodeKind,
-    SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
+    LogEventContent, LogEventView, LogPayloadV1, LogProjection, LogSubkeyReducer, NodeFlags,
+    NodeKind, SpaceName, TYPE_CORE_DIR, TYPE_CORE_FILE, TYPE_CORE_LOG, project_dir, project_file,
     project_log,
 };
 pub use runtime_services::{SpaceHandle, SpaceOs, SpaceOsError};

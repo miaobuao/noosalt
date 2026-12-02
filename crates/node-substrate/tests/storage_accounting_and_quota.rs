@@ -15,8 +15,8 @@ use node_substrate::{
     DomainTopology, EndpointId, HalError, LocalNode, MAX_MERGEABLE_PARENTS,
     MAX_RETAINED_REFS_PER_RECORD, NodeError, ObjectFlags, ObjectGenesisV1, ObjectNonce,
     PhaseSecret, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
-    RetentionPinRequest, RetentionRef, SignedRecordV1, StorageEpoch, TypeId, UserIdentity,
-    WritePolicy, derive_phase_secret_commit,
+    RetentionPinRequest, RetentionRef, SignedRecordV1, TypeId, UserIdentity, WritePolicy,
+    derive_phase_secret_commit,
 };
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -283,8 +283,7 @@ fn storage_accounting_and_reclaim_preserve_live_and_pinned_chunks() {
             RetentionRef::Blob(blob_v1.clone()),
         ])
         .expect("ret");
-        let pt_v1 = RecordPlaintextV1::genesis(StorageEpoch(1), spec, Some(payload_v1), refs_v1)
-            .expect("pt_v1");
+        let pt_v1 = RecordPlaintextV1::genesis(spec, Some(payload_v1), refs_v1).expect("pt_v1");
         let rec_v1 = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain,
@@ -311,13 +310,9 @@ fn storage_accounting_and_reclaim_preserve_live_and_pinned_chunks() {
             RetentionRef::Blob(blob_v2.clone()),
         ])
         .expect("ret");
-        let pt_v2 = RecordPlaintextV1::append(
-            StorageEpoch(1),
-            None,
-            RecordPayloadV1::External(blob_v2.clone()),
-            refs_v2,
-        )
-        .expect("pt_v2");
+        let pt_v2 =
+            RecordPlaintextV1::append(None, RecordPayloadV1::External(blob_v2.clone()), refs_v2)
+                .expect("pt_v2");
         let rec_v2 = SignedRecordV1::seal_and_sign(
             RecordContextV1 {
                 domain,

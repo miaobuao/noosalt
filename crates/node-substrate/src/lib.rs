@@ -34,7 +34,7 @@ pub use gc::{
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, KeyHostSecurityTier, KeyPort, KeyRange,
     KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection, RawNetPort, RawStorePort,
-    STORAGE_VERSION_V1, StorageGateAction, StorageGateError, StorageVersionDecision,
+    STORAGE_VERSION_V1, ScanDirection, StorageGateAction, StorageGateError, StorageVersionDecision,
     check_storage_version, decode_storage_version, encode_storage_version,
     evaluate_numeric_storage_gate, evaluate_storage_gate, storage_gate_error_to_hal,
 };
@@ -42,9 +42,10 @@ pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
 pub use local_kv::{FabricKv, FabricKvOp};
 pub use queries::{
     AdmittedObjectRecord, AdmittedObjectRecordPage, BlobSyncMode, DomainRosterPage,
-    DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind, ObjectRecordCursor,
-    ObjectRecordPageLimit, ObjectRecordQuery, RecordSummary, RecordSummaryPage, RosterPageLimit,
-    RosterPageQuery, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
+    DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind, ObjectHeadSummary,
+    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, RecordSummary, RecordSummaryPage,
+    RosterPageLimit, RosterPageQuery, SubkeyOriginPage, SubkeyOriginQuery, SubkeyOriginSummary,
+    TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
 };
 pub use store_schema::CachePolicy;
 
@@ -84,7 +85,7 @@ pub use replica_kernel::{
     RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase, RecoveryPublicKey, RecoveryWireReq,
     RecoveryWireResp, RecoveryWords, RefScope, RetentionRef, Role, RotationContext, SchemaVersion,
     SealChunkCoord, SealChunkCount, SealedKeyDistribution, SignedRecordV1, SigningKeyPair, SpaceId,
-    StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey, TopicId, TopicScope, TypeId,
+    SubkeyClaimV1, SubkeyId, SymmetricKey, TopicId, TopicScope, TypeId,
     USER_CONTROL_GENESIS_PREV_HASH, UserControlOp, UserControlRecordV1, UserControlSigner,
     UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WritePolicy, aead_decrypt,
     aead_decrypt_detached, aead_encrypt, build_key_shard_merkle_tree, can_manage_role_transition,

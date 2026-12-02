@@ -95,7 +95,7 @@ pub use protocol_core::{
     ObjectId, ObjectNonce, OperationId, PairingCeremonyId, PhaseSecret, ProtocolProfileId,
     RangeFingerprint, ReconcileAccumulator, ReconcileBound, ReconcileIndex, ReconcileMessageV1,
     ReconcileRangePayload, ReconcileRangeV1, ReconcileStepOutput, RecordId, RecoveryCardId,
-    RecoveryPublicKey, STORAGE_VERSION_V1, SchemaVersion, SigningKeyPair, SpaceId, StorageEpoch,
+    RecoveryPublicKey, STORAGE_VERSION_V1, SchemaVersion, SigningKeyPair, SpaceId,
     StorageGateAction, StorageGateError, StorageVersionDecision, SubkeyId, SymmetricKey, TopicId,
     TopicScope, TypeId, UserId, WireValue, aead_decrypt, aead_decrypt_detached, aead_encrypt,
     check_storage_version, decode_storage_version, derive_content_hash, derive_phase_secret_commit,

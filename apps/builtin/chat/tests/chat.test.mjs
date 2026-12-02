@@ -333,7 +333,7 @@ function createMemoryChatVfs(authorUserHex = "aa".repeat(32)) {
         subkeyNonceHex: String(seq).padStart(32, "0"),
         subkeyIdHex: id,
         authorUserHex,
-        storageEpoch: seq,
+        latestCausalHeight: seq,
         latestRecordHex: id,
         activeRecordHexes: [id],
         body,

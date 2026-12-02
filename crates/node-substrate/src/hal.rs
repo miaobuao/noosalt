@@ -184,6 +184,13 @@ pub enum KvWriteOp {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KeyRange {
     pub prefix: Vec<u8>,
@@ -275,6 +282,17 @@ pub trait RawStorePort: Send + Sync {
         &self,
         ns: KvNamespace,
         range: KeyRange,
+        cursor: Option<PageCursor>,
+        limit: NonZeroU32,
+    ) -> HalFuture<'_, Result<KvPage, HalError>> {
+        self.scan_range_dir(ns, range, ScanDirection::Forward, cursor, limit)
+    }
+
+    fn scan_range_dir(
+        &self,
+        ns: KvNamespace,
+        range: KeyRange,
+        direction: ScanDirection,
         cursor: Option<PageCursor>,
         limit: NonZeroU32,
     ) -> HalFuture<'_, Result<KvPage, HalError>>;

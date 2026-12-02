@@ -53,8 +53,8 @@ use node_substrate::{
     DomainControlRecordV1, EndpointId, GrantAudience, GrantableRole, InlinePayload,
     KEY_DIST_INLINE_MAX_RECIPIENTS, KeyDistributionPayloadV1, LocalNode, MAX_MERGEABLE_PARENTS,
     NodeError, ObjectNonce, RecordContextV1, RecordPayloadV1, RecordPlaintextV1, RetentionRef,
-    Role, SignedRecordV1, StorageEpoch, SubkeyClaimV1, TopicId, UserControlOp, UserControlRecordV1,
-    UserIdentity, WireValue,
+    Role, SignedRecordV1, SubkeyClaimV1, TopicId, UserControlOp, UserControlRecordV1, UserIdentity,
+    WireValue,
 };
 use peer_fabric::{
     ConnectionPreambleV1, DomainGenesisSpec, EphemeralChannel, EphemeralPayload,
@@ -1719,20 +1719,13 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
                 owner_user: author_dev.user_id(),
                 nonce: seed32(0x71, a_idx as u64),
             };
-            let log_payload = LogPayloadV1::AppendEvent {
-                event_subkey: subkey,
-                body: op_text.as_bytes().to_vec(),
-            };
+            let log_payload = LogPayloadV1::Put(op_text.as_bytes().to_vec());
             let payload = RecordPayloadV1::Inline(
                 InlinePayload::new(log_payload.to_canonical_bytes()).expect("il"),
             );
-            let pt = RecordPlaintextV1::append(
-                StorageEpoch::from_unix_ms(env.wall_clock_ms()),
-                Some(subkey),
-                payload,
-                BoundedCanonicalSet::default(),
-            )
-            .expect("pt");
+            let pt =
+                RecordPlaintextV1::append(Some(subkey), payload, BoundedCanonicalSet::default())
+                    .expect("pt");
             let ctx = RecordContextV1 {
                 domain,
                 object: board_ref.object,

@@ -45,7 +45,8 @@ pub(crate) enum KernelBucket {
     ObjectActiveRefs = 17,
     TreeBlobOwners = 18,
     PendingManifestIndex = 19,
-    RecordHeightIndex = 20,
+    RecordScopeIndex = 20,
+    ScopeOriginIndex = 21,
 }
 
 pub(crate) const NS_META: KvNamespace = KvNamespace::Kernel(KernelBucket::Meta as u8);
@@ -80,8 +81,10 @@ pub(crate) const NS_TREE_BLOB_OWNERS: KvNamespace =
     KvNamespace::Kernel(KernelBucket::TreeBlobOwners as u8);
 pub(crate) const NS_PENDING_MANIFEST_INDEX: KvNamespace =
     KvNamespace::Kernel(KernelBucket::PendingManifestIndex as u8);
-pub(crate) const NS_RECORD_HEIGHT_INDEX: KvNamespace =
-    KvNamespace::Kernel(KernelBucket::RecordHeightIndex as u8);
+pub(crate) const NS_RECORD_SCOPE_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::RecordScopeIndex as u8);
+pub(crate) const NS_SCOPE_ORIGIN_INDEX: KvNamespace =
+    KvNamespace::Kernel(KernelBucket::ScopeOriginIndex as u8);
 
 /// Exhaustive list of every kernel KV namespace checked by empty-store detection.
 pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
@@ -105,7 +108,8 @@ pub(crate) const ALL_KERNEL_NAMESPACES: &[KvNamespace] = &[
     NS_OBJECT_ACTIVE_REFS,
     NS_TREE_BLOB_OWNERS,
     NS_PENDING_MANIFEST_INDEX,
-    NS_RECORD_HEIGHT_INDEX,
+    NS_RECORD_SCOPE_INDEX,
+    NS_SCOPE_ORIGIN_INDEX,
 ];
 
 pub(crate) const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
@@ -124,6 +128,7 @@ const AAD_PENDING_MANIFEST: &[u8] = b"spacekernel/substrate/pending-manifest/v1"
 const MAC_RECORD_ROW: &[u8] = b"spacekernel/substrate/record-row-mac/v1";
 const MAC_OBJECT_GENESIS: &[u8] = b"spacekernel/substrate/object-genesis-mac/v1";
 const MAC_OBJECT_TIP: &[u8] = b"spacekernel/substrate/object-tip-mac/v1";
+const MAC_SCOPE_ORIGIN: &[u8] = b"spacekernel/substrate/scope-origin-mac/v1";
 
 pub(crate) const MAX_COALESCED_ADMIT_BATCH: usize = 64;
 /// Bounded LRU capacity for per-node cross-Space chunk deduplication index.
@@ -422,26 +427,108 @@ pub(crate) fn parse_object_active_ref_key(
     ))
 }
 
-pub(crate) fn record_height_index_key(
+pub(crate) fn record_scope_prefix(
     domain: AccessDomainId,
     object: ObjectId,
+    scope: RefScope,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(97);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    match scope {
+        RefScope::Object => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 32]);
+        }
+        RefScope::Subkey(sid) => {
+            k.push(1);
+            k.extend_from_slice(sid.as_bytes());
+        }
+    }
+    k
+}
+
+pub(crate) fn record_scope_index_key(
+    domain: AccessDomainId,
+    object: ObjectId,
+    scope: RefScope,
     causal_height: u64,
     record_id: RecordId,
 ) -> Vec<u8> {
-    let mut k = Vec::with_capacity(104);
+    let mut k = Vec::with_capacity(137);
     k.extend_from_slice(domain.as_bytes());
     k.extend_from_slice(object.as_bytes());
+    match scope {
+        RefScope::Object => {
+            k.push(0);
+            k.extend_from_slice(&[0u8; 32]);
+        }
+        RefScope::Subkey(sid) => {
+            k.push(1);
+            k.extend_from_slice(sid.as_bytes());
+        }
+    }
     k.extend_from_slice(&causal_height.to_be_bytes());
     k.extend_from_slice(record_id.as_bytes());
     k
 }
 
-pub(crate) fn parse_record_height_index_key(
+pub(crate) fn parse_record_scope_index_key(
+    key: &[u8],
+) -> Result<(AccessDomainId, ObjectId, RefScope, u64, RecordId), NodeError> {
+    if key.len() != 137 {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt record scope index key length".into(),
+        )));
+    }
+    let mut d = [0u8; 32];
+    let mut o = [0u8; 32];
+    let mut s = [0u8; 32];
+    let mut h = [0u8; 8];
+    let mut r = [0u8; 32];
+    d.copy_from_slice(&key[0..32]);
+    o.copy_from_slice(&key[32..64]);
+    s.copy_from_slice(&key[65..97]);
+    h.copy_from_slice(&key[97..105]);
+    r.copy_from_slice(&key[105..137]);
+    let scope = match key[64] {
+        0 if s == [0u8; 32] => RefScope::Object,
+        1 => RefScope::Subkey(SubkeyId::from_bytes(s)),
+        _ => {
+            return Err(NodeError::Hal(HalError::Corrupt(
+                "corrupt record scope index scope tag".into(),
+            )));
+        }
+    };
+    Ok((
+        AccessDomainId::from_bytes(d),
+        ObjectId::from_bytes(o),
+        scope,
+        u64::from_be_bytes(h),
+        RecordId::from_bytes(r),
+    ))
+}
+
+pub(crate) fn scope_origin_index_key(
+    domain: AccessDomainId,
+    object: ObjectId,
+    origin_causal_height: u64,
+    origin_record_id: RecordId,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(104);
+    k.extend_from_slice(domain.as_bytes());
+    k.extend_from_slice(object.as_bytes());
+    k.extend_from_slice(&origin_causal_height.to_be_bytes());
+    k.extend_from_slice(origin_record_id.as_bytes());
+    k
+}
+
+pub(crate) fn parse_scope_origin_index_key(
     key: &[u8],
 ) -> Result<(AccessDomainId, ObjectId, u64, RecordId), NodeError> {
     if key.len() != 104 {
         return Err(NodeError::Hal(HalError::Corrupt(
-            "corrupt record height index key length".into(),
+            "corrupt scope origin index key length".into(),
         )));
     }
     let mut d = [0u8; 32];
@@ -458,6 +545,74 @@ pub(crate) fn parse_record_height_index_key(
         u64::from_be_bytes(h),
         RecordId::from_bytes(r),
     ))
+}
+
+pub(crate) fn encode_scope_origin_value(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    origin_causal_height: u64,
+    origin_record_id: RecordId,
+    subkey_id: SubkeyId,
+) -> Bytes {
+    let h_be = origin_causal_height.to_be_bytes();
+    let tag = domain_separated_hash(
+        MAC_SCOPE_ORIGIN,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            &h_be,
+            origin_record_id.as_bytes(),
+            subkey_id.as_bytes(),
+        ],
+    );
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(subkey_id.as_bytes());
+    out.extend_from_slice(&tag);
+    Bytes::from(out)
+}
+
+pub(crate) fn decode_and_verify_scope_origin_value(
+    master_key: &[u8; 32],
+    store_id: &[u8; 32],
+    domain: AccessDomainId,
+    object: ObjectId,
+    origin_causal_height: u64,
+    origin_record_id: RecordId,
+    raw: &[u8],
+) -> Result<SubkeyId, NodeError> {
+    if raw.len() != 64 {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt scope origin row value length".into(),
+        )));
+    }
+    let mut sid_bytes = [0u8; 32];
+    let mut actual_mac = [0u8; 32];
+    sid_bytes.copy_from_slice(&raw[0..32]);
+    actual_mac.copy_from_slice(&raw[32..64]);
+    let subkey_id = SubkeyId::from_bytes(sid_bytes);
+    let h_be = origin_causal_height.to_be_bytes();
+    let expected_mac = domain_separated_hash(
+        MAC_SCOPE_ORIGIN,
+        &[
+            master_key,
+            store_id,
+            domain.as_bytes(),
+            object.as_bytes(),
+            &h_be,
+            origin_record_id.as_bytes(),
+            subkey_id.as_bytes(),
+        ],
+    );
+    if !ct_eq_32(&actual_mac, &expected_mac) {
+        return Err(NodeError::Hal(HalError::Corrupt(
+            "corrupt scope origin row mac mismatch".into(),
+        )));
+    }
+    Ok(subkey_id)
 }
 
 pub(crate) fn tree_blob_owner_key(domain: AccessDomainId, chunk: BlobChunkId) -> Vec<u8> {

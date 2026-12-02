@@ -1304,6 +1304,8 @@ async fn paginated_object_records_and_domain_members_exceeding_max_page_size() {
             .query_object_records(peer_fabric::ObjectRecordQuery {
                 domain: dom,
                 object: obj,
+                scope: peer_fabric::RefScope::Object,
+                direction: peer_fabric::ScanDirection::Forward,
                 cursor: rec_cursor,
                 limit: peer_fabric::ObjectRecordPageLimit::DEFAULT,
             })

@@ -66,7 +66,7 @@ function createMemoryBundleVfs() {
         subkeyNonceHex: String(seq).padStart(32, "0"),
         subkeyIdHex: id,
         authorUserHex: "aa".repeat(32),
-        storageEpoch: seq,
+        latestCausalHeight: seq,
         latestRecordHex: id,
         activeRecordHexes: [id],
         body,
