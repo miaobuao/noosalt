@@ -65,6 +65,14 @@ run = "cargo nextest run --workspace --locked --profile adversarial"
 description = "Run deterministic multi-node chaos simulation engine"
 run = "cargo nextest run -p node-bootstrap --locked --test multi_node_dst_chaos --profile soak"
 
+[tasks.test-chaos-10k]
+description = "Run heavy nuclear chaos suites: 10k-member + dual 2 GiB streaming, 32 always-online Profiles churn, and 1,000 always-online Spaces World War (release)"
+depends = ["build-sys-apps"]
+run = [
+  "cargo test --release -p node-bootstrap --test scale_10k_multibuiltin_2gb_chaos scale_10000_members_multibuiltin_dual_2gb_streaming_chaos --locked -- --ignored --nocapture",
+  "cargo test --release -p node-bootstrap --test multi_profile_multi_space_worldwar --locked -- --ignored --nocapture",
+]
+
 [tasks.check-frontend]
 description = "Lint, typecheck and test workspace packages, built-in apps, and host shell"
 wait_for = ["build-sys-apps"]
