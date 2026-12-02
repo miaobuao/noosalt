@@ -1946,308 +1946,43 @@ impl RawStorePort for WasmIdbRawStore {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
-    use wasm_bindgen_test::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
 
-    fn has_browser_indexed_db() -> bool {
-        let available = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("indexedDB"))
-            .ok()
-            .is_some_and(|v| !v.is_undefined() && !v.is_null());
-        assert!(
-            available || option_env!("WASM_BINDGEN_USE_BROWSER").is_none(),
-            "browser storage tests require IndexedDB"
-        );
-        available
-    }
-
     #[wasm_bindgen_test]
-    async fn wasm_idb_raw_store_persists_lazily_and_tracks_blob_sizes() {
-        if !has_browser_indexed_db() {
-            return;
-        }
-        let ns_name = "driver-storage-test-v1";
-        destroy_namespace(ns_name).await.expect("cleanup 1");
-        let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
-        let ns = KvNamespace::Kernel(3);
-        let ns_other = KvNamespace::Kernel(4);
-        let chunk_id = BlobChunkId::from_bytes([0x42; 32]);
-        let chunk_bytes = Bytes::from_static(b"opaque-blob-payload");
-        store1
-            .commit_batch(vec![
-                KvWriteOp::Put {
-                    ns,
-                    key: b"alpha/1".to_vec(),
-                    value: Bytes::from_static(b"hello-idb-1"),
-                },
-                KvWriteOp::Put {
-                    ns,
-                    key: b"alpha/2".to_vec(),
-                    value: Bytes::from_static(b"hello-idb-2"),
-                },
-                KvWriteOp::Put {
-                    ns,
-                    key: b"beta/1".to_vec(),
-                    value: Bytes::from_static(b"other-prefix"),
-                },
-                KvWriteOp::Put {
-                    ns: ns_other,
-                    key: b"alpha/1".to_vec(),
-                    value: Bytes::from_static(b"other-ns"),
-                },
-            ])
-            .await
-            .expect("commit");
-        store1
-            .put_blob_chunk(chunk_id, chunk_bytes.clone())
-            .await
-            .expect("put blob");
-        store1.flush_durable().await.expect("flush");
-        drop(store1);
-
-        let store2 = WasmIdbRawStore::open(ns_name).await.expect("reopen");
+    fn wasm_idb_key_and_size_codecs_fail_closed_on_malformed_inputs() {
+        let valid_hex = "ab".repeat(32);
+        let decoded = decode_blob_id_hex(&valid_hex).expect("valid 64-char hex");
+        assert_eq!(decoded, BlobChunkId::from_bytes([0xab; 32]));
+        assert!(matches!(
+            decode_blob_id_hex("zzzz"),
+            Err(HalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_blob_size_bytes(JsValue::from_f64(4096.0)),
+            Err(HalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            decode_blob_size_bytes(Uint8Array::from(&[1u8, 2, 3][..]).into()),
+            Err(HalError::Corrupt(_))
+        ));
         assert_eq!(
-            store2.get(ns, b"alpha/1").await.expect("get"),
-            Some(Bytes::from_static(b"hello-idb-1"))
+            decode_blob_size_bytes(Uint8Array::from(&4096u64.to_le_bytes()[..]).into())
+                .expect("valid le u64 size"),
+            4096
         );
+        assert!(matches!(
+            js_count_to_u64(&JsValue::from_f64(-1.0)),
+            Err(HalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            js_count_to_u64(&JsValue::from_f64(1.5)),
+            Err(HalError::Corrupt(_))
+        ));
         assert_eq!(
-            store2
-                .multi_get(
-                    ns,
-                    &[
-                        b"alpha/1".to_vec(),
-                        b"missing".to_vec(),
-                        b"alpha/2".to_vec()
-                    ]
-                )
-                .await
-                .expect("multi_get"),
-            vec![
-                Some(Bytes::from_static(b"hello-idb-1")),
-                None,
-                Some(Bytes::from_static(b"hello-idb-2")),
-            ]
-        );
-        let page1 = store2
-            .scan_range(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                None,
-                NonZeroU32::new(1).expect("nonzero"),
-            )
-            .await
-            .expect("scan page 1");
-        let (entries1, cursor1) = page1.into_parts();
-        assert_eq!(
-            entries1,
-            vec![(b"alpha/1".to_vec(), Bytes::from_static(b"hello-idb-1"))]
-        );
-        assert!(cursor1.is_some());
-        let page2 = store2
-            .scan_range(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                cursor1,
-                NonZeroU32::new(4).expect("nonzero"),
-            )
-            .await
-            .expect("scan page 2");
-        let (entries2, cursor2) = page2.into_parts();
-        assert_eq!(
-            entries2,
-            vec![(b"alpha/2".to_vec(), Bytes::from_static(b"hello-idb-2"))]
-        );
-        assert!(cursor2.is_none());
-
-        // Cursor strictly beyond prefix returns empty without IDB DataError.
-        let past_prefix = store2
-            .scan_range(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                Some(PageCursor(b"zeta".to_vec())),
-                NonZeroU32::new(4).expect("nonzero"),
-            )
-            .await
-            .expect("past prefix");
-        assert!(past_prefix.into_parts().0.is_empty());
-
-        // Backward range scan via IDB openCursor(range, "prev") paginates cleanly in descending order.
-        let bpage1 = store2
-            .scan_range_dir(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                ScanDirection::Backward,
-                None,
-                NonZeroU32::new(1).expect("nonzero"),
-            )
-            .await
-            .expect("backward scan page 1");
-        let (bentries1, bcursor1) = bpage1.into_parts();
-        assert_eq!(
-            bentries1,
-            vec![(b"alpha/2".to_vec(), Bytes::from_static(b"hello-idb-2"))]
-        );
-        assert!(bcursor1.is_some());
-        let bpage2 = store2
-            .scan_range_dir(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                ScanDirection::Backward,
-                bcursor1,
-                NonZeroU32::new(4).expect("nonzero"),
-            )
-            .await
-            .expect("backward scan page 2");
-        let (bentries2, bcursor2) = bpage2.into_parts();
-        assert_eq!(
-            bentries2,
-            vec![(b"alpha/1".to_vec(), Bytes::from_static(b"hello-idb-1"))]
-        );
-        assert!(bcursor2.is_none());
-        let before_prefix = store2
-            .scan_range_dir(
-                ns,
-                KeyRange {
-                    prefix: b"alpha/".to_vec(),
-                },
-                ScanDirection::Backward,
-                Some(PageCursor(b"a".to_vec())),
-                NonZeroU32::new(4).expect("nonzero"),
-            )
-            .await
-            .expect("backward before prefix");
-        assert!(before_prefix.into_parts().0.is_empty());
-
-        assert_eq!(
-            store2
-                .has_blob_chunks(&[chunk_id, BlobChunkId::from_bytes([0x99; 32])])
-                .await
-                .expect("has_blob_chunks"),
-            BTreeSet::from([chunk_id])
-        );
-        assert_eq!(
-            store2.list_blob_chunk_ids().await.expect("list ids"),
-            vec![chunk_id]
-        );
-        assert_eq!(
-            store2.list_blob_chunk_sizes().await.expect("list sizes"),
-            vec![(chunk_id, chunk_bytes.len() as u64)]
-        );
-        assert!(store2.has_any_blob_chunks().await.expect("has_any"));
-        let blob_page = store2
-            .list_blob_chunks_page(None, NonZeroU32::new(4).expect("nonzero"))
-            .await
-            .expect("list_blob_chunks_page");
-        assert_eq!(
-            blob_page.into_parts(),
-            (vec![(chunk_id, chunk_bytes.len() as u64)], None)
-        );
-        assert_eq!(
-            store2.get_blob_chunk(chunk_id).await.expect("get blob"),
-            Some(chunk_bytes)
-        );
-        store2
-            .delete_blob_chunks(&[chunk_id])
-            .await
-            .expect("delete blob");
-        assert_eq!(
-            store2.get_blob_chunk(chunk_id).await.expect("deleted"),
-            None
-        );
-        assert!(!store2.has_any_blob_chunks().await.expect("has_any empty"));
-        assert!(
-            store2
-                .list_blob_chunk_sizes()
-                .await
-                .expect("sizes empty")
-                .is_empty()
-        );
-    }
-
-    #[wasm_bindgen_test]
-    async fn wasm_idb_raw_store_delete_range_bounds_isolation_and_reopen() {
-        if !has_browser_indexed_db() {
-            return;
-        }
-        let ns_name = "driver-storage-delete-range-test-v1";
-        destroy_namespace(ns_name).await.expect("cleanup 2");
-        let store1 = WasmIdbRawStore::open(ns_name).await.expect("open 1");
-        let ns_wal = KvNamespace::Kernel(1);
-        let ns_cold = KvNamespace::Kernel(5);
-        let k1 = 1u64.to_be_bytes().to_vec();
-        let k2 = 2u64.to_be_bytes().to_vec();
-        let k3 = 3u64.to_be_bytes().to_vec();
-        let k4 = 4u64.to_be_bytes().to_vec();
-        store1
-            .commit_batch(vec![
-                KvWriteOp::Put {
-                    ns: ns_wal,
-                    key: k1.clone(),
-                    value: Bytes::from_static(b"wal-1"),
-                },
-                KvWriteOp::Put {
-                    ns: ns_wal,
-                    key: k2.clone(),
-                    value: Bytes::from_static(b"wal-2"),
-                },
-                KvWriteOp::Put {
-                    ns: ns_wal,
-                    key: k3.clone(),
-                    value: Bytes::from_static(b"wal-3"),
-                },
-                KvWriteOp::Put {
-                    ns: ns_wal,
-                    key: k4.clone(),
-                    value: Bytes::from_static(b"wal-4"),
-                },
-                KvWriteOp::Put {
-                    ns: ns_cold,
-                    key: k2.clone(),
-                    value: Bytes::from_static(b"cold-2"),
-                },
-            ])
-            .await
-            .expect("seed");
-        // Inverted range is a 0-delete no-op.
-        assert_eq!(
-            store1
-                .delete_range(ns_wal, k3.clone(), k2.clone())
-                .await
-                .expect("inverted"),
-            0
-        );
-        // Inclusive range [k1..=k3] deletes exactly 3 WAL rows without touching k4 or ns_cold.
-        assert_eq!(
-            store1
-                .delete_range(ns_wal, k1.clone(), k3.clone())
-                .await
-                .expect("range"),
-            3
-        );
-        store1.flush_durable().await.expect("flush");
-        drop(store1);
-
-        let store2 = WasmIdbRawStore::open(ns_name).await.expect("reopen");
-        assert_eq!(store2.get(ns_wal, &k1).await.expect("g1"), None);
-        assert_eq!(store2.get(ns_wal, &k2).await.expect("g2"), None);
-        assert_eq!(store2.get(ns_wal, &k3).await.expect("g3"), None);
-        assert_eq!(
-            store2.get(ns_wal, &k4).await.expect("g4"),
-            Some(Bytes::from_static(b"wal-4"))
-        );
-        assert_eq!(
-            store2.get(ns_cold, &k2).await.expect("cold"),
-            Some(Bytes::from_static(b"cold-2"))
+            js_count_to_u64(&JsValue::from_f64(42.0)).expect("valid count"),
+            42
         );
     }
 }

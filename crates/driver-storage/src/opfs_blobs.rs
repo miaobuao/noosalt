@@ -76,7 +76,12 @@ fn is_two_hex_lower(s: &str) -> bool {
 }
 
 fn parse_chunk_filename(name: &str, aa: &str, bb: &str) -> Result<BlobChunkId, HalError> {
-    if name.len() != 64 || !name.starts_with(aa) || &name[2..4] != bb {
+    let raw = name.as_bytes();
+    if raw.len() != 64
+        || !raw.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || raw.get(0..2) != Some(aa.as_bytes())
+        || raw.get(2..4) != Some(bb.as_bytes())
+    {
         return Err(HalError::Corrupt(format!(
             "misplaced or malformed OPFS blob entry '{aa}/{bb}/{name}'"
         )));
@@ -243,10 +248,15 @@ async fn list_dir_entries(dir: &JsValue) -> Result<Vec<(String, JsValue)>, HalEr
         let step = call_promise_method(&iter, "next", &[])
             .await
             .map_err(|e| map_opfs_err("OPFS iterator next()", e))?;
-        let done = Reflect::get(&step, &JsValue::from_str("done"))
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let done_val = Reflect::get(&step, &JsValue::from_str("done"))
+            .map_err(|e| map_opfs_err("OPFS iterator done", e))?;
+        let done = if done_val.is_undefined() {
+            false
+        } else {
+            done_val
+                .as_bool()
+                .ok_or_else(|| HalError::Corrupt("non-boolean OPFS iterator done flag".into()))?
+        };
         if done {
             break;
         }
@@ -632,5 +642,53 @@ impl OpfsBlobStore {
             .into_iter()
             .map(|(id, _)| id)
             .collect())
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod tests {
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+
+    #[wasm_bindgen_test]
+    fn parse_chunk_filename_rejects_multibyte_utf8_without_panicking_and_enforces_lowercase_hex() {
+        // 64 bytes where byte offsets 2..4 split a 3-byte UTF-8 character ('€' = E2 82 AC).
+        let utf8_name = format!("aa€{}", "0".repeat(59));
+        assert_eq!(utf8_name.len(), 64);
+        assert!(matches!(
+            parse_chunk_filename(&utf8_name, "aa", "bb"),
+            Err(HalError::Corrupt(_))
+        ));
+
+        // Uppercase hex must be rejected to keep canonical lowercase shard paths unique.
+        let upper = format!("aabb{}", "A".repeat(60));
+        assert!(matches!(
+            parse_chunk_filename(&upper, "aa", "bb"),
+            Err(HalError::Corrupt(_))
+        ));
+
+        // Misplaced shard prefix must fail closed.
+        let misplaced = format!("aacc{}", "0".repeat(60));
+        assert!(matches!(
+            parse_chunk_filename(&misplaced, "aa", "bb"),
+            Err(HalError::Corrupt(_))
+        ));
+
+        // Canonical 64-byte lowercase hex matching shard prefix parses cleanly.
+        let valid = format!("aabb{}", "0".repeat(60));
+        let parsed = parse_chunk_filename(&valid, "aa", "bb").expect("valid chunk name");
+        assert_eq!(parsed.as_bytes()[0], 0xaa);
+        assert_eq!(parsed.as_bytes()[1], 0xbb);
+    }
+
+    #[wasm_bindgen_test]
+    fn encode_opfs_namespace_escapes_special_chars_and_enforces_limit() {
+        assert_eq!(
+            encode_opfs_namespace("acct/1:a").expect("encode"),
+            "ns_acct_2f1_3aa"
+        );
+        let huge = "a".repeat(MAX_NS_SEGMENT_LEN);
+        assert!(encode_opfs_namespace(&huge).is_err());
     }
 }

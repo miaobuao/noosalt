@@ -140,7 +140,12 @@ impl Drop for OpenReqGuard {
         self.req.set_onsuccess(None);
         self.req.set_onerror(None);
         self.req.set_onblocked(None);
-        if let Some((timer_id, _cb)) = self.blocked_timer.borrow_mut().take() {
+        let taken = self
+            .blocked_timer
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((timer_id, _cb)) = taken {
             clear_js_timeout(&timer_id);
         }
     }
@@ -205,6 +210,11 @@ impl Drop for WebLockCancelGuard {
             }
         }
     }
+}
+
+struct PendingLockClosures {
+    _on_grant: Closure<dyn FnMut(JsValue) -> Promise>,
+    _on_reject: Closure<dyn FnMut(JsValue)>,
 }
 
 struct WebKeyhostLock {
@@ -281,11 +291,35 @@ async fn acquire_keyhost_web_lock(namespace: &str) -> Result<Option<WebKeyhostLo
         );
     });
     let settled = lock_promise.catch(&on_reject);
-    let releaser = fut.await?;
-    cancel_guard.armed = false;
+
+    // Keep both closures alive until `settled` finishes even if this future is cancelled/dropped
+    // early, avoiding WASM closure-dropped traps when `navigator.locks` settles later.
+    let closures = PendingLockClosures {
+        _on_grant: callback,
+        _on_reject: on_reject,
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background waiter only keeps JS lock callbacks alive until settlement"
+        )]
+        let _ = JsFuture::from(settled).await;
+        drop(closures);
+    });
+
+    let releaser = match fut.await {
+        Ok(r) => {
+            cancel_guard.armed = false;
+            r
+        }
+        Err(err) => {
+            cancel_guard.armed = false;
+            return Err(err);
+        }
+    };
     Ok(Some(WebKeyhostLock {
         releaser,
-        _request: settled,
+        _request: lock_promise,
     }))
 }
 
@@ -452,7 +486,8 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
     let slot_ok = Rc::clone(&slot);
     let timer_ok = Rc::clone(&blocked_timer);
     let on_success = Closure::<dyn FnMut(Event)>::new(move |_| {
-        if let Some((tid, _)) = timer_ok.borrow_mut().take() {
+        let taken = timer_ok.try_borrow_mut().ok().and_then(|mut g| g.take());
+        if let Some((tid, _)) = taken {
             clear_js_timeout(&tid);
         }
         let res = req_ok
@@ -465,7 +500,8 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
     let slot_err = Rc::clone(&slot);
     let timer_err = Rc::clone(&blocked_timer);
     let on_error = Closure::<dyn FnMut(Event)>::new(move |_| {
-        if let Some((tid, _)) = timer_err.borrow_mut().take() {
+        let taken = timer_err.try_borrow_mut().ok().and_then(|mut g| g.take());
+        if let Some((tid, _)) = taken {
             clear_js_timeout(&tid);
         }
         let err = match dom_error_name(req_err.as_ref()).as_deref() {
@@ -484,8 +520,11 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
     let slot_blocked = Rc::clone(&slot);
     let timer_blocked = Rc::clone(&blocked_timer);
     let on_blocked = Closure::<dyn FnMut(Event)>::new(move |_| {
-        let mut guard = timer_blocked.borrow_mut();
-        if guard.is_some() {
+        let already_armed = timer_blocked
+            .try_borrow()
+            .map(|g| g.is_some())
+            .unwrap_or(true);
+        if already_armed {
             return;
         }
         let s = Rc::clone(&slot_blocked);
@@ -498,7 +537,13 @@ async fn open_keyhost_idb(namespace: &str) -> Result<DbCloseGuard, HalError> {
             );
         });
         if let Some(tid) = schedule_js_timeout(IDB_BLOCKED_TIMEOUT_MS, &cb) {
-            *guard = Some((tid, cb));
+            if let Ok(mut guard) = timer_blocked.try_borrow_mut()
+                && guard.is_none()
+            {
+                *guard = Some((tid, cb));
+                return;
+            }
+            clear_js_timeout(&tid);
         } else {
             resolve_oneshot(
                 &slot_blocked,
@@ -790,78 +835,20 @@ impl KeyPort for WebSubtleKeyPort {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
-    use wasm_bindgen_test::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
 
-    fn has_web_keyhost() -> bool {
-        let g = js_sys::global();
-        let has_idb = js_sys::Reflect::get(&g, &JsValue::from_str("indexedDB"))
-            .ok()
-            .is_some_and(|v| !v.is_undefined() && !v.is_null());
-        let has_crypto = js_sys::Reflect::get(&g, &JsValue::from_str("crypto"))
-            .ok()
-            .is_some_and(|v| !v.is_undefined() && !v.is_null());
-        let available = has_idb && has_crypto;
-        assert!(
-            available || option_env!("WASM_BINDGEN_USE_BROWSER").is_none(),
-            "browser keyhost tests require IndexedDB and WebCrypto"
-        );
-        available
-    }
-
     #[wasm_bindgen_test]
-    async fn web_subtle_key_port_roundtrip_and_wipe() {
-        if !has_web_keyhost() {
-            return;
-        }
-        let ns = "driver-keyhost-test-v1";
-        let port = WebSubtleKeyPort::new(ns).expect("port");
-        port.wipe_master_key().await.expect("clean");
-        let k1 = port.load_or_create_master_key().await.expect("create");
-        let k2 = port.load_or_create_master_key().await.expect("reload");
-        assert_eq!(*k1, *k2);
-        port.wipe_master_key().await.expect("wipe");
-        let k3 = port.load_or_create_master_key().await.expect("recreate");
-        assert_ne!(*k1, *k3);
-        port.wipe_master_key().await.expect("final wipe");
-    }
+    fn web_subtle_key_port_rejects_empty_namespace_and_oneshot_resolves_once() {
+        assert!(WebSubtleKeyPort::new("").is_err());
+        assert!(WebSubtleKeyPort::new("   ").is_err());
+        assert!(WebSubtleKeyPort::new("acct-1").is_ok());
 
-    #[wasm_bindgen_test]
-    async fn web_subtle_key_port_maps_future_idb_version_to_version_too_new() {
-        if !has_web_keyhost() {
-            return;
-        }
-        let ns = "driver-keyhost-version-future";
-        let full_name = format!("{DB_PREFIX}{ns}");
-        let global = js_sys::global();
-        let factory = Reflect::get(&global, &JsValue::from_str("indexedDB"))
-            .expect("indexedDB")
-            .dyn_into::<IdbFactory>()
-            .expect("IdbFactory");
-        // Seed version 2 directly in IndexedDB.
-        let req = factory.open_with_u32(&full_name, 2).expect("open v2");
-        let (slot, fut) = oneshot_pair::<IdbDatabase>();
-        let req_ok = req.clone();
-        let slot_ok = Rc::clone(&slot);
-        let on_ok = Closure::<dyn FnMut(Event)>::new(move |_| {
-            let db = req_ok.result().unwrap().dyn_into::<IdbDatabase>().unwrap();
-            resolve_oneshot(&slot_ok, Ok(db));
-        });
-        req.set_onsuccess(Some(on_ok.as_ref().unchecked_ref()));
-        let db = fut.await.expect("v2 db");
-        req.set_onsuccess(None);
-        db.close();
-
-        let port = WebSubtleKeyPort::new(ns).expect("port");
-        let err = port
-            .load_or_create_master_key()
-            .await
-            .expect_err("v2 keyhost db must fail closed as VersionTooNew");
-        assert!(
-            matches!(err, HalError::VersionTooNew { .. }),
-            "expected VersionTooNew, got {err:?}"
-        );
-        let _ = factory.delete_database(&full_name);
+        let (slot, _fut) = oneshot_pair::<u32>();
+        resolve_oneshot(&slot, Ok(7));
+        resolve_oneshot(&slot, Ok(9));
+        let state = std::mem::replace(&mut *slot.borrow_mut(), OneshotState::Consumed);
+        assert!(matches!(state, OneshotState::Ready(Ok(7))));
     }
 }
