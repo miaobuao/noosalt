@@ -143,11 +143,6 @@ impl DomainIndexKey {
         }
     }
 
-    #[cfg(kani)]
-    pub fn from_raw_for_kani(domain: AccessDomainId, bytes: [u8; 32]) -> Self {
-        Self::from_derived_bytes(domain, bytes)
-    }
-
     /// Cryptographically derives a domain-separated `DomainIndexKey` from a `PhaseSecret`,
     /// keeping the BLAKE3 keyed-MAC index key strictly separated from the XChaCha20-Poly1305 AEAD key.
     pub fn derive_from_phase_secret(domain: AccessDomainId, phase_secret: &PhaseSecret) -> Self {
@@ -165,12 +160,6 @@ impl DomainIndexKey {
 
     pub fn fingerprint(&self, plaintext: &[u8]) -> ChunkFingerprint {
         derive_chunk_fingerprint(&self.key, self.domain, plaintext)
-    }
-
-    pub fn verify(&self, plaintext: &[u8], expected: ChunkFingerprint) -> bool {
-        let computed = self.fingerprint(plaintext);
-        blake3::Hash::from_bytes(*computed.as_bytes())
-            == blake3::Hash::from_bytes(*expected.as_bytes())
     }
 }
 

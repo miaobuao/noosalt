@@ -230,7 +230,6 @@ mod native {
 
         // 3. 4 MiB Blob chunk seal / id / open (compressible vs incompressible)
         let domain = AccessDomainId::from_bytes([1; 32]);
-        let phase = DomainControlId::from_bytes([2; 32]);
         let secret = PhaseSecret::from_bytes([3; 32]);
         let index = DomainIndexKey::derive_from_phase_secret(domain, &secret);
         let comp_buf = make_compressible_buf(4 * 1024 * 1024);
@@ -242,7 +241,6 @@ mod native {
         for i in 0..chunk_rounds {
             let res = seal_chunk(
                 &index,
-                phase,
                 &comp_buf,
                 BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
                 |_| None,
@@ -250,7 +248,10 @@ mod native {
                 ObjectNonce::from_bytes([i as u8; 24]),
             )
             .expect("seal compressible");
-            if let SealedChunk::Fresh { object, descriptor } = res {
+            if let SealedChunk::Fresh {
+                object, descriptor, ..
+            } = res
+            {
                 comp_sealed = Some((object, descriptor));
             }
         }
@@ -264,7 +265,7 @@ mod native {
         let (comp_obj, comp_desc) = comp_sealed.expect("comp sealed");
         let t0 = Instant::now();
         for _ in 0..chunk_rounds {
-            let plain = open_chunk(&index, &comp_desc, &comp_obj).expect("open comp");
+            let plain = open_chunk(domain, &comp_desc, &comp_obj).expect("open comp");
             std::hint::black_box(plain.len());
         }
         rows.push(BenchRow::from_bytes(
@@ -279,7 +280,6 @@ mod native {
         for i in 0..chunk_rounds {
             let res = seal_chunk(
                 &index,
-                phase,
                 &rand_buf,
                 BlobCompressionPolicy::Auto(BlobCompressionPreset::Balanced),
                 |_| None,
@@ -287,7 +287,10 @@ mod native {
                 ObjectNonce::from_bytes([i as u8; 24]),
             )
             .expect("seal random");
-            if let SealedChunk::Fresh { object, descriptor } = res {
+            if let SealedChunk::Fresh {
+                object, descriptor, ..
+            } = res
+            {
                 rand_sealed = Some((object, descriptor));
             }
         }
@@ -301,7 +304,7 @@ mod native {
         let (rand_obj, rand_desc) = rand_sealed.expect("rand sealed");
         let t0 = Instant::now();
         for _ in 0..chunk_rounds {
-            let plain = open_chunk(&index, &rand_desc, &rand_obj).expect("open rand");
+            let plain = open_chunk(domain, &rand_desc, &rand_obj).expect("open rand");
             std::hint::black_box(plain.len());
         }
         rows.push(BenchRow::from_bytes(
@@ -1853,16 +1856,15 @@ mod native {
         //    200 random 4 KiB point reads via O(log_128 N) branch traversal.
         {
             let domain = AccessDomainId::from_bytes([0xC1; 32]);
-            let phase = DomainControlId::from_bytes([0xC2; 32]);
             let secret = PhaseSecret::from_bytes([0xC3; 32]);
             let index = DomainIndexKey::derive_from_phase_secret(domain, &secret);
             let chunk_plain = vec![0x5Au8; 64 * 1024];
             let SealedChunk::Fresh {
                 object: data_obj,
                 descriptor: base_desc,
+                ..
             } = seal_chunk(
                 &index,
-                phase,
                 &chunk_plain,
                 BlobCompressionPolicy::Off,
                 |_| None,
@@ -1913,13 +1915,9 @@ mod native {
             let t0 = Instant::now();
             for i in 0..reads {
                 let offset = ((i * 37) % 140) * (64 * 1024) + 1024;
-                let slice = replica_kernel::read_blob_range(
-                    &blob_ref,
-                    offset,
-                    4096,
-                    |_| Some(index.clone()),
-                    |cid| store.get(&cid).cloned(),
-                )
+                let slice = replica_kernel::read_blob_range(&blob_ref, offset, 4096, |cid| {
+                    store.get(&cid).cloned()
+                })
                 .expect("btree read");
                 std::hint::black_box(slice.len());
             }

@@ -488,7 +488,6 @@ struct DomainGrantWire {
     space_hex: SpaceHex,
     issuer_hex: UserHex,
     role: WireGrantableRole,
-    include_history: bool,
     audience: WireGrantAudience,
     expires_at_unix_secs: Option<u64>,
     uses: u32,
@@ -567,7 +566,6 @@ pub(crate) async fn handle_domains_governance_call(
                         space_hex: SpaceHex(space),
                         issuer_hex: UserHex(spec.issuer.user),
                         role: spec.role.into(),
-                        include_history: spec.include_history,
                         audience: spec.audience.into(),
                         expires_at_unix_secs: spec
                             .expires_at_unix_secs

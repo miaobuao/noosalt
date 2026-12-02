@@ -184,7 +184,6 @@ pub struct JoinGrantSpec {
     pub grant_id: InvitationId,
     pub issuer: DeviceRef,
     pub role: GrantableRole,
-    pub include_history: bool,
     pub audience: GrantAudience,
     pub expires_at_unix_secs: Option<u64>,
 }
@@ -197,28 +196,25 @@ impl JoinGrantSpec {
 
 impl WireValue for JoinGrantSpec {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(5);
         self.grant_id.encode(encoder);
         self.issuer.encode(encoder);
         self.role.encode(encoder);
-        encoder.boolean(self.include_history);
         self.audience.encode(encoder);
         encode_optional_u64(encoder, self.expires_at_unix_secs);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(5)?;
         let grant_id = InvitationId::decode(decoder)?;
         let issuer = DeviceRef::decode(decoder)?;
         let role = GrantableRole::decode(decoder)?;
-        let include_history = decoder.boolean()?;
         let audience = GrantAudience::decode(decoder)?;
         let expires_at_unix_secs = decode_optional_u64(decoder)?;
         Ok(Self {
             grant_id,
             issuer,
             role,
-            include_history,
             audience,
             expires_at_unix_secs,
         })

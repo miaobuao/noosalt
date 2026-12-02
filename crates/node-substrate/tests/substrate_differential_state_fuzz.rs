@@ -25,16 +25,16 @@ use node_substrate::hal::{EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BaseWritePolicy, BlobChunkId, BlobRef,
-    BoundedCanonicalSet, CachePolicy, ChunkDescriptor, ChunkEncoding, ChunkFingerprint, ChunkKey,
-    ChunkLogicalLen, DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainFeatureFlags, DomainGenesisV1, DomainTopology, EndpointId,
-    GcStepOutcome, GrantableRole, GroupId, HistorySealV1, InlinePayload, KernelError, LocalNode,
-    MAX_INLINE_SEAL_RECORDS, MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce,
-    PhaseSecret, RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1,
-    RecordPlaintextV1, RetentionRef, Role, SealChunkCoord, SealChunkCount, SignedRecordV1,
-    StorageEpoch, SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WritePolicy, derive_history_seal_root,
-    derive_parents_digest, derive_phase_secret_commit, seal_sharded_key_distribution,
+    BoundedCanonicalSet, CachePolicy, ChunkDescriptor, ChunkEncoding, ChunkKey, ChunkLogicalLen,
+    DagPolicy, DeviceIdentity, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainFeatureFlags, DomainGenesisV1, DomainTopology, EndpointId, GcStepOutcome, GrantableRole,
+    GroupId, HistorySealV1, InlinePayload, KernelError, LocalNode, MAX_INLINE_SEAL_RECORDS,
+    MemoryReplica, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectNonce, PhaseSecret,
+    RecordAdmissionState, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1,
+    RetentionRef, Role, SealChunkCoord, SealChunkCount, SignedRecordV1, StorageEpoch,
+    SubkeyClaimV1, TipsPageLimit, TipsQuery, TypeId, UserControlOp, UserControlRecordV1,
+    UserIdentity, WritePolicy, derive_history_seal_root, derive_parents_digest,
+    derive_phase_secret_commit, seal_sharded_key_distribution,
 };
 
 #[expect(
@@ -132,12 +132,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     panic!("deterministic LocalNode future did not resolve within step bound");
 }
 
-fn make_chunk_blob(
-    dom: AccessDomainId,
-    phase: DomainControlId,
-    tag: u64,
-    zstd: bool,
-) -> (BlobRef, BlobChunkId, Bytes) {
+fn make_chunk_blob(dom: AccessDomainId, tag: u64, zstd: bool) -> (BlobRef, BlobChunkId, Bytes) {
     let mut cid_bytes = [0u8; 32];
     cid_bytes[..8].copy_from_slice(&tag.to_le_bytes());
     cid_bytes[8] = u8::from(zstd);
@@ -153,8 +148,7 @@ fn make_chunk_blob(
         dom,
         enc,
         ChunkKey::from_bytes([0x22; 32]),
-        ChunkFingerprint::from_bytes([0x33; 32]),
-        phase,
+        node_substrate::ContentHash::from_bytes([0x33; 32]),
     );
     let payload = Bytes::from(vec![u8::try_from(tag % 251).expect("b"); 64]);
     (BlobRef::new(dom, vec![desc]).expect("blob"), cid, payload)
@@ -397,8 +391,7 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                     rng.fill_bytes(&mut cnonce);
                     let zstd =
                         !flags.contains(ObjectFlags::NO_COMPRESSION) && rng.next_usize(3) == 0;
-                    let (blob, cid, bytes) =
-                        make_chunk_blob(dom_id, active_phase, tag_counter, zstd);
+                    let (blob, cid, bytes) = make_chunk_blob(dom_id, tag_counter, zstd);
                     block_on(store.put_blob_chunk(cid, bytes)).expect("put blob");
                     let payload = RecordPayloadV1::External(blob.clone());
                     let spec = ObjectGenesisV1 {
@@ -476,7 +469,7 @@ fn stateful_differential_4replica_fuzz_controls_records_seals_crash_and_gc() {
                         _ => &carol_d1,
                     };
                     let (blob, cid, bytes) =
-                        make_chunk_blob(dom_id, active_phase, tag_counter, rng.next_usize(3) == 0);
+                        make_chunk_blob(dom_id, tag_counter, rng.next_usize(3) == 0);
                     block_on(store.put_blob_chunk(cid, bytes)).expect("put blob");
                     let subkey = match wp {
                         WritePolicy::Direct(_) => None,

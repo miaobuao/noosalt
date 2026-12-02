@@ -1,6 +1,6 @@
 //! Security regression tests for ceremony and transport hardening:
 //! - `RECOVERY_ALPN` requires armed single-use `assist_secret` + matching local user + active membership scope.
-//! - `INVITATION_ALPN` requires verified `claimer_sig` and enforces `include_history = false`.
+//! - `INVITATION_ALPN` requires verified `claimer_sig` and enforces grant audience/expiry/role.
 //! - `FetchChunks` blocks cross-domain blob chunk oracle.
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -2686,7 +2686,6 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
                 issuer: mgr_d.device_ref(),
                 role: GrantableRole::Manager,
                 audience: GrantAudience::Open { max_uses: None },
-                include_history: true,
                 expires_at_unix_secs: None,
             },
         },
@@ -2712,7 +2711,6 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
                 issuer: mgr_d.device_ref(),
                 role: GrantableRole::Viewer,
                 audience: GrantAudience::Open { max_uses: None },
-                include_history: true,
                 expires_at_unix_secs: None,
             },
         },
@@ -2768,7 +2766,6 @@ async fn manager_privilege_boundaries_grant_immutability_and_owner_fork_preempti
                 issuer: mgr_d.device_ref(),
                 role: GrantableRole::Editor,
                 audience: GrantAudience::Open { max_uses: None },
-                include_history: true,
                 expires_at_unix_secs: None,
             },
         },

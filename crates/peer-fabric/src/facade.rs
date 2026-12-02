@@ -125,7 +125,6 @@ pub struct PendingInvitationSnapshot {
     pub space: Option<SpaceId>,
     pub hint_space_name: Option<String>,
     pub role: GrantableRole,
-    pub include_history: bool,
     pub phase: InvitationClaimPhase,
     pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter: UserId,

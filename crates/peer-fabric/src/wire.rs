@@ -954,6 +954,9 @@ impl WireValue for VerifiedDurableAck {
 /// Maximum control records carried in a single paginated `SyncControls` frame.
 pub const MAX_SYNC_CONTROL_PAGE_ITEMS: usize = 256;
 
+/// Maximum HPKE phase-secret envelopes carried in a single `PeerLinkResp` frame.
+pub const MAX_SYNC_PHASE_SECRET_ENVELOPES: usize = 512;
+
 /// Maximum records carried in a single `PushRecords` / `FetchRecords` frame.
 pub const MAX_SYNC_RECORD_BATCH_ITEMS: usize = 512;
 
@@ -1020,6 +1023,12 @@ pub enum PeerLinkReq {
         phase: DomainControlId,
         user: UserId,
     },
+    /// On-demand pull of missing historical non-preempted `PhaseSecret` HPKE envelopes for an
+    /// active member (e.g. after re-admission, child-domain join, or directional control push).
+    FetchPhaseSecrets {
+        domain: AccessDomainId,
+        phases: Vec<DomainControlId>,
+    },
 }
 
 impl PeerLinkReq {
@@ -1032,7 +1041,8 @@ impl PeerLinkReq {
             | Self::FetchRecords { domain, .. }
             | Self::FinalizeSync { domain, .. }
             | Self::FetchChunks { domain, .. }
-            | Self::FetchKeyShard { domain, .. } => Some(*domain),
+            | Self::FetchKeyShard { domain, .. }
+            | Self::FetchPhaseSecrets { domain, .. } => Some(*domain),
             Self::SyncControls { .. } | Self::DropPut { .. } | Self::DropSubscribe { .. } => None,
         }
     }
@@ -1164,6 +1174,16 @@ impl WireValue for PeerLinkReq {
                 phase.encode(encoder);
                 user.encode(encoder);
             }
+            Self::FetchPhaseSecrets { domain, phases } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(9);
+                domain.encode(encoder);
+                encoder.array(phases.len() as u64);
+                for p in phases {
+                    p.encode(encoder);
+                }
+            }
         }
     }
 
@@ -1266,6 +1286,15 @@ impl WireValue for PeerLinkReq {
                 phase: DomainControlId::decode(decoder)?,
                 user: UserId::decode(decoder)?,
             }),
+            (9, 4) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let n = decoder.bounded_array_len_max(MAX_SYNC_CONTROL_PAGE_ITEMS)?;
+                let mut phases = Vec::new();
+                for _ in 0..n {
+                    phases.push(DomainControlId::decode(decoder)?);
+                }
+                Ok(Self::FetchPhaseSecrets { domain, phases })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -1328,6 +1357,9 @@ pub enum PeerLinkResp {
         proof: Box<KeyShardInclusionProofV1>,
     },
     KeyShardNotFound,
+    PhaseSecrets {
+        phase_secret_envelopes: Vec<(DomainControlId, HpkeBox)>,
+    },
 }
 
 impl WireValue for PeerLinkResp {
@@ -1466,6 +1498,19 @@ impl WireValue for PeerLinkResp {
                 encoder.array(2);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(11);
+            }
+            Self::PhaseSecrets {
+                phase_secret_envelopes,
+            } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(12);
+                encoder.array(phase_secret_envelopes.len() as u64);
+                for (cid, boxed) in phase_secret_envelopes {
+                    encoder.array(2);
+                    cid.encode(encoder);
+                    boxed.encode(encoder);
+                }
             }
         }
     }
@@ -1613,6 +1658,22 @@ impl WireValue for PeerLinkResp {
                 proof: Box::new(KeyShardInclusionProofV1::decode(decoder)?),
             }),
             (11, 2) => Ok(Self::KeyShardNotFound),
+            (12, 3) => {
+                let ne = decoder.bounded_array_len_max(MAX_SYNC_PHASE_SECRET_ENVELOPES)?;
+                let mut phase_secret_envelopes = Vec::new();
+                for _ in 0..ne {
+                    decoder.array(2)?;
+                    let cid = DomainControlId::decode(decoder)?;
+                    let boxed = HpkeBox::decode(decoder)?;
+                    if boxed.ciphertext().len() > 128 {
+                        return Err(DecodeError::LimitExceeded);
+                    }
+                    phase_secret_envelopes.push((cid, boxed));
+                }
+                Ok(Self::PhaseSecrets {
+                    phase_secret_envelopes,
+                })
+            }
             _ => Err(DecodeError::InvalidValue),
         }
     }

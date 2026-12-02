@@ -3429,10 +3429,6 @@ impl DomainState {
                 {
                     return Err(KernelError::Unauthorized);
                 }
-                if !state.spec().include_history {
-                    seals_ancestors = true;
-                    requires_key_rotation = true;
-                }
                 if before.is_none() {
                     added_users.insert(*user);
                 }
@@ -3479,11 +3475,7 @@ impl DomainState {
                 if !in_past || base.preempted_phases.contains(target_phase) {
                     return Err(KernelError::InvalidControlChain);
                 }
-                if role_after_strip(recipient.user).is_none()
-                    || self
-                        .effective_role_at_phase(recipient.user, *target_phase, parent)
-                        .is_none()
-                {
+                if role_after_strip(recipient.user).is_none() {
                     return Err(KernelError::Unauthorized);
                 }
                 if let Some(target_user) = users.get(&recipient.user) {
@@ -3567,7 +3559,7 @@ impl DomainState {
 
         // Enforce mandatory key rotation (fresh non-zero `phase_secret_commit` never reused from
         // any causal ancestor + validated `key_distribution`) on membership revocations,
-        // no-history admissions, ownership transfers, and explicit phase rotations.
+        // ownership transfers, and explicit phase rotations.
         if requires_key_rotation {
             let commit = record
                 .phase_secret_commit
@@ -5343,7 +5335,6 @@ mod tests {
             grant_id,
             issuer,
             role: GrantableRole::Editor,
-            include_history: true,
             audience: crate::ceremony::GrantAudience::Open {
                 max_uses: std::num::NonZeroU32::new(max_uses),
             },
@@ -5543,7 +5534,7 @@ mod tests {
             "c3 removing bob from resurrected group MUST seal concurrent c_sib on both replicas"
         );
 
-        // Concurrent Tier-2 RemoveMember(bob) || Tier-1 SetGroupMember(G, bob, true), merged by AdmitByGrant(include_history=true).
+        // Concurrent Tier-2 RemoveMember(bob) || Tier-1 SetGroupMember(G, bob, true), merged by AdmitByGrant.
         let dom2 = AccessDomainId::from_bytes([0x62; 32]);
         let mut init2 = BTreeMap::new();
         init2.insert(mgr, GrantableRole::Manager);

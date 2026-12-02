@@ -906,9 +906,9 @@ fn sharded_object_head_tips_height_index_tree_owner_and_o1_cold_boot_accounting(
     let SealedChunk::Fresh {
         object: leaf_obj,
         descriptor: leaf_desc,
+        ..
     } = seal_chunk(
         &index_key,
-        f.phase0,
         b"leaf-chunk-payload-bytes",
         BlobCompressionPolicy::Off,
         |_| None,

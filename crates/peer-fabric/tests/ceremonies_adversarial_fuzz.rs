@@ -608,7 +608,7 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             .await
             .expect("dom");
 
-        // Advance phase once so include_history=false can be tested cleanly.
+        // Advance phase once before issuing invitations.
         let _ = host
             .fab
             .apply_domain_control(
@@ -643,7 +643,6 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                 grant_id: bundle.invitation.grant.grant_id,
                 issuer: mallory_dev.device_ref(),
                 role: GrantableRole::Manager,
-                include_history: true,
                 audience: GrantAudience::Open { max_uses: None },
                 expires_at_unix_secs: None,
             };
@@ -683,7 +682,6 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                 grant_id: bundle.invitation.grant.grant_id,
                 issuer: alice_dev.device_ref(),
                 role: GrantableRole::Manager,
-                include_history: true,
                 audience: GrantAudience::Targeted(alice_uid),
                 expires_at_unix_secs: None,
             };
@@ -921,7 +919,6 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
                 grant_id: InvitationId::from_bytes(rng.next_bytes32()),
                 issuer: rogue_dev.device_ref(),
                 role: GrantableRole::Editor,
-                include_history: true,
                 audience: GrantAudience::Open { max_uses: None },
                 expires_at_unix_secs: None,
             };

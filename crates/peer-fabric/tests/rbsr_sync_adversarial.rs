@@ -1629,7 +1629,6 @@ async fn paginated_sync_controls_cross_page_ucr_ordering_multi_batch_and_byzanti
                 grant_id: node_substrate::InvitationId::from_bytes([0x55; 32]),
                 issuer: zebra_d.device_ref(),
                 role: GrantableRole::Viewer,
-                include_history: false,
                 audience: node_substrate::GrantAudience::Open { max_uses: None },
                 expires_at_unix_secs: None,
             },

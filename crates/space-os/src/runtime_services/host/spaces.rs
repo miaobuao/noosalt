@@ -251,7 +251,6 @@ pub async fn list_pending_invitations(
                 space_hex: rec.space.map(|s| hex::encode(s.as_bytes())),
                 hint_space_name: rec.hint_space_name,
                 role: map_grantable_role(rec.role),
-                include_history: rec.include_history,
                 phase: map_claimer_phase(rec.phase),
                 expires_at_unix_secs: rec.expires_at_unix_secs,
                 inviter_hex: hex::encode(rec.inviter.as_bytes()),

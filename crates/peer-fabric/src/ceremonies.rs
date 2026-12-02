@@ -203,7 +203,6 @@ pub(crate) struct PendingInvitationEntry {
     pub space: Option<SpaceId>,
     pub hint_space_name: Option<String>,
     pub role: GrantableRole,
-    pub include_history: bool,
     pub status: PendingInvitationStatus,
     pub expires_at_unix_secs: Option<NonZeroU64>,
     pub inviter: UserId,
@@ -217,7 +216,6 @@ impl PendingInvitationEntry {
             space: self.space,
             hint_space_name: self.hint_space_name.clone(),
             role: self.role,
-            include_history: self.include_history,
             phase: self.status.to_claim_phase(),
             expires_at_unix_secs: self.expires_at_unix_secs,
             inviter: self.inviter,
@@ -981,10 +979,8 @@ impl FabricNode {
         if !self.node.is_device_active(req.claimer_device)? {
             return Err(FabricError::Unauthorized);
         }
-        let grant_include_history =
-            on_chain_grant.spec().include_history && req.invitation.grant.include_history;
         // Admit member via DomainControlOp::AdmitByGrant!
-        let admitted_head = self
+        let _admitted_head = self
             .apply_domain_control_unlocked(
                 domain,
                 DomainControlOp::AdmitByGrant {
@@ -1011,15 +1007,7 @@ impl FabricNode {
         let _ = self.events_tx.send(FabricEvent::InvitationUpdated);
 
         let domain_controls = self.node.domain_control_records(domain)?;
-        let phase_secrets = if grant_include_history {
-            self.node.domain_all_phase_secrets(domain)?
-        } else {
-            let mut single = BTreeMap::new();
-            if let Some(sec) = self.node.domain_phase_secret(domain, admitted_head)? {
-                single.insert(admitted_head, sec);
-            }
-            single
-        };
+        let phase_secrets = self.node.domain_all_phase_secrets(domain)?;
         // Send ONLY essential bootstrap UserControl chains required to cryptographically verify
         // `domain_controls` (founder + owner + control authors + claimer), avoiding 10k-member
         // invitation frame blowup; passive co-members load lazily via paginated SyncControls.
@@ -1530,7 +1518,6 @@ impl FabricNode {
             grant_id,
             issuer: dev.device_ref(),
             role,
-            include_history: true,
             audience,
             expires_at_unix_secs: expires_at_unix_secs.map(NonZeroU64::get),
         };
@@ -1740,7 +1727,6 @@ impl FabricNode {
             space: bundle.invitation.space,
             hint_space_name: bundle.hint_space_name.clone(),
             role: bundle.invitation.grant.role,
-            include_history: bundle.invitation.grant.include_history,
             phase,
             expires_at_unix_secs,
             inviter: bundle.invitation.grant.issuer.user,
@@ -1757,7 +1743,6 @@ impl FabricNode {
                 space: snapshot.space,
                 hint_space_name: snapshot.hint_space_name.clone(),
                 role: snapshot.role,
-                include_history: snapshot.include_history,
                 status,
                 expires_at_unix_secs,
                 inviter: snapshot.inviter,
@@ -1998,7 +1983,7 @@ mod ceremony_security_tests {
     use crate::wire::{PeerCaps, ProtocolFlags, StorageClass};
 
     #[tokio::test]
-    async fn invitation_include_history_false_withholds_prior_phase_secrets() {
+    async fn invitation_delivers_all_non_preempted_domain_phase_secrets() {
         let hub = InMemoryNetHub::new();
         let env = Arc::new(DeterministicEnv::new(2001, 1_700_000_000_000));
 
@@ -2088,13 +2073,11 @@ mod ceremony_security_tests {
             .apply_domain_control(domain, DomainControlOp::RotatePhase)
             .await
             .expect("rotate phase");
-        assert!(
-            alice_local
-                .domain_all_phase_secrets(domain)
-                .expect("secrets")
-                .len()
-                >= 2
-        );
+        let expected_secret_count = alice_local
+            .domain_all_phase_secrets(domain)
+            .expect("secrets")
+            .len();
+        assert!(expected_secret_count >= 2);
 
         let grant_id = InvitationId::from_bytes([0x71; 32]);
         let secret = CeremonySecret::from_bytes([0x72; 32]);
@@ -2102,7 +2085,6 @@ mod ceremony_security_tests {
             grant_id,
             issuer: alice_dev.device_ref(),
             role: GrantableRole::Editor,
-            include_history: false,
             audience: GrantAudience::Targeted(bob_user.user_id()),
             expires_at_unix_secs: Some(2_000_000_000),
         };
@@ -2157,10 +2139,9 @@ mod ceremony_security_tests {
         stream.close().await;
         match InvitationWireResp::from_canonical_bytes(&resp_bytes).expect("decode") {
             InvitationWireResp::Admitted { phase_secrets, .. } => {
-                assert_eq!(
-                    phase_secrets.len(),
-                    1,
-                    "include_history=false MUST return only the single admitted-head phase secret"
+                assert!(
+                    phase_secrets.len() >= expected_secret_count,
+                    "admitted member MUST receive all domain historical phase secrets"
                 );
             }
             other => panic!("expected Admitted, got {other:?}"),

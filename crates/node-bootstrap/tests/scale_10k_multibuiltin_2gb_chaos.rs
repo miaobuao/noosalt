@@ -2073,20 +2073,46 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             "roster size MUST reflect exact dynamic add/remove churn"
         );
 
-        // 2. Live Revoke -> Re-admit on `REJOIN_IDX`!
+        // 2. Live Revoke -> Verify forward secrecy while revoked -> Re-admit on `REJOIN_IDX`!
         let rejoin_user = nodes[REJOIN_IDX].user.user_id();
         nodes[OWNER_IDX]
             .fabric
             .apply_domain_control(domain, DomainControlOp::RemoveMember { user: rejoin_user })
             .await
             .expect("revoke REJOIN_IDX");
-        // Write a secret in an isolated pre-created channel log during the exiled epoch so
-        // forward secrecy is verified strictly without injecting an unreadable parent into `messages_log`.
+        // Write a message directly to `messages_log` (AND `exile_channel_log`) during the revoked
+        // epoch: while revoked, REJOIN_IDX MUST fail sync and MUST NOT decrypt anything!
         let secret_while_revoked = "secret-during-rejoin-exile".to_owned();
+        owner_backend
+            .append_log(&messages_log, secret_while_revoked.as_bytes())
+            .await
+            .expect("write exiled-epoch message on main channel while REJOIN_IDX revoked");
+        expected_general_msgs.insert(secret_while_revoked.clone());
         owner_backend
             .append_log(&exile_channel_log, secret_while_revoked.as_bytes())
             .await
-            .expect("write exiled-epoch secret while REJOIN_IDX exiled");
+            .expect("write exiled-epoch secret while REJOIN_IDX revoked");
+        assert!(
+            nodes[REJOIN_IDX]
+                .fabric
+                .sync_with_peer(owner_ep, domain)
+                .await
+                .is_err(),
+            "revoked member MUST be denied sync while exiled (forward secrecy)"
+        );
+        let while_revoked_exile_events = nodes[REJOIN_IDX]
+            .backend(domain)
+            .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
+            .await
+            .map(|p| p.events)
+            .unwrap_or_default();
+        assert!(
+            while_revoked_exile_events.is_empty(),
+            "revoked member MUST NOT decrypt records written while exiled"
+        );
+        // Now Owner explicitly re-admits REJOIN_IDX as an active member of the domain:
+        // under the unified domain history boundary, re-admission restores full domain history
+        // access and seamless continuation on the SAME `messages_log`!
         nodes[OWNER_IDX]
             .fabric
             .apply_domain_control(
@@ -2109,17 +2135,13 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .sync_with_peer(owner_ep, domain)
             .await
             .expect("REJOIN_IDX sync after re-admission");
-        // Forward secrecy check: REJOIN_IDX MUST NOT decrypt records written during its exiled epoch!
         let rejoin_exile_events = nodes[REJOIN_IDX]
             .backend(domain)
             .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
             .await
-            .map(|p| p.events)
-            .unwrap_or_default();
-        assert!(
-            rejoin_exile_events.is_empty(),
-            "re-admitted member MUST NOT decrypt exiled-epoch records (forward secrecy)"
-        );
+            .expect("re-admitted active member reads full domain history")
+            .events;
+        assert_eq!(rejoin_exile_events.len(), 1);
         let owner_exile_events = owner_backend
             .read_log(&exile_channel_log, None, 32, VfsLogReadDirection::Forward)
             .await
@@ -2130,7 +2152,7 @@ async fn run_five_warzone_battlefield(profile: ChaosScaleProfile) {
             .backend(domain)
             .append_log(&messages_log, rejoined_msg.as_bytes())
             .await
-            .expect("re-admitted member MUST resume writing cleanly");
+            .expect("re-admitted member MUST resume writing cleanly on the exact same channel");
         expected_general_msgs.insert(rejoined_msg);
 
         // 3. Split-Brain Multi-Manager Preemption + Sovereign `TransferOwnership` Coup!
