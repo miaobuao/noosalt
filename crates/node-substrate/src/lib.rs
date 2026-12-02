@@ -36,7 +36,8 @@ pub use hal::{
     KvNamespace, KvPage, KvWriteOp, MeshEvent, PageCursor, RawConnection, RawNetPort, RawStorePort,
     STORAGE_VERSION_V1, ScanDirection, StorageGateAction, StorageGateError, StorageVersionDecision,
     check_storage_version, decode_storage_version, encode_storage_version,
-    evaluate_numeric_storage_gate, evaluate_storage_gate, storage_gate_error_to_hal,
+    evaluate_numeric_storage_gate, evaluate_storage_gate, is_non_public_ip, is_non_public_ipv4,
+    is_non_public_ipv6, storage_gate_error_to_hal,
 };
 pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
 pub use local_kv::{FabricKv, FabricKvOp};

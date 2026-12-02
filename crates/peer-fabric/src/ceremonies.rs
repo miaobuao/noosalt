@@ -237,39 +237,6 @@ const MAX_INLINE_BOOTSTRAP_TOTAL_CONTROLS: usize = 512;
 const INVITATION_PAGE_ITEMS: usize = 256;
 const MAX_INVITATION_PAGES: usize = 128;
 
-fn is_non_global_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // RFC 6598 CGNAT 100.64.0.0/10
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // RFC 2544 benchmarking
-        || o[0] >= 240 // Reserved / Class E
-}
-
-fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_global_ipv4(v4);
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                || (segs[0] & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
-        }
-    }
-}
-
 fn is_public_relay_url(raw: &str) -> bool {
     let rest = if let Some(r) = raw.strip_prefix("https://") {
         r
@@ -297,7 +264,7 @@ fn is_public_relay_url(raw: &str) -> bool {
         return false;
     }
     if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
-        return !is_non_global_ip(ip);
+        return !node_substrate::is_non_public_ip(ip);
     }
     true
 }
@@ -317,7 +284,7 @@ pub(crate) fn sanitize_ceremony_addrs(addrs: Vec<String>) -> Vec<String> {
             if sock.port() == 0 {
                 continue;
             }
-            if !is_non_global_ip(sock.ip()) {
+            if !node_substrate::is_non_public_ip(sock.ip()) {
                 if !public.iter().any(|s| s == trimmed) {
                     public.push(trimmed.to_owned());
                 }

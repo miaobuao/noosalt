@@ -103,6 +103,6 @@ pub use node_substrate::{
     UserDeviceStatus, UserDeviceSummary, UserId, UserIdentity, WireValue, WritePolicy,
     check_storage_version, decode_storage_version, derive_content_hash, derive_history_seal_root,
     derive_parents_digest, derive_scoped_topic_keys, encode_storage_version,
-    evaluate_numeric_storage_gate, evaluate_storage_gate, open_pairing_bootstrap,
-    seal_pairing_bootstrap, storage_gate_error_to_hal,
+    evaluate_numeric_storage_gate, evaluate_storage_gate, is_non_public_ip, is_non_public_ipv4,
+    is_non_public_ipv6, open_pairing_bootstrap, seal_pairing_bootstrap, storage_gate_error_to_hal,
 };

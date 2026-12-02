@@ -39,10 +39,10 @@ use crate::runtime_services::sys_tree::SysTree;
 use crate::vfs::{LocalFsBackend, SpaceResourceBackend, SpaceVfsBackend, map_fabric_err};
 
 pub use app_process::AppProcess;
-pub use network_guard::is_loopback_or_private_literal;
 #[cfg(kani)]
-pub(crate) use network_guard::{
-    assemble_whatwg_ipv4_parts, is_non_public_ipv4, is_non_public_ipv6, parse_whatwg_ipv4_literal,
+pub(crate) use network_guard::{assemble_whatwg_ipv4_parts, parse_whatwg_ipv4_literal};
+pub use network_guard::{
+    is_loopback_or_private_literal, is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6,
 };
 pub use streaming_targets::{
     ProcessStreamingWriteTarget, SAVE_AS_HEADER_SNIFF_BYTES, SaveAsStreamTarget,

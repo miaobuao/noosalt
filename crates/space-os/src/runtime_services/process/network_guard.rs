@@ -1,5 +1,6 @@
 use std::num::NonZeroU16;
 
+pub use peer_fabric::{is_non_public_ip, is_non_public_ipv4, is_non_public_ipv6};
 use space_vfs::VfsError;
 
 use super::{ProcessManager, http_scheme_kind_from};
@@ -61,43 +62,6 @@ pub(crate) fn parse_whatwg_ipv4_literal(host: &str) -> Option<std::net::Ipv4Addr
     assemble_whatwg_ipv4_parts(&nums[..count])
 }
 
-pub(crate) fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let o = v4.octets();
-    o[0] == 0 // "this network" 0.0.0.0/8 (includes 0.0.0.0)
-        || v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmark 198.18.0.0/15
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
-        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
-        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
-        || o[0] >= 240 // reserved 240.0.0.0/4
-}
-
-pub(crate) fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
-    let s = v6.segments();
-    // 6to4 (2002::/16): inspect the embedded IPv4 address in segments 1..=2.
-    if s[0] == 0x2002 {
-        let embedded = std::net::Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            (s[1] & 0xff) as u8,
-            (s[2] >> 8) as u8,
-            (s[2] & 0xff) as u8,
-        );
-        return is_non_public_ipv4(embedded);
-    }
-    // Strict public global-unicast allowlist (2000::/3 excluding 2001:db8::/32 documentation
-    // and 2001:0000::/32 Teredo), rejecting IPv4-compatible, IPv4-mapped, IPv4-translated,
-    // NAT64, discard, site-local, ULA, link-local, loopback, and multicast.
-    let is_public_global =
-        (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000));
-    !is_public_global
-}
-
 pub fn is_loopback_or_private_literal(host: &str) -> bool {
     let mut norm = host.trim().to_ascii_lowercase();
     if norm.starts_with('[') && norm.ends_with(']') {
@@ -113,10 +77,7 @@ pub fn is_loopback_or_private_literal(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = norm.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => is_non_public_ipv4(v4),
-            std::net::IpAddr::V6(v6) => is_non_public_ipv6(v6),
-        };
+        return is_non_public_ip(ip);
     }
     if let Some(v4) = parse_whatwg_ipv4_literal(&norm) {
         return is_non_public_ipv4(v4);

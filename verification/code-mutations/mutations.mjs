@@ -51,6 +51,57 @@ export const CODE_SECURITY_MUTATIONS = [
       'evaluate_storage_gate_enforces_empty_store_and_fail_closed_invariants',
     ],
   },
+  {
+    id: 'ed25519-verify-strict-downgrade-bypass',
+    layer: 'protocol-core',
+    invariant: 'verify_ed25519 MUST use verify_strict to reject small-order public keys and non-canonical signatures',
+    file: 'crates/protocol-core/src/crypto.rs',
+    before: `    vk.verify_strict(digest.as_bytes(), &sig)
+        .map_err(|_| CoreError::InvalidSignature)`,
+    after: `    ed25519_dalek::Verifier::verify(&vk, digest.as_bytes(), &sig)
+        .map_err(|_| CoreError::InvalidSignature)`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'protocol-core',
+      '--locked',
+      '--lib',
+      'verify_ed25519_enforces_verify_strict_against_small_order_and_non_canonical_signatures',
+    ],
+  },
+  {
+    id: 'non-public-ipv4-cgnat-bypass',
+    layer: 'protocol-core',
+    invariant: 'is_non_public_ipv4 MUST reject RFC 6598 CGNAT 100.64.0.0/10 addresses across all SSRF boundaries',
+    file: 'crates/protocol-core/src/net.rs',
+    before: `        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10`,
+    after: `        || false // CGNAT 100.64.0.0/10`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'protocol-core',
+      '--locked',
+      '--lib',
+      'non_public_ip_classifier_blocks_all_special_ipv4_and_ipv6_ranges',
+    ],
+  },
+  {
+    id: 'non-public-ipv6-global-unicast-allowlist-bypass',
+    layer: 'protocol-core',
+    invariant: 'is_non_public_ipv6 MUST enforce strict 2000::/3 allowlist excluding documentation and Teredo',
+    file: 'crates/protocol-core/src/net.rs',
+    before: `    let is_public_global =
+        (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0x0000));`,
+    after: `    let is_public_global = (s[0] & 0xe000) == 0x2000;`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'protocol-core',
+      '--locked',
+      '--lib',
+      'non_public_ip_classifier_blocks_all_special_ipv4_and_ipv6_ranges',
+    ],
+  },
 
   // ==================== replica-kernel: blob & Merkle B-tree ====================
   {
