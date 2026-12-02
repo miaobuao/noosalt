@@ -385,3 +385,31 @@ fn ssrf_special_ipv4_and_ipv6_edge_cases() {
         );
     }
 }
+
+#[test]
+fn http_host_pattern_and_svg_validator_regression_vectors() {
+    for invalid in [
+        "localhost",
+        "api.localhost",
+        "*.localhost",
+        "127.0.0.1",
+        "0x7f.0.0.1",
+        "0x7f.1",
+        "4.4.4.localhost.4",
+    ] {
+        assert!(
+            validate_http_host_pattern(invalid).is_err(),
+            "expected invalid static HTTP host pattern to be rejected: {invalid}"
+        );
+    }
+    assert_eq!(
+        validate_http_host_pattern("localhost.example.com").expect("valid public domain"),
+        "localhost.example.com"
+    );
+    assert!(validate_safe_svg(b"<svg><!--<script--></svg>").is_err());
+    assert!(validate_safe_svg(b"<svg>javascript:alert(1)</svg>").is_err());
+    assert!(
+        validate_safe_svg(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"4\"/></svg>")
+            .is_ok()
+    );
+}
