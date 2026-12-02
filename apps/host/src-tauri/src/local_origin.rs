@@ -38,39 +38,60 @@ const MAX_RPC_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
 const HOST_ASSET_CHUNK_BYTES: usize = 1024 * 1024;
 
-type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
+#[derive(Debug)]
+struct StreamBodyError(String);
+
+impl std::fmt::Display for StreamBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StreamBodyError {}
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, StreamBodyError>;
 
 pub type UiRpcFuture = Pin<Box<dyn Future<Output = Result<Value, ClientError>> + Send>>;
 pub type UiRpcCallback =
     Arc<dyn Fn(u64, String, Value, Option<String>) -> UiRpcFuture + Send + Sync>;
 
+#[derive(Default)]
+struct AllowedLoopbackPortsInner {
+    active: HashSet<u16>,
+    retired: HashSet<u16>,
+}
+
 /// Global allowlist of active per-PID loopback ports for WebView navigation & subframe gating.
+/// Uses a single lock so `active` and `retired` remain atomically synchronized across threads.
 #[derive(Default)]
 pub struct AllowedLoopbackPorts {
-    active: RwLock<HashSet<u16>>,
-    retired: RwLock<HashSet<u16>>,
+    inner: RwLock<AllowedLoopbackPortsInner>,
 }
 
 impl AllowedLoopbackPorts {
     pub fn register(&self, port: u16) -> bool {
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
-        let mut retired = self.retired.write().unwrap_or_else(|e| e.into_inner());
-        if active.contains(&port) || retired.contains(&port) {
+        let Ok(mut guard) = self.inner.write() else {
+            return false;
+        };
+        if guard.active.contains(&port) || guard.retired.contains(&port) {
             return false;
         }
-        active.insert(port);
-        retired.insert(port);
+        guard.active.insert(port);
+        guard.retired.insert(port);
         true
     }
 
     pub fn unregister(&self, port: u16) {
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
-        active.remove(&port);
+        // Teardown best-effort: always remove active port even if a prior thread poisoned the lock.
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.active.remove(&port);
     }
 
     pub fn is_active(&self, port: u16) -> bool {
-        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
-        active.contains(&port)
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        guard.active.contains(&port)
     }
 
     pub fn is_allowed_navigation_url(&self, url: &Url) -> bool {
@@ -198,7 +219,7 @@ struct ServerInner {
     boot_secret: String,
     sdk_boot_secret: String,
     rpc_token: String,
-    csp_header: String,
+    csp_header: HeaderValue,
     boot_phase: Mutex<BootPhase>,
     design: RwLock<OriginDesignState>,
     events_tx: broadcast::Sender<OriginWsEvent>,
@@ -230,7 +251,9 @@ impl LocalOriginServerHandle {
             );
         }
         {
-            let mut guard = self.inner.design.write().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = self.inner.design.write() else {
+                return;
+            };
             *guard = design.clone();
         }
         self.push_event(
@@ -280,6 +303,7 @@ impl LocalOriginServerHandle {
     /// Immediately aborts all active outbound HTTP/SSE streams for this PID and rotates
     /// the watch channel so subsequent authorized requests can proceed cleanly.
     pub fn abort_active_http_streams(&self) {
+        // Teardown/revocation best-effort: always abort active streams even if lock was poisoned.
         let mut guard = self
             .inner
             .http_cancel_tx
@@ -389,6 +413,30 @@ fn find_head_close_after_open(html: &str, open_start: usize) -> Option<usize> {
     None
 }
 
+fn find_open_head_tag_end(raw_html: &str) -> Option<usize> {
+    let lower = raw_html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<head") {
+        let head_idx = search_from + rel;
+        let after_idx = head_idx + "<head".len();
+        let is_tag_boundary = bytes
+            .get(after_idx)
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'));
+        if is_tag_boundary {
+            let before = &lower[..head_idx];
+            if !before.contains("<!--")
+                && let Some(end) = find_head_close_after_open(raw_html, head_idx)
+                && raw_html.as_bytes().get(end.saturating_sub(1)) != Some(&b'/')
+            {
+                return Some(end);
+            }
+        }
+        search_from = after_idx;
+    }
+    None
+}
+
 fn inject_minimal_origin_head(
     raw_html: &str,
     sdk_boot_secret: &str,
@@ -405,19 +453,12 @@ fn inject_minimal_origin_head(
         r#"<script src="/s/{sdk_boot_secret}/spacekernel.js"></script>"#
     ));
 
-    let lower = raw_html.to_ascii_lowercase();
-    if let Some(head_idx) = lower.find("<head") {
-        let before = &lower[..head_idx];
-        if !before.contains("<!--")
-            && let Some(end) = find_head_close_after_open(raw_html, head_idx)
-            && raw_html.as_bytes().get(end.saturating_sub(1)) != Some(&b'/')
-        {
-            let mut out = String::with_capacity(raw_html.len() + tags.len());
-            out.push_str(&raw_html[..=end]);
-            out.push_str(&tags);
-            out.push_str(&raw_html[end + 1..]);
-            return out;
-        }
+    if let Some(end) = find_open_head_tag_end(raw_html) {
+        let mut out = String::with_capacity(raw_html.len() + tags.len());
+        out.push_str(&raw_html[..=end]);
+        out.push_str(&tags);
+        out.push_str(&raw_html[end + 1..]);
+        return out;
     }
     format!("<!doctype html><html><head>{tags}</head><body>{raw_html}</body></html>")
 }
@@ -499,7 +540,19 @@ pub async fn start_local_origin_server(
         files_by_rel_path.insert(clean, f);
     }
 
-    let csp_header = format!(
+    let frame_ancestors = config.frame_ancestors.trim();
+    if frame_ancestors.is_empty()
+        || frame_ancestors
+            .bytes()
+            .any(|b| b == b';' || b == b',' || b < 0x20 || b == 0x7f)
+    {
+        ports.unregister(port);
+        return Err(ClientError::invalid_input(
+            "invalid frame_ancestors CSP directive value",
+        ));
+    }
+
+    let csp_raw = format!(
         "default-src 'self'; base-uri 'none'; form-action 'none'; \
          script-src 'self' 'wasm-unsafe-eval' blob:; \
          style-src 'self' 'unsafe-inline' blob:; \
@@ -507,11 +560,19 @@ pub async fn start_local_origin_server(
          font-src 'self' data: blob:; \
          media-src 'self' data: blob:; \
          connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
-         frame-ancestors {}; \
+         frame-ancestors {frame_ancestors}; \
          frame-src 'none'; \
-         object-src 'none';",
-        config.frame_ancestors
+         object-src 'none';"
     );
+    let csp_header = match HeaderValue::from_str(&csp_raw) {
+        Ok(val) => val,
+        Err(err) => {
+            ports.unregister(port);
+            return Err(ClientError::invalid_input(format!(
+                "invalid local origin CSP header: {err}"
+            )));
+        }
+    };
 
     let (events_tx, _) = broadcast::channel(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -619,9 +680,7 @@ fn is_allowed_origin(port: u16, headers: &HeaderMap) -> bool {
 }
 
 fn apply_security_headers(inner: &ServerInner, headers: &mut HeaderMap) {
-    if let Ok(val) = HeaderValue::from_str(&inner.csp_header) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, val);
-    }
+    headers.insert(header::CONTENT_SECURITY_POLICY, inner.csp_header.clone());
     headers.insert("origin-agent-cluster", HeaderValue::from_static("?1"));
     headers.insert(
         "cross-origin-resource-policy",
@@ -639,7 +698,9 @@ fn apply_security_headers(inner: &ServerInner, headers: &mut HeaderMap) {
 }
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
-    Full::new(bytes.into()).boxed()
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed()
 }
 
 fn status_response(inner: &ServerInner, status: StatusCode, body: &str) -> Response<BoxBody> {
@@ -712,7 +773,13 @@ async fn handle_request(inner: Arc<ServerInner>, req: Request<Incoming>) -> Resp
 
     if path == "/_spacekernel/tokens.css" {
         let css = {
-            let d = inner.design.read().unwrap_or_else(|e| e.into_inner());
+            let Ok(d) = inner.design.read() else {
+                return status_response(
+                    &inner,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "design state lock poisoned",
+                );
+            };
             render_design_tokens_css(&d.tokens, d.is_dark)
         };
         let mut res = Response::new(full_body(css.into_bytes()));
@@ -759,7 +826,13 @@ fn handle_boot_document(
         return status_response(inner, StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     {
-        let mut phase = inner.boot_phase.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut phase) = inner.boot_phase.lock() else {
+            return status_response(
+                inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "boot phase lock poisoned",
+            );
+        };
         if provided_secret.is_empty()
             || provided_secret.contains('/')
             || *phase != BootPhase::AwaitingEntry
@@ -789,7 +862,13 @@ fn handle_boot_sdk(inner: &ServerInner, method: &Method, path: &str) -> Response
     }
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     {
-        let mut phase = inner.boot_phase.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut phase) = inner.boot_phase.lock() else {
+            return status_response(
+                inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "boot phase lock poisoned",
+            );
+        };
         if segments.len() != 3
             || segments[0] != "s"
             || segments[2] != "spacekernel.js"
@@ -801,21 +880,27 @@ fn handle_boot_sdk(inner: &ServerInner, method: &Method, path: &str) -> Response
         *phase = BootPhase::Ready;
     }
 
-    let caps = inner
-        .capabilities
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let mounts = inner
-        .mounts
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let design = inner
-        .design
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let Ok(caps) = inner.capabilities.read().map(|g| g.clone()) else {
+        return status_response(
+            inner,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "capability state lock poisoned",
+        );
+    };
+    let Ok(mounts) = inner.mounts.read().map(|g| g.clone()) else {
+        return status_response(
+            inner,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mount state lock poisoned",
+        );
+    };
+    let Ok(design) = inner.design.read().map(|g| g.clone()) else {
+        return status_response(
+            inner,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "design state lock poisoned",
+        );
+    };
 
     let mut env = design.env;
     if let Some(obj) = env.as_object_mut() {
@@ -999,7 +1084,13 @@ async fn handle_host_asset_media(
         );
     }
     {
-        let caps = inner.capabilities.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(caps) = inner.capabilities.read() else {
+            return status_response(
+                &inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "capability state lock poisoned",
+            );
+        };
         if !caps.iter().any(|c| {
             c == "srv:connect:kernel.host.assets.read@1"
                 || c == "srv:connect:kernel.host.assets.write@1"
@@ -1070,24 +1161,40 @@ async fn handle_host_asset_media(
     let body: BoxBody = if is_head {
         full_body(Vec::new())
     } else {
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::convert::Infallible>>(4);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, StreamBodyError>>(4);
         let stream_inner = Arc::clone(&inner);
         let stream_slot = slot.clone();
         tokio::spawn(async move {
             let mut cursor = start;
-            while cursor <= end && !*stream_inner.shutdown_rx.borrow() {
+            while cursor <= end {
+                if *stream_inner.shutdown_rx.borrow() {
+                    drop(
+                        tx.send(Err(StreamBodyError("host asset stream aborted".to_owned())))
+                            .await,
+                    );
+                    break;
+                }
                 let remaining = end - cursor + 1;
                 let want = remaining.min(HOST_ASSET_CHUNK_BYTES as u64);
-                let Ok(chunk_val) = (stream_inner.ui_rpc)(
+                let chunk_val = match (stream_inner.ui_rpc)(
                     stream_inner.pid,
                     "host.readAssetRange".to_owned(),
                     json!({ "slot": stream_slot, "offset": cursor, "len": want }),
                     None,
                 )
                 .await
-                else {
-                    break;
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        drop(
+                            tx.send(Err(StreamBodyError(format!(
+                                "host asset read error: {}",
+                                err.message
+                            ))))
+                            .await,
+                        );
+                        break;
+                    }
                 };
                 let bytes = chunk_val
                     .get("dataBase64")
@@ -1102,6 +1209,12 @@ async fn handle_host_asset_media(
                     })
                     .unwrap_or_default();
                 if bytes.is_empty() {
+                    drop(
+                        tx.send(Err(StreamBodyError(
+                            "unexpected empty host asset chunk".to_owned(),
+                        )))
+                        .await,
+                    );
                     break;
                 }
                 let advance = bytes.len() as u64;
@@ -1164,7 +1277,13 @@ async fn handle_http_proxy(inner: Arc<ServerInner>, req: Request<Incoming>) -> R
         return status_response(&inner, StatusCode::FORBIDDEN, "forbidden token");
     }
     {
-        let caps = inner.capabilities.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(caps) = inner.capabilities.read() else {
+            return status_response(
+                &inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "capability state lock poisoned",
+            );
+        };
         if !caps.iter().any(|c| c.starts_with("io:http:")) {
             return status_response(
                 &inner,
@@ -1208,10 +1327,13 @@ async fn handle_http_proxy(inner: Arc<ServerInner>, req: Request<Incoming>) -> R
     });
 
     let cancel_rx = {
-        let tx = inner
-            .http_cancel_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = inner.http_cancel_tx.lock() else {
+            return status_response(
+                &inner,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http cancellation channel lock poisoned",
+            );
+        };
         tx.subscribe()
     };
 
@@ -1243,10 +1365,14 @@ async fn handle_http_proxy(inner: Arc<ServerInner>, req: Request<Incoming>) -> R
     };
 
     let rx = proxy_res.chunks;
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let stream = futures_util::stream::unfold((rx, false), |(mut rx, failed)| async move {
+        if failed {
+            return None;
+        }
         match rx.recv().await {
-            Some(Ok(bytes)) => Some((Ok::<_, std::convert::Infallible>(Frame::data(bytes)), rx)),
-            Some(Err(_)) | None => None,
+            Some(Ok(bytes)) => Some((Ok(Frame::data(bytes)), (rx, false))),
+            Some(Err(err)) => Some((Err(StreamBodyError(err.to_string())), (rx, true))),
+            None => None,
         }
     });
     let mut res = Response::new(BodyExt::boxed(StreamBody::new(stream)));
@@ -1537,23 +1663,28 @@ enum NativeRpcOutput {
     },
 }
 
-fn extract_inline_bytes(params: &Value, binary: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    if binary.is_some() {
-        return binary;
+fn extract_inline_bytes(params: &Value, binary: Option<Vec<u8>>) -> Result<Vec<u8>, ClientError> {
+    if let Some(bytes) = binary {
+        return Ok(bytes);
     }
-    if let Some(b64) = params.get("base64").and_then(Value::as_str)
-        && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64)
+    if let Some(raw_b64) = params.get("base64")
+        && !raw_b64.is_null()
     {
-        return Some(decoded);
+        let b64 = raw_b64
+            .as_str()
+            .ok_or_else(|| ClientError::invalid_input("base64 payload must be a string"))?;
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| ClientError::invalid_input(format!("invalid base64 payload: {e}")));
     }
     if let Some(text) = params
         .get("text")
         .or_else(|| params.get("content"))
         .and_then(Value::as_str)
     {
-        return Some(text.as_bytes().to_vec());
+        return Ok(text.as_bytes().to_vec());
     }
-    None
+    Ok(Vec::new())
 }
 
 fn is_srv_control_method(method: &str) -> bool {
@@ -1709,7 +1840,7 @@ async fn dispatch_native_origin_rpc(
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ClientError::invalid_input("path is required"))?;
-            let bytes = extract_inline_bytes(&params, binary).unwrap_or_default();
+            let bytes = extract_inline_bytes(&params, binary)?;
             if let Some(policy) = params
                 .get("writePolicy")
                 .and_then(Value::as_str)
@@ -1887,7 +2018,7 @@ async fn dispatch_native_origin_rpc(
             let mut obj = params.as_object().cloned().unwrap_or_default();
             obj.insert("nodeId".to_owned(), json!(node_id));
             obj.insert("pid".to_owned(), json!(pid));
-            let bytes = extract_inline_bytes(&params, binary).unwrap_or_default();
+            let bytes = extract_inline_bytes(&params, binary)?;
             let resp =
                 dispatch_host_command("vfs_write_chunk", Value::Object(obj), Some(bytes)).await?;
             return Ok(NativeRpcOutput::Json(resp.result));
@@ -2048,6 +2179,7 @@ async fn dispatch_native_origin_rpc(
                 .and_then(Value::as_str)
                 == Some("httpEndpoint")
             {
+                // Revocation best-effort: always abort active streams even if lock was poisoned.
                 let mut guard = inner
                     .http_cancel_tx
                     .lock()
@@ -2087,11 +2219,18 @@ mod tests {
             entry_path: "index.html".to_owned(),
             entry_html: "<!doctype html><html><head><title>T</title></head><body>ok</body></html>"
                 .to_owned(),
-            app_files: vec![AppBundleFileInfo {
-                path: "hello.txt".to_owned(),
-                mime: "text/plain".to_owned(),
-                bytes: b"hello static".to_vec(),
-            }],
+            app_files: vec![
+                AppBundleFileInfo {
+                    path: "hello.txt".to_owned(),
+                    mime: "text/plain".to_owned(),
+                    bytes: b"hello static".to_vec(),
+                },
+                AppBundleFileInfo {
+                    path: "icon.svg".to_owned(),
+                    mime: "image/svg+xml".to_owned(),
+                    bytes: b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+                },
+            ],
             mounts: Vec::new(),
             capabilities: caps,
             http_hosts: Vec::new(),
@@ -2139,6 +2278,21 @@ mod tests {
             })
         });
 
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_port = sse_listener.local_addr().unwrap().port();
+        let scoped_http_auth = TargetAuthorizer::PolicyFn(Arc::new(move |scheme, host, port| {
+            if scheme == space_os::runtime_services::model::HttpSchemeKind::Http
+                && host == "127.0.0.1"
+                && port.get() == sse_port
+            {
+                Ok(true)
+            } else {
+                Err(ProxyError::Forbidden(
+                    "denied by scoped test policy".to_owned(),
+                ))
+            }
+        }));
+
         let handle = start_local_origin_server(
             Arc::clone(&ports),
             LocalOriginConfig {
@@ -2156,7 +2310,7 @@ mod tests {
                     env: json!({ "locale": "en" }),
                 },
                 ui_rpc,
-                http_auth: TargetAuthorizer::AllowLoopbackForTest,
+                http_auth: scoped_http_auth,
             },
         )
         .await
@@ -2319,9 +2473,7 @@ mod tests {
         assert_eq!(bin_header["serviceId"], "sys.stream@1");
         assert_eq!(bin_payload, vec![0xDE, 0xAD, 0xBE, 0xEF]);
 
-        // 6. Live SSE stream hot-revocation abort
-        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sse_port = sse_listener.local_addr().unwrap().port();
+        // 6. Live SSE stream hot-revocation abort MUST terminate with a stream error (NOT clean EOF!)
         let sse_task = tokio::spawn(async move {
             let (stream, _) = sse_listener.accept().await.unwrap();
             let io = TokioIo::new(stream);
@@ -2371,17 +2523,182 @@ mod tests {
         let first_chunk = sse_res.chunk().await.unwrap().expect("first SSE chunk");
         assert_eq!(first_chunk.as_ref(), b"data: chunk1\n\n");
 
-        // Trigger hot-revocation abort: stream MUST terminate immediately (well under 1s, NOT wait 30s)!
+        // Trigger hot-revocation abort: stream MUST abort with an HTTP body error (never clean EOF)!
         handle.abort_active_http_streams();
         let next_chunk = tokio::time::timeout(Duration::from_secs(1), sse_res.chunk())
             .await
-            .expect("SSE stream did not abort promptly on hot revocation")
-            .unwrap();
-        assert!(next_chunk.is_none());
+            .expect("SSE stream did not abort promptly on hot revocation");
+        assert!(
+            next_chunk.is_err(),
+            "aborted HTTP proxy stream must surface a stream error rather than clean EOF: {next_chunk:?}"
+        );
 
         sse_task.abort();
         let closed_port = handle.port;
         handle.shutdown();
         assert!(!ports.is_active(closed_port));
+        assert!(
+            !ports.register(closed_port),
+            "retired loopback port must never be re-registered in-session"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_origin_security_boundaries_csp_head_base64_host_origin_svg_ws_and_poison() {
+        // 1. Invalid frame_ancestors (CRLF / CSP directive injection) fails closed at startup.
+        let ports = Arc::new(AllowedLoopbackPorts::default());
+        let noop_rpc: UiRpcCallback = Arc::new(|_, _, _, _| Box::pin(async { Ok(Value::Null) }));
+        let deny_http = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| {
+            Err(ProxyError::Forbidden("denied".to_owned()))
+        }));
+        for bad_ancestors in [
+            "tauri://localhost; script-src 'unsafe-inline'",
+            "tauri://localhost\r\nX-Injected: 1",
+            "",
+        ] {
+            let err = start_local_origin_server(
+                Arc::clone(&ports),
+                LocalOriginConfig {
+                    node_id: 1,
+                    process: dummy_process(vec![]),
+                    frame_ancestors: bad_ancestors.to_owned(),
+                    sdk_js_bytes: b"".to_vec(),
+                    ui_kit_css_bytes: None,
+                    design: OriginDesignState {
+                        tokens: BTreeMap::new(),
+                        is_dark: false,
+                        env: json!({}),
+                    },
+                    ui_rpc: Arc::clone(&noop_rpc),
+                    http_auth: deny_http.clone(),
+                },
+            )
+            .await
+            .err()
+            .expect("malformed frame_ancestors must fail closed at startup");
+            assert_eq!(err.code, ClientErrorCode::InvalidInput);
+        }
+
+        // 2. `<head` injection boundary MUST NOT match `<header>`, and MUST inject into real `<head ...>`.
+        let header_only = "<header><h1>Banner</h1></header><main>body</main>";
+        let injected_header_only = inject_minimal_origin_head(header_only, "sec123", false);
+        assert!(
+            injected_header_only.starts_with("<!doctype html><html><head>"),
+            "must wrap document instead of injecting inside <header>: {injected_header_only}"
+        );
+        assert!(injected_header_only.contains("<header><h1>Banner</h1></header>"));
+
+        let header_then_head = "<header>x</header><head class=\"ok\"><title>T</title></head>";
+        let injected_real_head = inject_minimal_origin_head(header_then_head, "sec123", false);
+        assert!(
+            injected_real_head.contains("<header>x</header><head class=\"ok\"><link "),
+            "must skip <header> and inject after real <head ...>: {injected_real_head}"
+        );
+
+        // 3. `extract_inline_bytes` MUST reject malformed base64 while keeping empty writes valid.
+        let bad_b64 = extract_inline_bytes(&json!({ "base64": "!!!not-valid-base64!!!" }), None)
+            .expect_err("malformed base64 must be rejected");
+        assert_eq!(bad_b64.code, ClientErrorCode::InvalidInput);
+        assert_eq!(
+            extract_inline_bytes(&json!({ "base64": "" }), None).expect("empty base64"),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            extract_inline_bytes(&json!({}), None).expect("omitted payload"),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            extract_inline_bytes(&json!({ "base64": "aGk=" }), None).expect("valid base64"),
+            b"hi".to_vec()
+        );
+
+        // 4. Real TCP server boundary checks: Host, Origin, pre-auth WS token, and SVG sandbox CSP.
+        let handle = start_local_origin_server(
+            Arc::clone(&ports),
+            LocalOriginConfig {
+                node_id: 1,
+                process: dummy_process(vec![]),
+                frame_ancestors: "tauri://localhost".to_owned(),
+                sdk_js_bytes: b"".to_vec(),
+                ui_kit_css_bytes: None,
+                design: OriginDesignState {
+                    tokens: BTreeMap::new(),
+                    is_dark: false,
+                    env: json!({}),
+                },
+                ui_rpc: noop_rpc,
+                http_auth: deny_http,
+            },
+        )
+        .await
+        .expect("start server");
+
+        let client = reqwest::Client::new();
+
+        // 4a. Forged Host header -> 403 Forbidden.
+        let bad_host = client
+            .get(format!("{}/hello.txt", handle.origin))
+            .header(header::HOST, "evil.example")
+            .send()
+            .await
+            .expect("bad host req");
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // 4b. Forged Origin header on RPC -> 403 Forbidden.
+        let bad_origin_rpc = client
+            .post(format!("{}/_spacekernel/rpc", handle.origin))
+            .header(header::ORIGIN, "https://evil.example")
+            .header("x-spacekernel-token", &handle.inner.rpc_token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({ "method": "test.echo", "params": {} }).to_string())
+            .send()
+            .await
+            .expect("bad origin rpc");
+        assert_eq!(bad_origin_rpc.status(), StatusCode::FORBIDDEN);
+
+        // 4c. Invalid pre-auth WS token header -> 403 Forbidden before upgrade.
+        let bad_ws = client
+            .get(format!("{}/_spacekernel/events", handle.origin))
+            .header(header::ORIGIN, &handle.origin)
+            .header("x-spacekernel-token", "wrong-token")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .expect("bad ws token");
+        assert_eq!(bad_ws.status(), StatusCode::FORBIDDEN);
+
+        // 4d. Static SVG asset receives strict sandbox CSP.
+        let svg_res = client
+            .get(format!("{}/icon.svg", handle.origin))
+            .send()
+            .await
+            .expect("svg req");
+        assert_eq!(svg_res.status(), StatusCode::OK);
+        let svg_csp = svg_res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("svg csp")
+            .to_str()
+            .expect("utf8");
+        assert!(svg_csp.contains("default-src 'none'"));
+        assert!(svg_csp.contains("sandbox"));
+
+        handle.shutdown();
+
+        // 5. Poisoned AllowedLoopbackPorts fails closed for admission & navigation checks.
+        let poisoned_ports = AllowedLoopbackPorts::default();
+        assert!(poisoned_ports.register(41_001));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = poisoned_ports.inner.write().expect("lock");
+            panic!("poison AllowedLoopbackPorts");
+        }));
+        assert!(
+            !poisoned_ports.is_active(41_001),
+            "poisoned port allowlist must deny navigation fail-closed"
+        );
+        assert!(
+            !poisoned_ports.register(41_002),
+            "poisoned port allowlist must refuse new port registration"
+        );
     }
 }

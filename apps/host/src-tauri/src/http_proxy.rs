@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -8,7 +12,7 @@ use space_os::runtime_services::host;
 use space_os::runtime_services::model::{HttpHostPolicyDecision, HttpSchemeKind};
 use space_os::runtime_services::process::is_non_public_ip;
 use tokio::sync::{mpsc, watch};
-use url::Url;
+use url::{Host, Url};
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
@@ -43,6 +47,10 @@ pub struct ProxyStreamResponse {
     pub chunks: mpsc::Receiver<Result<bytes::Bytes, ProxyError>>,
 }
 
+#[cfg(test)]
+pub type TestAuthorizerFn =
+    Arc<dyn Fn(HttpSchemeKind, &str, NonZeroU16) -> Result<bool, ProxyError> + Send + Sync>;
+
 #[derive(Clone)]
 pub enum TargetAuthorizer {
     Kernel {
@@ -50,7 +58,7 @@ pub enum TargetAuthorizer {
         pid: u64,
     },
     #[cfg(test)]
-    AllowLoopbackForTest,
+    PolicyFn(TestAuthorizerFn),
 }
 
 impl TargetAuthorizer {
@@ -82,8 +90,60 @@ impl TargetAuthorizer {
                 }
             }
             #[cfg(test)]
-            Self::AllowLoopbackForTest => Ok(true),
+            Self::PolicyFn(policy) => policy(scheme, host_name, port),
         }
+    }
+}
+
+pub type DnsResolveFuture =
+    Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, ProxyError>> + Send>>;
+
+pub trait HostDnsResolver: Send + Sync {
+    fn resolve(&self, host: String, port: NonZeroU16) -> DnsResolveFuture;
+}
+
+struct SystemDnsResolver;
+
+impl HostDnsResolver for SystemDnsResolver {
+    fn resolve(&self, host: String, port: NonZeroU16) -> DnsResolveFuture {
+        Box::pin(async move {
+            let lookup_target = format!("{host}:{}", port.get());
+            let addrs = tokio::net::lookup_host(lookup_target)
+                .await
+                .map_err(|e| ProxyError::Upstream(format!("DNS resolution failed: {e}")))?;
+            Ok(addrs.collect())
+        })
+    }
+}
+
+/// Per-hop DNS resolver pinning the exact validated `SocketAddr` list while keeping the
+/// original URL host intact for TLS SNI, certificate hostname verification, and `Host` headers.
+struct PinnedDnsResolver {
+    expected_host: String,
+    addrs: Vec<SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if !name.as_str().eq_ignore_ascii_case(&self.expected_host) {
+            let msg = format!(
+                "pinned DNS host mismatch: expected '{}', got '{}'",
+                self.expected_host,
+                name.as_str()
+            );
+            return Box::pin(async move {
+                Err::<reqwest::dns::Addrs, _>(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>)
+            });
+        }
+        let pinned = self.addrs.clone();
+        Box::pin(async move {
+            let iter: reqwest::dns::Addrs = Box::new(pinned.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -105,6 +165,11 @@ fn is_forbidden_request_header(name: &str) -> bool {
     ) || lower.starts_with("proxy-")
         || lower.starts_with("sec-")
         || lower.starts_with("x-spacekernel-")
+}
+
+fn is_cross_origin_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "authorization" || lower == "proxy-authorization"
 }
 
 fn parse_method(raw: &str) -> Result<Method, ProxyError> {
@@ -149,41 +214,78 @@ fn parse_scheme_host_port(url: &Url) -> Result<(HttpSchemeKind, String, NonZeroU
     Ok((scheme, host_str, port))
 }
 
-async fn validate_hop(url: &Url, auth: &TargetAuthorizer) -> Result<(), ProxyError> {
+async fn validate_and_pin_hop(
+    url: &Url,
+    auth: &TargetAuthorizer,
+    dns: &dyn HostDnsResolver,
+) -> Result<Option<PinnedDnsResolver>, ProxyError> {
     let (scheme, host_str, port) = parse_scheme_host_port(url)?;
     let allow_explicit_loopback = auth.authorize(scheme, &host_str, port).await?;
 
-    if !allow_explicit_loopback {
-        if host_str == "localhost" || host_str.ends_with(".localhost") {
-            return Err(ProxyError::Forbidden(
-                "loopback targets are forbidden".to_owned(),
-            ));
-        }
-        let lookup_target = format!("{host_str}:{}", port.get());
-        let addrs = tokio::net::lookup_host(lookup_target)
-            .await
-            .map_err(|e| ProxyError::Upstream(format!("DNS resolution failed: {e}")))?;
-        let mut saw_any = false;
-        for sock in addrs {
-            saw_any = true;
-            if is_non_public_ip(sock.ip()) {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if !allow_explicit_loopback && is_non_public_ip(ip) {
                 return Err(ProxyError::Forbidden(format!(
-                    "blocked non-public IP address {}",
-                    sock.ip()
+                    "blocked non-public IP address {ip}"
                 )));
             }
+            Ok(None)
         }
-        if !saw_any {
-            return Err(ProxyError::Upstream("DNS returned no addresses".to_owned()));
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if !allow_explicit_loopback && is_non_public_ip(ip) {
+                return Err(ProxyError::Forbidden(format!(
+                    "blocked non-public IP address {ip}"
+                )));
+            }
+            Ok(None)
         }
+        Some(Host::Domain(domain)) => {
+            let lower_domain = domain.to_ascii_lowercase();
+            if !allow_explicit_loopback
+                && (lower_domain == "localhost" || lower_domain.ends_with(".localhost"))
+            {
+                return Err(ProxyError::Forbidden(
+                    "loopback targets are forbidden".to_owned(),
+                ));
+            }
+            let raw_addrs = dns.resolve(lower_domain.clone(), port).await?;
+            if raw_addrs.is_empty() {
+                return Err(ProxyError::Upstream("DNS returned no addresses".to_owned()));
+            }
+            let mut pinned_addrs = Vec::with_capacity(raw_addrs.len());
+            for sock in raw_addrs {
+                if !allow_explicit_loopback && is_non_public_ip(sock.ip()) {
+                    return Err(ProxyError::Forbidden(format!(
+                        "blocked non-public IP address {}",
+                        sock.ip()
+                    )));
+                }
+                pinned_addrs.push(SocketAddr::new(sock.ip(), port.get()));
+            }
+            Ok(Some(PinnedDnsResolver {
+                expected_host: lower_domain,
+                addrs: pinned_addrs,
+            }))
+        }
+        None => Err(ProxyError::BadRequest("URL host is required".to_owned())),
     }
-    Ok(())
 }
 
 pub async fn execute_streaming_http_proxy(
     spec: ProxyRequestSpec,
     auth: TargetAuthorizer,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<ProxyStreamResponse, ProxyError> {
+    execute_streaming_http_proxy_with_dns(spec, auth, cancel_rx, &SystemDnsResolver).await
+}
+
+pub async fn execute_streaming_http_proxy_with_dns(
+    spec: ProxyRequestSpec,
+    auth: TargetAuthorizer,
     mut cancel_rx: watch::Receiver<bool>,
+    dns: &dyn HostDnsResolver,
 ) -> Result<ProxyStreamResponse, ProxyError> {
     if *cancel_rx.borrow() {
         return Err(ProxyError::Cancelled);
@@ -193,25 +295,32 @@ pub async fn execute_streaming_http_proxy(
         .map_err(|e| ProxyError::BadRequest(format!("invalid URL: {e}")))?;
     let mut current_method = parse_method(&spec.method)?;
     let mut current_body = spec.body;
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| ProxyError::Upstream(format!("build HTTP client: {e}")))?;
+    let mut effective_headers: BTreeMap<String, String> = spec
+        .headers
+        .into_iter()
+        .filter(|(k, _)| !is_forbidden_request_header(k))
+        .collect();
 
     let mut hops = 0usize;
     let upstream_res = loop {
         if *cancel_rx.borrow() {
             return Err(ProxyError::Cancelled);
         }
-        validate_hop(&current_url, &auth).await?;
+        let pinned_dns = validate_and_pin_hop(&current_url, &auth, dns).await?;
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        if let Some(pinned) = pinned_dns {
+            builder = builder.dns_resolver(Arc::new(pinned));
+        }
+        let client = builder
+            .build()
+            .map_err(|e| ProxyError::Upstream(format!("build HTTP client: {e}")))?;
 
         let mut req_builder = client.request(current_method.clone(), current_url.clone());
-        for (k, v) in &spec.headers {
-            if !is_forbidden_request_header(k) {
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
+        for (k, v) in &effective_headers {
+            req_builder = req_builder.header(k.as_str(), v.as_str());
         }
         if let Some(body) = current_body.clone() {
             req_builder = req_builder.body(body);
@@ -241,9 +350,14 @@ pub async fn execute_streaming_http_proxy(
             let loc_str = loc
                 .to_str()
                 .map_err(|_| ProxyError::Upstream("invalid redirect Location header".to_owned()))?;
-            current_url = current_url
+            let prev_origin = current_url.origin();
+            let next_url = current_url
                 .join(loc_str)
                 .map_err(|e| ProxyError::Upstream(format!("invalid redirect target: {e}")))?;
+            if next_url.origin() != prev_origin {
+                effective_headers.retain(|k, _| !is_cross_origin_sensitive_header(k));
+            }
+            current_url = next_url;
             if status.as_u16() == 303
                 || ((status.as_u16() == 301 || status.as_u16() == 302)
                     && current_method == Method::POST)
@@ -299,4 +413,264 @@ pub async fn execute_streaming_http_proxy(
         content_type,
         chunks: rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use http::{HeaderValue, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    struct ScriptedDnsResolver {
+        calls: AtomicUsize,
+        responses: Vec<Result<Vec<SocketAddr>, &'static str>>,
+    }
+
+    impl HostDnsResolver for ScriptedDnsResolver {
+        fn resolve(&self, _host: String, _port: NonZeroU16) -> DnsResolveFuture {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let res = self
+                .responses
+                .get(idx)
+                .cloned()
+                .unwrap_or(Err("unexpected second DNS lookup"));
+            Box::pin(async move { res.map_err(|m| ProxyError::Upstream(m.to_owned())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_pinning_blocks_rebinding_and_non_public_ip_resolution() {
+        // 1. Non-loopback-authorized hostname resolving to loopback MUST be blocked fail-closed.
+        let ssrf_dns = ScriptedDnsResolver {
+            calls: AtomicUsize::new(0),
+            responses: vec![Ok(vec!["127.0.0.1:443".parse().expect("addr")])],
+        };
+        let public_only_auth = TargetAuthorizer::PolicyFn(Arc::new(|_, _, _| Ok(false)));
+        let (_tx, rx) = watch::channel(false);
+        let err = execute_streaming_http_proxy_with_dns(
+            ProxyRequestSpec {
+                url: "https://internal.example/secret".to_owned(),
+                method: "GET".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            public_only_auth,
+            rx,
+            &ssrf_dns,
+        )
+        .await
+        .err()
+        .expect("loopback DNS answer must be blocked when explicit loopback is not granted");
+        assert!(matches!(err, ProxyError::Forbidden(_)));
+        assert_eq!(ssrf_dns.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Validated DNS result is pinned per-hop: reqwest MUST reuse the validated SocketAddr
+        //    without re-resolving (defeating TOCTOU DNS rebinding) while preserving `Host` header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let io = TokioIo::new(stream);
+            let svc = service_fn(|req| async move {
+                let host = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(bytes::Bytes::from(
+                    format!("host={host}"),
+                ))))
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let rebind_dns = ScriptedDnsResolver {
+            calls: AtomicUsize::new(0),
+            responses: vec![
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
+                Ok(vec![SocketAddr::from(([169, 254, 169, 254], port))]),
+            ],
+        };
+        let scoped_auth = TargetAuthorizer::PolicyFn(Arc::new(move |scheme, host, p| {
+            if scheme == HttpSchemeKind::Http && host == "pinned.test" && p.get() == port {
+                Ok(true)
+            } else {
+                Err(ProxyError::Forbidden("unexpected target".to_owned()))
+            }
+        }));
+        let (_tx2, rx2) = watch::channel(false);
+        let mut resp = execute_streaming_http_proxy_with_dns(
+            ProxyRequestSpec {
+                url: format!("http://pinned.test:{port}/ok"),
+                method: "GET".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+            },
+            scoped_auth,
+            rx2,
+            &rebind_dns,
+        )
+        .await
+        .expect("pinned DNS request must succeed");
+        assert_eq!(resp.status, 200);
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunks.recv().await {
+            body.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(
+            String::from_utf8(body).expect("utf8"),
+            format!("host=pinned.test:{port}")
+        );
+        assert_eq!(
+            rebind_dns.calls.load(Ordering::SeqCst),
+            1,
+            "pinned hop must resolve DNS exactly once"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_authorization_while_same_origin_preserves_it() {
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let port_b = listener_b.local_addr().expect("addr b").port();
+        let task_b = tokio::spawn(async move {
+            let (stream, _) = listener_b.accept().await.expect("accept b");
+            let io = TokioIo::new(stream);
+            let svc = service_fn(|req| async move {
+                let auth = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("NONE")
+                    .to_owned();
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(bytes::Bytes::from(
+                    format!("b_auth={auth}"),
+                ))))
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        });
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let port_a = listener_a.local_addr().expect("addr a").port();
+        let task_a = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener_a.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| async move {
+                        let path = req.uri().path().to_owned();
+                        if path == "/same" {
+                            let mut res = Response::new(Full::new(bytes::Bytes::new()));
+                            *res.status_mut() = StatusCode::FOUND;
+                            res.headers_mut()
+                                .insert(header::LOCATION, HeaderValue::from_static("/same-target"));
+                            return Ok::<_, std::convert::Infallible>(res);
+                        }
+                        if path == "/same-target" {
+                            let auth = req
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("NONE")
+                                .to_owned();
+                            return Ok(Response::new(Full::new(bytes::Bytes::from(format!(
+                                "a_auth={auth}"
+                            )))));
+                        }
+                        if path == "/cross" {
+                            let mut res = Response::new(Full::new(bytes::Bytes::new()));
+                            *res.status_mut() = StatusCode::FOUND;
+                            res.headers_mut().insert(
+                                header::LOCATION,
+                                HeaderValue::from_str(&format!("http://127.0.0.1:{port_b}/target"))
+                                    .expect("loc"),
+                            );
+                            return Ok(res);
+                        }
+                        Ok(Response::new(Full::new(bytes::Bytes::from_static(
+                            b"not-found",
+                        ))))
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let allow_ab = TargetAuthorizer::PolicyFn(Arc::new(move |scheme, host, port| {
+            if scheme == HttpSchemeKind::Http
+                && host == "127.0.0.1"
+                && (port.get() == port_a || port.get() == port_b)
+            {
+                Ok(true)
+            } else {
+                Err(ProxyError::Forbidden("denied".to_owned()))
+            }
+        }));
+
+        // 1. Same-origin 302 preserves Authorization header.
+        let (_tx1, rx1) = watch::channel(false);
+        let mut same_resp = execute_streaming_http_proxy(
+            ProxyRequestSpec {
+                url: format!("http://127.0.0.1:{port_a}/same"),
+                method: "GET".to_owned(),
+                headers: BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    "Bearer secret-123".to_owned(),
+                )]),
+                body: None,
+            },
+            allow_ab.clone(),
+            rx1,
+        )
+        .await
+        .expect("same-origin redirect");
+        let mut same_body = Vec::new();
+        while let Some(chunk) = same_resp.chunks.recv().await {
+            same_body.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(
+            String::from_utf8(same_body).expect("utf8"),
+            "a_auth=Bearer secret-123"
+        );
+
+        // 2. Cross-origin 302 MUST strip Authorization header.
+        let (_tx2, rx2) = watch::channel(false);
+        let mut cross_resp = execute_streaming_http_proxy(
+            ProxyRequestSpec {
+                url: format!("http://127.0.0.1:{port_a}/cross"),
+                method: "GET".to_owned(),
+                headers: BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    "Bearer secret-123".to_owned(),
+                )]),
+                body: None,
+            },
+            allow_ab,
+            rx2,
+        )
+        .await
+        .expect("cross-origin redirect");
+        let mut cross_body = Vec::new();
+        while let Some(chunk) = cross_resp.chunks.recv().await {
+            cross_body.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(
+            String::from_utf8(cross_body).expect("utf8"),
+            "b_auth=NONE",
+            "cross-origin redirect MUST strip Authorization"
+        );
+
+        task_a.abort();
+        task_b.abort();
+    }
 }
