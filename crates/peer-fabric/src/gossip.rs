@@ -11,9 +11,12 @@ use node_substrate::{
 };
 
 use crate::control_sync::domain_frontier_id;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::engine::InFlightSyncGuard;
 use crate::engine::{FabricError, FabricNode, MeshFollowupAction};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::{
+    InFlightBlobFetchGuard, InFlightSyncGuard, MAX_CONCURRENT_MESH_BLOB_FETCHES_PER_DOMAIN,
+    MAX_CONCURRENT_MESH_SYNCS_PER_DOMAIN,
+};
 #[cfg(target_arch = "wasm32")]
 use crate::engine::{MAX_CONCURRENT_MESH_SYNCS, drive_concurrent_tasks};
 use crate::facade::{EphemeralMessage, FabricEvent};
@@ -326,15 +329,14 @@ impl FabricNode {
                 record_id,
                 chunk_ids,
             } => {
+                // Pull inline chunks (small attachments) or the single Merkle tree root branch
+                // eagerly without flooding unsolicited multi-GB leaf downloads over gossip;
+                // range-selective reads pull intersecting tree leaves on demand.
                 let fetched_direct = self
                     .fetch_chunks_from_peer_counted(peer, domain, chunk_ids)
                     .await
                     .unwrap_or(0);
-                let fetched_closure = self
-                    .fetch_blob_closure_from_peer_counted(peer, domain, None)
-                    .await
-                    .unwrap_or(0);
-                if fetched_direct.saturating_add(fetched_closure) > 0 {
+                if fetched_direct > 0 {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "watch channel may have no subscribers"
@@ -353,12 +355,27 @@ impl FabricNode {
     fn spawn_mesh_followup(self: &Arc<Self>, action: MeshFollowupAction) {
         match action {
             MeshFollowupAction::Sync { peer, domain } => {
-                let inserted = self
+                let admitted = self
                     .state
                     .lock()
-                    .map(|mut st| st.in_flight_syncs.insert((peer, domain)))
+                    .map(|mut st| {
+                        let dom_active = st
+                            .in_flight_syncs_per_domain
+                            .get(&domain)
+                            .copied()
+                            .unwrap_or(0);
+                        if dom_active >= MAX_CONCURRENT_MESH_SYNCS_PER_DOMAIN {
+                            return false;
+                        }
+                        if !st.in_flight_syncs.insert((peer, domain)) {
+                            return false;
+                        }
+                        st.in_flight_syncs_per_domain
+                            .insert(domain, dom_active.saturating_add(1));
+                        true
+                    })
                     .unwrap_or(false);
-                if !inserted {
+                if !admitted {
                     return;
                 }
                 let guard = InFlightSyncGuard {
@@ -387,21 +404,46 @@ impl FabricNode {
                 record_id,
                 chunk_ids,
             } => {
-                let Ok(permit) = Arc::clone(&self.mesh_sync_semaphore).try_acquire_owned() else {
+                // Dedicated blob-fetch permit pool + per-domain fair concurrency cap prevent
+                // one hot Space downloading blobs from starving control/chat/blob sync of other
+                // online Spaces.
+                let admitted = self
+                    .state
+                    .lock()
+                    .map(|mut st| {
+                        let dom_active = st
+                            .in_flight_blob_fetches_per_domain
+                            .get(&domain)
+                            .copied()
+                            .unwrap_or(0);
+                        if dom_active >= MAX_CONCURRENT_MESH_BLOB_FETCHES_PER_DOMAIN {
+                            return false;
+                        }
+                        st.in_flight_blob_fetches_per_domain
+                            .insert(domain, dom_active.saturating_add(1));
+                        true
+                    })
+                    .unwrap_or(false);
+                if !admitted {
+                    return;
+                }
+                let blob_guard = InFlightBlobFetchGuard {
+                    fabric: Arc::clone(self),
+                    domain,
+                };
+                let Ok(permit) = Arc::clone(&self.mesh_blob_semaphore).try_acquire_owned() else {
+                    drop(blob_guard);
                     return;
                 };
                 let fabric = Arc::clone(self);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _blob_guard = blob_guard;
                     let fetched_direct = fabric
                         .fetch_chunks_from_peer_counted(peer, domain, chunk_ids)
                         .await
                         .unwrap_or(0);
-                    let fetched_closure = fabric
-                        .fetch_blob_closure_from_peer_counted(peer, domain, None)
-                        .await
-                        .unwrap_or(0);
-                    if fetched_direct.saturating_add(fetched_closure) > 0 {
+                    if fetched_direct > 0 {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "watch channel may have no subscribers"
@@ -471,7 +513,11 @@ impl FabricNode {
                                     let mut missing = Vec::new();
                                     for r in pt.retained_refs().iter() {
                                         if let RetentionRef::Blob(blob) = r {
-                                            let ids = blob.chunk_ids();
+                                            let ids = node_substrate::BlobSyncMode::SmallInlineAndRootsOnly
+                                                .eager_chunk_ids(blob);
+                                            if ids.is_empty() {
+                                                continue;
+                                            }
                                             let present = self.node.has_blob_chunks(&ids).await?;
                                             for cid in ids {
                                                 if !present.contains(&cid) {

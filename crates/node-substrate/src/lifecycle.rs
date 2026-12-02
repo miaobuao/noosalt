@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use replica_kernel::{
-    AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, DeviceId, DeviceIdentity,
-    DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1, DomainState,
-    Ed25519Signature, EndpointId, HandshakeAuth, HandshakeHello, KernelError, LocalWorkEntry,
-    ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId, PeerHandshakeInitiator,
-    PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope, RetentionRef,
-    UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity, VerifiedPeerLink,
-    WireValue, validate_phase_secret,
+    AccessDomainId, BlobChunkId, ChunkDescriptor, ChunkFingerprint, ContentHash, DeviceId,
+    DeviceIdentity, DomainBootstrapBundle, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainState, Ed25519Signature, EndpointId, HandshakeAuth, HandshakeHello, KernelError,
+    LocalWorkEntry, ManifestBranchRef, ObjectHeadCoreV1, ObjectHeadStateV1, ObjectId,
+    PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret, RecordId, RecordMetaV1, RefScope,
+    RetentionRef, UserControlOp, UserControlRecordV1, UserControlState, UserId, UserIdentity,
+    VerifiedPeerLink, WireValue, derive_phase_secret_commit, validate_phase_secret,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -28,14 +28,14 @@ use crate::hal::{
     storage_gate_error_to_hal,
 };
 use crate::store_schema::{
-    ALL_KERNEL_NAMESPACES, BoundedLruCache, CachePolicy, META_KEY_BOOT_EPOCH,
-    META_KEY_KERNEL_STORE_VERSION, META_KEY_PHYSICAL_BLOB_BYTES, META_KEY_PHYSICAL_QUOTA_BYTES,
-    META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS, NS_DOMAINS, NS_KEY_SHARDS,
-    NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS, NS_OBJECT_TIPS, NS_OBJECTS,
-    NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS, NS_PHASE_SECRETS,
-    NS_RECORD_HEIGHT_INDEX, NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS, NS_TREE_BLOB_OWNERS,
-    NS_USERS, StoredPendingDepV1, StoredRecordRowV1, decode_local_work, decode_u64_meta,
-    domain_control_key, encode_retention_pin, encode_u64_meta, object_head_key,
+    ALL_KERNEL_NAMESPACES, BoundedLruCache, CachePolicy, MAX_CACHED_DEDUP_ENTRIES,
+    META_KEY_BOOT_EPOCH, META_KEY_KERNEL_STORE_VERSION, META_KEY_PHYSICAL_BLOB_BYTES,
+    META_KEY_PHYSICAL_QUOTA_BYTES, META_KEY_SEALED_DEVICE, META_KEY_STORE_ID, NS_BLOB_REFCOUNTS,
+    NS_DOMAINS, NS_KEY_SHARDS, NS_LOCAL_WORKS, NS_META, NS_OBJECT_ACTIVE_REFS, NS_OBJECT_GENESIS,
+    NS_OBJECT_TIPS, NS_OBJECTS, NS_PENDING_DEPS, NS_PENDING_MANIFEST_INDEX, NS_PHASE_RECORDS,
+    NS_PHASE_SECRETS, NS_RECORD_HEIGHT_INDEX, NS_RECORD_INDEX, NS_RECORDS, NS_RETENTION_PINS,
+    NS_TREE_BLOB_OWNERS, NS_USERS, StoredPendingDepV1, StoredRecordRowV1, decode_local_work,
+    decode_u64_meta, domain_control_key, encode_retention_pin, encode_u64_meta, object_head_key,
     parse_object_active_ref_key, phase_secret_key, record_object_prefix, record_row_key,
     seal_device_identity, seal_phase_secret_row, unseal_active_refs_row, unseal_device_identity,
     unseal_object_head_row, unseal_phase_secret_row, user_control_key, verify_object_genesis_mac,
@@ -99,7 +99,7 @@ pub(crate) struct UnlockedNodeState {
     pub(crate) next_session_id: u64,
     pub(crate) blob_sessions: BTreeMap<BlobWriteSessionId, ActiveBlobSession>,
     pub(crate) dedup_index:
-        BTreeMap<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
+        BoundedLruCache<(AccessDomainId, DomainControlId, ChunkFingerprint), ChunkDescriptor>,
     pub(crate) key_shard_ranges: KeyShardRangeIndex,
     pub(crate) object_cache: BoundedLruCache<(AccessDomainId, ObjectId), CachedObjectHead>,
     pub(crate) record_meta_cache:
@@ -117,8 +117,8 @@ impl UnlockedNodeState {
             local_device,
             next_session_id: 1,
             blob_sessions: BTreeMap::new(),
-            dedup_index: BTreeMap::new(),
-            key_shard_ranges: BTreeMap::new(),
+            dedup_index: BoundedLruCache::new(MAX_CACHED_DEDUP_ENTRIES),
+            key_shard_ranges: KeyShardRangeIndex::new(),
             object_cache: BoundedLruCache::new(policy.max_cached_objects),
             record_meta_cache: BoundedLruCache::new(policy.max_cached_records),
         }
@@ -153,6 +153,7 @@ pub(crate) struct NodeRuntimeState {
     pub(crate) users: BTreeMap<UserId, UserControlState>,
     pub(crate) domains: BTreeMap<AccessDomainId, DomainState>,
     pub(crate) phase_secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    pub(crate) phase_secrets_by_commit: BTreeMap<(AccessDomainId, ContentHash), PhaseSecret>,
     pub(crate) pending_deps: BTreeMap<RecordId, StoredPendingDepV1>,
     pub(crate) waiting_children_by_parent: BTreeMap<RecordId, BTreeSet<RecordId>>,
     pub(crate) local_works: Vec<LocalWorkEntry>,
@@ -180,6 +181,52 @@ impl NodeRuntimeState {
         dom.genesis()
             .parent_domain()
             .and_then(|pid| self.domains.get(&pid))
+    }
+
+    /// Resolves the phase secret for `(domain, phase)` in $O(1)$: checks explicit
+    /// `(domain, phase)` first, then matches any known secret for `domain` whose
+    /// cryptographic `phase_secret_commit` matches `dom.control_record_by_id(phase)`.
+    pub(crate) fn resolve_phase_secret(
+        &self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+    ) -> Option<&PhaseSecret> {
+        if let Some(sec) = self.phase_secrets.get(&(domain, phase)) {
+            return Some(sec);
+        }
+        let commit = self
+            .domains
+            .get(&domain)
+            .and_then(|dom| dom.control_record_by_id(phase))
+            .and_then(|dc| dc.phase_secret_commit)?;
+        self.phase_secrets_by_commit.get(&(domain, commit))
+    }
+
+    pub(crate) fn insert_phase_secret_indexed(
+        &mut self,
+        domain: AccessDomainId,
+        phase: DomainControlId,
+        secret: PhaseSecret,
+    ) {
+        let commit = derive_phase_secret_commit(domain, &secret);
+        self.phase_secrets_by_commit
+            .entry((domain, commit))
+            .or_insert_with(|| secret.clone());
+        self.phase_secrets.insert((domain, phase), secret);
+    }
+
+    pub(crate) fn replace_phase_secrets(
+        &mut self,
+        secrets: BTreeMap<(AccessDomainId, DomainControlId), PhaseSecret>,
+    ) {
+        self.phase_secrets_by_commit.clear();
+        for (&(domain, _), sec) in &secrets {
+            let commit = derive_phase_secret_commit(domain, sec);
+            self.phase_secrets_by_commit
+                .entry((domain, commit))
+                .or_insert_with(|| sec.clone());
+        }
+        self.phase_secrets = secrets;
     }
 
     pub(crate) fn insert_pending_dep(&mut self, rid: RecordId, dep: StoredPendingDepV1) {
@@ -443,6 +490,14 @@ impl LocalNode {
             None => NodeLifecycle::Uninitialized,
         };
 
+        let mut phase_secrets_by_commit = BTreeMap::new();
+        for (&(domain, _), sec) in &hot.phase_secrets {
+            let commit = derive_phase_secret_commit(domain, sec);
+            phase_secrets_by_commit
+                .entry((domain, commit))
+                .or_insert_with(|| sec.clone());
+        }
+
         Ok(Arc::new(Self {
             net,
             store,
@@ -459,6 +514,7 @@ impl LocalNode {
                 users: hot.users,
                 domains: hot.domains,
                 phase_secrets: hot.phase_secrets,
+                phase_secrets_by_commit,
                 pending_deps: hot.pending_deps,
                 waiting_children_by_parent: hot.waiting_children_by_parent,
                 local_works: hot.local_works,
@@ -748,7 +804,7 @@ impl LocalNode {
             }
             guard.users = hot.users;
             guard.domains = hot.domains;
-            guard.phase_secrets = hot.phase_secrets;
+            guard.replace_phase_secrets(hot.phase_secrets);
             guard.pending_deps = hot.pending_deps;
             guard.waiting_children_by_parent = hot.waiting_children_by_parent;
             guard.local_works = hot.local_works;
@@ -955,6 +1011,23 @@ impl LocalNode {
         )>,
         NodeError,
     > {
+        self.load_object_live_refs_filtered(domain, object, None)
+            .await
+    }
+
+    pub(crate) async fn load_object_live_refs_filtered(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        max_eager_inline_bytes: Option<u64>,
+    ) -> Result<
+        Option<(
+            BTreeSet<BlobChunkId>,
+            Vec<ManifestBranchRef>,
+            BTreeSet<ObjectId>,
+        )>,
+        NodeError,
+    > {
         if self
             .load_object_core_cached(domain, object)
             .await?
@@ -1004,12 +1077,21 @@ impl LocalNode {
                 )?;
                 for r in refs {
                     match r {
-                        RetentionRef::Blob(blob) => {
-                            chunks.extend(blob.chunk_ids());
-                            if let Some(root) = blob.tree_root() {
-                                roots.push(root.clone());
+                        RetentionRef::Blob(blob) => match max_eager_inline_bytes {
+                            None => {
+                                chunks.extend(blob.chunk_ids());
+                                if let Some(root) = blob.tree_root() {
+                                    roots.push(root.clone());
+                                }
                             }
-                        }
+                            Some(limit) => {
+                                if let Some(root) = blob.tree_root() {
+                                    chunks.insert(root.chunk_id());
+                                } else if blob.total_logical_length() <= limit {
+                                    chunks.extend(blob.chunk_ids());
+                                }
+                            }
+                        },
                         RetentionRef::Object {
                             domain: ref_dom,
                             object: ref_obj,
@@ -1484,7 +1566,7 @@ impl LocalNode {
         )));
         guard.users = staged_users;
         guard.domains = staged_domains;
-        guard.phase_secrets = staged_secrets;
+        guard.replace_phase_secrets(staged_secrets);
         guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
         Ok(device)
     }
@@ -1502,6 +1584,7 @@ impl LocalNode {
                     let _ = guard.gc.release_object_lease(sess.lease_id);
                 }
                 guard.phase_secrets.clear();
+                guard.phase_secrets_by_commit.clear();
                 guard.gc.clear_ephemeral_session_state();
             }
             NodeLifecycle::Uninitialized => {
@@ -1543,7 +1626,7 @@ impl LocalNode {
         let mut guard = self.lock_inner()?;
         guard.users = hot.users;
         guard.domains = hot.domains;
-        guard.phase_secrets = hot.phase_secrets;
+        guard.replace_phase_secrets(hot.phase_secrets);
         guard.pending_deps = hot.pending_deps;
         guard.waiting_children_by_parent = hot.waiting_children_by_parent;
         guard.local_works = hot.local_works;
@@ -1649,6 +1732,9 @@ impl LocalNode {
             let mut guard = self.lock_inner()?;
             guard.domains.remove(&domain);
             guard.phase_secrets.retain(|&(d, _), _| d != domain);
+            guard
+                .phase_secrets_by_commit
+                .retain(|&(d, _), _| d != domain);
             for rid in pending_to_drop {
                 guard.clear_pending_dep(rid);
             }

@@ -41,7 +41,8 @@ pub use hal::{
 pub use lifecycle::{LocalNode, NodeError, NodeLifecycleStatus};
 pub use local_kv::{FabricKv, FabricKvOp};
 pub use queries::{
-    AdmittedObjectRecord, AdmittedObjectRecordPage, DomainRosterPage, ObjectRecordCursor,
+    AdmittedObjectRecord, AdmittedObjectRecordPage, BlobSyncMode, DomainRosterPage,
+    DomainSyncSummary, EAGER_INLINE_BLOB_MAX_BYTES, HeadKeyDistKind, ObjectRecordCursor,
     ObjectRecordPageLimit, ObjectRecordQuery, RecordSummary, RecordSummaryPage, RosterPageLimit,
     RosterPageQuery, TipsPageLimit, TipsQuery, UserDeviceStatus, UserDeviceSummary,
 };

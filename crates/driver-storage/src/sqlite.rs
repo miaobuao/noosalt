@@ -244,8 +244,8 @@ fn apply_runtime_pragmas(conn: &mut Connection, durable_disk: bool) -> Result<()
              PRAGMA journal_size_limit=33554432;
              PRAGMA temp_store=MEMORY;
              PRAGMA trusted_schema=OFF;
-             PRAGMA cache_size=-32768;
-             PRAGMA mmap_size=268435456;";
+             PRAGMA cache_size=-8192;
+             PRAGMA mmap_size=67108864;";
         #[cfg(target_pointer_width = "32")]
         let pragmas = "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -255,7 +255,7 @@ fn apply_runtime_pragmas(conn: &mut Connection, durable_disk: bool) -> Result<()
              PRAGMA journal_size_limit=33554432;
              PRAGMA temp_store=MEMORY;
              PRAGMA trusted_schema=OFF;
-             PRAGMA cache_size=-32768;";
+             PRAGMA cache_size=-4096;";
         conn.execute_batch(pragmas).map_err(map_sql_err)?;
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))

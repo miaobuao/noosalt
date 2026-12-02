@@ -935,10 +935,11 @@ impl FabricNode {
         if !secret_ok {
             return Err(FabricError::Unauthorized);
         }
-        // Serialize grant quota validation + admission + secret eviction on `domain_control_gate`
-        // so concurrent inbound invitation claims on multi-threaded runtimes cannot race `max_uses`
-        // (TOCTOU double-admission) or fork the local node's own `DomainControl` chain!
-        let _control_guard = self.domain_control_gate.lock().await;
+        // Serialize grant quota validation + admission + secret eviction on the per-domain
+        // control gate so concurrent inbound invitation claims on multi-threaded runtimes cannot
+        // race `max_uses` (TOCTOU double-admission) or block unrelated Spaces!
+        let control_gate = self.domain_control_gate(domain);
+        let _control_guard = control_gate.write().await;
         let on_chain_grant = self
             .node
             .domain_state(domain)?
@@ -2067,7 +2068,7 @@ mod ceremony_security_tests {
             })
             .await
             .expect("create domain");
-        let _ = alice_fab
+        let meta_head = alice_fab
             .apply_domain_control(
                 domain,
                 DomainControlOp::SetDomainMeta {
@@ -2077,6 +2078,16 @@ mod ceremony_security_tests {
             )
             .await
             .expect("meta");
+        assert!(
+            alice_local
+                .domain_phase_secret(domain, meta_head)
+                .expect("meta secret lookup")
+                .is_some()
+        );
+        let _ = alice_fab
+            .apply_domain_control(domain, DomainControlOp::RotatePhase)
+            .await
+            .expect("rotate phase");
         assert!(
             alice_local
                 .domain_all_phase_secrets(domain)

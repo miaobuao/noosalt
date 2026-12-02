@@ -520,15 +520,9 @@ impl FabricDataPlane for FabricNode {
         root_domain: AccessDomainId,
     ) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move {
-            let all_domains = self.node.list_domains()?;
-            let mut parent_map = BTreeMap::new();
-            for &dom in &all_domains {
-                if let Some(st) = self.node.domain_state(dom)? {
-                    parent_map.insert(dom, st.genesis().parent_domain());
-                }
-            }
+            let parent_map = self.node.domain_parent_map()?;
             let mut targets = Vec::new();
-            for &dom in &all_domains {
+            for &dom in parent_map.keys() {
                 let mut cur = Some(dom);
                 let mut depth = 0usize;
                 let mut belongs = false;
@@ -560,9 +554,21 @@ impl FabricDataPlane for FabricNode {
                 self.leave_domain_topic(dom).await;
             }
 
+            {
+                let mut subs = self.drop_subscriptions.lock().await;
+                subs.retain(|(_, d), _| !target_set.contains(d));
+            }
+
+            if let Ok(mut gates) = self.domain_control_gates.lock() {
+                for &dom in &target_set {
+                    gates.remove(&dom);
+                }
+            }
+
             if let Ok(mut st) = self.state.lock() {
                 for &dom in &target_set {
                     st.aoi.remove(&dom);
+                    st.last_emitted_digest.remove(&dom);
                 }
                 st.converged_shared
                     .retain(|(_, d), _| !target_set.contains(d));
@@ -769,7 +775,8 @@ impl FabricDataPlane for FabricNode {
         op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
         Box::pin(async move {
-            let _guard = self.domain_control_gate.lock().await;
+            let gate = self.domain_control_gate(domain);
+            let _guard = gate.write().await;
             self.apply_domain_control_unlocked(domain, op).await
         })
     }
@@ -798,14 +805,25 @@ impl FabricDataPlane for FabricNode {
                 .map(|st| st.known_peers.iter().copied().collect())
                 .unwrap_or_default();
             for member in members {
-                let member_secrets: BTreeMap<DomainControlId, PhaseSecret> = all_phase_secrets
-                    .iter()
-                    .filter(|&(cid, _)| {
-                        dom.effective_role_at_phase(member, *cid, parent_state.as_ref())
-                            .is_some()
-                    })
-                    .map(|(&cid, sec)| (cid, sec.clone()))
-                    .collect();
+                let mut member_secrets: BTreeMap<DomainControlId, PhaseSecret> = BTreeMap::new();
+                let mut seen_commits = BTreeSet::new();
+                for dc in &controls {
+                    let cid = dc.control_id();
+                    if dom
+                        .effective_role_at_phase(member, cid, parent_state.as_ref())
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(sec) = self.node.domain_phase_secret(child_domain, cid)? else {
+                        continue;
+                    };
+                    let commit = derive_phase_secret_commit(child_domain, &sec);
+                    if dc.phase_secret_commit == Some(commit) && !seen_commits.insert(commit) {
+                        continue;
+                    }
+                    member_secrets.insert(cid, sec);
+                }
                 if member_secrets.is_empty() {
                     continue;
                 }
