@@ -2640,4 +2640,127 @@ export const CODE_SECURITY_MUTATIONS = [
       'runtime_services::package::tests::bundled_upgrade_preserves_narrowed_grants_without_escalation_or_loss',
     ],
   },
+  {
+    id: 'fabric-kv-poisoned-commit-latch-bypass',
+    layer: 'node-substrate',
+    invariant: 'FabricKv::commit MUST fail closed when commit_latch mutex is poisoned instead of silently bypassing indeterminate commit protection',
+    file: 'crates/node-substrate/src/local_kv.rs',
+    before: `        {
+            let guard = self.commit_latch.lock().map_err(|_| {
+                NodeError::Hal(crate::hal::HalError::Store(
+                    "commit latch poisoned".to_owned(),
+                ))
+            })?;
+            if let Some(reason) = guard.as_ref() {
+                return Err(NodeError::IndeterminateCommit(reason.clone()));
+            }
+        }`,
+    after: `        if let Ok(guard) = self.commit_latch.lock()
+            && let Some(reason) = guard.as_ref()
+        {
+            return Err(NodeError::IndeterminateCommit(reason.clone()));
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'node-substrate',
+      '--locked',
+      '--lib',
+      'local_kv::tests::fabric_kv_commit_fails_closed_when_commit_latch_is_poisoned',
+    ],
+  },
+  {
+    id: 'drop-transient-node-error-swallow-bypass',
+    layer: 'peer-fabric',
+    invariant: 'Drop intake MUST propagate QuotaExceeded and IndeterminateCommit errors instead of classifying them as deterministic rejections that advance the cursor',
+    file: 'crates/peer-fabric/src/drop/client_runtime.rs',
+    before: `        NodeError::Kernel(_) => Ok(DomainControlDropRejection::Rejected),
+        err @ (NodeError::Hal(_)
+        | NodeError::Locked
+        | NodeError::SessionNotFound
+        | NodeError::QuotaExceeded
+        | NodeError::IndeterminateCommit(_)) => Err(err.into()),`,
+    after: `        NodeError::Kernel(_)
+        | NodeError::QuotaExceeded
+        | NodeError::IndeterminateCommit(_) => Ok(DomainControlDropRejection::Rejected),
+        err @ (NodeError::Hal(_) | NodeError::Locked | NodeError::SessionNotFound) => {
+            Err(err.into())
+        }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--lib',
+      'drop::client_runtime::error_classification_tests::drop_error_classifiers_distinguish_kernel_rejections_from_transient_node_errors',
+    ],
+  },
+  {
+    id: 'drop-boot-corrupt-seq-skip-bypass',
+    layer: 'peer-fabric',
+    invariant: 'boot_drop_subsystem MUST fail closed on corrupt DropSeq rows rather than skipping them and resetting custodian sequence counters',
+    file: 'crates/peer-fabric/src/drop/custodian_runtime.rs',
+    before: `                let seq = decode_seq_u64(&val).map_err(|e| {
+                    crate::engine::FabricError::Node(node_substrate::NodeError::Hal(
+                        node_substrate::HalError::Corrupt(format!(
+                            "corrupt DropSeq value during boot: {e:?}"
+                        )),
+                    ))
+                })?;`,
+    after: `                let Ok(seq) = decode_seq_u64(&val) else {
+                    continue;
+                };`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'peer-fabric',
+      '--locked',
+      '--lib',
+      'engine::tests::boot_and_lock_helpers_fail_closed_on_corrupt_drop_rows_and_poisoned_gates',
+    ],
+  },
+  {
+    id: 'event-loop-mid-batch-lag-swallow-bypass',
+    layer: 'space-os',
+    invariant: 'Event-loop broadcast batch draining MUST surface TryRecvError::Lagged instead of silently dropping lag recovery',
+    file: 'crates/space-os/src/runtime_services/host/lifecycle.rs',
+    before: `            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                lagged = true;
+                break;
+            }`,
+    after: `            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                break;
+            }`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--lib',
+      'runtime_services::host::lifecycle::tests::drain_broadcast_batch_reports_mid_batch_lag_without_swallowing',
+    ],
+  },
+  {
+    id: 'host-assets-clear-version-too-new-bypass',
+    layer: 'space-os',
+    invariant: 'clear_host_asset MUST fail closed on StorageVersionTooNew and storage errors rather than silently deleting future-version metadata',
+    file: 'crates/space-os/src/runtime_services/host_assets.rs',
+    before: `    let _guard = write_mutex().lock().await;
+    let prev = load_meta_for_mutation(fabric, &slot).await?;
+    fabric
+        .local_kv_delete(&meta_key(&slot))`,
+    after: `    let _guard = write_mutex().lock().await;
+    let prev = load_meta(fabric, &slot).await.ok().flatten();
+    fabric
+        .local_kv_delete(&meta_key(&slot))`,
+    cargoArgs: [
+      'test',
+      '-p',
+      'space-os',
+      '--locked',
+      '--test',
+      'abi_security_hardening',
+      'host_assets_and_uninstall_fail_closed_on_storage_version_and_lock_errors',
+    ],
+  },
 ];

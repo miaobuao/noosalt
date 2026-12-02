@@ -786,7 +786,7 @@ impl FabricDataPlane for FabricNode {
         op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
         Box::pin(async move {
-            let gate = self.domain_control_gate(domain);
+            let gate = self.domain_control_gate(domain)?;
             let _guard = gate.write().await;
             self.apply_domain_control_unlocked(domain, op).await
         })

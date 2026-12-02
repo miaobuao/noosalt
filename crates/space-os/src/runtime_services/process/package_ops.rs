@@ -297,6 +297,7 @@ impl ProcessManager {
         let _guard = self.registry_lock.lock().await;
         let removed = uninstall_package(&self.sys, &self.local_fs, source_space, app_id).await?;
         let mut killed_pids = Vec::new();
+        let mut grant_purge_err: Option<VfsError> = None;
         if removed {
             let source_hex = source_space.map(|s| hex::encode(s.as_bytes()));
             purge_all_space_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
@@ -311,19 +312,27 @@ impl ProcessManager {
             {
                 purge_global_bindings_for_package(&self.local_fs, app_id, source_hex.as_deref())
                     .await?;
-                if let Ok(actor) = self.fabric.local_user().await {
-                    let pkg_ref = match source_space {
-                        Some(sp) => PackageRef::domain(sp.default_domain(), app_id),
-                        None => PackageRef::bundled(app_id),
-                    };
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort grant cleanup after package uninstall"
-                    )]
-                    let _ = self.grants.purge_for_package(actor, &pkg_ref).await;
+                match self.fabric.local_user().await {
+                    Ok(actor) => {
+                        let pkg_ref = match source_space {
+                            Some(sp) => PackageRef::domain(sp.default_domain(), app_id),
+                            None => PackageRef::bundled(app_id),
+                        };
+                        if let Err(err) = self.grants.purge_for_package(actor, &pkg_ref).await {
+                            grant_purge_err = Some(err);
+                        }
+                    }
+                    Err(err) => {
+                        grant_purge_err = Some(VfsError::Backend(format!(
+                            "resolve local actor to purge package grants: {err}"
+                        )));
+                    }
                 }
             }
             killed_pids = self.kill_processes_for_package(source_space, app_id)?;
+            if let Some(err) = grant_purge_err {
+                return Err(err);
+            }
         }
         Ok(PackageUninstallOutcome {
             removed,

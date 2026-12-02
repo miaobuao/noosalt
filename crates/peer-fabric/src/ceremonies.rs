@@ -907,7 +907,7 @@ impl FabricNode {
         // Serialize grant quota validation + admission + secret eviction on the per-domain
         // control gate so concurrent inbound invitation claims on multi-threaded runtimes cannot
         // race `max_uses` (TOCTOU double-admission) or block unrelated Spaces!
-        let control_gate = self.domain_control_gate(domain);
+        let control_gate = self.domain_control_gate(domain)?;
         let _control_guard = control_gate.write().await;
         let on_chain_grant = self
             .node
@@ -955,7 +955,7 @@ impl FabricNode {
             self.node.apply_user_control(uc).await?;
         }
         for retired in retired_candidates {
-            if !self.node.is_device_active(retired).unwrap_or(true) {
+            if !self.node.is_device_active(retired)? {
                 self.enforce_retired_device_teardown(retired).await;
             }
         }
@@ -1164,7 +1164,7 @@ impl FabricNode {
                                     }
                                 }
                                 for retired in retired_candidates {
-                                    if !self.node.is_device_active(retired).unwrap_or(true) {
+                                    if !self.node.is_device_active(retired).unwrap_or(false) {
                                         self.enforce_retired_device_teardown(retired).await;
                                     }
                                 }
@@ -1695,14 +1695,13 @@ impl FabricNode {
                                     device,
                                 });
                             }
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort intake of verified bootstrap member user controls"
-                            )]
-                            let _ = self.node.apply_user_control(uc).await;
+                            match self.node.apply_user_control(uc).await {
+                                Ok(_) | Err(node_substrate::NodeError::Kernel(_)) => {}
+                                Err(err) => return Err(err.into()),
+                            }
                         }
                         for retired in retired_candidates {
-                            if !self.node.is_device_active(retired).unwrap_or(true) {
+                            if !self.node.is_device_active(retired)? {
                                 self.enforce_retired_device_teardown(retired).await;
                             }
                         }

@@ -144,25 +144,55 @@ fn classify_asset_media(
     )))
 }
 
-async fn load_meta(
+enum LoadedHostAssetMeta {
+    Missing,
+    Valid(StoredHostAssetMeta),
+    CorruptJson(ClientError),
+}
+
+async fn load_meta_classified(
     fabric: &dyn FabricDataPlane,
     slot: &HostAssetSlot,
-) -> Result<Option<StoredHostAssetMeta>, ClientError> {
+) -> Result<LoadedHostAssetMeta, ClientError> {
     let raw = fabric
         .local_kv_get(&meta_key(slot))
         .await
         .map_err(|e| ClientError::from_fabric("load host asset metadata", &e))?;
     let Some(bytes) = raw else {
-        return Ok(None);
+        return Ok(LoadedHostAssetMeta::Missing);
     };
-    let meta: StoredHostAssetMeta = VersionedJson::decode_v1(&bytes, "decode host asset metadata")
-        .map_err(|e| match e {
-            VfsError::VersionTooNew { .. } => {
-                ClientError::new(ClientErrorCode::StorageVersionTooNew, e.to_string())
-            }
-            other => ClientError::new(ClientErrorCode::StorageCorrupt, other.to_string()),
-        })?;
-    Ok(Some(meta))
+    match VersionedJson::decode_v1(&bytes, "decode host asset metadata") {
+        Ok(meta) => Ok(LoadedHostAssetMeta::Valid(meta)),
+        Err(e @ VfsError::VersionTooNew { .. }) => Err(ClientError::new(
+            ClientErrorCode::StorageVersionTooNew,
+            e.to_string(),
+        )),
+        Err(other) => Ok(LoadedHostAssetMeta::CorruptJson(ClientError::new(
+            ClientErrorCode::StorageCorrupt,
+            other.to_string(),
+        ))),
+    }
+}
+
+async fn load_meta(
+    fabric: &dyn FabricDataPlane,
+    slot: &HostAssetSlot,
+) -> Result<Option<StoredHostAssetMeta>, ClientError> {
+    match load_meta_classified(fabric, slot).await? {
+        LoadedHostAssetMeta::Missing => Ok(None),
+        LoadedHostAssetMeta::Valid(meta) => Ok(Some(meta)),
+        LoadedHostAssetMeta::CorruptJson(err) => Err(err),
+    }
+}
+
+async fn load_meta_for_mutation(
+    fabric: &dyn FabricDataPlane,
+    slot: &HostAssetSlot,
+) -> Result<Option<StoredHostAssetMeta>, ClientError> {
+    match load_meta_classified(fabric, slot).await? {
+        LoadedHostAssetMeta::Missing | LoadedHostAssetMeta::CorruptJson(_) => Ok(None),
+        LoadedHostAssetMeta::Valid(meta) => Ok(Some(meta)),
+    }
 }
 
 async fn delete_revision_chunks(
@@ -250,11 +280,7 @@ pub async fn commit_host_asset_from_vfs_path(
     let file_name = sanitize_file_name(vfs_path.file_name().unwrap_or("asset"));
 
     let _guard = write_mutex().lock().await;
-    let prev = match load_meta(fabric, &slot).await {
-        Ok(meta) => meta,
-        Err(err) if err.code == ClientErrorCode::StorageVersionTooNew => return Err(err),
-        Err(_) => None,
-    };
+    let prev = load_meta_for_mutation(fabric, &slot).await?;
     let next_rev = prev.as_ref().map_or(1, |m| m.revision.saturating_add(1));
 
     let mut offset: u64 = 0;
@@ -374,11 +400,7 @@ pub async fn set_host_asset_bytes(
     let (mime, kind) = classify_asset_media(&clean_name, &bytes[..bytes.len().min(4096)])?;
 
     let _guard = write_mutex().lock().await;
-    let prev = match load_meta(fabric, &slot).await {
-        Ok(meta) => meta,
-        Err(err) if err.code == ClientErrorCode::StorageVersionTooNew => return Err(err),
-        Err(_) => None,
-    };
+    let prev = load_meta_for_mutation(fabric, &slot).await?;
     let next_rev = prev.as_ref().map_or(1, |m| m.revision.saturating_add(1));
 
     let mut chunk_idx: u32 = 0;
@@ -442,7 +464,7 @@ pub async fn clear_host_asset(
     let slot = HostAssetSlot::parse(raw_slot)?;
     ensure_can_write_asset(pm, caller_pid)?;
     let _guard = write_mutex().lock().await;
-    let prev = load_meta(fabric, &slot).await.ok().flatten();
+    let prev = load_meta_for_mutation(fabric, &slot).await?;
     fabric
         .local_kv_delete(&meta_key(&slot))
         .await
