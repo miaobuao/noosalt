@@ -1,6 +1,11 @@
 # Nextest workspace profiles for fast inner-loop dev, full CI, adversarial
 # stress testing, and deterministic simulation / soak runs.
 
+[test-groups]
+# Serialize multi-threaded 100+/300-node scale chaos suites so they do not
+# thrash shared CI runner vCPUs and trip slow-timeout thresholds.
+heavy-scale = { max-threads = 1 }
+
 [profile.default]
 retries = 0
 fail-fast = false
@@ -11,7 +16,8 @@ final-status-level = "flaky"
 
 [[profile.default.overrides]]
 filter = "(binary(multi_node_dst_chaos) & test(/scale_100/)) | binary(scale_10k_multibuiltin_2gb_chaos) | binary(multi_profile_multi_space_worldwar)"
-slow-timeout = { period = "90s", terminate-after = 3 }
+test-group = "heavy-scale"
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 [profile.fast]
 inherits = "default"
@@ -40,4 +46,5 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
 filter = "(binary(multi_node_dst_chaos) & test(/scale_100/)) | binary(scale_10k_multibuiltin_2gb_chaos) | binary(multi_profile_multi_space_worldwar)"
-slow-timeout = { period = "90s", terminate-after = 3 }
+test-group = "heavy-scale"
+slow-timeout = { period = "120s", terminate-after = 4 }
