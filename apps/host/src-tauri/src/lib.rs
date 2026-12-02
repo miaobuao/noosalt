@@ -29,6 +29,7 @@ mod native_app {
     use space_os::runtime_services::model::{
         LaunchOriginKind, LaunchedProcessInfo, TargetKindInfo,
     };
+    #[cfg(desktop)]
     use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
     use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
     use tokio::sync::oneshot;
@@ -807,6 +808,7 @@ mod native_app {
         Ok(())
     }
 
+    #[cfg(desktop)]
     fn trigger_safe_mode(app: &AppHandle) {
         drop(app.emit("host://safe-mode", json!({ "source": "native-escape" })));
         if let Some(win) = app.get_webview_window("main") {
@@ -847,14 +849,17 @@ mod native_app {
                 host_write_selftest_report,
             ])
             .setup(move |app| {
-                let safe_mode_item = MenuItemBuilder::with_id("safe-mode", "Safe Mode")
-                    .accelerator("CmdOrCtrl+Shift+Alt+R")
-                    .build(app)?;
-                let submenu = SubmenuBuilder::new(app, "Workspace")
-                    .item(&safe_mode_item)
-                    .build()?;
-                let menu = MenuBuilder::new(app).item(&submenu).build()?;
-                drop(app.set_menu(menu));
+                #[cfg(desktop)]
+                {
+                    let safe_mode_item = MenuItemBuilder::with_id("safe-mode", "Safe Mode")
+                        .accelerator("CmdOrCtrl+Shift+Alt+R")
+                        .build(app)?;
+                    let submenu = SubmenuBuilder::new(app, "Workspace")
+                        .item(&safe_mode_item)
+                        .build()?;
+                    let menu = MenuBuilder::new(app).item(&submenu).build()?;
+                    drop(app.set_menu(menu));
+                }
 
                 let nav_ports_main = Arc::clone(&nav_ports);
                 let win = WebviewWindowBuilder::new(app, "main", initial_url)
@@ -869,12 +874,14 @@ mod native_app {
 
                 let _ = win;
                 Ok(())
-            })
-            .on_menu_event(|app, event| {
-                if event.id() == "safe-mode" {
-                    trigger_safe_mode(app);
-                }
             });
+
+        #[cfg(desktop)]
+        let builder = builder.on_menu_event(|app, event| {
+            if event.id() == "safe-mode" {
+                trigger_safe_mode(app);
+            }
+        });
 
         if let Err(err) = builder.run(tauri::generate_context!()) {
             let _ = err;
@@ -887,42 +894,9 @@ pub use native_app::run;
 
 #[cfg(target_os = "android")]
 mod android_jni {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
-
-    fn init_android_ndk_context(
-        env: &mut jni::JNIEnv<'_>,
-        app_context: &jni::objects::JObject<'_>,
-    ) -> Result<(), ()> {
-        static ANDROID_APP_CONTEXT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
-
-        if ANDROID_APP_CONTEXT.get().is_some() {
-            return Ok(());
-        }
-        if app_context.is_null() {
-            return Err(());
-        }
-        let jvm = env.get_java_vm().map_err(|_| ())?;
-        let global_ref = env.new_global_ref(app_context).map_err(|_| ())?;
-        let jvm_ptr = jvm.get_java_vm_pointer().cast::<c_void>();
-        if ANDROID_APP_CONTEXT.set(global_ref).is_ok()
-            && let Some(stored_ctx) = ANDROID_APP_CONTEXT.get()
-        {
-            let ctx_ptr = stored_ctx.as_obj().as_raw().cast::<c_void>();
-            #[allow(
-                unsafe_code,
-                reason = "Android DNS and network monitor require process-lifetime JavaVM and GlobalRef pointers"
-            )]
-            // SAFETY: `jvm_ptr` is the active process JavaVM pointer, and `ctx_ptr` comes from a
-            // JNI `GlobalRef` stored in the `'static` `ANDROID_APP_CONTEXT` OnceLock for the process
-            // lifetime. `OnceLock::set` succeeds at most once, guaranteeing single initialization.
-            unsafe {
-                node_bootstrap::install_android_jni_context(jvm_ptr, ctx_ptr);
-            }
-        }
-        Ok(())
-    }
-
+    // Tauri's Android runtime (`tao`) owns `ndk_context::initialize_android_context` during
+    // `MainActivity.onCreate`, so this JNI entry point initializes ONLY the Android Keystore
+    // bridge and never re-initializes `ndk_context` (which would double-init panic/abort).
     #[allow(
         unsafe_code,
         reason = "JNI exported entry point required by Android runtime and Keystore bridge"
@@ -933,12 +907,22 @@ mod android_jni {
         class: jni::objects::JClass<'local>,
         app_context: jni::objects::JObject<'local>,
     ) -> jni::sys::jboolean {
-        if init_android_ndk_context(&mut env, &app_context).is_err() {
-            return jni::sys::JNI_FALSE;
-        }
-        match node_bootstrap::init_android_keyhost(&mut env, class) {
-            Ok(()) => jni::sys::JNI_TRUE,
-            Err(_) => jni::sys::JNI_FALSE,
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if app_context.is_null() {
+                return jni::sys::JNI_FALSE;
+            }
+            match node_bootstrap::init_android_keyhost(&mut env, class) {
+                Ok(()) => jni::sys::JNI_TRUE,
+                Err(_) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort JNI exception clear before returning JNI_FALSE"
+                    )]
+                    let _ = env.exception_clear();
+                    jni::sys::JNI_FALSE
+                }
+            }
+        }))
+        .unwrap_or(jni::sys::JNI_FALSE)
     }
 }

@@ -14,8 +14,35 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "space-host"
 path = "src/main.rs"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+dbg_macro = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+exit = "deny"
+fn_to_numeric_cast_any = "deny"
+large_futures = "deny"
+let_underscore_future = "deny"
+lossy_float_literal = "deny"
+mem_forget = "deny"
+multiple_unsafe_ops_per_block = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
 
 [features]
 default = []
