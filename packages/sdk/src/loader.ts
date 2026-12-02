@@ -50,7 +50,6 @@ interface BundlePayload {
   }
 
   window.addEventListener("pagehide", revokeAllBlobUrls, { once: true });
-  window.addEventListener("unload", revokeAllBlobUrls, { once: true });
 
   function decodeBase64(b64: string): Uint8Array {
     const bin = atob(b64 || "");
