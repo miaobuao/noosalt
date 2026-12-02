@@ -378,6 +378,8 @@ impl FabricNode {
         let mut offered_scoped_dcs = 0usize;
         let mut all_scoped_dcs_valid = true;
 
+        let mut applied_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
+        let mut revoked_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
         let all_offered_ucs_known = offered_user_controls.is_empty()
             || self.node.has_all_user_controls(&offered_user_controls)?;
         let all_offered_dcs_known = offered_domain_controls.is_empty()
@@ -421,12 +423,27 @@ impl FabricNode {
                     .into_iter()
                     .filter(|uc| allowed_uc_users.contains(&uc.user))
                     .collect();
+                let retired_candidates: Vec<DeviceRef> = filtered_ucs
+                    .iter()
+                    .filter_map(|uc| match uc.op {
+                        node_substrate::UserControlOp::RetireDevice { device } => Some(DeviceRef {
+                            user: uc.user,
+                            device,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
                 if !filtered_ucs.is_empty() {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "best-effort sync intake of scoped peer user controls"
                     )]
                     let _ = self.node.apply_user_controls_batch(filtered_ucs).await;
+                    for dev in retired_candidates {
+                        if !self.node.is_device_active(dev).unwrap_or(true) {
+                            self.enforce_retired_device_teardown(dev).await;
+                        }
+                    }
                 }
             }
 
@@ -456,6 +473,16 @@ impl FabricNode {
                 }
                 for (run_domain, run_records) in grouped_runs {
                     let expected_len = run_records.len();
+                    let run_has_revocation = run_records.iter().any(|(dc, _)| {
+                        matches!(
+                            dc.op,
+                            DomainControlOp::RemoveMember { .. }
+                                | DomainControlOp::TransferOwnership { .. }
+                                | DomainControlOp::SetMemberRole { .. }
+                                | DomainControlOp::SetGroupMember { present: false, .. }
+                                | DomainControlOp::AdvanceParentAnchor
+                        )
+                    });
                     let secret_candidates: Vec<_> =
                         if run_domain == domain && local_dev_opt.is_some() {
                             run_records
@@ -496,6 +523,10 @@ impl FabricNode {
                         }
                         if !applied_ids.is_empty() {
                             controls_applied = true;
+                            applied_domains.insert(run_domain);
+                            if run_has_revocation {
+                                revoked_domains.insert(run_domain);
+                            }
                             if run_domain == domain
                                 && let Some(ref local_dev) = local_dev_opt
                             {
@@ -545,11 +576,14 @@ impl FabricNode {
             }
         }
         if controls_applied || secrets_updated {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort topic refresh/leave after peer sync control intake"
-            )]
-            let _ = self.refresh_or_leave_domain_topic(domain).await;
+            if secrets_updated {
+                applied_domains.insert(domain);
+            }
+            for touched in applied_domains {
+                let benign_drain = !revoked_domains.contains(&touched);
+                self.post_domain_control_refresh(touched, benign_drain)
+                    .await;
+            }
         }
 
         let valid_control_chain_push = push_only && offered_scoped_dcs > 0 && all_scoped_dcs_valid;
@@ -891,6 +925,8 @@ impl FabricNode {
                 &staged_domain_controls,
             )?;
 
+        let mut applied_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
+        let mut revoked_domains: BTreeSet<AccessDomainId> = BTreeSet::new();
         let mut external_key_fetches: Vec<ExternalKeyFetchTask> = Vec::new();
         let local_dev_opt = self.node.local_device().ok();
 
@@ -915,6 +951,16 @@ impl FabricNode {
                     .into_iter()
                     .filter(|uc| allowed_pull_users.contains(&uc.user))
                     .collect();
+                let retired_candidates: Vec<DeviceRef> = filtered_user_controls
+                    .iter()
+                    .filter_map(|uc| match uc.op {
+                        node_substrate::UserControlOp::RetireDevice { device } => Some(DeviceRef {
+                            user: uc.user,
+                            device,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
                 if !filtered_user_controls.is_empty() {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -924,6 +970,11 @@ impl FabricNode {
                         .node
                         .apply_user_controls_batch(filtered_user_controls)
                         .await;
+                    for dev in retired_candidates {
+                        if !self.node.is_device_active(dev).unwrap_or(true) {
+                            self.enforce_retired_device_teardown(dev).await;
+                        }
+                    }
                 }
             }
 
@@ -948,6 +999,16 @@ impl FabricNode {
                 }
 
                 for (run_domain, run_records) in grouped_runs {
+                    let run_has_revocation = run_records.iter().any(|(dc, _)| {
+                        matches!(
+                            dc.op,
+                            DomainControlOp::RemoveMember { .. }
+                                | DomainControlOp::TransferOwnership { .. }
+                                | DomainControlOp::SetMemberRole { .. }
+                                | DomainControlOp::SetGroupMember { present: false, .. }
+                                | DomainControlOp::AdvanceParentAnchor
+                        )
+                    });
                     let secret_candidates: Vec<_> =
                         if run_domain == domain && local_dev_opt.is_some() {
                             run_records
@@ -986,6 +1047,10 @@ impl FabricNode {
                         && !applied_ids.is_empty()
                     {
                         controls_applied = true;
+                        applied_domains.insert(run_domain);
+                        if run_has_revocation {
+                            revoked_domains.insert(run_domain);
+                        }
                         if expected_parent_domain.is_none() && run_domain == domain {
                             expected_parent_domain = self
                                 .node
@@ -1198,7 +1263,14 @@ impl FabricNode {
         }
 
         if controls_applied || secrets_updated {
-            self.refresh_or_leave_domain_topic(domain).await?;
+            if secrets_updated {
+                applied_domains.insert(domain);
+            }
+            for touched in applied_domains {
+                let benign_drain = !revoked_domains.contains(&touched);
+                self.post_domain_control_refresh(touched, benign_drain)
+                    .await;
+            }
         }
         if controls_applied {
             self.prune_evicted_obligations(domain).await?;

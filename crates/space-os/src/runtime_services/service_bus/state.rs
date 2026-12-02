@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use peer_fabric::{AccessDomainId, EphemeralTarget, FabricDataPlane, FabricEvent, SpaceId};
+use peer_fabric::{
+    AccessDomainId, EphemeralTarget, FabricDataPlane, FabricEvent, ObjectId, SpaceId, TopicScope,
+};
 use tokio::sync::broadcast;
 
 use super::wire::{
@@ -99,6 +101,34 @@ pub(super) fn collect_userland_teardown(
     }
 }
 
+pub(crate) async fn release_ephemeral_object_subs(
+    fabric: &dyn FabricDataPlane,
+    dropped: Vec<(AccessDomainId, ObjectId)>,
+) {
+    for (domain, oid) in dropped {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort refcount release for torn-down ephemeral object subscriptions"
+        )]
+        let _ = fabric
+            .unsubscribe_ephemeral(domain, TopicScope::Object(oid))
+            .await;
+    }
+}
+
+fn collect_pubsub_object_subs(
+    state: &ServiceConnectionState,
+    out: &mut Vec<(AccessDomainId, ObjectId)>,
+) {
+    if let ServiceConnectionState::Pubsub { ephemeral, .. } = state {
+        for sub in ephemeral {
+            if let EphemeralSubScope::ObjectBound { binding, .. } = &sub.scope {
+                out.push((sub.domain, binding.object));
+            }
+        }
+    }
+}
+
 impl ServiceBusState {
     pub(crate) fn new() -> Self {
         let (local_events_tx, _) = broadcast::channel(LOCAL_EVENT_CHANNEL_CAPACITY);
@@ -149,9 +179,15 @@ impl ServiceBusState {
 
     /// Immediately tears down any active `/srv` connections on `pids` whose process no longer
     /// holds the required service capability (hot-revocation enforcement).
-    pub(crate) fn disconnect_revoked_for_pids(&self, pids: &[u64], pm: &ProcessManager) {
+    /// Returns any torn-down object-scoped ephemeral subscriptions whose fabric refcounts must be released.
+    pub(crate) fn disconnect_revoked_for_pids(
+        &self,
+        pids: &[u64],
+        pm: &ProcessManager,
+    ) -> Vec<(AccessDomainId, ObjectId)> {
+        let mut dropped_objects = Vec::new();
         if pids.is_empty() {
-            return;
+            return dropped_objects;
         }
         let mut teardown = TeardownActions {
             unmount_provider_handles: Vec::new(),
@@ -173,6 +209,7 @@ impl ServiceBusState {
                             &mut teardown,
                         );
                     }
+                    collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
                     return false;
                 };
                 match &entry.state {
@@ -211,8 +248,12 @@ impl ServiceBusState {
                         }
                     },
                     ServiceConnectionState::Pubsub { .. } => {
-                        proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
-                            || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral)
+                        let keep = proc_ref.has_kernel_contract(KernelContract::PubsubWatch)
+                            || proc_ref.has_kernel_contract(KernelContract::PubsubEphemeral);
+                        if !keep {
+                            collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+                        }
+                        keep
                     }
                     ServiceConnectionState::Userland(u) => {
                         let still_allowed = ContractId::parse_userland(&u.contract)
@@ -248,6 +289,7 @@ impl ServiceBusState {
             });
         }
         self.apply_teardown_actions(teardown, Some(pm));
+        dropped_objects
     }
 
     pub(crate) fn emit_local_event(&self, event: ServiceEvent) {
@@ -326,7 +368,7 @@ impl ServiceBusState {
         pm: Option<&ProcessManager>,
         pid: u64,
         connection_id: &str,
-    ) -> Result<bool, ClientError> {
+    ) -> Result<(bool, Vec<(AccessDomainId, ObjectId)>), ClientError> {
         let mut teardown = TeardownActions {
             unmount_provider_handles: Vec::new(),
             events: Vec::new(),
@@ -354,8 +396,10 @@ impl ServiceBusState {
             guard.remove(connection_id)
         };
         let Some(entry) = removed_entry else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
+        let mut dropped_objects = Vec::new();
+        collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
         if let ServiceConnectionState::Userland(u) = &entry.state {
             let provider_initiated = u.provider_pid == pid;
             let reason = if provider_initiated {
@@ -366,20 +410,29 @@ impl ServiceBusState {
             collect_userland_teardown(connection_id, u, provider_initiated, reason, &mut teardown);
         }
         self.apply_teardown_actions(teardown, pm);
-        Ok(true)
+        Ok((true, dropped_objects))
     }
 
-    pub(crate) fn remove_pids(&self, pids: &[u64]) {
-        self.remove_pids_inner(pids, None);
+    pub(crate) fn remove_pids(&self, pids: &[u64]) -> Vec<(AccessDomainId, ObjectId)> {
+        self.remove_pids_inner(pids, None)
     }
 
-    pub(crate) fn remove_pids_with_pm(&self, pids: &[u64], pm: &ProcessManager) {
-        self.remove_pids_inner(pids, Some(pm));
+    pub(crate) fn remove_pids_with_pm(
+        &self,
+        pids: &[u64],
+        pm: &ProcessManager,
+    ) -> Vec<(AccessDomainId, ObjectId)> {
+        self.remove_pids_inner(pids, Some(pm))
     }
 
-    fn remove_pids_inner(&self, pids: &[u64], pm: Option<&ProcessManager>) {
+    fn remove_pids_inner(
+        &self,
+        pids: &[u64],
+        pm: Option<&ProcessManager>,
+    ) -> Vec<(AccessDomainId, ObjectId)> {
+        let mut dropped_objects = Vec::new();
         if pids.is_empty() {
-            return;
+            return dropped_objects;
         }
         if let Ok(mut ready) = self.ready_providers.lock() {
             for pid in pids {
@@ -440,10 +493,17 @@ impl ServiceBusState {
                     }
                     false
                 }
-                _ => !pids.contains(&entry.pid),
+                _ => {
+                    let keep = !pids.contains(&entry.pid);
+                    if !keep {
+                        collect_pubsub_object_subs(&entry.state, &mut dropped_objects);
+                    }
+                    keep
+                }
             });
         }
         self.apply_teardown_actions(teardown, pm);
+        dropped_objects
     }
 
     pub(crate) fn clear(&self) {
@@ -469,14 +529,18 @@ impl ServiceBusState {
         }
     }
 
-    pub(crate) fn prune_for_pid(&self, pid: u64, pm: &ProcessManager) {
+    pub(crate) fn prune_for_pid(
+        &self,
+        pid: u64,
+        pm: &ProcessManager,
+    ) -> Vec<(AccessDomainId, ObjectId)> {
         let Ok(proc_ref) = pm.process(pid) else {
-            self.remove_pids(&[pid]);
-            return;
+            return self.remove_pids(&[pid]);
         };
         let Ok(mut guard) = self.connections.lock() else {
-            return;
+            return Vec::new();
         };
+        let mut dropped_objects = Vec::new();
         for entry in guard.values_mut() {
             if entry.pid != pid {
                 continue;
@@ -496,6 +560,7 @@ impl ServiceBusState {
                             binding.mount_revocation_epoch = new_epoch;
                             true
                         } else {
+                            dropped_objects.push((sub.domain, binding.object));
                             false
                         }
                     }
@@ -503,6 +568,7 @@ impl ServiceBusState {
                 });
             }
         }
+        dropped_objects
     }
 
     pub(crate) fn prune_unmounted_domain_for_pid(
@@ -510,16 +576,16 @@ impl ServiceBusState {
         pid: u64,
         domain: AccessDomainId,
         pm: &ProcessManager,
-    ) {
-        self.prune_for_pid(pid, pm);
+    ) -> Vec<(AccessDomainId, ObjectId)> {
+        let mut dropped_objects = self.prune_for_pid(pid, pm);
         let Ok(proc_ref) = pm.process(pid) else {
-            return;
+            return dropped_objects;
         };
         if proc_ref.has_domain_mount(domain, false) {
-            return;
+            return dropped_objects;
         }
         let Ok(mut guard) = self.connections.lock() else {
-            return;
+            return dropped_objects;
         };
         for entry in guard.values_mut() {
             if entry.pid != pid {
@@ -529,9 +595,16 @@ impl ServiceBusState {
                 if let Some(sub) = watch.as_mut() {
                     sub.domains.remove(&domain);
                 }
-                ephemeral.retain(|sub| sub.domain != domain);
+                ephemeral.retain(|sub| {
+                    let keep = sub.domain != domain;
+                    if !keep && let EphemeralSubScope::ObjectBound { binding, .. } = &sub.scope {
+                        dropped_objects.push((sub.domain, binding.object));
+                    }
+                    keep
+                });
             }
         }
+        dropped_objects
     }
 
     pub(crate) fn dispatch_fabric_event(

@@ -18,10 +18,6 @@ use crate::authority::{DomainControlRecordV1, GrantableRole, Role};
 use crate::error::KernelError;
 use crate::identity::{DeviceIdentity, UserControlRecordV1};
 
-pub const PAIRING_ALPN: &[u8] = b"spacekernel/pairing/1";
-pub const INVITATION_ALPN: &[u8] = b"spacekernel/invitation/1";
-pub const RECOVERY_ALPN: &[u8] = b"spacekernel/recovery/1";
-
 const PURPOSE_PAIRING_OFFER: &[u8] = b"spacekernel/pairing-offer/v1";
 const PURPOSE_PAIRING_JOIN: &[u8] = b"spacekernel/pairing-join/v1";
 const PURPOSE_PAIRING_POLL: &[u8] = b"spacekernel/pairing-poll/v1";

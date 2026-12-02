@@ -1,18 +1,16 @@
 //! Core event-driven Fabric engine (`FabricNode`):
 //! - Durable storage version gate + `FabricKv` boot & crash recovery
-//! - Bidirectional Ed25519 `PeerLink` handshake and stream multiplexing
-//! - Runtime state containers shared across `gossip`, `control_sync`, `sync`, `blob_fetch`,
-//!   `obligations`, `ceremonies`, `drop`, and `facade_impl`.
+//! - Single ALPN (`spacekernel/1`) symmetric bidirectional `PeerSession` pool with per-connection
+//!   mutual Ed25519 handshakes (zero identity oracle on locked/unknown peers)
+//! - Separate concurrency pools (`Ceremony`, `ControlRpc`, `BulkTransfer`, `LongStream`)
+//! - Real-time 3-tier cancellation registry (domain revocation, device retirement, node lock)
+//! - Multi-topic E2EE Gossip registry (`DomainRoot` + `Object(ObjectId)`) with 2s retiring drain
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-#[cfg(target_arch = "wasm32")]
-use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
-#[cfg(target_arch = "wasm32")]
-use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -20,22 +18,24 @@ use bytes::Bytes;
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::{
     AccessDomainId, AlpnId, BlobChunkId, ContentHash, DeviceRef, DomainControlId, Ed25519Signature,
-    EndpointId, FabricKvOp, GcStepOutcome, HalError, HandshakeHello, KernelError, LeaseId,
-    LocalNode, LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, ReconcileIndex, RecordId,
-    STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, WireValue,
+    EndpointId, FabricKvOp, GcStepOutcome, HalError, KernelError, LeaseId, LocalNode,
+    LocalWorkEntry, LocalWorkReason, NodeError, ObjectId, RawConnection, ReconcileIndex, RecordId,
+    STORAGE_VERSION_V1, StorageGateAction, SymmetricKey, TopicId, TopicScope, WireValue,
     encode_storage_version, evaluate_storage_gate, storage_gate_error_to_hal,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use tokio::sync::Semaphore;
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, broadcast};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock, Semaphore, broadcast, watch,
+};
 
 use crate::ceremonies::CeremonyRuntimeState;
-use crate::drop::DropSubsystemState;
+use crate::direct::DirectStreamRegistry;
+use crate::drop::{DropBucketId, DropSubsystemState};
 use crate::facade::FabricEvent;
 pub use crate::obligations::SyncObligationEntry;
 use crate::wire::{
-    ObjectScope, PEER_LINK_ALPN, PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake,
-    ProtocolMismatch, VerifiedFabricPeerLink,
+    CeremonyKindV1, ConnectionPreambleV1, ObjectScope, PeerCaps, PeerLinkReq, PeerLinkResp,
+    PeerLinkServerHandshake, ProtocolMismatch, SPACEKERNEL_ALPN, SessionHandshakeAckV1,
+    StreamOpenHeaderV1, VerifiedFabricPeerLink,
 };
 
 /// Exclusive `FabricKv` bucket partition IDs (prevents numeric collisions across subsystems).
@@ -66,27 +66,48 @@ pub(crate) const DEFAULT_SYNC_PIN_TTL_MS: NonZeroU64 = match NonZeroU64::new(3_6
 pub(crate) const PURPOSE_SYNC_PHASE_SECRET_INFO: &[u8] = b"spacekernel/sync-phase-secret-info/v1";
 pub(crate) const PURPOSE_SYNC_PHASE_SECRET_AAD: &[u8] = b"spacekernel/sync-phase-secret-aad/v1";
 pub(crate) const PURPOSE_SYNC_PIN_ID: &[u8] = b"spacekernel/sync-retention-pin/v1";
-const MAX_CONCURRENT_INBOUND_STREAMS: usize = 256;
-/// Per-peer fair concurrency ceiling for inbound `PeerLink` streams so one noisy peer cannot
-/// monopolize all global `stream_semaphore` permits and starve unrelated Spaces/peers.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_CONCURRENT_INBOUND_STREAMS_PER_PEER: usize = 16;
-#[cfg(not(target_arch = "wasm32"))]
+
+/// Tight pre-classification timeout for Stream #0 preamble/handshake (blocks slowloris attacks).
+pub(crate) const PREAMBLE_TIMEOUT_MS: u64 = 3_000;
+const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
+/// Maximum concurrent pre-classification Stream #0 handshakes.
+const MAX_CONCURRENT_PREAUTH_CONNS: usize = 64;
+/// Dedicated pool for unauthenticated ceremonies (never shares authenticated RPC slots).
 const MAX_CONCURRENT_CEREMONY_STREAMS: usize = 16;
+const MAX_CONCURRENT_CEREMONY_STREAMS_PER_PEER: usize = 2;
+/// Pool for short-lived control/sync/DropPut RPC streams.
+const MAX_CONCURRENT_CONTROL_RPC_STREAMS: usize = 256;
+const MAX_CONCURRENT_CONTROL_RPC_PER_PEER: usize = 16;
+/// Pool for pipelined bulk blob chunk transfer streams.
+const MAX_CONCURRENT_BULK_TRANSFER_STREAMS: usize = 64;
+const MAX_CONCURRENT_BULK_TRANSFER_PER_PEER: usize = 8;
+/// Pool for long-lived multiplexed `DropSubscribe` and `Direct` streams.
+const MAX_CONCURRENT_LONG_STREAMS: usize = 128;
+const MAX_CONCURRENT_LONG_STREAMS_PER_PEER: usize = 8;
+/// Bounded concurrency for jittered `BlobHave` gossip replies (blocks `BlobWant` flood spawn exhaustion).
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_CONCURRENT_DROP_SUBSCRIBES: usize = 64;
+const MAX_CONCURRENT_BLOB_HAVE_REPLIES: usize = 16;
+
 pub(crate) const MAX_CONCURRENT_MESH_SYNCS: usize = 32;
-/// Per-domain fair concurrency ceiling for background mesh syncs so one hot Space cannot
-/// monopolize all global `mesh_sync_semaphore` permits and starve hundreds of other Spaces.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_CONCURRENT_MESH_SYNCS_PER_DOMAIN: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_MESH_BLOB_FETCHES: usize = 8;
-/// Per-domain fair concurrency ceiling for background gossip blob fetches so one hot Space
-/// streaming large files cannot starve other online Spaces.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_CONCURRENT_MESH_BLOB_FETCHES_PER_DOMAIN: usize = 2;
-const STREAM_IO_TIMEOUT_MS: u64 = 15_000;
+
+/// Retiring gossip topic drain window on benign phase rotation (2 seconds).
+pub(crate) const RETIRING_TOPIC_DRAIN_MS: u64 = 2_000;
+/// Hard cap on bootstrap peers passed to `join_topic` for large domains.
+pub(crate) const MAX_GOSSIP_BOOTSTRAP_PEERS: usize = 8;
+/// Hard cap on simultaneously active per-object gossip sub-topics per node.
+pub(crate) const MAX_ACTIVE_OBJECT_SUBTOPICS: usize = 256;
+/// Bounded LRU capacity for untrusted `BlobHave` chunk provider routing hints.
+pub(crate) const MAX_CHUNK_PROVIDER_ENTRIES: usize = 1_024;
+pub(crate) const MAX_PROVIDERS_PER_CHUNK: usize = 4;
+/// Suppression window for duplicate `BlobHave` gossip replies.
+pub(crate) const HAVE_SUPPRESSION_WINDOW_MS: u64 = 3_000;
+
 pub(crate) const MAX_SYNC_RECORDS_PER_ROUND: usize = 256;
 pub(crate) const MAX_SYNC_RECORDS_BYTES: usize = 3 * 1024 * 1024;
 pub(crate) const MAX_RBSR_ROUNDS: usize = 64;
@@ -101,11 +122,11 @@ pub(crate) async fn drive_concurrent_tasks<Item, NextFut, MakeTask>(
     mut make_task: MakeTask,
     max_concurrent: usize,
 ) where
-    NextFut: Future<Output = Option<Item>>,
-    MakeTask: FnMut(Item) -> Pin<Box<dyn Future<Output = ()>>>,
+    NextFut: std::future::Future<Output = Option<Item>>,
+    MakeTask: FnMut(Item) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
 {
-    let mut active: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
-    let mut pending_next: Option<Pin<Box<NextFut>>> = Some(Box::pin(next_item()));
+    let mut active: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>> = Vec::new();
+    let mut pending_next: Option<std::pin::Pin<Box<NextFut>>> = Some(Box::pin(next_item()));
     let mut source_done = false;
 
     std::future::poll_fn(|cx| {
@@ -207,61 +228,461 @@ pub(crate) enum MeshFollowupAction {
         record_id: RecordId,
         chunk_ids: Vec<BlobChunkId>,
     },
+    ReplyBlobHave {
+        domain: AccessDomainId,
+        chunk_ids: Vec<BlobChunkId>,
+        jitter_ms: u64,
+    },
 }
 
-/// Bijective topic registry guaranteeing `by_topic` and `by_domain` never diverge.
+/// Multi-topic gossip registry maintaining `(AccessDomainId, TopicScope) <-> TopicId`,
+/// ref-counted per-object sub-topics, and a 2-second retiring-topic drain window on benign rotation.
 #[derive(Default)]
 pub(crate) struct TopicRegistry {
-    by_domain: BTreeMap<AccessDomainId, (TopicId, DomainControlId, SymmetricKey)>,
-    by_topic: BTreeMap<TopicId, AccessDomainId>,
+    active_by_scope:
+        BTreeMap<(AccessDomainId, TopicScope), (TopicId, DomainControlId, SymmetricKey)>,
+    by_topic: BTreeMap<TopicId, (AccessDomainId, TopicScope, DomainControlId, SymmetricKey)>,
+    retiring: BTreeMap<TopicId, (AccessDomainId, TopicScope, u64)>,
+    object_sub_refcounts: BTreeMap<(AccessDomainId, ObjectId), usize>,
 }
 
 impl TopicRegistry {
-    pub(crate) fn set(
+    /// Registers or rotates `(domain, scope)` to `(topic, phase, key)`.
+    /// When `drain_until_ms` is `Some(deadline)` and a previous topic is displaced, the old topic
+    /// stays decryptable in `retiring` until `deadline` (returns `None`). Otherwise the old topic
+    /// is evicted immediately and returned for immediate `leave_topic`.
+    pub(crate) fn set_scope(
         &mut self,
         domain: AccessDomainId,
+        scope: TopicScope,
         topic: TopicId,
         phase: DomainControlId,
         key: SymmetricKey,
+        drain_until_ms: Option<u64>,
     ) -> Option<TopicId> {
-        let displaced = self.by_domain.get(&domain).map(|(t, _, _)| *t);
+        let displaced = self
+            .active_by_scope
+            .get(&(domain, scope))
+            .map(|(t, _, _)| *t);
+        self.retiring.remove(&topic);
+        self.active_by_scope
+            .insert((domain, scope), (topic, phase, key.clone()));
+        self.by_topic.insert(topic, (domain, scope, phase, key));
+
         if let Some(old_t) = displaced
             && old_t != topic
         {
+            if let Some(deadline) = drain_until_ms {
+                self.retiring.insert(old_t, (domain, scope, deadline));
+                return None;
+            }
+            self.retiring.remove(&old_t);
             self.by_topic.remove(&old_t);
+            return Some(old_t);
         }
-        self.by_domain.insert(domain, (topic, phase, key));
-        self.by_topic.insert(topic, domain);
-        displaced.filter(|&old_t| old_t != topic)
+        None
     }
 
-    pub(crate) fn remove_domain(&mut self, domain: AccessDomainId) -> Option<TopicId> {
-        let (topic, _, _) = self.by_domain.remove(&domain)?;
+    /// Removes ALL active & retiring topics and sub-topic refcounts belonging to `domain` (0ms drain).
+    pub(crate) fn remove_domain_all(&mut self, domain: AccessDomainId) -> Vec<TopicId> {
+        let mut removed = Vec::new();
+        let active_keys: Vec<(AccessDomainId, TopicScope)> = self
+            .active_by_scope
+            .keys()
+            .filter(|(d, _)| *d == domain)
+            .copied()
+            .collect();
+        for key in active_keys {
+            if let Some((t, _, _)) = self.active_by_scope.remove(&key) {
+                self.by_topic.remove(&t);
+                self.retiring.remove(&t);
+                removed.push(t);
+            }
+        }
+        let retiring_topics: Vec<TopicId> = self
+            .retiring
+            .iter()
+            .filter(|(_, (d, _, _))| *d == domain)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in retiring_topics {
+            self.retiring.remove(&t);
+            self.by_topic.remove(&t);
+            removed.push(t);
+        }
+        self.object_sub_refcounts.retain(|(d, _), _| *d != domain);
+        removed
+    }
+
+    pub(crate) fn remove_scope(
+        &mut self,
+        domain: AccessDomainId,
+        scope: TopicScope,
+    ) -> Option<TopicId> {
+        let (topic, _, _) = self.active_by_scope.remove(&(domain, scope))?;
+        self.retiring.remove(&topic);
         self.by_topic.remove(&topic);
         Some(topic)
     }
 
-    pub(crate) fn get_by_domain(
+    pub(crate) fn prune_expired_retiring(&mut self, now_ms: u64) -> Vec<TopicId> {
+        let expired: Vec<TopicId> = self
+            .retiring
+            .iter()
+            .filter(|(_, (_, _, exp))| now_ms >= *exp)
+            .map(|(t, _)| *t)
+            .collect();
+        let mut to_leave = Vec::new();
+        for t in expired {
+            if let Some((dom, scope, _)) = self.retiring.remove(&t) {
+                let is_unreferenced_object = matches!(scope, TopicScope::Object(oid) if !self.object_sub_refcounts.contains_key(&(dom, oid)));
+                let still_active = self
+                    .active_by_scope
+                    .get(&(dom, scope))
+                    .is_some_and(|(cur, _, _)| *cur == t);
+                if still_active && is_unreferenced_object {
+                    self.active_by_scope.remove(&(dom, scope));
+                    self.by_topic.remove(&t);
+                    to_leave.push(t);
+                } else if !still_active {
+                    self.by_topic.remove(&t);
+                    to_leave.push(t);
+                }
+            }
+        }
+        to_leave
+    }
+
+    pub(crate) fn active_object_subtopic_count(&self) -> usize {
+        self.active_by_scope
+            .keys()
+            .filter(|(_, scope)| matches!(scope, TopicScope::Object(_)))
+            .count()
+    }
+
+    pub(crate) fn has_object_subscribers(&self, domain: AccessDomainId, object: ObjectId) -> bool {
+        self.object_sub_refcounts
+            .get(&(domain, object))
+            .is_some_and(|&c| c > 0)
+    }
+
+    pub(crate) fn mark_unreferenced_object_retiring(
+        &mut self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        deadline_ms: u64,
+    ) -> bool {
+        if self.has_object_subscribers(domain, object) {
+            return false;
+        }
+        if let Some((topic, _, _)) = self
+            .active_by_scope
+            .get(&(domain, TopicScope::Object(object)))
+        {
+            self.retiring
+                .insert(*topic, (domain, TopicScope::Object(object), deadline_ms));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn active_object_scopes(&self, domain: AccessDomainId) -> Vec<ObjectId> {
+        self.active_by_scope
+            .keys()
+            .filter_map(|(d, scope)| match scope {
+                TopicScope::Object(oid) if *d == domain => Some(*oid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn inc_object_sub(
+        &mut self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> Result<usize, FabricError> {
+        let already_counted = self.object_sub_refcounts.contains_key(&(domain, object))
+            || self
+                .active_by_scope
+                .contains_key(&(domain, TopicScope::Object(object)));
+        if !already_counted && self.active_object_subtopic_count() >= MAX_ACTIVE_OBJECT_SUBTOPICS {
+            return Err(FabricError::Transport(
+                "active object sub-topic limit reached".into(),
+            ));
+        }
+        if let Some((topic, _, _)) = self
+            .active_by_scope
+            .get(&(domain, TopicScope::Object(object)))
+        {
+            self.retiring.remove(topic);
+        }
+        let count = self
+            .object_sub_refcounts
+            .entry((domain, object))
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        Ok(*count)
+    }
+
+    pub(crate) fn dec_object_sub(&mut self, domain: AccessDomainId, object: ObjectId) -> usize {
+        if let Some(count) = self.object_sub_refcounts.get_mut(&(domain, object)) {
+            *count = count.saturating_sub(1);
+            let rem = *count;
+            if rem == 0 {
+                self.object_sub_refcounts.remove(&(domain, object));
+            }
+            return rem;
+        }
+        0
+    }
+
+    pub(crate) fn get_by_scope(
         &self,
         domain: AccessDomainId,
+        scope: TopicScope,
     ) -> Option<(TopicId, DomainControlId, SymmetricKey)> {
-        self.by_domain.get(&domain).cloned()
+        self.active_by_scope.get(&(domain, scope)).cloned()
     }
 
     pub(crate) fn get_by_topic(
         &self,
         topic: TopicId,
-    ) -> Option<(AccessDomainId, DomainControlId, SymmetricKey)> {
-        let &domain = self.by_topic.get(&topic)?;
-        let (_, phase, key) = self.by_domain.get(&domain)?;
-        Some((domain, *phase, key.clone()))
+    ) -> Option<(AccessDomainId, TopicScope, DomainControlId, SymmetricKey)> {
+        self.by_topic.get(&topic).cloned()
     }
 
     pub(crate) fn clear_returning_topics(&mut self) -> Vec<TopicId> {
-        let topics: Vec<TopicId> = self.by_domain.values().map(|(t, _, _)| *t).collect();
-        self.by_domain.clear();
+        let topics: Vec<TopicId> = self.by_topic.keys().copied().collect();
+        self.active_by_scope.clear();
         self.by_topic.clear();
+        self.retiring.clear();
+        self.object_sub_refcounts.clear();
         topics
+    }
+}
+
+/// Bounded LRU-ish provider hint cache populated from untrusted `GossipFrameV1::BlobHave` frames.
+#[derive(Default)]
+pub(crate) struct ChunkProviderCache {
+    providers: BTreeMap<(AccessDomainId, BlobChunkId), Vec<EndpointId>>,
+    order: VecDeque<(AccessDomainId, BlobChunkId)>,
+}
+
+impl ChunkProviderCache {
+    pub(crate) fn record(&mut self, domain: AccessDomainId, chunk: BlobChunkId, peer: EndpointId) {
+        let key = (domain, chunk);
+        if let Some(list) = self.providers.get_mut(&key) {
+            if !list.contains(&peer) {
+                if list.len() >= MAX_PROVIDERS_PER_CHUNK {
+                    list.remove(0);
+                }
+                list.push(peer);
+            }
+            return;
+        }
+        while self.providers.len() >= MAX_CHUNK_PROVIDER_ENTRIES {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            self.providers.remove(&evict);
+        }
+        self.order.push_back(key);
+        self.providers.insert(key, vec![peer]);
+    }
+
+    pub(crate) fn get(&self, domain: AccessDomainId, chunk: BlobChunkId) -> Vec<EndpointId> {
+        self.providers
+            .get(&(domain, chunk))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn remove_domain(&mut self, domain: AccessDomainId) {
+        self.providers.retain(|(d, _), _| *d != domain);
+        self.order.retain(|(d, _)| *d != domain);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.providers.clear();
+        self.order.clear();
+    }
+}
+
+/// Symmetric authenticated `spacekernel/1` connection session shared across outbound & inbound
+/// multiplexed streams (both endpoints symmetrically call `open_bi` and `accept_bi`).
+pub(crate) struct PeerSession {
+    pub(crate) id: u64,
+    pub(crate) endpoint: EndpointId,
+    pub(crate) verified: VerifiedFabricPeerLink,
+    pub(crate) conn: Arc<dyn RawConnection>,
+}
+
+impl PeerSession {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum InboundPoolKind {
+    Ceremony,
+    ControlRpc,
+    BulkTransfer,
+    LongStream,
+}
+
+impl InboundPoolKind {
+    const fn per_peer_cap(self) -> usize {
+        match self {
+            Self::Ceremony => MAX_CONCURRENT_CEREMONY_STREAMS_PER_PEER,
+            Self::ControlRpc => MAX_CONCURRENT_CONTROL_RPC_PER_PEER,
+            Self::BulkTransfer => MAX_CONCURRENT_BULK_TRANSFER_PER_PEER,
+            Self::LongStream => MAX_CONCURRENT_LONG_STREAMS_PER_PEER,
+        }
+    }
+}
+
+/// RAII guard decrementing per-peer inbound stream concurrency for one `TrafficClass` pool.
+/// Holds only `Weak<FabricNode>` so buffered `DirectStreamHandle`s never create an `Arc` cycle.
+pub(crate) struct InboundPoolPeerGuard {
+    fabric: Weak<FabricNode>,
+    pool: InboundPoolKind,
+    peer: EndpointId,
+}
+
+impl Drop for InboundPoolPeerGuard {
+    fn drop(&mut self) {
+        if let Some(fabric) = self.fabric.upgrade()
+            && let Ok(mut st) = fabric.state.lock()
+            && let Some(count) = st.inbound_streams_per_peer.get_mut(&(self.pool, self.peer))
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                st.inbound_streams_per_peer.remove(&(self.pool, self.peer));
+            }
+        }
+    }
+}
+
+/// Real-time cancellation handle registered for any long-lived domain/device stream.
+struct CancelRegistration {
+    peer: DeviceRef,
+    domains: Vec<AccessDomainId>,
+    object: Option<ObjectId>,
+    peer_requires_write: bool,
+    local_requires_write: bool,
+    tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct StreamCancellationRegistry {
+    next_id: u64,
+    entries: BTreeMap<u64, CancelRegistration>,
+}
+
+struct CancelEntrySnapshot {
+    id: u64,
+    peer: DeviceRef,
+    domains: Vec<AccessDomainId>,
+    object: Option<ObjectId>,
+    peer_requires_write: bool,
+    local_requires_write: bool,
+}
+
+impl StreamCancellationRegistry {
+    fn register(
+        &mut self,
+        peer: DeviceRef,
+        domains: Vec<AccessDomainId>,
+        object: Option<ObjectId>,
+        peer_requires_write: bool,
+        local_requires_write: bool,
+    ) -> (u64, watch::Receiver<bool>) {
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        let (tx, rx) = watch::channel(false);
+        self.entries.insert(
+            id,
+            CancelRegistration {
+                peer,
+                domains,
+                object,
+                peer_requires_write,
+                local_requires_write,
+                tx,
+            },
+        );
+        (id, rx)
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.entries.remove(&id);
+    }
+
+    fn cancel_ids(&self, ids: &[u64]) {
+        for id in ids {
+            if let Some(entry) = self.entries.get(id) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel receiver may already have dropped"
+                )]
+                let _ = entry.tx.send(true);
+            }
+        }
+    }
+
+    fn snapshot_for_domains(
+        &self,
+        affected_domains: &BTreeSet<AccessDomainId>,
+    ) -> Vec<CancelEntrySnapshot> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.domains.iter().any(|d| affected_domains.contains(d)))
+            .map(|(&id, e)| CancelEntrySnapshot {
+                id,
+                peer: e.peer,
+                domains: e.domains.clone(),
+                object: e.object,
+                peer_requires_write: e.peer_requires_write,
+                local_requires_write: e.local_requires_write,
+            })
+            .collect()
+    }
+
+    fn cancel_matching(&self, mut predicate: impl FnMut(&CancelRegistration) -> bool) {
+        for entry in self.entries.values() {
+            if predicate(entry) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel receiver may already have dropped"
+                )]
+                let _ = entry.tx.send(true);
+            }
+        }
+    }
+
+    fn cancel_all(&self) {
+        for entry in self.entries.values() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel receiver may already have dropped"
+            )]
+            let _ = entry.tx.send(true);
+        }
+    }
+}
+
+/// RAII guard removing a stream cancellation entry when its stream terminates.
+pub(crate) struct StreamCancelGuard {
+    registry: Arc<Mutex<StreamCancellationRegistry>>,
+    id: u64,
+}
+
+impl Drop for StreamCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.registry.lock() {
+            reg.remove(self.id);
+        }
     }
 }
 
@@ -309,29 +730,10 @@ impl Drop for InFlightBlobFetchGuard {
     }
 }
 
-/// RAII guard decrementing per-peer inbound stream concurrency even on panic/abort.
-#[cfg(not(target_arch = "wasm32"))]
-struct InFlightInboundPeerGuard {
-    fabric: Arc<FabricNode>,
-    peer: EndpointId,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for InFlightInboundPeerGuard {
-    fn drop(&mut self) {
-        if let Ok(mut st) = self.fabric.state.lock()
-            && let Some(count) = st.inbound_streams_per_peer.get_mut(&self.peer)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                st.inbound_streams_per_peer.remove(&self.peer);
-            }
-        }
-    }
-}
-
+/// One multiplexed custodian Drop subscription stream covering all active parent domains for a
+/// single custodian endpoint.
 pub(crate) struct ActiveDropSubscription {
-    pub(crate) buckets: Vec<crate::drop::DropBucketId>,
+    pub(crate) domain_buckets: BTreeMap<AccessDomainId, Vec<DropBucketId>>,
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) _handle: AbortOnDropHandle<()>,
 }
@@ -350,43 +752,102 @@ pub(crate) struct FabricRuntimeState {
     pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
     pub(crate) topics: TopicRegistry,
     pub(crate) topic_bootstrapped_peers: BTreeMap<TopicId, BTreeSet<EndpointId>>,
+    pub(crate) chunk_providers: ChunkProviderCache,
+    /// Tracks `(window_start_ms, distinct_sender_endpoints)` for `BlobHave` storm suppression.
+    pub(crate) recent_blob_haves: BTreeMap<(AccessDomainId, BlobChunkId), (u64, Vec<EndpointId>)>,
     pub(crate) aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     pub(crate) converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
     pub(crate) last_emitted_digest: BTreeMap<AccessDomainId, EmittedDigestStamp>,
     pub(crate) obligations: BTreeMap<RecordId, SyncObligationEntry>,
     pub(crate) pending_blob_leases: BTreeMap<Vec<BlobChunkId>, Vec<LeaseId>>,
     pub(crate) pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
+    pub(crate) next_session_id: u64,
+    pub(crate) preferred_sessions: BTreeMap<EndpointId, Arc<PeerSession>>,
+    pub(crate) all_sessions: BTreeMap<EndpointId, Vec<Arc<PeerSession>>>,
+    pub(crate) inbound_streams_per_peer: BTreeMap<(InboundPoolKind, EndpointId), usize>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) in_flight_syncs: BTreeSet<(EndpointId, AccessDomainId)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) in_flight_syncs_per_domain: BTreeMap<AccessDomainId, usize>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) in_flight_blob_fetches_per_domain: BTreeMap<AccessDomainId, usize>,
+}
+
+/// RAII guard cancelling all live sessions, streams, and spawned stream child tasks when
+/// `run_stream_accept_loop` is aborted.
+pub(crate) struct AcceptLoopShutdownGuard {
+    session_shutdown_tx: watch::Sender<u64>,
+    stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) inbound_streams_per_peer: BTreeMap<EndpointId, usize>,
+    stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Drop for AcceptLoopShutdownGuard {
+    fn drop(&mut self) {
+        self.session_shutdown_tx
+            .send_modify(|g| *g = g.wrapping_add(1));
+        if let Ok(reg) = self.stream_cancellations.lock() {
+            reg.cancel_all();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut list) = self.stream_task_aborts.lock() {
+            for h in list.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+/// Independent RAII guard aborting spawned mesh followup tasks when `run_mesh_event_loop` stops
+/// without tearing down unrelated active `PeerSession`s.
+pub(crate) struct MeshLoopShutdownGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    mesh_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Drop for MeshLoopShutdownGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut list) = self.mesh_task_aborts.lock() {
+            for h in list.drain(..) {
+                h.abort();
+            }
+        }
+    }
 }
 
 pub struct FabricNode {
+    self_weak: Weak<Self>,
     pub(crate) node: Arc<LocalNode>,
     pub(crate) caps: PeerCaps,
     pub(crate) state: Mutex<FabricRuntimeState>,
     pub(crate) drop: Mutex<DropSubsystemState>,
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
+    pub(crate) direct_listeners: Arc<Mutex<DirectStreamRegistry>>,
+    pub(crate) stream_cancellations: Arc<Mutex<StreamCancellationRegistry>>,
+    session_shutdown_tx: watch::Sender<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    stream_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mesh_task_aborts: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    pub(crate) blob_have_notify: Arc<Notify>,
     pub(crate) domain_control_gates: Mutex<BTreeMap<AccessDomainId, Arc<AsyncRwLock<()>>>>,
+    peer_dial_locks: Mutex<BTreeMap<EndpointId, Arc<AsyncMutex<()>>>>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
-    pub(crate) drop_subscriptions:
-        AsyncMutex<BTreeMap<(EndpointId, AccessDomainId), ActiveDropSubscription>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    stream_semaphore: Arc<Semaphore>,
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Keyed strictly by custodian `EndpointId`: 1 multiplexed DropSubscribe stream per custodian.
+    pub(crate) drop_subscriptions: AsyncMutex<BTreeMap<EndpointId, ActiveDropSubscription>>,
+    preauth_semaphore: Arc<Semaphore>,
     ceremony_semaphore: Arc<Semaphore>,
-    #[cfg(not(target_arch = "wasm32"))]
-    drop_subscribe_semaphore: Arc<Semaphore>,
+    control_rpc_semaphore: Arc<Semaphore>,
+    bulk_transfer_semaphore: Arc<Semaphore>,
+    long_stream_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mesh_sync_semaphore: Arc<Semaphore>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) mesh_blob_semaphore: Arc<Semaphore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) blob_have_semaphore: Arc<Semaphore>,
     pub(crate) events_tx: broadcast::Sender<FabricEvent>,
 }
 
@@ -475,26 +936,38 @@ impl FabricNode {
             }
         }
 
-        let fabric = Arc::new(Self {
+        let (session_shutdown_tx, _) = watch::channel(0u64);
+        let fabric = Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             node,
             caps,
             state: Mutex::new(st),
             drop: Mutex::new(DropSubsystemState::new(caps.storage_class)),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
+            direct_listeners: Arc::new(Mutex::new(DirectStreamRegistry::default())),
+            stream_cancellations: Arc::new(Mutex::new(StreamCancellationRegistry::default())),
+            session_shutdown_tx,
+            #[cfg(not(target_arch = "wasm32"))]
+            stream_task_aborts: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(not(target_arch = "wasm32"))]
+            mesh_task_aborts: Arc::new(Mutex::new(Vec::new())),
+            blob_have_notify: Arc::new(Notify::new()),
             domain_control_gates: Mutex::new(BTreeMap::new()),
+            peer_dial_locks: Mutex::new(BTreeMap::new()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
-            #[cfg(not(target_arch = "wasm32"))]
-            stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_STREAMS)),
-            #[cfg(not(target_arch = "wasm32"))]
+            preauth_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PREAUTH_CONNS)),
             ceremony_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CEREMONY_STREAMS)),
-            #[cfg(not(target_arch = "wasm32"))]
-            drop_subscribe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DROP_SUBSCRIBES)),
+            control_rpc_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_RPC_STREAMS)),
+            bulk_transfer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BULK_TRANSFER_STREAMS)),
+            long_stream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LONG_STREAMS)),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_sync_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_SYNCS)),
             #[cfg(not(target_arch = "wasm32"))]
             mesh_blob_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_MESH_BLOB_FETCHES)),
+            #[cfg(not(target_arch = "wasm32"))]
+            blob_have_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_HAVE_REPLIES)),
             events_tx,
         });
 
@@ -578,8 +1051,6 @@ impl FabricNode {
             .unwrap_or_default()
     }
 
-    /// Returns the per-domain async `RwLock` coordinating local record commits (`read`) with
-    /// local domain control transitions & sealing (`write`) without blocking unrelated Spaces.
     pub(crate) fn domain_control_gate(&self, domain: AccessDomainId) -> Arc<AsyncRwLock<()>> {
         self.domain_control_gates
             .lock()
@@ -590,6 +1061,68 @@ impl FabricNode {
                 )
             })
             .unwrap_or_else(|_| Arc::new(AsyncRwLock::new(())))
+    }
+
+    fn peer_dial_lock(&self, peer: EndpointId) -> Arc<AsyncMutex<()>> {
+        self.peer_dial_locks
+            .lock()
+            .map(|mut map| {
+                Arc::clone(
+                    map.entry(peer)
+                        .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+                )
+            })
+            .unwrap_or_else(|_| Arc::new(AsyncMutex::new(())))
+    }
+
+    pub(crate) fn weak_self(&self) -> Weak<Self> {
+        self.self_weak.clone()
+    }
+
+    pub(crate) fn make_shutdown_guard(&self) -> AcceptLoopShutdownGuard {
+        AcceptLoopShutdownGuard {
+            session_shutdown_tx: self.session_shutdown_tx.clone(),
+            stream_cancellations: Arc::clone(&self.stream_cancellations),
+            #[cfg(not(target_arch = "wasm32"))]
+            stream_task_aborts: Arc::clone(&self.stream_task_aborts),
+        }
+    }
+
+    pub(crate) fn make_mesh_shutdown_guard(&self) -> MeshLoopShutdownGuard {
+        MeshLoopShutdownGuard {
+            #[cfg(not(target_arch = "wasm32"))]
+            mesh_task_aborts: Arc::clone(&self.mesh_task_aborts),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_stream_task(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut list) = self.stream_task_aborts.lock() {
+            if list.len() >= 64 {
+                list.retain(|h| !h.is_finished());
+            }
+            list.push(handle);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_mesh_task(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut list) = self.mesh_task_aborts.lock() {
+            if list.len() >= 64 {
+                list.retain(|h| !h.is_finished());
+            }
+            list.push(handle);
+        }
+    }
+
+    /// Returns `true` strictly when this node is unlocked AND its local device is still active.
+    pub(crate) fn is_local_device_unlocked_and_active(&self) -> bool {
+        let Ok(local_dev) = self.node.local_device() else {
+            return false;
+        };
+        self.node
+            .is_device_active(local_dev.device_ref())
+            .unwrap_or(false)
     }
 
     pub fn local_node(&self) -> &Arc<LocalNode> {
@@ -606,19 +1139,363 @@ impl FabricNode {
         }
     }
 
-    pub(crate) fn record_verified_peer(
+    /// Registers a single-domain stream cancellation handle (optionally bound to an `ObjectId`).
+    pub(crate) fn register_domain_stream_cancel(
         &self,
-        endpoint: EndpointId,
         peer: DeviceRef,
-        caps: PeerCaps,
-    ) {
-        if let Ok(mut st) = self.state.lock() {
-            st.known_peers.insert(endpoint);
-            st.peer_caps.insert(endpoint, (peer, caps));
+        domain: AccessDomainId,
+        object: Option<ObjectId>,
+        peer_requires_write: bool,
+        local_requires_write: bool,
+    ) -> (watch::Receiver<bool>, StreamCancelGuard) {
+        self.register_stream_cancel_inner(
+            peer,
+            vec![domain],
+            object,
+            peer_requires_write,
+            local_requires_write,
+        )
+    }
+
+    /// Registers a multi-domain stream cancellation handle (e.g. multiplexed `DropSubscribe`).
+    pub(crate) fn register_multi_domain_stream_cancel(
+        &self,
+        peer: DeviceRef,
+        domains: Vec<AccessDomainId>,
+    ) -> (watch::Receiver<bool>, StreamCancelGuard) {
+        self.register_stream_cancel_inner(peer, domains, None, false, false)
+    }
+
+    fn register_stream_cancel_inner(
+        &self,
+        peer: DeviceRef,
+        domains: Vec<AccessDomainId>,
+        object: Option<ObjectId>,
+        peer_requires_write: bool,
+        local_requires_write: bool,
+    ) -> (watch::Receiver<bool>, StreamCancelGuard) {
+        let (id, rx) = self
+            .stream_cancellations
+            .lock()
+            .map(|mut reg| {
+                reg.register(
+                    peer,
+                    domains,
+                    object,
+                    peer_requires_write,
+                    local_requires_write,
+                )
+            })
+            .unwrap_or_else(|_| {
+                let (_tx, rx) = watch::channel(false);
+                (0, rx)
+            });
+        (
+            rx,
+            StreamCancelGuard {
+                registry: Arc::clone(&self.stream_cancellations),
+                id,
+            },
+        )
+    }
+
+    /// Unconditionally cancels all active streams touching any domain in `domains`
+    /// (used when forgetting a domain tree locally).
+    pub(crate) fn cancel_streams_for_domains(&self, domains: &BTreeSet<AccessDomainId>) {
+        if let Ok(reg) = self.stream_cancellations.lock() {
+            reg.cancel_matching(|entry| entry.domains.iter().any(|d| domains.contains(d)));
         }
     }
 
-    /// Spawns all portable runtime background tasks (inbound stream acceptance, mesh gossip
+    /// Unified post-control-transition hook: refreshes/leaves gossip topics for `domain` (using
+    /// `benign_drain` for benign rotations vs 0ms drain for revocations) and every managed child
+    /// domain, and executes Tier 1 live stream cancellation across `domain` and its children.
+    pub(crate) async fn post_domain_control_refresh(
+        &self,
+        domain: AccessDomainId,
+        benign_drain: bool,
+    ) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort topic refresh/leave after domain control transition"
+        )]
+        let _ = self
+            .refresh_or_leave_domain_topic_with_drain(domain, benign_drain)
+            .await;
+        if let Ok(all_domains) = self.node.list_domains() {
+            for child in all_domains {
+                if let Ok(Some(st)) = self.node.domain_state(child)
+                    && st.genesis().parent_domain() == Some(domain)
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort managed child topic refresh/leave on parent update"
+                    )]
+                    let _ = self
+                        .refresh_or_leave_domain_topic_with_drain(child, false)
+                        .await;
+                }
+            }
+        }
+        self.enforce_domain_revocation_teardown(domain).await;
+    }
+
+    /// Tier 1 revocation: immediately cancels any active domain-scoped streams (`Direct`,
+    /// `DropSubscribe`) on `domain` (and its managed child domains) where the peer or local user
+    /// no longer holds sufficient domain/object write authorization or a parent revocation barrier
+    /// is active, WITHOUT closing the underlying `PeerSession` so unrelated shared domains stay live.
+    pub(crate) async fn enforce_domain_revocation_teardown(&self, domain: AccessDomainId) {
+        let mut affected_domains = BTreeSet::new();
+        affected_domains.insert(domain);
+        if let Ok(all_domains) = self.node.list_domains() {
+            for d in all_domains {
+                if let Ok(Some(st)) = self.node.domain_state(d)
+                    && st.genesis().parent_domain() == Some(domain)
+                {
+                    affected_domains.insert(d);
+                }
+            }
+        }
+        let snapshot = self
+            .stream_cancellations
+            .lock()
+            .map(|reg| reg.snapshot_for_domains(&affected_domains))
+            .unwrap_or_default();
+        if snapshot.is_empty() {
+            return;
+        }
+        let local_user = self.node.local_user_opt();
+        let mut to_cancel = Vec::new();
+        for CancelEntrySnapshot {
+            id,
+            peer,
+            domains,
+            object,
+            peer_requires_write: peer_req_write,
+            local_requires_write: local_req_write,
+        } in snapshot
+        {
+            let mut revoked = false;
+            for d in domains {
+                if !affected_domains.contains(&d) {
+                    continue;
+                }
+                if self.is_domain_barrier_active(d).unwrap_or(true) {
+                    revoked = true;
+                    break;
+                }
+                let peer_role = self.node.effective_role(d, peer.user).ok().flatten();
+                let peer_denied = match peer_role {
+                    None => true,
+                    Some(role) => {
+                        if peer_req_write {
+                            if !role.can_edit() {
+                                true
+                            } else if let Some(oid) = object {
+                                !self
+                                    .node
+                                    .can_user_edit_object(d, oid, peer.user)
+                                    .await
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if peer_denied {
+                    revoked = true;
+                    break;
+                }
+                let local_denied = match local_user {
+                    None => true,
+                    Some(u) => match self.node.effective_role(d, u).ok().flatten() {
+                        None => true,
+                        Some(role) => {
+                            if local_req_write {
+                                if !role.can_edit() {
+                                    true
+                                } else if let Some(oid) = object {
+                                    !self
+                                        .node
+                                        .can_user_edit_object(d, oid, u)
+                                        .await
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    },
+                };
+                if local_denied {
+                    revoked = true;
+                    break;
+                }
+            }
+            if revoked {
+                to_cancel.push(id);
+            }
+        }
+        if !to_cancel.is_empty()
+            && let Ok(reg) = self.stream_cancellations.lock()
+        {
+            reg.cancel_ids(&to_cancel);
+        }
+    }
+
+    /// Tier 2 / Tier 3 device retirement teardown:
+    /// - If `retired` is the LOCAL device, executes full Tier 3 teardown (0ms gossip leave for all
+    ///   topics, ceremony secret clear, session/stream teardown, and `FabricEvent::LocalRetired`).
+    /// - Otherwise executes Tier 2 remote device teardown (cancels streams, closes sessions, evicts
+    ///   `peer_caps`/`known_peers`/`peer_dial_locks`, and calls `disconnect_endpoint`).
+    pub(crate) async fn enforce_retired_device_teardown(&self, retired: DeviceRef) {
+        let is_local = self
+            .node
+            .local_device()
+            .ok()
+            .is_some_and(|ld| ld.device_ref() == retired);
+        if is_local {
+            self.teardown_local_device_retirement().await;
+            return;
+        }
+        if let Ok(reg) = self.stream_cancellations.lock() {
+            reg.cancel_matching(|entry| entry.peer == retired);
+        }
+        let (sessions_to_close, endpoints_to_disconnect) = if let Ok(mut st) = self.state.lock() {
+            let mut endpoints = BTreeSet::new();
+            let mut sessions = Vec::new();
+            st.peer_caps.retain(|ep, (dev, _)| {
+                if *dev == retired {
+                    endpoints.insert(*ep);
+                    false
+                } else {
+                    true
+                }
+            });
+            let all_eps: Vec<EndpointId> = st.all_sessions.keys().copied().collect();
+            for ep in all_eps {
+                if let Some(list) = st.all_sessions.get_mut(&ep) {
+                    let mut i = 0;
+                    while i < list.len() {
+                        if list[i].verified.peer() == retired {
+                            endpoints.insert(ep);
+                            sessions.push(list.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if list.is_empty() {
+                        st.all_sessions.remove(&ep);
+                    }
+                }
+                if st
+                    .preferred_sessions
+                    .get(&ep)
+                    .is_some_and(|s| s.verified.peer() == retired)
+                {
+                    endpoints.insert(ep);
+                    st.preferred_sessions.remove(&ep);
+                }
+            }
+            for ep in &endpoints {
+                st.known_peers.remove(ep);
+            }
+            (sessions, endpoints)
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
+        if let Ok(mut locks) = self.peer_dial_locks.lock() {
+            for ep in &endpoints_to_disconnect {
+                locks.remove(ep);
+            }
+        }
+        for s in sessions_to_close {
+            s.conn.close().await;
+        }
+        for ep in endpoints_to_disconnect {
+            self.node.raw_net().disconnect_endpoint(ep).await;
+        }
+    }
+
+    /// Full Tier 3 teardown when this local device itself is retired (either locally or remotely).
+    pub(crate) async fn teardown_local_device_retirement(&self) {
+        let topics: Vec<TopicId> = self
+            .state
+            .lock()
+            .map(|mut st| {
+                st.topic_bootstrapped_peers.clear();
+                st.last_emitted_digest.clear();
+                st.topics.clear_returning_topics()
+            })
+            .unwrap_or_default();
+        if let Ok(mut cer) = self.ceremonies.lock() {
+            cer.issued_invitation_secrets.clear();
+            cer.recovery_assist_secrets.clear();
+            cer.approver_pairings.clear();
+            cer.enrollee_pairing = None;
+        }
+        for topic in topics {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort 0ms gossip topic leave on local device retirement"
+            )]
+            let _ = self.node.raw_net().leave_topic(topic).await;
+        }
+        self.teardown_all_sessions().await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no subscribers"
+        )]
+        let _ = self.events_tx.send(FabricEvent::LocalRetired);
+    }
+
+    /// Tier 3 revocation (`lock()` or local device retirement): cancels all streams, aborts all
+    /// Drop subscriptions, clears listeners & peer_caps, closes all sessions, and disconnects all
+    /// transport peers.
+    pub(crate) async fn teardown_all_sessions(&self) {
+        if let Ok(reg) = self.stream_cancellations.lock() {
+            reg.cancel_all();
+        }
+        if let Ok(mut listeners) = self.direct_listeners.lock() {
+            listeners.clear();
+        }
+        {
+            let mut subs = self.drop_subscriptions.lock().await;
+            subs.clear();
+        }
+        let (sessions_to_close, endpoints_to_disconnect) = if let Ok(mut st) = self.state.lock() {
+            let mut endpoints: BTreeSet<EndpointId> = st.all_sessions.keys().copied().collect();
+            endpoints.extend(st.peer_caps.keys().copied());
+            let mut sessions = Vec::new();
+            for list in st.all_sessions.values() {
+                sessions.extend(list.iter().cloned());
+            }
+            st.all_sessions.clear();
+            st.preferred_sessions.clear();
+            st.peer_caps.clear();
+            st.chunk_providers.clear();
+            st.recent_blob_haves.clear();
+            (sessions, endpoints)
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
+        if let Ok(mut locks) = self.peer_dial_locks.lock() {
+            locks.clear();
+        }
+        for s in sessions_to_close {
+            s.conn.close().await;
+        }
+        for ep in endpoints_to_disconnect {
+            self.node.raw_net().disconnect_endpoint(ep).await;
+        }
+    }
+
+    /// Spawns all portable runtime background tasks (inbound connection acceptance, mesh gossip
     /// convergence, and Drop maintenance / custodian subscription reconciliation) across both
     /// native and Web/WASM runtimes. All tasks abort cleanly when their handles are dropped.
     pub fn spawn_background_tasks(self: &Arc<Self>) -> Vec<AbortOnDropHandle<()>> {
@@ -640,17 +1517,14 @@ impl FabricNode {
         Ok(self.node.list_local_works()?)
     }
 
-    pub(crate) async fn recv_frame_timed(
+    pub(crate) async fn recv_frame_timed_ms(
         &self,
         stream: &dyn node_substrate::ByteStream,
+        timeout_ms: u64,
     ) -> Result<Option<Bytes>, FabricError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            match tokio::time::timeout(
-                Duration::from_millis(STREAM_IO_TIMEOUT_MS),
-                stream.recv_frame(),
-            )
-            .await
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), stream.recv_frame()).await
             {
                 Ok(res) => res.map_err(|e| FabricError::Transport(e.to_string())),
                 Err(_) => Err(FabricError::Transport("stream recv timed out".into())),
@@ -661,14 +1535,57 @@ impl FabricNode {
             let env = self.node.env();
             tokio::select! {
                 res = stream.recv_frame() => res.map_err(|e| FabricError::Transport(e.to_string())),
-                () = env.sleep_ms(STREAM_IO_TIMEOUT_MS) => {
+                () = env.sleep_ms(timeout_ms) => {
                     Err(FabricError::Transport("stream recv timed out".into()))
                 }
             }
         }
     }
 
-    /// Spawns background stream-accept and mesh-event loops (native `tokio::spawn`).
+    pub(crate) async fn send_frame_timed_ms(
+        &self,
+        stream: &dyn node_substrate::ByteStream,
+        frame: Bytes,
+        timeout_ms: u64,
+    ) -> Result<(), FabricError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), stream.send_frame(frame))
+                .await
+            {
+                Ok(res) => res.map_err(|e| FabricError::Transport(e.to_string())),
+                Err(_) => Err(FabricError::Transport("stream send timed out".into())),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let env = self.node.env();
+            tokio::select! {
+                res = stream.send_frame(frame) => res.map_err(|e| FabricError::Transport(e.to_string())),
+                () = env.sleep_ms(timeout_ms) => {
+                    Err(FabricError::Transport("stream send timed out".into()))
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn send_frame_timed(
+        &self,
+        stream: &dyn node_substrate::ByteStream,
+        frame: Bytes,
+    ) -> Result<(), FabricError> {
+        self.send_frame_timed_ms(stream, frame, STREAM_IO_TIMEOUT_MS)
+            .await
+    }
+
+    pub(crate) async fn recv_frame_timed(
+        &self,
+        stream: &dyn node_substrate::ByteStream,
+    ) -> Result<Option<Bytes>, FabricError> {
+        self.recv_frame_timed_ms(stream, STREAM_IO_TIMEOUT_MS).await
+    }
+
+    /// Spawns background connection-accept and mesh-event loops (native `tokio::spawn`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn_handlers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
         let fabric_stream = Arc::clone(self);
@@ -684,194 +1601,522 @@ impl FabricNode {
         vec![stream_task, mesh_task]
     }
 
-    /// Portable async loop accepting inbound raw `PeerLink` and ceremony streams.
+    /// Portable async loop accepting inbound `spacekernel/1` connections and classifying Stream #0.
     pub async fn run_stream_accept_loop(self: Arc<Self>) {
+        let _shutdown_guard = self.make_shutdown_guard();
         let net = self.node.raw_net();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            while let Some(inbound) = net.accept_raw_stream().await {
-                let is_ceremony = matches!(
-                    inbound.alpn.as_bytes(),
-                    x if x == node_substrate::PAIRING_ALPN
-                        || x == node_substrate::INVITATION_ALPN
-                        || x == node_substrate::RECOVERY_ALPN
-                );
-                let pool = if is_ceremony {
-                    Arc::clone(&self.ceremony_semaphore)
-                } else {
-                    Arc::clone(&self.stream_semaphore)
-                };
-                let peer_guard = if is_ceremony {
-                    None
-                } else {
-                    let admitted = self
-                        .state
-                        .lock()
-                        .map(|mut st| {
-                            let active = st
-                                .inbound_streams_per_peer
-                                .get(&inbound.peer)
-                                .copied()
-                                .unwrap_or(0);
-                            if active >= MAX_CONCURRENT_INBOUND_STREAMS_PER_PEER {
-                                return false;
-                            }
-                            st.inbound_streams_per_peer
-                                .insert(inbound.peer, active.saturating_add(1));
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !admitted {
-                        inbound.stream.close().await;
-                        continue;
-                    }
-                    Some(InFlightInboundPeerGuard {
-                        fabric: Arc::clone(&self),
-                        peer: inbound.peer,
-                    })
-                };
-                let Ok(permit) = pool.try_acquire_owned() else {
-                    drop(peer_guard);
-                    inbound.stream.close().await;
-                    continue;
-                };
-                let handler = Arc::clone(&self);
-                tokio::spawn(async move {
-                    let _peer_guard = peer_guard;
-                    if let Err(err) = handler.handle_inbound_stream(inbound, Some(permit)).await {
-                        let _ = err;
-                    }
-                });
+        while let Some(conn) = net.accept_connection().await {
+            if conn.alpn().as_bytes() != SPACEKERNEL_ALPN {
+                conn.close().await;
+                continue;
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let handler = Arc::clone(&self);
-            drive_concurrent_tasks(
-                || {
-                    let n = Arc::clone(&net);
-                    async move { n.accept_raw_stream().await }
-                },
-                move |inbound| {
-                    let h = Arc::clone(&handler);
-                    Box::pin(async move {
-                        if let Err(err) = h.handle_inbound_stream(inbound).await {
-                            let _ = err;
-                        }
-                    })
-                },
-                MAX_CONCURRENT_INBOUND_STREAMS,
-            )
-            .await;
+            let Ok(preauth_permit) = Arc::clone(&self.preauth_semaphore).try_acquire_owned() else {
+                conn.close().await;
+                continue;
+            };
+            let fabric = Arc::clone(&self);
+            let task = spawn(async move {
+                let res = fabric.handle_inbound_connection(conn, preauth_permit).await;
+                drop(fabric);
+                if let Ok(Some((weak, shutdown_rx, session))) = res {
+                    Self::run_session_accept_loop(weak, shutdown_rx, session).await;
+                }
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.register_stream_task(task.abort_handle());
+            #[cfg(target_arch = "wasm32")]
+            drop(task);
         }
     }
 
-    async fn handle_inbound_stream(
-        &self,
-        inbound: node_substrate::InboundRawStream,
-        #[cfg(not(target_arch = "wasm32"))] rpc_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<(), FabricError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut rpc_permit = rpc_permit;
-        match inbound.alpn.as_bytes() {
-            x if x == PEER_LINK_ALPN => {}
-            x if x == node_substrate::PAIRING_ALPN => {
-                return self.handle_inbound_pairing_stream(inbound).await;
+    async fn handle_inbound_connection(
+        self: &Arc<Self>,
+        conn: Arc<dyn RawConnection>,
+        preauth_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Option<(Weak<Self>, watch::Receiver<u64>, Arc<PeerSession>)>, FabricError> {
+        let peer_endpoint = conn.peer();
+        let stream0 = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                match tokio::time::timeout(
+                    Duration::from_millis(PREAMBLE_TIMEOUT_MS),
+                    conn.accept_bi(),
+                )
+                .await
+                {
+                    Ok(Some(s)) => s,
+                    _ => {
+                        conn.close().await;
+                        return Ok(None);
+                    }
+                }
             }
-            x if x == node_substrate::INVITATION_ALPN => {
-                return self.handle_inbound_invitation_stream(inbound).await;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let env = self.node.env();
+                tokio::select! {
+                    opt = conn.accept_bi() => match opt {
+                        Some(s) => s,
+                        None => {
+                            conn.close().await;
+                            return Ok(None);
+                        }
+                    },
+                    () = env.sleep_ms(PREAMBLE_TIMEOUT_MS) => {
+                        conn.close().await;
+                        return Ok(None);
+                    }
+                }
             }
-            x if x == node_substrate::RECOVERY_ALPN => {
-                return self.handle_inbound_recovery_stream(inbound).await;
+        };
+
+        let preamble_bytes = match self
+            .recv_frame_timed_ms(stream0.as_ref(), PREAMBLE_TIMEOUT_MS)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) | Err(_) => {
+                stream0.close().await;
+                conn.close().await;
+                return Ok(None);
             }
-            _ => {
-                inbound.stream.close().await;
-                return Ok(());
+        };
+        let Ok(preamble) = ConnectionPreambleV1::from_canonical_bytes(&preamble_bytes) else {
+            stream0.close().await;
+            conn.close().await;
+            return Ok(None);
+        };
+
+        match preamble {
+            ConnectionPreambleV1::Ceremony(kind) => {
+                drop(preauth_permit);
+                let Some((_ceremony_permit, _ceremony_peer_guard)) =
+                    self.try_acquire_inbound_pool(InboundPoolKind::Ceremony, peer_endpoint)
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let res = match kind {
+                    CeremonyKindV1::Pairing => {
+                        self.handle_inbound_pairing_stream(peer_endpoint, stream0)
+                            .await
+                    }
+                    CeremonyKindV1::Invitation => {
+                        self.handle_inbound_invitation_stream(peer_endpoint, stream0)
+                            .await
+                    }
+                    CeremonyKindV1::Recovery => {
+                        self.handle_inbound_recovery_stream(peer_endpoint, stream0)
+                            .await
+                    }
+                };
+                conn.close().await;
+                res.map(|()| None)
+            }
+            ConnectionPreambleV1::Session(client_auth) => {
+                // Identity & version oracle protection: fail closed SILENTLY (0 response bytes)
+                // when the local node is locked/uninitialized/self-retired, the claimed client
+                // device is not a known active device, OR the signed client hello fails Ed25519
+                // verification against `(peer_endpoint, local_endpoint)`.
+                if !self.is_local_device_unlocked_and_active()
+                    || !self
+                        .node
+                        .is_device_active(client_auth.hello.device)
+                        .unwrap_or(false)
+                    || client_auth
+                        .verify_client_hello(peer_endpoint, self.endpoint_id())
+                        .is_err()
+                {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+
+                let Ok(client_caps) = PeerCaps::from_canonical_bytes(client_auth.hello.peer_meta())
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let negotiated_flags = match self
+                    .caps
+                    .protocol_flags
+                    .negotiate(client_caps.protocol_flags)
+                {
+                    Ok(flags) => flags,
+                    Err(mismatch) => {
+                        let frame = PeerLinkServerHandshake::VersionMismatch(mismatch);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort mismatch notice to cryptographically verified active peer"
+                        )]
+                        let _ = self
+                            .send_frame_timed_ms(
+                                stream0.as_ref(),
+                                Bytes::from(frame.to_canonical_bytes()),
+                                PREAMBLE_TIMEOUT_MS,
+                            )
+                            .await;
+                        stream0.close().await;
+                        conn.close().await;
+                        return Err(FabricError::VersionMismatch(mismatch));
+                    }
+                };
+                let Ok((responder, server_auth)) = self.node.respond_handshake(
+                    peer_endpoint,
+                    self.caps.to_canonical_bytes(),
+                    *client_auth,
+                ) else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let server_frame = PeerLinkServerHandshake::Auth(Box::new(server_auth));
+                if self
+                    .send_frame_timed_ms(
+                        stream0.as_ref(),
+                        Bytes::from(server_frame.to_canonical_bytes()),
+                        PREAMBLE_TIMEOUT_MS,
+                    )
+                    .await
+                    .is_err()
+                {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+
+                let client_sig_bytes = match self
+                    .recv_frame_timed_ms(stream0.as_ref(), PREAMBLE_TIMEOUT_MS)
+                    .await
+                {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) | Err(_) => {
+                        stream0.close().await;
+                        conn.close().await;
+                        return Ok(None);
+                    }
+                };
+                let Ok(client_sig) = Ed25519Signature::from_canonical_bytes(&client_sig_bytes)
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                let Ok(verified_raw) = self.node.finish_responder_handshake(responder, &client_sig)
+                else {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                };
+                // Re-check local unlock/active state and peer device activity before sending Ack & registering.
+                if !self.is_local_device_unlocked_and_active()
+                    || !self
+                        .node
+                        .is_device_active(verified_raw.peer())
+                        .unwrap_or(false)
+                {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+                if self
+                    .send_frame_timed_ms(
+                        stream0.as_ref(),
+                        Bytes::from(SessionHandshakeAckV1.to_canonical_bytes()),
+                        PREAMBLE_TIMEOUT_MS,
+                    )
+                    .await
+                    .is_err()
+                {
+                    stream0.close().await;
+                    conn.close().await;
+                    return Ok(None);
+                }
+                stream0.close().await;
+                drop(preauth_permit);
+
+                // Final post-await race guard against concurrent `lock()` or `retire_device`.
+                if !self.is_local_device_unlocked_and_active()
+                    || !self
+                        .node
+                        .is_device_active(verified_raw.peer())
+                        .unwrap_or(false)
+                {
+                    conn.close().await;
+                    return Ok(None);
+                }
+                let verified = VerifiedFabricPeerLink::new(
+                    verified_raw.peer(),
+                    client_caps,
+                    negotiated_flags,
+                    self.caps.max_frame_bytes.min(client_caps.max_frame_bytes),
+                );
+                let session = self.register_session(peer_endpoint, verified, conn);
+                Ok(Some((
+                    self.self_weak.clone(),
+                    self.session_shutdown_tx.subscribe(),
+                    session,
+                )))
             }
         }
-        let Some(hello_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
-            return Ok(());
-        };
-        let client_hello =
-            HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
-        let client_caps =
-            PeerCaps::from_canonical_bytes(client_hello.peer_meta()).map_err(KernelError::from)?;
-        let negotiated_flags = match self
-            .caps
-            .protocol_flags
-            .negotiate(client_caps.protocol_flags)
-        {
-            Ok(flags) => flags,
-            Err(mismatch) => {
-                let frame = PeerLinkServerHandshake::VersionMismatch(mismatch);
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort mismatch notice before closing incompatible peer stream"
-                )]
-                let _ = inbound
-                    .stream
-                    .send_frame(Bytes::from(frame.to_canonical_bytes()))
-                    .await;
-                inbound.stream.close().await;
-                return Err(FabricError::VersionMismatch(mismatch));
+    }
+
+    fn register_session(
+        &self,
+        endpoint: EndpointId,
+        verified: VerifiedFabricPeerLink,
+        conn: Arc<dyn RawConnection>,
+    ) -> Arc<PeerSession> {
+        if let Ok(mut st) = self.state.lock() {
+            st.known_peers.insert(endpoint);
+            st.peer_caps
+                .insert(endpoint, (verified.peer(), verified.caps()));
+            st.next_session_id = st.next_session_id.saturating_add(1);
+            let s = Arc::new(PeerSession {
+                id: st.next_session_id,
+                endpoint,
+                verified,
+                conn,
+            });
+            st.preferred_sessions.insert(endpoint, Arc::clone(&s));
+            let list = st.all_sessions.entry(endpoint).or_default();
+            list.retain(|existing| !existing.is_closed());
+            list.push(Arc::clone(&s));
+            s
+        } else {
+            Arc::new(PeerSession {
+                id: 0,
+                endpoint,
+                verified,
+                conn,
+            })
+        }
+    }
+
+    fn unregister_session(&self, session: &PeerSession) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(list) = st.all_sessions.get_mut(&session.endpoint) {
+                list.retain(|s| s.id != session.id && !s.is_closed());
+                if list.is_empty() {
+                    st.all_sessions.remove(&session.endpoint);
+                }
             }
-        };
-        let (responder, server_auth) = self.node.respond_handshake(
-            inbound.peer,
-            self.caps.to_canonical_bytes(),
-            client_hello,
-        )?;
-        let server_frame = PeerLinkServerHandshake::Auth(Box::new(server_auth));
-        inbound
-            .stream
-            .send_frame(Bytes::from(server_frame.to_canonical_bytes()))
-            .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+            if st
+                .preferred_sessions
+                .get(&session.endpoint)
+                .is_some_and(|s| s.id == session.id)
+            {
+                st.preferred_sessions.remove(&session.endpoint);
+                if let Some(replacement) = st
+                    .all_sessions
+                    .get(&session.endpoint)
+                    .and_then(|list| list.last().cloned())
+                {
+                    st.preferred_sessions.insert(session.endpoint, replacement);
+                }
+            }
+        }
+    }
 
-        let Some(client_sig_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+    fn try_acquire_inbound_pool(
+        self: &Arc<Self>,
+        pool: InboundPoolKind,
+        peer: EndpointId,
+    ) -> Option<(tokio::sync::OwnedSemaphorePermit, InboundPoolPeerGuard)> {
+        let sem = match pool {
+            InboundPoolKind::Ceremony => &self.ceremony_semaphore,
+            InboundPoolKind::ControlRpc => &self.control_rpc_semaphore,
+            InboundPoolKind::BulkTransfer => &self.bulk_transfer_semaphore,
+            InboundPoolKind::LongStream => &self.long_stream_semaphore,
+        };
+        let permit = Arc::clone(sem).try_acquire_owned().ok()?;
+        let admitted = self
+            .state
+            .lock()
+            .map(|mut st| {
+                let active = st
+                    .inbound_streams_per_peer
+                    .get(&(pool, peer))
+                    .copied()
+                    .unwrap_or(0);
+                if active >= pool.per_peer_cap() {
+                    return false;
+                }
+                st.inbound_streams_per_peer
+                    .insert((pool, peer), active.saturating_add(1));
+                true
+            })
+            .unwrap_or(false);
+        if !admitted {
+            drop(permit);
+            return None;
+        }
+        Some((
+            permit,
+            InboundPoolPeerGuard {
+                fabric: Arc::downgrade(self),
+                pool,
+                peer,
+            },
+        ))
+    }
+
+    /// Symmetric accept loop running on BOTH inbound-accepted and outbound-dialed authenticated
+    /// `PeerSession`s. Holds only `Weak<FabricNode>` (zero reference cycle) and exits immediately
+    /// on connection close or accept-loop shutdown.
+    async fn run_session_accept_loop(
+        fabric_weak: Weak<Self>,
+        mut shutdown_rx: watch::Receiver<u64>,
+        session: Arc<PeerSession>,
+    ) {
+        let start_gen = *shutdown_rx.borrow();
+        loop {
+            let stream = tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() != start_gen {
+                        session.conn.close().await;
+                        break;
+                    }
+                    continue;
+                }
+                maybe_stream = session.conn.accept_bi() => {
+                    let Some(stream) = maybe_stream else {
+                        break;
+                    };
+                    stream
+                }
+            };
+            let Some(fabric) = fabric_weak.upgrade() else {
+                stream.close().await;
+                session.conn.close().await;
+                break;
+            };
+            if !fabric.is_local_device_unlocked_and_active()
+                || !fabric
+                    .node
+                    .is_device_active(session.verified.peer())
+                    .unwrap_or(false)
+            {
+                stream.close().await;
+                session.conn.close().await;
+                break;
+            }
+            let sess = Arc::clone(&session);
+            let stream_fabric = Arc::clone(&fabric);
+            let task = spawn(async move {
+                if let Err(err) = stream_fabric.handle_session_stream(sess, stream).await {
+                    let _ = err;
+                }
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            fabric.register_stream_task(task.abort_handle());
+            #[cfg(target_arch = "wasm32")]
+            drop(task);
+        }
+        if let Some(fabric) = fabric_weak.upgrade() {
+            fabric.unregister_session(&session);
+        }
+    }
+
+    async fn handle_session_stream(
+        self: &Arc<Self>,
+        session: Arc<PeerSession>,
+        stream: Box<dyn node_substrate::ByteStream>,
+    ) -> Result<(), FabricError> {
+        let Some(header_bytes) = self
+            .recv_frame_timed_ms(stream.as_ref(), PREAMBLE_TIMEOUT_MS)
+            .await?
+        else {
+            stream.close().await;
             return Ok(());
         };
-        let client_sig =
-            Ed25519Signature::from_canonical_bytes(&client_sig_bytes).map_err(KernelError::from)?;
-        let verified_raw = self
-            .node
-            .finish_responder_handshake(responder, &client_sig)?;
-        let verified = VerifiedFabricPeerLink::new(
-            verified_raw.peer(),
-            client_caps,
-            negotiated_flags,
-            self.caps.max_frame_bytes.min(client_caps.max_frame_bytes),
-        );
-        self.record_verified_peer(inbound.peer, verified.peer(), verified.caps());
+        let Ok(header) = StreamOpenHeaderV1::from_canonical_bytes(&header_bytes) else {
+            stream.close().await;
+            return Ok(());
+        };
+        let peer_device = session.verified.peer();
+        let peer_endpoint = session.endpoint;
 
+        match header {
+            StreamOpenHeaderV1::ControlRpc => {
+                let Some((_permit, _peer_guard)) =
+                    self.try_acquire_inbound_pool(InboundPoolKind::ControlRpc, peer_endpoint)
+                else {
+                    stream.close().await;
+                    return Ok(());
+                };
+                self.serve_rpc_loop(peer_device, &session, stream, false)
+                    .await
+            }
+            StreamOpenHeaderV1::BulkTransfer => {
+                let Some((_permit, _peer_guard)) =
+                    self.try_acquire_inbound_pool(InboundPoolKind::BulkTransfer, peer_endpoint)
+                else {
+                    stream.close().await;
+                    return Ok(());
+                };
+                self.serve_rpc_loop(peer_device, &session, stream, true)
+                    .await
+            }
+            StreamOpenHeaderV1::DropSubscribe { domains } => {
+                let Some((_permit, _peer_guard)) =
+                    self.try_acquire_inbound_pool(InboundPoolKind::LongStream, peer_endpoint)
+                else {
+                    stream.close().await;
+                    return Ok(());
+                };
+                self.handle_drop_subscribe_stream(peer_device, stream, domains)
+                    .await
+            }
+            StreamOpenHeaderV1::Direct(open) => {
+                let Some((permit, peer_guard)) =
+                    self.try_acquire_inbound_pool(InboundPoolKind::LongStream, peer_endpoint)
+                else {
+                    stream.close().await;
+                    return Ok(());
+                };
+                self.handle_inbound_direct_stream(
+                    peer_endpoint,
+                    peer_device,
+                    stream,
+                    open,
+                    Some(permit),
+                    Some(peer_guard),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn serve_rpc_loop(
+        &self,
+        peer: DeviceRef,
+        session: &PeerSession,
+        stream: Box<dyn node_substrate::ByteStream>,
+        bulk_chunks_only: bool,
+    ) -> Result<(), FabricError> {
+        let mut shutdown_rx = self.session_shutdown_tx.subscribe();
+        let start_gen = *shutdown_rx.borrow();
         let mut cached_reconcile: Option<(AccessDomainId, ObjectScope, ReconcileIndex)> = None;
         for _ in 0..MAX_FRAMES_PER_PEER_STREAM {
-            let Some(req_bytes) = self.recv_frame_timed(inbound.stream.as_ref()).await? else {
+            let Some(req_bytes) = (tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() != start_gen {
+                        break;
+                    }
+                    continue;
+                }
+                res = self.recv_frame_timed(stream.as_ref()) => res?,
+            }) else {
                 break;
             };
             let req = PeerLinkReq::from_canonical_bytes(&req_bytes).map_err(KernelError::from)?;
-            if let PeerLinkReq::DropSubscribe {
-                parent_domain,
-                subscriptions,
-            } = req
-            {
-                #[cfg(not(target_arch = "wasm32"))]
-                drop(rpc_permit.take());
-                #[cfg(not(target_arch = "wasm32"))]
-                let Ok(_sub_permit) =
-                    Arc::clone(&self.drop_subscribe_semaphore).try_acquire_owned()
-                else {
-                    inbound.stream.close().await;
-                    return Ok(());
-                };
-                return self
-                    .handle_drop_subscribe_stream(
-                        verified.peer(),
-                        inbound.stream,
-                        parent_domain,
-                        subscriptions,
-                    )
-                    .await;
+            if bulk_chunks_only && !matches!(req, PeerLinkReq::FetchChunks { .. }) {
+                break;
             }
             if matches!(
                 req,
@@ -879,109 +2124,307 @@ impl FabricNode {
             ) {
                 cached_reconcile = None;
             }
-            let resp = self
-                .process_peer_request(verified.peer(), req, &mut cached_reconcile)
-                .await?;
-            let close_after = matches!(resp, PeerLinkResp::Unauthorized)
-                && !self.node.is_device_active(verified.peer())?;
-            inbound
-                .stream
-                .send_frame(Bytes::from(resp.to_canonical_bytes()))
+            let resp = match self
+                .process_peer_request(peer, req, &mut cached_reconcile)
                 .await
-                .map_err(|e| FabricError::Transport(e.to_string()))?;
-            if close_after {
-                break;
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    stream.close().await;
+                    return Err(err);
+                }
+            };
+            let device_retired =
+                matches!(resp, PeerLinkResp::Unauthorized) && !self.node.is_device_active(peer)?;
+            if let Err(err) = self
+                .send_frame_timed(stream.as_ref(), Bytes::from(resp.to_canonical_bytes()))
+                .await
+            {
+                stream.close().await;
+                return Err(err);
+            }
+            if device_retired {
+                stream.close().await;
+                session.conn.close().await;
+                return Ok(());
             }
         }
-        inbound.stream.close().await;
+        stream.close().await;
         Ok(())
     }
 
-    pub(crate) async fn open_authenticated_peer_stream(
+    /// Opens an unauthenticated short-lived ceremony stream on `SPACEKERNEL_ALPN` Stream #0.
+    pub(crate) async fn open_ceremony_stream(
         &self,
         peer: EndpointId,
-    ) -> Result<(VerifiedFabricPeerLink, Box<dyn node_substrate::ByteStream>), FabricError> {
-        let alpn = AlpnId::try_from_bytes(PEER_LINK_ALPN)
+        kind: CeremonyKindV1,
+    ) -> Result<(Arc<dyn RawConnection>, Box<dyn node_substrate::ByteStream>), FabricError> {
+        let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN)
             .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let stream = self
+        let conn = self
             .node
             .raw_net()
-            .open_raw_stream(peer, alpn)
+            .connect(peer, alpn)
             .await
             .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let stream = match conn.open_bi().await {
+            Ok(s) => s,
+            Err(e) => {
+                conn.close().await;
+                return Err(FabricError::Transport(e.to_string()));
+            }
+        };
+        let preamble = ConnectionPreambleV1::Ceremony(kind);
+        if let Err(e) = stream
+            .send_frame(Bytes::from(preamble.to_canonical_bytes()))
+            .await
+        {
+            stream.close().await;
+            conn.close().await;
+            return Err(FabricError::Transport(e.to_string()));
+        }
+        Ok((conn, stream))
+    }
+
+    /// Returns a pooled mutually authenticated `PeerSession` for `peer`, dialing and performing
+    /// ONE connection-level Ed25519 handshake on Stream #0 if none is active.
+    pub(crate) async fn get_or_connect_session(
+        &self,
+        peer: EndpointId,
+    ) -> Result<Arc<PeerSession>, FabricError> {
+        if let Some(existing) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.preferred_sessions.get(&peer).cloned())
+            .filter(|s| !s.is_closed())
+        {
+            return Ok(existing);
+        }
+
+        let dial_lock = self.peer_dial_lock(peer);
+        let _dial_guard = dial_lock.lock().await;
+
+        // Re-check after acquiring the per-peer dial mutex.
+        if let Some(existing) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.preferred_sessions.get(&peer).cloned())
+            .filter(|s| !s.is_closed())
+        {
+            return Ok(existing);
+        }
+
+        let alpn = AlpnId::try_from_bytes(SPACEKERNEL_ALPN)
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let conn = self
+            .node
+            .raw_net()
+            .connect(peer, alpn)
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let stream0 = match conn.open_bi().await {
+            Ok(s) => s,
+            Err(e) => {
+                conn.close().await;
+                return Err(FabricError::Transport(e.to_string()));
+            }
+        };
 
         let (initiator, client_hello) = self
             .node
             .start_handshake(peer, self.caps.to_canonical_bytes())?;
-        stream
-            .send_frame(Bytes::from(client_hello.to_canonical_bytes()))
+        let preamble = ConnectionPreambleV1::Session(Box::new(client_hello));
+        if let Err(e) = stream0
+            .send_frame(Bytes::from(preamble.to_canonical_bytes()))
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let server_auth_bytes = self
-            .recv_frame_timed(stream.as_ref())
-            .await?
-            .ok_or_else(|| FabricError::Transport("handshake closed".into()))?;
+        {
+            stream0.close().await;
+            conn.close().await;
+            return Err(FabricError::Transport(e.to_string()));
+        }
+
+        let server_auth_bytes = match self
+            .recv_frame_timed_ms(stream0.as_ref(), PREAMBLE_TIMEOUT_MS)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(FabricError::Transport("handshake closed".into()));
+            }
+            Err(e) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(e);
+            }
+        };
         let server_auth = match PeerLinkServerHandshake::from_canonical_bytes(&server_auth_bytes)
             .map_err(KernelError::from)?
         {
             PeerLinkServerHandshake::Auth(auth) => auth,
             PeerLinkServerHandshake::VersionMismatch(mismatch) => {
-                stream.close().await;
+                stream0.close().await;
+                conn.close().await;
                 return Err(FabricError::VersionMismatch(mismatch));
             }
         };
-        let (verified, client_sig) = self
+        let (verified, client_sig) = match self
             .node
-            .finish_initiator_handshake(initiator, &server_auth)?;
-        let peer_caps =
-            PeerCaps::from_canonical_bytes(verified.peer_meta()).map_err(KernelError::from)?;
+            .finish_initiator_handshake(initiator, &server_auth)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(e.into());
+            }
+        };
+        let peer_caps = match PeerCaps::from_canonical_bytes(verified.peer_meta()) {
+            Ok(c) => c,
+            Err(e) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(KernelError::from(e).into());
+            }
+        };
         let negotiated_flags = match self.caps.protocol_flags.negotiate(peer_caps.protocol_flags) {
             Ok(flags) => flags,
             Err(mismatch) => {
-                stream.close().await;
+                stream0.close().await;
+                conn.close().await;
                 return Err(FabricError::VersionMismatch(mismatch));
             }
         };
-        stream
-            .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
+        if let Err(e) = self
+            .send_frame_timed_ms(
+                stream0.as_ref(),
+                Bytes::from(client_sig.to_canonical_bytes()),
+                PREAMBLE_TIMEOUT_MS,
+            )
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        {
+            stream0.close().await;
+            conn.close().await;
+            return Err(e);
+        }
+        let ack_bytes = match self
+            .recv_frame_timed_ms(stream0.as_ref(), PREAMBLE_TIMEOUT_MS)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(FabricError::Unauthorized);
+            }
+            Err(e) => {
+                stream0.close().await;
+                conn.close().await;
+                return Err(e);
+            }
+        };
+        if SessionHandshakeAckV1::from_canonical_bytes(&ack_bytes).is_err() {
+            stream0.close().await;
+            conn.close().await;
+            return Err(FabricError::Transport(
+                "invalid session handshake ack".into(),
+            ));
+        }
+        stream0.close().await;
+
+        // Post-await race guard against concurrent `lock()` or `retire_device`.
+        if !self.is_local_device_unlocked_and_active()
+            || !self.node.is_device_active(verified.peer()).unwrap_or(false)
+        {
+            conn.close().await;
+            return Err(FabricError::Unauthorized);
+        }
+
         let verified_link = VerifiedFabricPeerLink::new(
             verified.peer(),
             peer_caps,
             negotiated_flags,
             self.caps.max_frame_bytes.min(peer_caps.max_frame_bytes),
         );
-        self.record_verified_peer(peer, verified_link.peer(), verified_link.caps());
-        Ok((verified_link, stream))
+        let session = self.register_session(peer, verified_link, conn);
+        let weak = self.self_weak.clone();
+        let shutdown_rx = self.session_shutdown_tx.subscribe();
+        let accept_session = Arc::clone(&session);
+        let _accept_task = spawn(async move {
+            Self::run_session_accept_loop(weak, shutdown_rx, accept_session).await;
+        });
+        Ok(session)
     }
 
-    pub(crate) async fn send_peer_request_verified(
+    /// Evicts and closes all pooled sessions for `peer` so the next `get_or_connect_session`
+    /// is guaranteed to dial a fresh connection (handles 2+ simultaneous-dial stale sessions).
+    async fn evict_all_sessions_for_peer(&self, peer: EndpointId) {
+        let stale = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut st| {
+                st.preferred_sessions.remove(&peer);
+                st.all_sessions.remove(&peer).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        for s in stale {
+            s.conn.close().await;
+        }
+    }
+
+    /// Opens a multiplexed bidirectional stream on the pooled `PeerSession` for `peer`, writing
+    /// `header` as the opening frame. Automatically evicts stale sessions and retries fresh dial.
+    pub(crate) async fn open_session_stream(
         &self,
         peer: EndpointId,
-        req: PeerLinkReq,
-    ) -> Result<(VerifiedFabricPeerLink, PeerLinkResp), FabricError> {
-        let (verified, stream) = self.open_authenticated_peer_stream(peer).await?;
-        stream
-            .send_frame(Bytes::from(req.to_canonical_bytes()))
+        header: &StreamOpenHeaderV1,
+    ) -> Result<(VerifiedFabricPeerLink, Box<dyn node_substrate::ByteStream>), FabricError> {
+        let header_bytes = Bytes::from(header.to_canonical_bytes());
+        for attempt in 0..3 {
+            let session = self.get_or_connect_session(peer).await?;
+            match session.conn.open_bi().await {
+                Ok(stream) => {
+                    if self
+                        .send_frame_timed_ms(
+                            stream.as_ref(),
+                            header_bytes.clone(),
+                            PREAMBLE_TIMEOUT_MS,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        return Ok((session.verified, stream));
+                    }
+                    stream.close().await;
+                }
+                Err(e) if attempt == 2 => {
+                    return Err(FabricError::Transport(e.to_string()));
+                }
+                Err(_) => {}
+            }
+            if attempt == 0 {
+                session.conn.close().await;
+                self.unregister_session(&session);
+            } else {
+                // If a backup pooled session was also stale, clear all cached sessions so attempt 2 dials fresh.
+                self.evict_all_sessions_for_peer(peer).await;
+            }
+        }
+        Err(FabricError::Transport(
+            "failed to open session stream after reconnect".into(),
+        ))
+    }
+
+    pub(crate) async fn open_authenticated_peer_stream(
+        &self,
+        peer: EndpointId,
+    ) -> Result<(VerifiedFabricPeerLink, Box<dyn node_substrate::ByteStream>), FabricError> {
+        self.open_session_stream(peer, &StreamOpenHeaderV1::ControlRpc)
             .await
-            .map_err(|e| FabricError::Transport(e.to_string()))?;
-        let resp_bytes = self
-            .recv_frame_timed(stream.as_ref())
-            .await?
-            .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
-        stream.close().await;
-        let resp = PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?;
-        Ok((verified, resp))
-    }
-
-    pub(crate) async fn send_peer_request(
-        &self,
-        peer: EndpointId,
-        req: PeerLinkReq,
-    ) -> Result<PeerLinkResp, FabricError> {
-        let (_, resp) = self.send_peer_request_verified(peer, req).await?;
-        Ok(resp)
     }
 
     pub(crate) async fn stream_rpc(

@@ -679,9 +679,10 @@ pub async fn srv_disconnect(
     connection_id: String,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
-        let (_, pm) = get_node_vfs(node_id)?;
+        let (fabric, pm) = get_node_vfs(node_id)?;
         let service_bus = get_node_service_bus(node_id)?;
-        let _ = service_bus.disconnect_with_pm(Some(&pm), pid, &connection_id)?;
+        let (_, dropped) = service_bus.disconnect_with_pm(Some(&pm), pid, &connection_id)?;
+        super::state::release_ephemeral_object_subs(fabric.as_ref(), dropped).await;
         Ok(())
     })
     .await

@@ -17,6 +17,7 @@
 pub mod blob_fetch;
 pub mod ceremonies;
 pub mod control_sync;
+pub mod direct;
 pub mod drop;
 pub mod engine;
 pub mod facade;
@@ -27,6 +28,8 @@ mod kani_proofs;
 pub mod obligations;
 pub mod sync;
 pub mod wire;
+
+pub use direct::{DirectStreamFilter, DirectStreamHandle, DirectStreamListener, DirectStreamSpec};
 
 pub use drop::{
     CustodianCoverage, DEFAULT_DROP_DISK_FLOOR_BYTES, DEFAULT_DROP_TTL_MS, DropBucketId,
@@ -48,15 +51,20 @@ pub use facade::{
 };
 pub use obligations::SyncObligationEntry;
 pub use wire::{
-    AckCoverageKind, AckScope, DropTtlMs, DurableAckV1, EphemeralChannel, EphemeralClass,
-    EphemeralPayload, EphemeralTarget, FinalizeSyncResponsePayload, GossipFrameV1,
-    MAX_EPHEMERAL_CHANNEL_BYTES, MAX_EPHEMERAL_PAYLOAD_BYTES, ObjectScope, PEER_LINK_ALPN,
-    PeerCaps, PeerLinkReq, PeerLinkResp, PeerLinkServerHandshake, ProtocolFlags, ProtocolMismatch,
-    StorageClass, SyncControlsResponsePayload, VerifiedDurableAck, VerifiedFabricPeerLink,
+    AckCoverageKind, AckScope, CeremonyKindV1, ConnectionPreambleV1, DirectStreamAcceptV1,
+    DirectStreamMode, DirectStreamOpenV1, DropDomainSubscription, DropTtlMs, DurableAckV1,
+    EphemeralChannel, EphemeralClass, EphemeralPayload, EphemeralTarget,
+    FinalizeSyncResponsePayload, GossipFrameV1, MAX_DIRECT_STREAM_FRAME_BYTES,
+    MAX_DROP_BUCKETS_PER_STREAM, MAX_DROP_DOMAINS_PER_STREAM, MAX_EPHEMERAL_CHANNEL_BYTES,
+    MAX_EPHEMERAL_PAYLOAD_BYTES, MAX_GOSSIP_WANT_HAVE_CHUNKS, ObjectScope, PeerCaps, PeerLinkReq,
+    PeerLinkResp, PeerLinkServerHandshake, ProtocolFlags, ProtocolMismatch, SPACEKERNEL_ALPN,
+    SessionHandshakeAckV1, StorageClass, StreamOpenHeaderV1, SyncControlsResponsePayload,
+    VerifiedDurableAck, VerifiedFabricPeerLink,
 };
 
-/// All peer-fabric ALPNs registered on the peripheral network driver by the composition root.
-pub const FABRIC_ALPNS: [&[u8]; 4] = [PEER_LINK_ALPN, PAIRING_ALPN, INVITATION_ALPN, RECOVERY_ALPN];
+/// Single unified peer-fabric ALPN registered on the peripheral network driver by the composition root
+/// (alongside `iroh_gossip::ALPN`, which the network driver registers automatically).
+pub const FABRIC_ALPNS: [&[u8]; 1] = [SPACEKERNEL_ALPN];
 
 // Transparent re-export of pure value types from `node-substrate`.
 pub use node_substrate::{
@@ -70,28 +78,27 @@ pub use node_substrate::{
     DomainInvitationV1, DomainRosterPage, DomainState, DomainStorageAccounting, DomainTopology,
     ENCRYPTED_CARD_ARMOR_PREFIX, Ed25519Signature, Encoder, EncryptedRecoveryCard,
     EncryptedRecoveryCardPreview, EndpointId, GcStepOutcome, GrantAudience, GrantableRole, GroupId,
-    HalError, HistorySealV1, HpkeBox, HpkeKeyPair, HpkePublicKey, INVITATION_ALPN,
-    IdentityProfileId, InlinePayload, InvitationBundleV1, InvitationEntrypoint, InvitationId,
-    JoinGrantLifecycle, JoinGrantSpec, JoinGrantState, KernelError, LeaseId, LocalNode,
-    LocalWorkEntry, LocalWorkReason, MAX_DOMAIN_CONTROL_PARENTS, MAX_HISTORY_SEAL_CHUNKS,
-    MAX_INLINE_RECORD_BYTES, MAX_INLINE_SEAL_RECORDS, MAX_MERGEABLE_PARENTS,
-    MAX_RECOVERY_HINT_BYTES, MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS,
-    MergeableParentCap, NodeError, NodeStorageAccounting, ObjectFlags, ObjectGenesisV1, ObjectId,
-    ObjectLease, ObjectNonce, ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery,
-    OperationId, PAIRING_ALPN, PASSWORD_CARD_TYPE, PairingBundleV1, PairingCeremonyId,
-    PairingOfferV1, PhaseSecret, ProtocolProfileId, RECOVERY_ALPN, RecordBodyV1, RecordContextV1,
-    RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummary, RecordSummaryPage,
-    RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId, RecoveryCardScheme,
-    RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase, RecoveryPublicKey,
-    RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionPin, RetentionPinReceipt,
-    RetentionPinRequest, RetentionRef, Role, RosterPageLimit, RosterPageQuery, RotationContext,
-    STORAGE_VERSION_V1, SchemaVersion, SealChunkCoord, SealChunkCount, SignedRecordV1, SpaceId,
-    StorageEpoch, StorageGateAction, StorageGateError, StorageReclaimReport,
-    StorageVersionDecision, SubkeyClaimV1, SubkeyId, TipsPageLimit, TipsQuery, TopicId, TypeId,
-    USER_CONTROL_GENESIS_PREV_HASH, UserControlOp, UserControlRecordV1, UserControlSigner,
-    UserDeviceStatus, UserDeviceSummary, UserId, UserIdentity, WireValue, WritePolicy,
-    check_storage_version, decode_storage_version, derive_content_hash, derive_history_seal_root,
-    derive_parents_digest, encode_storage_version, evaluate_numeric_storage_gate,
-    evaluate_storage_gate, open_pairing_bootstrap, seal_pairing_bootstrap,
-    storage_gate_error_to_hal,
+    HalError, HistorySealV1, HpkeBox, HpkeKeyPair, HpkePublicKey, IdentityProfileId, InlinePayload,
+    InvitationBundleV1, InvitationEntrypoint, InvitationId, JoinGrantLifecycle, JoinGrantSpec,
+    JoinGrantState, KernelError, LeaseId, LocalNode, LocalWorkEntry, LocalWorkReason,
+    MAX_DOMAIN_CONTROL_PARENTS, MAX_HISTORY_SEAL_CHUNKS, MAX_INLINE_RECORD_BYTES,
+    MAX_INLINE_SEAL_RECORDS, MAX_MERGEABLE_PARENTS, MAX_RECOVERY_HINT_BYTES,
+    MAX_RETAINED_REFS_PER_RECORD, MIN_RECOVERY_PASSWORD_CHARS, MergeableParentCap, NodeError,
+    NodeStorageAccounting, ObjectFlags, ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce,
+    ObjectRecordCursor, ObjectRecordPageLimit, ObjectRecordQuery, OperationId, PASSWORD_CARD_TYPE,
+    PairingBundleV1, PairingCeremonyId, PairingOfferV1, PhaseSecret, ProtocolProfileId,
+    RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummary,
+    RecordSummaryPage, RecoveryAssistBundleV1, RecoveryCard, RecoveryCardBytes, RecoveryCardId,
+    RecoveryCardScheme, RecoveryError, RecoveryHint, RecoveryMaterialBinding, RecoveryPhrase,
+    RecoveryPublicKey, RecoveryWireReq, RecoveryWireResp, RecoveryWords, RefScope, RetentionPin,
+    RetentionPinReceipt, RetentionPinRequest, RetentionRef, Role, RosterPageLimit, RosterPageQuery,
+    RotationContext, STORAGE_VERSION_V1, SchemaVersion, SealChunkCoord, SealChunkCount,
+    SignedRecordV1, SpaceId, StorageEpoch, StorageGateAction, StorageGateError,
+    StorageReclaimReport, StorageVersionDecision, SubkeyClaimV1, SubkeyId, TipsPageLimit,
+    TipsQuery, TopicId, TopicScope, TypeId, USER_CONTROL_GENESIS_PREV_HASH, UserControlOp,
+    UserControlRecordV1, UserControlSigner, UserDeviceStatus, UserDeviceSummary, UserId,
+    UserIdentity, WireValue, WritePolicy, check_storage_version, decode_storage_version,
+    derive_content_hash, derive_history_seal_root, derive_parents_digest, derive_scoped_topic_keys,
+    encode_storage_version, evaluate_numeric_storage_gate, evaluate_storage_gate,
+    open_pairing_bootstrap, seal_pairing_bootstrap, storage_gate_error_to_hal,
 };

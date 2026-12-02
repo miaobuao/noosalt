@@ -245,7 +245,7 @@ impl WireValue for DropStreamFrame {
             (0, 4) => {
                 let custodian_boot_epoch =
                     NonZeroU64::new(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)?;
-                let n = decoder.bounded_array_len_max(256)?;
+                let n = decoder.bounded_array_len_max(crate::wire::MAX_DROP_BUCKETS_PER_STREAM)?;
                 let mut watermarks = Vec::new();
                 for _ in 0..n {
                     watermarks.push(DropBucketWatermark::decode(decoder)?);

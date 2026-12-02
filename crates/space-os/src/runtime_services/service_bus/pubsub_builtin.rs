@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use peer_fabric::{
     AccessDomainId, BaseWritePolicy, EphemeralChannel, EphemeralClass, EphemeralPayload,
-    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, WritePolicy,
+    EphemeralPublishRequest, EphemeralTarget, FabricDataPlane, TopicScope, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -296,47 +296,154 @@ pub(super) async fn handle_pubsub_call(
                     (d, EphemeralSubScope::DomainWide, None)
                 }
             };
-            let mut guard = service_bus
-                .connections
-                .lock()
-                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-            let entry = guard.get_mut(&conn.connection_id).ok_or_else(|| {
-                ClientError::not_found(format!(
-                    "unknown service connection '{}'",
-                    conn.connection_id
-                ))
-            })?;
-            let ServiceConnectionState::Pubsub {
-                ephemeral: list, ..
-            } = &mut entry.state
-            else {
-                return Err(ClientError::internal(
-                    "non-pubsub connection dispatched to pubsub",
-                ));
+            let maybe_object = match &scope {
+                EphemeralSubScope::ObjectBound { binding, .. } => Some(binding.object),
+                EphemeralSubScope::DomainWide => None,
             };
-            list.retain(|s| {
-                let same_scope = match (&s.scope, &scope) {
-                    (EphemeralSubScope::DomainWide, EphemeralSubScope::DomainWide) => true,
-                    (
-                        EphemeralSubScope::ObjectBound { path: a, .. },
-                        EphemeralSubScope::ObjectBound { path: b, .. },
-                    ) => a == b,
-                    _ => false,
+            // Pre-check connection existence and capacity BEFORE subscribing on fabric so errors
+            // never mutate local subscription state or leak fabric object sub-topic refcounts.
+            {
+                let guard = service_bus
+                    .connections
+                    .lock()
+                    .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                let entry = guard.get(&conn.connection_id).ok_or_else(|| {
+                    ClientError::not_found(format!(
+                        "unknown service connection '{}'",
+                        conn.connection_id
+                    ))
+                })?;
+                let ServiceConnectionState::Pubsub {
+                    ephemeral: list, ..
+                } = &entry.state
+                else {
+                    return Err(ClientError::internal(
+                        "non-pubsub connection dispatched to pubsub",
+                    ));
                 };
-                !(s.domain == domain && s.channel == channel && same_scope)
-            });
-            if list.len() >= MAX_SUBS_PER_CONN {
-                return Err(ClientError::new(
-                    ClientErrorCode::Conflict,
-                    "too many ephemeral subscriptions on connection",
-                ));
+                let already_present = list.iter().any(|s| {
+                    let same_scope = match (&s.scope, &scope) {
+                        (EphemeralSubScope::DomainWide, EphemeralSubScope::DomainWide) => true,
+                        (
+                            EphemeralSubScope::ObjectBound { path: a, .. },
+                            EphemeralSubScope::ObjectBound { path: b, .. },
+                        ) => a == b,
+                        _ => false,
+                    };
+                    s.domain == domain && s.channel == channel && same_scope
+                });
+                if !already_present && list.len() >= MAX_SUBS_PER_CONN {
+                    return Err(ClientError::new(
+                        ClientErrorCode::Conflict,
+                        "too many ephemeral subscriptions on connection",
+                    ));
+                }
             }
+            if let Some(oid) = maybe_object {
+                fabric
+                    .subscribe_ephemeral(domain, TopicScope::Object(oid))
+                    .await
+                    .map_err(|e| ClientError::from_fabric("pubsub.subscribe", &e))?;
+            }
+            let commit_result: Result<Vec<(AccessDomainId, peer_fabric::ObjectId)>, ClientError> = {
+                let mut guard = service_bus
+                    .connections
+                    .lock()
+                    .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                if let Some(entry) = guard.get_mut(&conn.connection_id) {
+                    if let ServiceConnectionState::Pubsub {
+                        ephemeral: list, ..
+                    } = &mut entry.state
+                    {
+                        let mut replaced = Vec::new();
+                        let will_drop = list
+                            .iter()
+                            .filter(|s| {
+                                let same_scope = match (&s.scope, &scope) {
+                                    (
+                                        EphemeralSubScope::DomainWide,
+                                        EphemeralSubScope::DomainWide,
+                                    ) => true,
+                                    (
+                                        EphemeralSubScope::ObjectBound { path: a, .. },
+                                        EphemeralSubScope::ObjectBound { path: b, .. },
+                                    ) => a == b,
+                                    _ => false,
+                                };
+                                s.domain == domain && s.channel == channel && same_scope
+                            })
+                            .count();
+                        if list.len().saturating_sub(will_drop) >= MAX_SUBS_PER_CONN {
+                            Err(ClientError::new(
+                                ClientErrorCode::Conflict,
+                                "too many ephemeral subscriptions on connection",
+                            ))
+                        } else {
+                            list.retain(|s| {
+                                let same_scope = match (&s.scope, &scope) {
+                                    (
+                                        EphemeralSubScope::DomainWide,
+                                        EphemeralSubScope::DomainWide,
+                                    ) => true,
+                                    (
+                                        EphemeralSubScope::ObjectBound { path: a, .. },
+                                        EphemeralSubScope::ObjectBound { path: b, .. },
+                                    ) => a == b,
+                                    _ => false,
+                                };
+                                let drop_existing =
+                                    s.domain == domain && s.channel == channel && same_scope;
+                                if drop_existing
+                                    && let EphemeralSubScope::ObjectBound { binding, .. } = &s.scope
+                                {
+                                    replaced.push((s.domain, binding.object));
+                                }
+                                !drop_existing
+                            });
+                            list.push(EphemeralSubscription {
+                                domain,
+                                channel: channel.clone(),
+                                scope,
+                            });
+                            Ok(replaced)
+                        }
+                    } else {
+                        Err(ClientError::internal(
+                            "non-pubsub connection dispatched to pubsub",
+                        ))
+                    }
+                } else {
+                    Err(ClientError::not_found(format!(
+                        "unknown service connection '{}'",
+                        conn.connection_id
+                    )))
+                }
+            };
+            let replaced_objects = match commit_result {
+                Ok(replaced) => replaced,
+                Err(err) => {
+                    if let Some(oid) = maybe_object {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback fabric refcount when local subscription commit fails"
+                        )]
+                        let _ = fabric
+                            .unsubscribe_ephemeral(domain, TopicScope::Object(oid))
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
             let channel_name = channel.as_str().to_owned();
-            list.push(EphemeralSubscription {
-                domain,
-                channel,
-                scope,
-            });
+            for (old_dom, old_oid) in replaced_objects {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort refcount release for displaced ephemeral subscription"
+                )]
+                let _ = fabric
+                    .unsubscribe_ephemeral(old_dom, TopicScope::Object(old_oid))
+                    .await;
+            }
             ok_typed(&SubscribedWire {
                 domain_hex: DomainHex(domain),
                 channel: channel_name,
@@ -346,25 +453,43 @@ pub(super) async fn handle_pubsub_call(
         "unsubscribe" => {
             let p: PubsubUnsubscribeParams = decode_params(params_json)?;
             let domain = p.domain_hex.map(DomainHex::into_inner);
-            let mut guard = service_bus
-                .connections
-                .lock()
-                .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
-            let removed = if let Some(entry) = guard.get_mut(&conn.connection_id)
-                && let ServiceConnectionState::Pubsub {
-                    ephemeral: list, ..
-                } = &mut entry.state
-            {
-                let before = list.len();
-                list.retain(|s| {
-                    let chan_match = p.channel.as_deref().is_none_or(|c| s.channel.as_str() == c);
-                    let dom_match = domain.is_none_or(|d| s.domain == d);
-                    !(chan_match && dom_match)
-                });
-                before.saturating_sub(list.len())
-            } else {
-                0
+            let (removed, removed_objects) = {
+                let mut guard = service_bus
+                    .connections
+                    .lock()
+                    .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+                if let Some(entry) = guard.get_mut(&conn.connection_id)
+                    && let ServiceConnectionState::Pubsub {
+                        ephemeral: list, ..
+                    } = &mut entry.state
+                {
+                    let before = list.len();
+                    let mut dropped_objs = Vec::new();
+                    list.retain(|s| {
+                        let chan_match =
+                            p.channel.as_deref().is_none_or(|c| s.channel.as_str() == c);
+                        let dom_match = domain.is_none_or(|d| s.domain == d);
+                        let drop_it = chan_match && dom_match;
+                        if drop_it && let EphemeralSubScope::ObjectBound { binding, .. } = &s.scope
+                        {
+                            dropped_objs.push((s.domain, binding.object));
+                        }
+                        !drop_it
+                    });
+                    (before.saturating_sub(list.len()), dropped_objs)
+                } else {
+                    (0, Vec::new())
+                }
             };
+            for (d, oid) in removed_objects {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort refcount release for unsubscribed object topic"
+                )]
+                let _ = fabric
+                    .unsubscribe_ephemeral(d, TopicScope::Object(oid))
+                    .await;
+            }
             ok_typed(&RemovedCountWire { removed })
         }
         "publish" => {

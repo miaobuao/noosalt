@@ -34,7 +34,7 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipReceiver, GossipSender, JoinOptions};
 use n0_future::task::{AbortOnDropHandle, spawn};
 use node_substrate::hal::{
-    AlpnId, ByteStream, EndpointId, HalError, HalFuture, InboundRawStream, MeshEvent, RawNetPort,
+    AlpnId, ByteStream, EndpointId, HalError, HalFuture, MeshEvent, RawConnection, RawNetPort,
     TopicId,
 };
 pub use relay_config::{
@@ -70,7 +70,9 @@ const DNS_SSRF_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(target_arch = "wasm32"))]
 /// Bounded concurrency for background DNS SSRF checks on untrusted peer relay URL hints.
 const MAX_CONCURRENT_DNS_CHECKS: usize = 16;
-/// Bounded channel capacity for inbound raw streams.
+/// Maximum concurrent inbound bidirectional streams accepted on a single QUIC connection.
+const MAX_CONCURRENT_STREAMS_PER_CONN: usize = 128;
+/// Bounded channel capacity for accepted inbound connections.
 const CHANNEL_CAPACITY: usize = 512;
 /// Bounded shared channel capacity for mesh events across all joined topics.
 const MESH_CHANNEL_CAPACITY: usize = 2048;
@@ -249,7 +251,7 @@ enum InboundPool {
 
 struct RunningDriverState {
     topics: BTreeMap<TopicId, ActiveTopic>,
-    outbound_conns: BTreeMap<(EndpointId, AlpnId), Connection>,
+    outbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     gossip_inbound_conns: BTreeMap<EndpointId, Vec<Connection>>,
     mesh_tx: mpsc::Sender<QueuedMeshEvent>,
@@ -284,7 +286,7 @@ pub struct IrohNetDriver {
     state: Arc<Mutex<DriverState>>,
     topic_gate: AsyncMutex<()>,
     mesh_rx: AsyncMutex<mpsc::Receiver<QueuedMeshEvent>>,
-    inbound_rx: AsyncMutex<mpsc::Receiver<InboundRawStream>>,
+    inbound_rx: AsyncMutex<mpsc::Receiver<Arc<dyn RawConnection>>>,
     #[cfg(not(target_arch = "wasm32"))]
     dns_check_sem: Arc<Semaphore>,
     _accept_task: AbortOnDropHandle<()>,
@@ -409,7 +411,7 @@ impl IrohNetDriver {
         self.endpoint.addr()
     }
 
-    /// Registers a remote peer's [`EndpointAddr`] in local `MemoryLookup` so `open_raw_stream`
+    /// Registers a remote peer's [`EndpointAddr`] in local `MemoryLookup` so `connect`
     /// and `join_topic` can dial it directly without external relay/DNS lookup.
     pub fn add_peer_addr(&self, addr: EndpointAddr) {
         self.memory_lookup.add_endpoint_info(addr);
@@ -434,8 +436,10 @@ impl IrohNetDriver {
             // Dropping `running.mesh_tx` plus `running.topics` causes `next_mesh_event()` to yield `None`.
             drop(running.mesh_tx);
             drop(running.topics);
-            for conn in running.outbound_conns.into_values() {
-                conn.close(VarInt::from_u32(0), b"driver-shutdown");
+            for list in running.outbound_conns.into_values() {
+                for conn in list {
+                    conn.close(VarInt::from_u32(0), b"driver-shutdown");
+                }
             }
             for list in running.inbound_conns.into_values() {
                 for conn in list {
@@ -456,32 +460,19 @@ impl IrohNetDriver {
         self.endpoint.close().await;
     }
 
-    async fn get_or_connect(
+    async fn dial_connection(
         &self,
         peer: EndpointId,
-        alpn: &AlpnId,
-    ) -> Result<Connection, HalError> {
-        let cached = {
-            let mut guard = self
+        alpn: AlpnId,
+    ) -> Result<Arc<dyn RawConnection>, HalError> {
+        {
+            let guard = self
                 .state
                 .lock()
                 .map_err(|_| HalError::Net("driver state lock poisoned".into()))?;
-            let DriverState::Running(running) = &mut *guard else {
+            if !matches!(&*guard, DriverState::Running(_)) {
                 return Err(HalError::Closed);
-            };
-            // Check only the target entry on the hot lookup path (O(log C) instead of O(C) retain).
-            let key = (peer, alpn.clone());
-            match running.outbound_conns.get(&key) {
-                Some(conn) if conn.close_reason().is_none() => Some(conn.clone()),
-                Some(_) => {
-                    running.outbound_conns.remove(&key);
-                    None
-                }
-                None => None,
             }
-        };
-        if let Some(conn) = cached {
-            return Ok(conn);
         }
 
         let remote_key = PublicKey::from_bytes(peer.as_bytes())
@@ -495,7 +486,8 @@ impl IrohNetDriver {
             }
         };
 
-        let displaced = {
+        let stable_id = conn.stable_id();
+        {
             let mut guard = self
                 .state
                 .lock()
@@ -504,21 +496,24 @@ impl IrohNetDriver {
                 conn.close(VarInt::from_u32(0), b"driver-closed");
                 return Err(HalError::Closed);
             };
-            if running.outbound_conns.len() >= 64 {
-                running
-                    .outbound_conns
-                    .retain(|_, c| c.close_reason().is_none());
-            }
-            running
-                .outbound_conns
-                .insert((peer, alpn.clone()), conn.clone())
-        };
-        if let Some(old) = displaced
-            && old.stable_id() != conn.stable_id()
-        {
-            old.close(VarInt::from_u32(0), b"outbound-replaced");
+            let list = running.outbound_conns.entry(peer).or_default();
+            list.retain(|c| c.close_reason().is_none());
+            list.push(conn.clone());
         }
-        Ok(conn)
+        let guard = OutboundConnGuard {
+            state: Arc::clone(&self.state),
+            peer,
+            stable_id,
+        };
+        Ok(Arc::new(IrohRawConnection {
+            conn,
+            peer,
+            alpn,
+            stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN)),
+            _outbound_guard: Some(guard),
+            _inbound_guard: None,
+            _inbound_slot_permit: None,
+        }))
     }
 }
 
@@ -762,49 +757,15 @@ impl RawNetPort for IrohNetDriver {
         })
     }
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
-        Box::pin(async move {
-            let conn = self.get_or_connect(peer, &alpn).await?;
-            let failed_id = conn.stable_id();
-            let first_bi = tokio::select! {
-                res = conn.open_bi() => Some(res),
-                () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => None,
-            };
-            match first_bi {
-                Some(Ok((send, recv))) => {
-                    Ok(Box::new(IrohByteStream::new(send, recv)) as Box<dyn ByteStream>)
-                }
-                _ => {
-                    // Evict ONLY if the cached entry is still this exact failed connection (`stable_id`).
-                    if let Ok(mut guard) = self.state.lock()
-                        && let DriverState::Running(running) = &mut *guard
-                        && running
-                            .outbound_conns
-                            .get(&(peer, alpn.clone()))
-                            .is_some_and(|c| c.stable_id() == failed_id)
-                    {
-                        running.outbound_conns.remove(&(peer, alpn.clone()));
-                    }
-                    let fresh = self.get_or_connect(peer, &alpn).await?;
-                    let (send, recv) = tokio::select! {
-                        res = fresh.open_bi() => {
-                            res.map_err(|e| HalError::Net(format!("iroh open_bi: {e}")))?
-                        }
-                        () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => {
-                            return Err(HalError::Net("iroh open_bi timed out".into()));
-                        }
-                    };
-                    Ok(Box::new(IrohByteStream::new(send, recv)) as Box<dyn ByteStream>)
-                }
-            }
-        })
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>> {
+        Box::pin(async move { self.dial_connection(peer, alpn).await })
     }
 
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>> {
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>> {
         Box::pin(async move {
             let mut rx = self.inbound_rx.lock().await;
             rx.recv().await
@@ -821,16 +782,8 @@ impl RawNetPort for IrohNetDriver {
                     return;
                 };
                 let mut list = Vec::new();
-                let keys: Vec<(EndpointId, AlpnId)> = running
-                    .outbound_conns
-                    .keys()
-                    .filter(|(p, _)| *p == peer)
-                    .cloned()
-                    .collect();
-                for k in keys {
-                    if let Some(c) = running.outbound_conns.remove(&k) {
-                        list.push(c);
-                    }
+                if let Some(out_list) = running.outbound_conns.remove(&peer) {
+                    list.extend(out_list);
                 }
                 if let Some(in_list) = running.inbound_conns.remove(&peer) {
                     list.extend(in_list);
@@ -913,6 +866,95 @@ fn spawn_topic_forwarder(
     }))
 }
 
+struct OutboundConnGuard {
+    state: Arc<Mutex<DriverState>>,
+    peer: EndpointId,
+    stable_id: usize,
+}
+
+impl Drop for OutboundConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock()
+            && let DriverState::Running(running) = &mut *guard
+            && let Some(list) = running.outbound_conns.get_mut(&self.peer)
+        {
+            list.retain(|c| c.stable_id() != self.stable_id && c.close_reason().is_none());
+            if list.is_empty() {
+                running.outbound_conns.remove(&self.peer);
+            }
+        }
+    }
+}
+
+struct IrohRawConnection {
+    conn: Connection,
+    peer: EndpointId,
+    alpn: AlpnId,
+    stream_sem: Arc<Semaphore>,
+    _outbound_guard: Option<OutboundConnGuard>,
+    _inbound_guard: Option<InboundConnGuard>,
+    _inbound_slot_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl RawConnection for IrohRawConnection {
+    fn peer(&self) -> EndpointId {
+        self.peer
+    }
+
+    fn alpn(&self) -> &AlpnId {
+        &self.alpn
+    }
+
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>> {
+        Box::pin(async move {
+            let (send, recv) = tokio::select! {
+                res = self.conn.open_bi() => {
+                    res.map_err(|e| HalError::Net(format!("iroh open_bi: {e}")))?
+                }
+                () = n0_future::time::sleep(OUTBOUND_CONNECT_TIMEOUT) => {
+                    return Err(HalError::Net("iroh open_bi timed out".into()));
+                }
+            };
+            Ok(Box::new(IrohByteStream::new(send, recv)) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>> {
+        Box::pin(async move {
+            while let Ok((mut send, mut recv)) = self.conn.accept_bi().await {
+                let Ok(stream_permit) = Arc::clone(&self.stream_sem).try_acquire_owned() else {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reset when per-connection stream cap is saturated"
+                    )]
+                    let _ = send.reset(VarInt::from_u32(0));
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort stop when per-connection stream cap is saturated"
+                    )]
+                    let _ = recv.stop(VarInt::from_u32(0));
+                    continue;
+                };
+                return Some(
+                    Box::new(IrohByteStream::with_permit(send, recv, stream_permit))
+                        as Box<dyn ByteStream>,
+                );
+            }
+            None
+        })
+    }
+
+    fn close(&self) -> HalFuture<'_, ()> {
+        Box::pin(async move {
+            self.conn.close(VarInt::from_u32(0), b"connection-closed");
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+}
+
 struct InboundConnGuard {
     state: Arc<Mutex<DriverState>>,
     peer: EndpointId,
@@ -940,7 +982,7 @@ async fn run_accept_loop(
     endpoint: Endpoint,
     gossip: Gossip,
     state: Arc<Mutex<DriverState>>,
-    inbound_tx: mpsc::Sender<InboundRawStream>,
+    inbound_tx: mpsc::Sender<Arc<dyn RawConnection>>,
 ) {
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let stream_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNS));
@@ -988,7 +1030,7 @@ async fn run_accept_loop(
                         InboundPool::Gossip => gossip_sem.try_acquire_owned().ok(),
                         InboundPool::Stream => stream_sem.try_acquire_owned().ok(),
                     };
-                    let Some(_slot_permit) = slot_permit else {
+                    let Some(slot_permit) = slot_permit else {
                         conn.close(VarInt::from_u32(0), b"inbound-capacity");
                         return;
                     };
@@ -1011,7 +1053,7 @@ async fn run_accept_loop(
                         }
                         list.push(conn.clone());
                     }
-                    let _conn_guard = InboundConnGuard {
+                    let conn_guard = InboundConnGuard {
                         state: Arc::clone(&state),
                         peer,
                         stable_id,
@@ -1019,6 +1061,8 @@ async fn run_accept_loop(
                     };
 
                     if pool == InboundPool::Gossip {
+                        let _slot_permit = slot_permit;
+                        let _conn_guard = conn_guard;
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "per-connection gossip handler failure closes only that peer connection"
@@ -1030,32 +1074,17 @@ async fn run_accept_loop(
                         conn.close(VarInt::from_u32(0), b"invalid-alpn");
                         return;
                     };
-                    const MAX_CONCURRENT_STREAMS_PER_CONN: usize = 16;
-                    let conn_stream_sem =
-                        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN));
-                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                        let Ok(stream_permit) = Arc::clone(&conn_stream_sem).try_acquire_owned()
-                        else {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort reset when per-connection stream cap is saturated"
-                            )]
-                            let _ = send.reset(VarInt::from_u32(0));
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort stop when per-connection stream cap is saturated"
-                            )]
-                            let _ = recv.stop(VarInt::from_u32(0));
-                            continue;
-                        };
-                        let inbound = InboundRawStream {
-                            peer,
-                            alpn: alpn_id.clone(),
-                            stream: Box::new(IrohByteStream::with_permit(send, recv, stream_permit)),
-                        };
-                        if inbound_tx.send(inbound).await.is_err() {
-                            break;
-                        }
+                    let raw_conn: Arc<dyn RawConnection> = Arc::new(IrohRawConnection {
+                        conn: conn.clone(),
+                        peer,
+                        alpn: alpn_id,
+                        stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CONN)),
+                        _outbound_guard: None,
+                        _inbound_guard: Some(conn_guard),
+                        _inbound_slot_permit: Some(slot_permit),
+                    });
+                    if inbound_tx.send(raw_conn).await.is_err() {
+                        conn.close(VarInt::from_u32(0), b"driver-closed");
                     }
                 })));
             }
@@ -1373,11 +1402,17 @@ mod tests {
             "Gossip frame exceeding max_mesh_frame_bytes must be rejected"
         );
 
-        // 2. Oversized stream frame (> MAX_STREAM_FRAME_BYTES) rejected before wire send
-        let client_stream = a
-            .open_raw_stream(b.local_endpoint_id(), test_alpn)
+        // 2. Oversized stream frame (> MAX_STREAM_FRAME_BYTES) rejected before wire send,
+        //    plus symmetric bidirectional open_bi / accept_bi over ONE connection!
+        let client_conn = a
+            .connect(b.local_endpoint_id(), test_alpn)
             .await
-            .expect("open_raw_stream");
+            .expect("connect");
+        let server_conn = tokio::time::timeout(Duration::from_secs(3), b.accept_connection())
+            .await
+            .expect("accept_connection timeout")
+            .expect("server_conn");
+        let client_stream = client_conn.open_bi().await.expect("open_bi");
         let oversized_stream = Bytes::from(vec![0u8; MAX_STREAM_FRAME_BYTES + 1]);
         assert!(
             client_stream.send_frame(oversized_stream).await.is_err(),
@@ -1389,22 +1424,41 @@ mod tests {
             .send_frame(Bytes::from_static(b"hello-raw"))
             .await
             .expect("send valid");
-        let inbound = tokio::time::timeout(Duration::from_secs(3), b.accept_raw_stream())
+        let server_stream = tokio::time::timeout(Duration::from_secs(3), server_conn.accept_bi())
             .await
-            .expect("accept timeout")
-            .expect("inbound");
+            .expect("accept_bi timeout")
+            .expect("server_stream");
         assert_eq!(
-            inbound.stream.recv_frame().await.expect("recv"),
+            server_stream.recv_frame().await.expect("recv"),
             Some(Bytes::from_static(b"hello-raw"))
         );
+        // Reverse direction: server opens a bi-stream back to client over the SAME connection!
+        let reverse_server = server_conn.open_bi().await.expect("reverse open_bi");
+        reverse_server
+            .send_frame(Bytes::from_static(b"reverse-ping"))
+            .await
+            .expect("reverse send");
+        let reverse_client = tokio::time::timeout(Duration::from_secs(3), client_conn.accept_bi())
+            .await
+            .expect("reverse accept_bi timeout")
+            .expect("reverse_client");
+        assert_eq!(
+            reverse_client.recv_frame().await.expect("reverse recv"),
+            Some(Bytes::from_static(b"reverse-ping"))
+        );
+        reverse_server.close().await;
+        reverse_client.close().await;
+
         drop(client_stream); // Drops WITHOUT close() -> QUIC reset!
-        let after_reset = tokio::time::timeout(Duration::from_secs(3), inbound.stream.recv_frame())
+        let after_reset = tokio::time::timeout(Duration::from_secs(3), server_stream.recv_frame())
             .await
             .expect("reset timeout");
         assert!(
             after_reset.is_err() || matches!(after_reset, Ok(None)),
             "Dropped unfinished stream must reset/close remote receiver"
         );
+        client_conn.close().await;
+        server_conn.close().await;
 
         // 3. `close()` MUST cleanly terminate `next_mesh_event()` with `None` (never hang!)
         let b_mesh = Arc::clone(&b);
@@ -1536,24 +1590,29 @@ mod tests {
         a.add_peer_addrs(b.local_endpoint_id(), vec![expected_custom.clone()]);
         b.add_peer_addrs(a.local_endpoint_id(), vec![expected_custom]);
 
-        let stream = tokio::time::timeout(
+        let client_conn = tokio::time::timeout(
             Duration::from_secs(15),
-            a.open_raw_stream(b.local_endpoint_id(), test_alpn),
+            a.connect(b.local_endpoint_id(), test_alpn),
         )
         .await
-        .expect("open_raw_stream timeout")
-        .expect("open_raw_stream over relay");
+        .expect("connect timeout")
+        .expect("connect over relay");
+        let stream = client_conn.open_bi().await.expect("open_bi");
 
         stream
             .send_frame(Bytes::from_static(b"ping-over-custom-relay"))
             .await
             .expect("send frame");
 
-        let inbound = tokio::time::timeout(Duration::from_secs(10), b.accept_raw_stream())
+        let server_conn = tokio::time::timeout(Duration::from_secs(10), b.accept_connection())
             .await
-            .expect("accept timeout")
-            .expect("inbound stream");
-        let received = tokio::time::timeout(Duration::from_secs(5), inbound.stream.recv_frame())
+            .expect("accept_connection timeout")
+            .expect("server_conn");
+        let server_stream = tokio::time::timeout(Duration::from_secs(10), server_conn.accept_bi())
+            .await
+            .expect("accept_bi timeout")
+            .expect("server_stream");
+        let received = tokio::time::timeout(Duration::from_secs(5), server_stream.recv_frame())
             .await
             .expect("recv timeout")
             .expect("recv result");
@@ -1562,8 +1621,7 @@ mod tests {
             Some(Bytes::from_static(b"ping-over-custom-relay"))
         );
 
-        inbound
-            .stream
+        server_stream
             .send_frame(Bytes::from_static(b"pong-over-custom-relay"))
             .await
             .expect("echo frame");
@@ -1574,7 +1632,9 @@ mod tests {
         assert_eq!(echoed, Some(Bytes::from_static(b"pong-over-custom-relay")));
 
         stream.close().await;
-        inbound.stream.close().await;
+        server_stream.close().await;
+        client_conn.close().await;
+        server_conn.close().await;
         a.close().await;
         b.close().await;
     }

@@ -1,5 +1,5 @@
-//! Adversarial stateful fuzzing for bootstrap ceremonies (`PAIRING_ALPN`, `INVITATION_ALPN`,
-//! `RECOVERY_ALPN`) across `replica-kernel`, `node-substrate`, and `peer-fabric`.
+//! Adversarial stateful fuzzing for bootstrap ceremonies (`CeremonyKindV1::{Pairing, Invitation,
+//! Recovery}` over `SPACEKERNEL_ALPN`) across `replica-kernel`, `node-substrate`, and `peer-fabric`.
 //!
 //! Targets security & liveness invariants under hostile networks, concurrent races, replays,
 //! clock jumps, and cold crash-reboots:
@@ -22,15 +22,15 @@ use node_substrate::hal::{AlpnId, EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AccessDomainId, CeremonySecret, DeviceIdentity, DomainControlOp, DomainInvitationV1,
-    EndpointId, GrantAudience, GrantableRole, INVITATION_ALPN, InvitationBundleV1,
-    InvitationEntrypoint, InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec,
-    LocalNode, PAIRING_ALPN, PairingWireReq, PairingWireResp, RECOVERY_ALPN,
-    RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SpaceId, UserControlOp,
-    UserControlRecordV1, UserIdentity, WireValue,
+    EndpointId, GrantAudience, GrantableRole, InvitationBundleV1, InvitationEntrypoint,
+    InvitationId, InvitationWireReq, InvitationWireResp, JoinGrantSpec, LocalNode, PairingWireReq,
+    PairingWireResp, RecoveryAssistBundleV1, RecoveryWireReq, RecoveryWireResp, SpaceId,
+    UserControlOp, UserControlRecordV1, UserIdentity, WireValue,
 };
 use peer_fabric::{
-    ApproverPairingStateSnapshot, DomainGenesisSpec, EnrolleePairingPhase, FabricCeremonies,
-    FabricDataPlane, FabricNode, InvitationClaimPhase, PeerCaps, ProtocolFlags, StorageClass,
+    ApproverPairingStateSnapshot, CeremonyKindV1, ConnectionPreambleV1, DomainGenesisSpec,
+    EnrolleePairingPhase, FabricCeremonies, FabricDataPlane, FabricNode, InvitationClaimPhase,
+    PeerCaps, ProtocolFlags, SPACEKERNEL_ALPN, StorageClass,
 };
 use tokio::task::JoinHandle;
 
@@ -226,10 +226,20 @@ async fn raw_pairing_rpc(
     target: EndpointId,
     req: &PairingWireReq,
 ) -> PairingWireResp {
-    let stream = caller_net
-        .open_raw_stream(target, AlpnId::try_from_bytes(PAIRING_ALPN).expect("alpn"))
+    let conn = caller_net
+        .connect(
+            target,
+            AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn"),
+        )
         .await
-        .expect("open pairing");
+        .expect("connect pairing");
+    let stream = conn.open_bi().await.expect("open pairing");
+    stream
+        .send_frame(Bytes::from(
+            ConnectionPreambleV1::Ceremony(CeremonyKindV1::Pairing).to_canonical_bytes(),
+        ))
+        .await
+        .expect("send preamble");
     stream
         .send_frame(Bytes::from(req.to_canonical_bytes()))
         .await
@@ -240,6 +250,7 @@ async fn raw_pairing_rpc(
         .expect("recv pairing")
         .expect("some resp");
     stream.close().await;
+    conn.close().await;
     PairingWireResp::from_canonical_bytes(&raw).expect("decode pairing resp")
 }
 
@@ -248,13 +259,20 @@ async fn raw_invitation_rpc(
     target: EndpointId,
     req: &InvitationWireReq,
 ) -> InvitationWireResp {
-    let stream = caller_net
-        .open_raw_stream(
+    let conn = caller_net
+        .connect(
             target,
-            AlpnId::try_from_bytes(INVITATION_ALPN).expect("alpn"),
+            AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn"),
         )
         .await
-        .expect("open invite");
+        .expect("connect invite");
+    let stream = conn.open_bi().await.expect("open invite");
+    stream
+        .send_frame(Bytes::from(
+            ConnectionPreambleV1::Ceremony(CeremonyKindV1::Invitation).to_canonical_bytes(),
+        ))
+        .await
+        .expect("send preamble");
     stream
         .send_frame(Bytes::from(req.to_canonical_bytes()))
         .await
@@ -265,6 +283,7 @@ async fn raw_invitation_rpc(
         .expect("recv invite")
         .expect("some resp");
     stream.close().await;
+    conn.close().await;
     InvitationWireResp::from_canonical_bytes(&raw).expect("decode invite resp")
 }
 
@@ -899,19 +918,22 @@ async fn invitation_ceremony_forgery_endpoint_spoof_expiry_and_reboot_fuzz() {
             let foreign_dcs = rogue_node.domain_control_records(foreign_dom).expect("fdc");
 
             let rogue_task = tokio::spawn(async move {
-                if let Some(inb) = rogue_net.accept_raw_stream().await {
-                    let _ = inb.stream.recv_frame().await;
+                if let Some(conn) = rogue_net.accept_connection().await
+                    && let Some(stream) = conn.accept_bi().await
+                {
+                    let _ = stream.recv_frame().await; // preamble
+                    let _ = stream.recv_frame().await; // request
                     let resp = InvitationWireResp::Admitted {
                         member_user_controls: foreign_ucs,
                         domain_controls: foreign_dcs,
                         phase_secrets: BTreeMap::new(),
                         has_more: false,
                     };
-                    let _ = inb
-                        .stream
+                    let _ = stream
                         .send_frame(Bytes::from(resp.to_canonical_bytes()))
                         .await;
-                    inb.stream.close().await;
+                    stream.close().await;
+                    conn.close().await;
                 }
             });
 
@@ -1145,23 +1167,26 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
                 },
             );
             let evil_task = tokio::spawn(async move {
-                if let Some(inb) = evil_net.accept_raw_stream().await {
-                    let _ = inb.stream.recv_frame().await;
+                if let Some(conn) = evil_net.accept_connection().await
+                    && let Some(stream) = conn.accept_bi().await
+                {
+                    let _ = stream.recv_frame().await; // preamble
+                    let _ = stream.recv_frame().await; // Start
                     let ch = RecoveryWireResp::Challenge {
                         nonce: [0xAB; 32],
                         existing_user_controls: vec![bogus_uc],
                     };
-                    let _ = inb
-                        .stream
+                    let _ = stream
                         .send_frame(Bytes::from(ch.to_canonical_bytes()))
                         .await;
                     // Client MUST abort before sending Prove!
-                    let next = inb.stream.recv_frame().await.ok().flatten();
+                    let next = stream.recv_frame().await.ok().flatten();
                     assert!(
                         next.is_none(),
                         "client must NOT send root-signed Prove after bogus Challenge"
                     );
-                    inb.stream.close().await;
+                    stream.close().await;
+                    conn.close().await;
                 }
             });
 
@@ -1192,13 +1217,20 @@ async fn recovery_ceremony_single_use_replay_existing_identity_and_malicious_hel
                 .await
                 .expect("assist5");
             let attacker_net = hub.register_endpoint(EndpointId::from_bytes(rng.next_bytes32()));
-            let stream = attacker_net
-                .open_raw_stream(
+            let conn = attacker_net
+                .connect(
                     helper.ep,
-                    AlpnId::try_from_bytes(RECOVERY_ALPN).expect("alpn"),
+                    AlpnId::try_from_bytes(SPACEKERNEL_ALPN).expect("alpn"),
                 )
                 .await
-                .expect("open");
+                .expect("connect");
+            let stream = conn.open_bi().await.expect("open");
+            stream
+                .send_frame(Bytes::from(
+                    ConnectionPreambleV1::Ceremony(CeremonyKindV1::Recovery).to_canonical_bytes(),
+                ))
+                .await
+                .expect("send preamble");
             let start = RecoveryWireReq::Start {
                 user: user_ident.user_id(),
                 assist_secret: assist.assist_secret.clone(),

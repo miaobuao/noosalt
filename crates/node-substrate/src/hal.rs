@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use bytes::Bytes;
 pub use replica_kernel::{
@@ -88,10 +89,15 @@ pub trait ByteStream: Send + Sync {
     fn close(&self) -> HalFuture<'_, ()>;
 }
 
-pub struct InboundRawStream {
-    pub peer: EndpointId,
-    pub alpn: AlpnId,
-    pub stream: Box<dyn ByteStream>,
+/// Bidirectional multiplexed transport connection to a single remote endpoint.
+/// Both endpoints may symmetrically call `open_bi` and `accept_bi` over the same connection.
+pub trait RawConnection: Send + Sync {
+    fn peer(&self) -> EndpointId;
+    fn alpn(&self) -> &AlpnId;
+    fn open_bi(&self) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>>;
+    fn accept_bi(&self) -> HalFuture<'_, Option<Box<dyn ByteStream>>>;
+    fn close(&self) -> HalFuture<'_, ()>;
+    fn is_closed(&self) -> bool;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -144,12 +150,12 @@ pub trait RawNetPort: Send + Sync {
     fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>>;
     fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>>;
 
-    fn open_raw_stream(
+    fn connect(
         &self,
         peer: EndpointId,
         alpn: AlpnId,
-    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>>;
-    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>>;
+    ) -> HalFuture<'_, Result<Arc<dyn RawConnection>, HalError>>;
+    fn accept_connection(&self) -> HalFuture<'_, Option<Arc<dyn RawConnection>>>;
     fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()>;
 }
 

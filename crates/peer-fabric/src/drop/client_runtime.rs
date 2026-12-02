@@ -58,17 +58,26 @@ impl crate::engine::FabricNode {
             envelope: Box::new(envelope),
             ttl_ms,
         };
-        stream
-            .send_frame(Bytes::from(req.to_canonical_bytes()))
+        if let Err(err) = self
+            .send_frame_timed(stream.as_ref(), Bytes::from(req.to_canonical_bytes()))
             .await
-            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
-        let resp_bytes = stream
-            .recv_frame()
-            .await
-            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?
-            .ok_or_else(|| {
-                crate::engine::FabricError::Transport("drop put stream closed before reply".into())
-            })?;
+        {
+            stream.close().await;
+            return Err(err);
+        }
+        let resp_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "drop put stream closed before reply".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                return Err(err);
+            }
+        };
         stream.close().await;
         let resp = crate::wire::PeerLinkResp::from_canonical_bytes(&resp_bytes)
             .map_err(node_substrate::KernelError::from)?;
@@ -132,79 +141,118 @@ impl crate::engine::FabricNode {
 
     /// Opens a zero-polling long-lived `Drop(Subscribe)` push stream to `custodian`,
     /// awaits the initial `Hello` (immediately detecting any `boot_epoch` change or `seq` gap
-    /// and triggering fallback `Sync`), and spawns the portable push receiver task.
+    /// Opens a long-lived `StreamOpenHeaderV1::DropSubscribe` push stream on `custodian` for one
+    /// `parent_domain`, synchronously validates `DropStreamFrame::Hello` watermarks, and spawns the
+    /// portable push receiver task.
     pub async fn subscribe_drop(
         self: &Arc<Self>,
         custodian: EndpointId,
         parent_domain: AccessDomainId,
         buckets: Vec<DropBucketId>,
     ) -> Result<AbortOnDropHandle<()>, crate::engine::FabricError> {
+        let mut map = BTreeMap::new();
+        map.insert(parent_domain, buckets);
+        let (_, handle) = self.subscribe_drop_multi_tracked(custodian, map).await?;
+        Ok(handle)
+    }
+
+    /// Opens ONE multiplexed `StreamOpenHeaderV1::DropSubscribe` stream on `custodian` covering all
+    /// `(parent_domain -> buckets)` entries for that custodian.
+    pub async fn subscribe_drop_multi(
+        self: &Arc<Self>,
+        custodian: EndpointId,
+        domain_buckets: BTreeMap<AccessDomainId, Vec<DropBucketId>>,
+    ) -> Result<AbortOnDropHandle<()>, crate::engine::FabricError> {
         let (_, handle) = self
-            .subscribe_drop_tracked(custodian, parent_domain, buckets)
+            .subscribe_drop_multi_tracked(custodian, domain_buckets)
             .await?;
         Ok(handle)
     }
 
-    async fn subscribe_drop_tracked(
+    async fn subscribe_drop_multi_tracked(
         self: &Arc<Self>,
         custodian: EndpointId,
-        parent_domain: AccessDomainId,
-        buckets: Vec<DropBucketId>,
+        domain_buckets: BTreeMap<AccessDomainId, Vec<DropBucketId>>,
     ) -> Result<(Arc<AtomicBool>, AbortOnDropHandle<()>), crate::engine::FabricError> {
-        let (_verified, stream) = self.open_authenticated_peer_stream(custodian).await?;
-        let subscriptions: Vec<DropSubscribeCursor> = {
+        let mut subscribed_set: BTreeSet<DropBucketId> = BTreeSet::new();
+        let domains: Vec<crate::wire::DropDomainSubscription> = {
             let st = self
                 .drop
                 .lock()
                 .map_err(|_| crate::engine::FabricError::Transport("drop lock poisoned".into()))?;
-            buckets
+            domain_buckets
                 .iter()
-                .map(|&bucket| DropSubscribeCursor {
-                    bucket,
-                    cursor: st
-                        .cursors
-                        .get(&(custodian, bucket))
-                        .copied()
-                        .unwrap_or_default(),
+                .map(|(&parent_domain, buckets)| {
+                    let subscriptions = buckets
+                        .iter()
+                        .map(|&bucket| {
+                            subscribed_set.insert(bucket);
+                            DropSubscribeCursor {
+                                bucket,
+                                cursor: st
+                                    .cursors
+                                    .get(&(custodian, bucket))
+                                    .copied()
+                                    .unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    crate::wire::DropDomainSubscription {
+                        parent_domain,
+                        subscriptions,
+                    }
                 })
                 .collect()
         };
-        let req = crate::wire::PeerLinkReq::DropSubscribe {
-            parent_domain,
-            subscriptions,
-        };
-        stream
-            .send_frame(Bytes::from(req.to_canonical_bytes()))
-            .await
-            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?;
+        let header = crate::wire::StreamOpenHeaderV1::DropSubscribe { domains };
+        let (_verified, stream) = self.open_session_stream(custodian, &header).await?;
 
         // Synchronously await initial Hello so boot_epoch / gap detection completes immediately!
-        let hello_bytes = stream
-            .recv_frame()
-            .await
-            .map_err(|e| crate::engine::FabricError::Transport(e.to_string()))?
-            .ok_or_else(|| {
-                crate::engine::FabricError::Transport("drop subscribe closed before hello".into())
-            })?;
-        let subscribed_set: BTreeSet<DropBucketId> = buckets.iter().copied().collect();
-        let hello = DropStreamFrame::from_canonical_bytes(&hello_bytes)
-            .map_err(node_substrate::KernelError::from)?;
+        let hello_bytes = match self.recv_frame_timed(stream.as_ref()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                stream.close().await;
+                return Err(crate::engine::FabricError::Transport(
+                    "drop subscribe closed before hello".into(),
+                ));
+            }
+            Err(err) => {
+                stream.close().await;
+                return Err(err);
+            }
+        };
+        let hello = match DropStreamFrame::from_canonical_bytes(&hello_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                stream.close().await;
+                return Err(node_substrate::KernelError::from(err).into());
+            }
+        };
         let custodian_boot_epoch = match hello {
             DropStreamFrame::Hello {
                 custodian_boot_epoch,
                 watermarks,
             } => {
-                self.process_drop_hello(
-                    custodian,
-                    custodian_boot_epoch,
-                    &watermarks,
-                    &subscribed_set,
-                )
-                .await?;
+                if let Err(err) = self
+                    .process_drop_hello(
+                        custodian,
+                        custodian_boot_epoch,
+                        &watermarks,
+                        &subscribed_set,
+                    )
+                    .await
+                {
+                    stream.close().await;
+                    return Err(err);
+                }
                 custodian_boot_epoch
             }
-            DropStreamFrame::Unauthorized => return Err(crate::engine::FabricError::Unauthorized),
+            DropStreamFrame::Unauthorized => {
+                stream.close().await;
+                return Err(crate::engine::FabricError::Unauthorized);
+            }
             DropStreamFrame::Item { .. } => {
+                stream.close().await;
                 return Err(crate::engine::FabricError::Transport(
                     "unexpected item before drop hello".into(),
                 ));
@@ -213,9 +261,12 @@ impl crate::engine::FabricNode {
 
         let alive = Arc::new(AtomicBool::new(true));
         let alive_task = Arc::clone(&alive);
-        let fabric = Arc::clone(self);
+        let fabric_weak = Arc::downgrade(self);
         let handle = AbortOnDropHandle::new(spawn(async move {
             while let Ok(Some(bytes)) = stream.recv_frame().await {
+                let Some(fabric) = fabric_weak.upgrade() else {
+                    break;
+                };
                 let Ok(DropStreamFrame::Item {
                     bucket,
                     seq,
@@ -516,7 +567,17 @@ impl crate::engine::FabricNode {
                         return Ok(UserPayloadApplyOutcome::Rejected);
                     }
                 }
-                self.refresh_or_leave_domain_topic(*child_domain).await?;
+                let benign_drain = !domain_controls.iter().any(|dc| {
+                    matches!(
+                        dc.op,
+                        DomainControlOp::RemoveMember { .. }
+                            | DomainControlOp::TransferOwnership { .. }
+                            | DomainControlOp::SetMemberRole { .. }
+                            | DomainControlOp::SetGroupMember { present: false, .. }
+                    )
+                });
+                self.post_domain_control_refresh(*child_domain, benign_drain)
+                    .await;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -677,7 +738,17 @@ impl crate::engine::FabricNode {
                     }
                     made_progress = true;
                 }
-                self.refresh_or_leave_domain_topic(*domain).await?;
+                let benign_drain = !domain_controls.iter().any(|dc| {
+                    matches!(
+                        dc.op,
+                        DomainControlOp::RemoveMember { .. }
+                            | DomainControlOp::TransferOwnership { .. }
+                            | DomainControlOp::SetMemberRole { .. }
+                            | DomainControlOp::SetGroupMember { present: false, .. }
+                    )
+                });
+                self.post_domain_control_refresh(*domain, benign_drain)
+                    .await;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "watch channel may have no subscribers"
@@ -837,6 +908,13 @@ impl crate::engine::FabricNode {
             }
             DropEnvelopeV1::DomainControl(dc) => {
                 let dom = dc.domain;
+                let benign_drain = !matches!(
+                    dc.op,
+                    DomainControlOp::RemoveMember { .. }
+                        | DomainControlOp::TransferOwnership { .. }
+                        | DomainControlOp::SetMemberRole { .. }
+                        | DomainControlOp::SetGroupMember { present: false, .. }
+                );
                 match self
                     .node
                     .apply_domain_control_with_fabric_ops(dc.clone(), vec![cursor_op.clone()])
@@ -847,11 +925,7 @@ impl crate::engine::FabricNode {
                         if let Ok(mut st) = self.drop.lock() {
                             st.cursors.insert((custodian, bucket), next_cursor);
                         }
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort topic refresh/leave after drop domain control"
-                        )]
-                        let _ = self.refresh_or_leave_domain_topic(dom).await;
+                        self.post_domain_control_refresh(dom, benign_drain).await;
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "watch channel may have no subscribers"
@@ -1059,6 +1133,13 @@ impl crate::engine::FabricNode {
                     }
                     DropEnvelopeV1::DomainControl(dc) => {
                         let dom = dc.domain;
+                        let benign_drain = !matches!(
+                            dc.op,
+                            DomainControlOp::RemoveMember { .. }
+                                | DomainControlOp::TransferOwnership { .. }
+                                | DomainControlOp::SetMemberRole { .. }
+                                | DomainControlOp::SetGroupMember { present: false, .. }
+                        );
                         match self
                             .node
                             .apply_domain_control_with_fabric_ops(dc, vec![del_op.clone()])
@@ -1070,11 +1151,7 @@ impl crate::engine::FabricNode {
                                 }
                                 progressed = true;
                                 admitted_total = admitted_total.saturating_add(1);
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "best-effort topic refresh/leave after pending domain control drain"
-                                )]
-                                let _ = self.refresh_or_leave_domain_topic(dom).await;
+                                self.post_domain_control_refresh(dom, benign_drain).await;
                                 #[expect(
                                     clippy::let_underscore_must_use,
                                     reason = "watch channel may have no subscribers"
@@ -1263,7 +1340,10 @@ impl crate::engine::FabricNode {
         }
 
         const SUBSCRIBED_CUSTODIANS_PER_SPACE: usize = 2;
-        let mut desired: BTreeMap<(EndpointId, AccessDomainId), Vec<DropBucketId>> =
+        const MAX_BUCKETS_PER_DOMAIN: usize = 256;
+        // Group desired subscriptions strictly by custodian `EndpointId`: 1 multiplexed stream per custodian,
+        // respecting wire caps (`MAX_DROP_DOMAINS_PER_STREAM` and `MAX_DROP_BUCKETS_PER_STREAM`).
+        let mut desired: BTreeMap<EndpointId, BTreeMap<AccessDomainId, Vec<DropBucketId>>> =
             BTreeMap::new();
         for (parent_domain, bucket_set) in buckets_by_parent {
             let user_bucket = derive_user_drop_bucket(parent_domain, local_user);
@@ -1275,39 +1355,106 @@ impl crate::engine::FabricNode {
             ) else {
                 continue;
             };
-            let sorted_buckets: Vec<DropBucketId> = bucket_set.into_iter().collect();
+            let sorted_buckets: Vec<DropBucketId> = bucket_set
+                .into_iter()
+                .take(MAX_BUCKETS_PER_DOMAIN)
+                .collect();
+            if sorted_buckets.is_empty() {
+                continue;
+            }
             for cand in custodians {
-                desired.insert((cand.endpoint, parent_domain), sorted_buckets.clone());
+                let entry = desired.entry(cand.endpoint).or_default();
+                if entry.len() >= crate::wire::MAX_DROP_DOMAINS_PER_STREAM {
+                    continue;
+                }
+                let used_buckets: usize = entry.values().map(Vec::len).sum();
+                let remaining =
+                    crate::wire::MAX_DROP_BUCKETS_PER_STREAM.saturating_sub(used_buckets);
+                if remaining == 0 {
+                    continue;
+                }
+                let capped: Vec<DropBucketId> =
+                    sorted_buckets.iter().copied().take(remaining).collect();
+                if !capped.is_empty() {
+                    entry.insert(parent_domain, capped);
+                }
             }
         }
 
-        let to_connect: Vec<(EndpointId, AccessDomainId, Vec<DropBucketId>)> = {
+        let to_connect: Vec<(EndpointId, BTreeMap<AccessDomainId, Vec<DropBucketId>>)> = {
             let mut subs = self.drop_subscriptions.lock().await;
-            subs.retain(|key, sub| {
+            subs.retain(|ep, sub| {
                 sub.alive.load(Ordering::Acquire)
-                    && desired.get(key).is_some_and(|want| *want == sub.buckets)
+                    && desired
+                        .get(ep)
+                        .is_some_and(|want| *want == sub.domain_buckets)
             });
             desired
                 .into_iter()
-                .filter(|(key, _)| !subs.contains_key(key))
-                .map(|((ep, parent), buckets)| (ep, parent, buckets))
+                .filter(|(ep, _)| !subs.contains_key(ep))
                 .collect()
         };
 
-        for (custodian, parent_domain, buckets) in to_connect {
-            if let Ok((alive, handle)) = self
-                .subscribe_drop_tracked(custodian, parent_domain, buckets.clone())
+        for (custodian, domain_buckets) in to_connect {
+            match self
+                .subscribe_drop_multi_tracked(custodian, domain_buckets.clone())
                 .await
             {
-                let mut subs = self.drop_subscriptions.lock().await;
-                subs.insert(
-                    (custodian, parent_domain),
-                    ActiveDropSubscription {
-                        buckets,
-                        alive,
-                        _handle: handle,
-                    },
-                );
+                Ok((alive, handle)) => {
+                    let mut subs = self.drop_subscriptions.lock().await;
+                    subs.insert(
+                        custodian,
+                        ActiveDropSubscription {
+                            domain_buckets,
+                            alive,
+                            _handle: handle,
+                        },
+                    );
+                }
+                Err(crate::engine::FabricError::Unauthorized) if domain_buckets.len() > 1 => {
+                    // Partial revocation isolation: one revoked/stale domain must NEVER black out
+                    // surviving Spaces sharing this custodian. Probe individually to find the
+                    // authorized subset, then keep ONE multiplexed stream for the surviving domains.
+                    let mut surviving: BTreeMap<AccessDomainId, Vec<DropBucketId>> =
+                        BTreeMap::new();
+                    let mut single_stream: Option<(Arc<AtomicBool>, AbortOnDropHandle<()>)> = None;
+                    for (dom, buckets) in &domain_buckets {
+                        let mut one = BTreeMap::new();
+                        one.insert(*dom, buckets.clone());
+                        if let Ok(sub_res) = self.subscribe_drop_multi_tracked(custodian, one).await
+                        {
+                            surviving.insert(*dom, buckets.clone());
+                            if surviving.len() == 1 {
+                                single_stream = Some(sub_res);
+                            } else {
+                                drop(single_stream.take());
+                                drop(sub_res);
+                            }
+                        }
+                    }
+                    if surviving.is_empty() {
+                        continue;
+                    }
+                    let final_stream = if surviving.len() == 1 {
+                        single_stream
+                    } else {
+                        self.subscribe_drop_multi_tracked(custodian, surviving)
+                            .await
+                            .ok()
+                    };
+                    if let Some((alive, handle)) = final_stream {
+                        let mut subs = self.drop_subscriptions.lock().await;
+                        subs.insert(
+                            custodian,
+                            ActiveDropSubscription {
+                                domain_buckets,
+                                alive,
+                                _handle: handle,
+                            },
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
     }

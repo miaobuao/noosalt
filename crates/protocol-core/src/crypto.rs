@@ -589,21 +589,57 @@ pub fn derive_phase_secret_commit(
     ContentHash::from_bytes(*h.finalize().as_bytes())
 }
 
-pub fn derive_topic_keys(
+/// Gossip topic scope within an `AccessDomain`.
+/// - `DomainRoot`: primary domain mesh carrying `StateDigest`, `RecordPush`, `BlobWant`/`BlobHave`,
+///   and domain-wide ephemeral messages.
+/// - `Object(ObjectId)`: HKDF-separated sub-topic for per-object realtime collaboration, rotating
+///   automatically whenever `PhaseSecret` rotates.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TopicScope {
+    DomainRoot,
+    Object(ObjectId),
+}
+
+pub fn derive_scoped_topic_keys(
     domain: AccessDomainId,
+    scope: TopicScope,
     phase_secret: &PhaseSecret,
 ) -> Result<(TopicId, SymmetricKey), CoreError> {
     let hk = Hkdf::<Sha256>::new(Some(domain.as_bytes()), phase_secret.expose_secret());
     let mut topic_bytes = [0u8; 32];
     let mut key_bytes = Zeroizing::new([0u8; 32]);
-    hk.expand(b"spacekernel/gossip-topic-id/v1", &mut topic_bytes)
-        .map_err(|_| CoreError::InvalidKeyMaterial)?;
-    hk.expand(b"spacekernel/gossip-topic-aead/v1", &mut *key_bytes)
-        .map_err(|_| CoreError::InvalidKeyMaterial)?;
+    match scope {
+        TopicScope::DomainRoot => {
+            hk.expand(b"spacekernel/gossip-topic-id/v1", &mut topic_bytes)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?;
+            hk.expand(b"spacekernel/gossip-topic-aead/v1", &mut *key_bytes)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?;
+        }
+        TopicScope::Object(object_id) => {
+            let mut id_info = Vec::with_capacity(64);
+            id_info.extend_from_slice(b"spacekernel/gossip-obj-topic-id/v1");
+            id_info.extend_from_slice(object_id.as_bytes());
+            hk.expand(&id_info, &mut topic_bytes)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?;
+
+            let mut aead_info = Vec::with_capacity(66);
+            aead_info.extend_from_slice(b"spacekernel/gossip-obj-topic-aead/v1");
+            aead_info.extend_from_slice(object_id.as_bytes());
+            hk.expand(&aead_info, &mut *key_bytes)
+                .map_err(|_| CoreError::InvalidKeyMaterial)?;
+        }
+    }
     Ok((
         TopicId::from_bytes(topic_bytes),
         SymmetricKey::from_bytes(*key_bytes),
     ))
+}
+
+pub fn derive_topic_keys(
+    domain: AccessDomainId,
+    phase_secret: &PhaseSecret,
+) -> Result<(TopicId, SymmetricKey), CoreError> {
+    derive_scoped_topic_keys(domain, TopicScope::DomainRoot, phase_secret)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
