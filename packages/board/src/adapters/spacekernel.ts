@@ -47,6 +47,9 @@ export function createSpaceKernelBoardAdapter(
   let bundle: CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null = null;
   let disposed = false;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshInFlight = false;
+  let refreshPending = false;
+  const REFRESH_COALESCE_COOLDOWN_MS = 40;
 
   const stateListeners = new Set<(state: BoardCrdtState) => void>();
   const presenceListeners = new Set<(ev: BoardRemotePresenceEvent) => void>();
@@ -55,21 +58,41 @@ export function createSpaceKernelBoardAdapter(
     for (const fn of stateListeners) fn(localState);
   }
 
+  function runCoalescedRefresh() {
+    if (!bundle || disposed) return;
+    if (refreshInFlight) {
+      refreshPending = true;
+      return;
+    }
+    refreshInFlight = true;
+    refreshPending = false;
+    bundle
+      .refresh()
+      .then((next) => {
+        if (disposed) return;
+        localState = next;
+        emitState();
+      })
+      .catch(() => {})
+      .finally(() => {
+        refreshInFlight = false;
+        if (disposed || !refreshPending) return;
+        refreshPending = false;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          runCoalescedRefresh();
+        }, REFRESH_COALESCE_COOLDOWN_MS);
+      });
+  }
+
   function scheduleRefresh() {
     if (!bundle || disposed) return;
-    if (refreshTimer) clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => {
-      refreshTimer = null;
-      if (!bundle || disposed) return;
-      bundle
-        .refresh()
-        .then((next) => {
-          if (disposed) return;
-          localState = next;
-          emitState();
-        })
-        .catch(() => {});
-    }, 120);
+    if (refreshInFlight || refreshTimer) {
+      refreshPending = true;
+      return;
+    }
+    runCoalescedRefresh();
   }
 
   const readyPromise: Promise<CrdtBundleHandle<BoardCrdtState, BoardCrdtDelta> | null> =

@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { DownloadIcon, ImageIcon, RefreshCwIcon, XIcon } from "@spacekernel/ui";
 import {
   MAX_INLINE_IMAGE_BYTES,
@@ -36,6 +36,8 @@ export interface ImageCardProps {
   previewMode?: boolean;
   /** Lazy byte loader for persisted VFS attachments. */
   loadBytes?: (signal: AbortSignal) => Promise<Uint8Array>;
+  /** Monotonic sync generation bumped when synced VFS state updates; retries failed loads automatically. */
+  retryGeneration?: number;
   onOpen: (info: {
     originalUrl?: string;
     motionVideoUrl?: string;
@@ -184,6 +186,17 @@ export function ImageCard(props: ImageCardProps) {
     stopInlineLive();
   });
 
+  let lastSeenRetryGen = untrack(() => props.retryGeneration ?? 0);
+  createEffect(() => {
+    const gen = props.retryGeneration ?? 0;
+    if (gen !== lastSeenRetryGen) {
+      lastSeenRetryGen = gen;
+      if (untrack(status) === "error") {
+        setRetryTick((n) => n + 1);
+      }
+    }
+  });
+
   createEffect(() => {
     const key = props.cacheKey;
     const inline = props.inlineBytes;
@@ -200,6 +213,7 @@ export function ImageCard(props: ImageCardProps) {
 
     let cancelled = false;
     const ac = new AbortController();
+    const startRetryGen = untrack(() => props.retryGeneration ?? 0);
     let localOwnedUrl: string | null = null;
     let localOwnedVideoUrl: string | null = null;
     let retainedKey: string | null = null;
@@ -288,6 +302,12 @@ export function ImageCard(props: ImageCardProps) {
         setStatus("ready");
       } catch {
         if (cancelled || ac.signal.aborted) return;
+        const latestGen = untrack(() => props.retryGeneration ?? 0);
+        if (latestGen !== startRetryGen) {
+          lastSeenRetryGen = latestGen;
+          setRetryTick((n) => n + 1);
+          return;
+        }
         setStatus("error");
       }
     })();

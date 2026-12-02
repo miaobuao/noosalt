@@ -333,6 +333,8 @@ impl FabricCeremonies for FabricNode {
             let _ = self.node.local_device()?;
             let assist_secret = self.arm_recovery_assist_secret()?;
             let net = self.node.raw_net();
+            net.wait_local_addrs_ready(std::time::Duration::from_secs(5))
+                .await;
             Ok(RecoveryAssistBundleV1 {
                 endpoint: net.local_endpoint_id(),
                 addrs: crate::ceremonies::sanitize_ceremony_addrs(net.local_addrs()),
@@ -767,338 +769,8 @@ impl FabricDataPlane for FabricNode {
         op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
         Box::pin(async move {
-            let dev = self.node.local_device()?;
-            let dom = self
-                .node
-                .domain_state(domain)?
-                .ok_or(KernelError::UnknownDomain)?;
-            let parent_domain = dom.genesis().parent_domain();
-            let parent_state = match parent_domain {
-                None => None,
-                Some(pid) => Some(
-                    self.node
-                        .domain_state(pid)?
-                        .ok_or(KernelError::MissingParentControlAnchor)?,
-                ),
-            };
-            let parent_anchor = parent_state.as_ref().map(node_substrate::DomainState::head);
-            let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head())?;
-
-            let parent_strips_member = parent_domain.is_some()
-                && (dom.has_unrotated_parent_revocation(parent_state.as_ref())
-                    || parent_state.as_ref().is_some_and(|p| {
-                        dom.members().keys().any(|u| !p.members().contains_key(u))
-                    }));
-            let parent_demotes_manager = match (parent_state.as_ref(), parent_anchor) {
-                (Some(p), Some(anchor)) => dom.has_parent_manager_demotion_at(p, anchor),
-                _ => false,
-            };
-            let admit_without_history = matches!(
-                &op,
-                DomainControlOp::AdmitByGrant { grant_id, .. }
-                    if dom
-                        .join_grants()
-                        .get(grant_id)
-                        .is_some_and(|g| !g.spec().include_history)
-            );
-
-            let (mut parents, mut depth) = dom.next_parents_and_depth();
-            let merging_multiple_tips = parents.len() > 1;
-            let base_owner_epoch = match (parent_state.as_ref(), parent_anchor) {
-                (Some(p), Some(anchor)) => p.owner_epoch_at(anchor).unwrap_or(dom.owner_epoch()),
-                _ => dom.owner_epoch(),
-            };
-            let (owner_epoch, must_rotate_secret, needs_seal) = match &op {
-                DomainControlOp::TransferOwnership { .. } => {
-                    (base_owner_epoch.saturating_add(1), true, true)
-                }
-                DomainControlOp::RemoveMember { .. } | DomainControlOp::RotatePhase => {
-                    (base_owner_epoch, true, true)
-                }
-                DomainControlOp::AdvanceParentAnchor => (
-                    base_owner_epoch,
-                    true,
-                    parent_strips_member || parent_demotes_manager || merging_multiple_tips,
-                ),
-                DomainControlOp::SetMemberRole { user, role } => {
-                    let is_downgrade = dom
-                        .members()
-                        .get(user)
-                        .is_some_and(|old| *old > role.as_role());
-                    (
-                        base_owner_epoch,
-                        parent_strips_member || merging_multiple_tips,
-                        is_downgrade
-                            || parent_strips_member
-                            || parent_demotes_manager
-                            || merging_multiple_tips,
-                    )
-                }
-                DomainControlOp::SetGroupMember { present: false, .. } => (
-                    base_owner_epoch,
-                    parent_strips_member || merging_multiple_tips,
-                    true,
-                ),
-                _ => (
-                    base_owner_epoch,
-                    parent_strips_member || admit_without_history || merging_multiple_tips,
-                    parent_strips_member
-                        || parent_demotes_manager
-                        || admit_without_history
-                        || merging_multiple_tips,
-                ),
-            };
-
-            let mut staged_seal_chunks: Vec<DomainControlRecordV1> = Vec::new();
-            let history_seal = if needs_seal {
-                let unsealed = self
-                    .node
-                    .admitted_records_in_unsealed_phases_async(domain, Some(parents.as_slice()))
-                    .await?;
-                if unsealed.len() <= MAX_INLINE_SEAL_RECORDS {
-                    let set =
-                        BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
-                            .map_err(|_| KernelError::InvalidControlChain)?;
-                    Some(HistorySealV1::Inline(set))
-                } else {
-                    let chunk_sets: Vec<BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>> =
-                        unsealed
-                            .chunks(MAX_INLINE_SEAL_RECORDS)
-                            .map(|slice| {
-                                BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
-                                    slice.to_vec(),
-                                )
-                                .map_err(|_| KernelError::InvalidControlChain)
-                            })
-                            .collect::<Result<_, _>>()?;
-                    let chunk_vecs: Vec<Vec<RecordId>> = chunk_sets
-                        .iter()
-                        .map(|set| set.as_slice().to_vec())
-                        .collect();
-                    let seal_root = derive_history_seal_root(&chunk_vecs);
-                    let total_chunks_raw = u32::try_from(chunk_sets.len())
-                        .map_err(|_| KernelError::InvalidControlChain)?;
-                    let total_chunks = SealChunkCount::new(total_chunks_raw)
-                        .map_err(|_| KernelError::InvalidControlChain)?;
-                    let chunk_epoch = base_owner_epoch;
-                    for (idx, records) in chunk_sets.into_iter().enumerate() {
-                        let chunk_index =
-                            u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
-                        let coord = SealChunkCoord::new(chunk_index, total_chunks)
-                            .map_err(|_| KernelError::InvalidControlChain)?;
-                        let chunk_rec = DomainControlRecordV1::sign(
-                            domain,
-                            parents.clone(),
-                            depth,
-                            chunk_epoch,
-                            parent_anchor,
-                            DomainControlOp::SealHistoryChunk {
-                                seal_root,
-                                coord,
-                                records,
-                            },
-                            &dev,
-                        );
-                        let chunk_head = chunk_rec.control_id();
-                        staged_seal_chunks.push(chunk_rec);
-                        parents = BoundedCanonicalSet::singleton(chunk_head)
-                            .map_err(|_| KernelError::InvalidControlChain)?;
-                        depth = depth.saturating_add(1);
-                    }
-                    Some(HistorySealV1::Chunked {
-                        seal_root,
-                        total_chunks,
-                    })
-                }
-            } else {
-                None
-            };
-
-            let anchored_root_obj = match &op {
-                DomainControlOp::SetDomainRoot { root_object } => Some(*root_object),
-                _ => None,
-            };
-
-            let pre_rotate = must_rotate_secret || admit_without_history;
-            let (next_secret, rotated) = if pre_rotate {
-                let mut secret_bytes = Zeroizing::new([0u8; 32]);
-                self.node.env().fill_random(&mut *secret_bytes);
-                (PhaseSecret::from_bytes(*secret_bytes), true)
-            } else if let Some(existing) = existing_prev_secret {
-                (existing, false)
-            } else {
-                let mut secret_bytes = Zeroizing::new([0u8; 32]);
-                self.node.env().fill_random(&mut *secret_bytes);
-                (PhaseSecret::from_bytes(*secret_bytes), true)
-            };
-            let phase_commit = derive_phase_secret_commit(domain, &next_secret);
-            let parents_digest = derive_parents_digest(parents.as_slice());
-
-            let mut sealed_key_dist = None;
-            if rotated {
-                let mut recipients = self.node.active_domain_recipient_devices(domain)?;
-                if let Some(p_state) = parent_state.as_ref() {
-                    let interval_stripped = dom
-                        .users_stripped_by_parent_anchor(p_state, p_state.head())
-                        .unwrap_or_default();
-                    recipients.retain(|(d, _)| {
-                        p_state.members().contains_key(&d.user)
-                            && !interval_stripped.contains(&d.user)
-                    });
-                }
-                match &op {
-                    DomainControlOp::RemoveMember { user } => {
-                        recipients.retain(|(d, _)| d.user != *user);
-                    }
-                    DomainControlOp::SetMemberRole { user, .. }
-                    | DomainControlOp::AdmitByGrant { user, .. }
-                    | DomainControlOp::TransferOwnership { new_owner: user } => {
-                        let already_present = recipients.iter().any(|(d, _)| d.user == *user);
-                        if !already_present {
-                            for uc_rec in self.node.user_control_records(*user)? {
-                                if let UserControlOp::AuthorizeDevice {
-                                    device,
-                                    hpke_pubkey,
-                                } = uc_rec.op
-                                {
-                                    let dref = DeviceRef {
-                                        user: *user,
-                                        device,
-                                    };
-                                    if self.node.is_device_active(dref)?
-                                        && !recipients.iter().any(|(d, _)| *d == dref)
-                                    {
-                                        recipients.push((dref, hpke_pubkey));
-                                    }
-                                }
-                            }
-                            recipients.sort_by_key(|(d, _)| *d);
-                        }
-                    }
-                    _ => {}
-                }
-                if !recipients.is_empty() {
-                    let sealed = seal_sharded_key_distribution(
-                        domain,
-                        parents_digest,
-                        owner_epoch,
-                        &next_secret,
-                        phase_commit,
-                        &recipients,
-                        || {
-                            let mut seed = [0u8; 32];
-                            self.node.env().fill_random(&mut seed);
-                            seed
-                        },
-                    )?;
-                    sealed_key_dist = Some((sealed, recipients.len()));
-                }
-            }
-            let key_dist_payload = sealed_key_dist
-                .as_ref()
-                .map(|(sealed, _)| sealed.payload.clone());
-            let record = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
-                domain,
-                parents,
-                depth,
-                owner_epoch,
-                parent_anchor,
-                op,
-                history_seal,
-                Some(phase_commit),
-                key_dist_payload,
-                &dev,
-            );
-            staged_seal_chunks.push(record);
-            let new_head = self
-                .node
-                .apply_domain_controls_atomic(staged_seal_chunks)
-                .await?;
-            if let Some((ref sealed, _)) = sealed_key_dist {
-                self.node
-                    .store_key_distribution_shards(domain, new_head, &sealed.shards)
-                    .await?;
-            }
-            self.prune_evicted_obligations(domain).await?;
-
-            if let Some(root_obj) = anchored_root_obj {
-                let lid = self
-                    .state
-                    .lock()
-                    .ok()
-                    .and_then(|mut st| st.pending_object_leases.remove(&(domain, root_obj)));
-                if let Some(lid) = lid {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort release of temporary root object lease after SetDomainRoot"
-                    )]
-                    let _ = self.node.release_object_lease(lid);
-                }
-            }
-
-            let mut after_members = BTreeSet::new();
-            if let Some(after_dom) = self.node.domain_state(domain)? {
-                for &u in after_dom.members().keys() {
-                    if self.node.effective_role(domain, u)?.is_some() {
-                        after_members.insert(u);
-                    }
-                }
-            }
-            let rotated_secret = next_secret.clone();
-            self.node
-                .register_phase_secret(domain, new_head, next_secret)
-                .await?;
-            self.refresh_or_leave_domain_topic(domain).await?;
-
-            let total_recipients = sealed_key_dist
-                .as_ref()
-                .map_or(after_members.len(), |(_, count)| *count);
-            if rotated
-                && !after_members.is_empty()
-                && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
-            {
-                let custodians = self.known_peers_snapshot();
-                if !custodians.is_empty() {
-                    let drop_parent = parent_domain.unwrap_or(domain);
-                    let controls = self.node.domain_control_records(domain)?;
-                    let payload = UserDropPayloadV1::PhaseSecretUpdate {
-                        domain,
-                        domain_controls: controls,
-                        phase_secrets: BTreeMap::from([(new_head, rotated_secret)]),
-                    };
-                    for &member in &after_members {
-                        for &custodian in &custodians {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
-                            )]
-                            let _ = self
-                                .send_user_drop_hpke(
-                                    custodian,
-                                    drop_parent,
-                                    member,
-                                    &payload,
-                                    DropTtlMs::default_ttl(),
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort drain of staged Drop pending dependencies after domain control update"
-            )]
-            let _ = self.drain_pending_dependencies().await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "watch channel may have no subscribers"
-            )]
-            let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
-                domain,
-                head: new_head,
-            });
-            Ok(new_head)
+            let _guard = self.domain_control_gate.lock().await;
+            self.apply_domain_control_unlocked(domain, op).await
         })
     }
 
@@ -1326,7 +998,7 @@ impl FabricDataPlane for FabricNode {
         len: u64,
     ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>> {
         let blob = blob.clone();
-        Box::pin(async move { Ok(self.node.read_blob_range(&blob, offset, len).await?) })
+        Box::pin(async move { self.read_blob_range_on_demand(&blob, offset, len).await })
     }
 
     fn watch(&self) -> broadcast::Receiver<FabricEvent> {
@@ -1493,5 +1165,373 @@ impl FabricStorageAdmin for FabricNode {
 
     fn recover_from_store(&self) -> FabricFuture<'_, Result<(), FabricError>> {
         Box::pin(async move { FabricNode::recover_from_store(self).await })
+    }
+}
+
+impl FabricNode {
+    /// Applies a single domain control transition while the caller already holds
+    /// `self.domain_control_gate`. Serializing local control writes prevents concurrent tasks
+    /// (such as simultaneous inbound invitation claims) from creating self-inflicted control forks
+    /// or TOCTOU double-admission races on bounded-use join grants.
+    pub(crate) async fn apply_domain_control_unlocked(
+        &self,
+        domain: AccessDomainId,
+        op: DomainControlOp,
+    ) -> Result<DomainControlId, FabricError> {
+        let dev = self.node.local_device()?;
+        let dom = self
+            .node
+            .domain_state(domain)?
+            .ok_or(KernelError::UnknownDomain)?;
+        let parent_domain = dom.genesis().parent_domain();
+        let parent_state = match parent_domain {
+            None => None,
+            Some(pid) => Some(
+                self.node
+                    .domain_state(pid)?
+                    .ok_or(KernelError::MissingParentControlAnchor)?,
+            ),
+        };
+        let parent_anchor = parent_state.as_ref().map(node_substrate::DomainState::head);
+        let existing_prev_secret = self.node.domain_phase_secret(domain, dom.head())?;
+
+        let parent_strips_member = parent_domain.is_some()
+            && (dom.has_unrotated_parent_revocation(parent_state.as_ref())
+                || parent_state
+                    .as_ref()
+                    .is_some_and(|p| dom.members().keys().any(|u| !p.members().contains_key(u))));
+        let parent_demotes_manager = match (parent_state.as_ref(), parent_anchor) {
+            (Some(p), Some(anchor)) => dom.has_parent_manager_demotion_at(p, anchor),
+            _ => false,
+        };
+        let admit_without_history = matches!(
+            &op,
+            DomainControlOp::AdmitByGrant { grant_id, .. }
+                if dom
+                    .join_grants()
+                    .get(grant_id)
+                    .is_some_and(|g| !g.spec().include_history)
+        );
+
+        let (mut parents, mut depth) = dom.next_parents_and_depth();
+        let merging_multiple_tips = parents.len() > 1;
+        let base_owner_epoch = match (parent_state.as_ref(), parent_anchor) {
+            (Some(p), Some(anchor)) => p.owner_epoch_at(anchor).unwrap_or(dom.owner_epoch()),
+            _ => dom.owner_epoch(),
+        };
+        let (owner_epoch, must_rotate_secret, needs_seal) = match &op {
+            DomainControlOp::TransferOwnership { .. } => {
+                (base_owner_epoch.saturating_add(1), true, true)
+            }
+            DomainControlOp::RemoveMember { .. } | DomainControlOp::RotatePhase => {
+                (base_owner_epoch, true, true)
+            }
+            DomainControlOp::AdvanceParentAnchor => (
+                base_owner_epoch,
+                true,
+                parent_strips_member || parent_demotes_manager || merging_multiple_tips,
+            ),
+            DomainControlOp::SetMemberRole { user, role } => {
+                let is_downgrade = dom
+                    .members()
+                    .get(user)
+                    .is_some_and(|old| *old > role.as_role());
+                (
+                    base_owner_epoch,
+                    parent_strips_member || merging_multiple_tips,
+                    is_downgrade
+                        || parent_strips_member
+                        || parent_demotes_manager
+                        || merging_multiple_tips,
+                )
+            }
+            DomainControlOp::SetGroupMember { present: false, .. } => (
+                base_owner_epoch,
+                parent_strips_member || merging_multiple_tips,
+                true,
+            ),
+            _ => (
+                base_owner_epoch,
+                parent_strips_member || admit_without_history || merging_multiple_tips,
+                parent_strips_member
+                    || parent_demotes_manager
+                    || admit_without_history
+                    || merging_multiple_tips,
+            ),
+        };
+
+        let mut staged_seal_chunks: Vec<DomainControlRecordV1> = Vec::new();
+        let history_seal = if needs_seal {
+            let unsealed = self
+                .node
+                .admitted_records_in_unsealed_phases_async(domain, Some(parents.as_slice()))
+                .await?;
+            if unsealed.len() <= MAX_INLINE_SEAL_RECORDS {
+                let set =
+                    BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(unsealed)
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                Some(HistorySealV1::Inline(set))
+            } else {
+                let chunk_sets: Vec<BoundedCanonicalSet<RecordId, MAX_INLINE_SEAL_RECORDS>> =
+                    unsealed
+                        .chunks(MAX_INLINE_SEAL_RECORDS)
+                        .map(|slice| {
+                            BoundedCanonicalSet::<RecordId, MAX_INLINE_SEAL_RECORDS>::try_new(
+                                slice.to_vec(),
+                            )
+                            .map_err(|_| KernelError::InvalidControlChain)
+                        })
+                        .collect::<Result<_, _>>()?;
+                let chunk_vecs: Vec<Vec<RecordId>> = chunk_sets
+                    .iter()
+                    .map(|set| set.as_slice().to_vec())
+                    .collect();
+                let seal_root = derive_history_seal_root(&chunk_vecs);
+                let total_chunks_raw = u32::try_from(chunk_sets.len())
+                    .map_err(|_| KernelError::InvalidControlChain)?;
+                let total_chunks = SealChunkCount::new(total_chunks_raw)
+                    .map_err(|_| KernelError::InvalidControlChain)?;
+                let chunk_epoch = base_owner_epoch;
+                for (idx, records) in chunk_sets.into_iter().enumerate() {
+                    let chunk_index =
+                        u32::try_from(idx).map_err(|_| KernelError::InvalidControlChain)?;
+                    let coord = SealChunkCoord::new(chunk_index, total_chunks)
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    let chunk_rec = DomainControlRecordV1::sign(
+                        domain,
+                        parents.clone(),
+                        depth,
+                        chunk_epoch,
+                        parent_anchor,
+                        DomainControlOp::SealHistoryChunk {
+                            seal_root,
+                            coord,
+                            records,
+                        },
+                        &dev,
+                    );
+                    let chunk_head = chunk_rec.control_id();
+                    staged_seal_chunks.push(chunk_rec);
+                    parents = BoundedCanonicalSet::singleton(chunk_head)
+                        .map_err(|_| KernelError::InvalidControlChain)?;
+                    depth = depth.saturating_add(1);
+                }
+                Some(HistorySealV1::Chunked {
+                    seal_root,
+                    total_chunks,
+                })
+            }
+        } else {
+            None
+        };
+
+        let anchored_root_obj = match &op {
+            DomainControlOp::SetDomainRoot { root_object } => Some(*root_object),
+            _ => None,
+        };
+
+        let pre_rotate = must_rotate_secret || admit_without_history;
+        let (next_secret, rotated) = if pre_rotate {
+            let mut secret_bytes = Zeroizing::new([0u8; 32]);
+            self.node.env().fill_random(&mut *secret_bytes);
+            (PhaseSecret::from_bytes(*secret_bytes), true)
+        } else if let Some(existing) = existing_prev_secret {
+            (existing, false)
+        } else {
+            let mut secret_bytes = Zeroizing::new([0u8; 32]);
+            self.node.env().fill_random(&mut *secret_bytes);
+            (PhaseSecret::from_bytes(*secret_bytes), true)
+        };
+        let phase_commit = derive_phase_secret_commit(domain, &next_secret);
+        let parents_digest = derive_parents_digest(parents.as_slice());
+
+        let mut sealed_key_dist = None;
+        if rotated {
+            let mut recipients = self.node.active_domain_recipient_devices(domain)?;
+            if let Some(p_state) = parent_state.as_ref() {
+                let interval_stripped = dom
+                    .users_stripped_by_parent_anchor(p_state, p_state.head())
+                    .unwrap_or_default();
+                recipients.retain(|(d, _)| {
+                    p_state.members().contains_key(&d.user) && !interval_stripped.contains(&d.user)
+                });
+            }
+            match &op {
+                DomainControlOp::RemoveMember { user } => {
+                    recipients.retain(|(d, _)| d.user != *user);
+                }
+                DomainControlOp::SetMemberRole { user, .. }
+                | DomainControlOp::AdmitByGrant { user, .. }
+                | DomainControlOp::TransferOwnership { new_owner: user } => {
+                    let already_present = recipients.iter().any(|(d, _)| d.user == *user);
+                    if !already_present {
+                        for uc_rec in self.node.user_control_records(*user)? {
+                            if let UserControlOp::AuthorizeDevice {
+                                device,
+                                hpke_pubkey,
+                            } = uc_rec.op
+                            {
+                                let dref = DeviceRef {
+                                    user: *user,
+                                    device,
+                                };
+                                if self.node.is_device_active(dref)?
+                                    && !recipients.iter().any(|(d, _)| *d == dref)
+                                {
+                                    recipients.push((dref, hpke_pubkey));
+                                }
+                            }
+                        }
+                        recipients.sort_by_key(|(d, _)| *d);
+                    }
+                }
+                _ => {}
+            }
+            if !recipients.is_empty() {
+                let sealed = seal_sharded_key_distribution(
+                    domain,
+                    parents_digest,
+                    owner_epoch,
+                    &next_secret,
+                    phase_commit,
+                    &recipients,
+                    || {
+                        let mut seed = [0u8; 32];
+                        self.node.env().fill_random(&mut seed);
+                        seed
+                    },
+                )?;
+                sealed_key_dist = Some((sealed, recipients.len()));
+            }
+        }
+        let key_dist_payload = sealed_key_dist
+            .as_ref()
+            .map(|(sealed, _)| sealed.payload.clone());
+        let record = DomainControlRecordV1::sign_with_seal_commit_and_key_dist(
+            domain,
+            parents,
+            depth,
+            owner_epoch,
+            parent_anchor,
+            op,
+            history_seal,
+            Some(phase_commit),
+            key_dist_payload,
+            &dev,
+        );
+        staged_seal_chunks.push(record);
+        let new_head = self
+            .node
+            .apply_domain_controls_atomic(staged_seal_chunks)
+            .await?;
+        if let Some((ref sealed, _)) = sealed_key_dist {
+            self.node
+                .store_key_distribution_shards(domain, new_head, &sealed.shards)
+                .await?;
+        }
+        self.prune_evicted_obligations(domain).await?;
+
+        if let Some(root_obj) = anchored_root_obj {
+            let lid = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|mut st| st.pending_object_leases.remove(&(domain, root_obj)));
+            if let Some(lid) = lid {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort release of temporary root object lease after SetDomainRoot"
+                )]
+                let _ = self.node.release_object_lease(lid);
+            }
+        }
+
+        let mut after_members = BTreeSet::new();
+        if let Some(after_dom) = self.node.domain_state(domain)? {
+            for &u in after_dom.members().keys() {
+                if self.node.effective_role(domain, u)?.is_some() {
+                    after_members.insert(u);
+                }
+            }
+        }
+        let rotated_secret = next_secret.clone();
+        self.node
+            .register_phase_secret(domain, new_head, next_secret)
+            .await?;
+        self.refresh_or_leave_domain_topic(domain).await?;
+
+        let total_recipients = sealed_key_dist
+            .as_ref()
+            .map_or(after_members.len(), |(_, count)| *count);
+        if rotated
+            && !after_members.is_empty()
+            && total_recipients <= KEY_DIST_INLINE_MAX_RECIPIENTS
+        {
+            const PHASE_SECRET_DROP_CUSTODIAN_K: usize = 3;
+            let known_peers = self.known_peers_snapshot();
+            if !known_peers.is_empty() {
+                let drop_parent = parent_domain.unwrap_or(domain);
+                let controls = self.node.domain_control_records(domain)?;
+                let payload = UserDropPayloadV1::PhaseSecretUpdate {
+                    domain,
+                    domain_controls: controls,
+                    phase_secrets: BTreeMap::from([(new_head, rotated_secret)]),
+                };
+                for &member in &after_members {
+                    if member == dev.user_id() {
+                        continue;
+                    }
+                    let bucket = crate::drop::derive_user_drop_bucket(drop_parent, member);
+                    let mut target_custodians: Vec<EndpointId> = self
+                        .discover_drop_custodians_for_domain(
+                            drop_parent,
+                            domain,
+                            bucket,
+                            PHASE_SECRET_DROP_CUSTODIAN_K,
+                        )
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| c.endpoint)
+                        .collect();
+                    if target_custodians.is_empty() {
+                        target_custodians.extend(
+                            known_peers
+                                .iter()
+                                .copied()
+                                .take(PHASE_SECRET_DROP_CUSTODIAN_K),
+                        );
+                    }
+                    for custodian in target_custodians {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort async HPKE phase secret drop fan-out; online Sync also distributes rotated secrets"
+                        )]
+                        let _ = self
+                            .send_user_drop_hpke(
+                                custodian,
+                                drop_parent,
+                                member,
+                                &payload,
+                                DropTtlMs::default_ttl(),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort drain of staged Drop pending dependencies after domain control update"
+        )]
+        let _ = self.drain_pending_dependencies().await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "watch channel may have no subscribers"
+        )]
+        let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+            domain,
+            head: new_head,
+        });
+        Ok(new_head)
     }
 }

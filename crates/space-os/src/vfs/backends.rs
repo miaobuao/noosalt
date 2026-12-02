@@ -662,11 +662,27 @@ impl SpaceVfsBackend {
         ),
         VfsError,
     > {
+        let (primary, parent_info, _) = self.walk_with_siblings(path).await?;
+        Ok((primary, parent_info))
+    }
+
+    async fn walk_with_siblings(
+        &self,
+        path: &VfsPath,
+    ) -> Result<
+        (
+            ResolvedObjectRef,
+            Option<(AccessDomainId, ObjectId, DirEntryView)>,
+            Vec<ResolvedObjectRef>,
+        ),
+        VfsError,
+    > {
         let mut cur_domain = self.domain;
         let mut cur_obj = self.resolve_root_dir().await?;
         let mut cur_kind = NodeKind::Dir;
         let mut cur_flags = NodeFlags::NONE;
         let mut parent_info = None;
+        let mut leaf_siblings: Vec<ResolvedObjectRef> = Vec::new();
         let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
         visited.insert(cur_obj);
 
@@ -758,18 +774,35 @@ impl SpaceVfsBackend {
                     }
                 }
             }
-            let entry = match visible_matches.len() {
+            let (entry, step_siblings) = match visible_matches.len() {
                 0 => return Err(VfsError::NotFound),
-                1 => visible_matches[0].clone(),
+                1 => (visible_matches[0].clone(), Vec::new()),
                 _ => {
-                    if visible_matches.iter().all(|e| e.kind == NodeKind::Dir) {
+                    if visible_matches.iter().all(|e| e.kind == NodeKind::Dir)
+                        || visible_matches
+                            .iter()
+                            .all(|e| e.kind == NodeKind::AppendLog)
+                    {
                         // Concurrent offline creation of identically named directories (e.g.
-                        // `/data/Chats` or `/data/.config`) elects an arrival-order-independent
-                        // primary directory instead of bricking traversal with `Conflict`.
+                        // `/data/Chats` or `/data/.config`) or append-only logs (e.g.
+                        // `/data/Chats/general/messages` or reaction shards) elects an
+                        // arrival-order-independent primary node instead of bricking access
+                        // with `Conflict`. Sibling AppendLogs are also returned so `read_log`
+                        // and `mutate_log` preserve offline events written before convergence.
                         visible_matches.sort_by_key(|e| {
                             (e.origin_causal_height, e.origin_record_id, e.subkey_id)
                         });
-                        visible_matches[0].clone()
+                        let sibs: Vec<ResolvedObjectRef> = visible_matches
+                            .iter()
+                            .map(|e| ResolvedObjectRef {
+                                domain: e.target_domain,
+                                object: e.target_object,
+                                kind: e.kind,
+                                flags: e.flags,
+                                entry_id_hex: Some(hex::encode(e.subkey_id.as_bytes())),
+                            })
+                            .collect();
+                        (visible_matches[0].clone(), sibs)
                     } else {
                         return Err(VfsError::Conflict);
                     }
@@ -784,21 +817,23 @@ impl SpaceVfsBackend {
             cur_obj = entry.target_object;
             cur_kind = entry.kind;
             cur_flags = entry.flags;
+            leaf_siblings = step_siblings;
         }
 
         let entry_id_hex = parent_info
             .as_ref()
             .map(|(_, _, e)| hex::encode(e.subkey_id.as_bytes()));
-        Ok((
-            ResolvedObjectRef {
-                domain: cur_domain,
-                object: cur_obj,
-                kind: cur_kind,
-                flags: cur_flags,
-                entry_id_hex,
-            },
-            parent_info,
-        ))
+        let primary = ResolvedObjectRef {
+            domain: cur_domain,
+            object: cur_obj,
+            kind: cur_kind,
+            flags: cur_flags,
+            entry_id_hex,
+        };
+        if leaf_siblings.is_empty() {
+            leaf_siblings.push(primary.clone());
+        }
+        Ok((primary, parent_info, leaf_siblings))
     }
 
     /// Governance inspection for `Owner | Manager`: lists quarantined directory entries under
@@ -2295,8 +2330,8 @@ impl VfsBackend for SpaceVfsBackend {
         op: VfsLogMutationOp,
     ) -> ScopedFuture<'a, Result<String, VfsError>> {
         Box::pin(async move {
-            let (node, _) = self.walk(path).await?;
-            if node.kind != NodeKind::AppendLog {
+            let (primary, _, siblings) = self.walk_with_siblings(path).await?;
+            if primary.kind != NodeKind::AppendLog {
                 return Err(VfsError::Unsupported);
             }
             let target_subkey = SubkeyClaimV1 {
@@ -2306,6 +2341,18 @@ impl VfsBackend for SpaceVfsBackend {
                     .map_err(|_| VfsError::InvalidInput("invalid nonce_hex".into()))?
                     .as_bytes(),
             };
+            let mut node = primary;
+            if siblings.len() > 1 {
+                for sib in &siblings {
+                    let expected_sid = target_subkey.subkey_id(sib.domain, sib.object);
+                    if let Ok((proj, _, _, _)) = self.load_log_cached(sib.domain, sib.object).await
+                        && proj.events.iter().any(|ev| ev.subkey_id == expected_sid)
+                    {
+                        node = sib.clone();
+                        break;
+                    }
+                }
+            }
             let mut parents_vec = Vec::with_capacity(parent_record_hexes.len());
             for h in parent_record_hexes {
                 parents_vec.push(parse_record_id_hex(h)?);
@@ -2352,15 +2399,40 @@ impl VfsBackend for SpaceVfsBackend {
         direction: VfsLogReadDirection,
     ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
         Box::pin(async move {
-            let (node, _) = self.walk(path).await?;
-            if node.kind != NodeKind::AppendLog {
+            let (primary, _, siblings) = self.walk_with_siblings(path).await?;
+            if primary.kind != NodeKind::AppendLog {
                 return Err(VfsError::Unsupported);
             }
-            let (proj, _, _, _) = self.load_log_cached(node.domain, node.object).await?;
+            let merged_events: Vec<LogEventView>;
+            let single_proj;
+            let events: &[LogEventView] = if siblings.len() <= 1 {
+                let (proj, _, _, _) = self.load_log_cached(primary.domain, primary.object).await?;
+                single_proj = proj;
+                &single_proj.events
+            } else {
+                let mut combined: Vec<LogEventView> = Vec::new();
+                let mut seen_objects: BTreeSet<(AccessDomainId, ObjectId)> = BTreeSet::new();
+                for sib in &siblings {
+                    if !seen_objects.insert((sib.domain, sib.object)) {
+                        continue;
+                    }
+                    let (proj, _, _, _) = self.load_log_cached(sib.domain, sib.object).await?;
+                    combined.extend(proj.events.iter().cloned());
+                }
+                combined.sort_by_key(|ev| {
+                    (
+                        ev.storage_epoch,
+                        ev.latest_causal_height,
+                        ev.latest_record,
+                        ev.subkey_id,
+                    )
+                });
+                merged_events = combined;
+                &merged_events
+            };
             let lim = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
             let cursor_sid = cursor.and_then(|c| SubkeyId::from_hex(c).ok());
             let cursor_rid = cursor.and_then(|c| RecordId::from_hex(c).ok());
-            let events = &proj.events;
             let matches_cursor = |ev: &LogEventView| -> bool {
                 cursor_sid.is_some_and(|sid| ev.subkey_id == sid)
                     || cursor_rid.is_some_and(|rid| ev.latest_record == rid)

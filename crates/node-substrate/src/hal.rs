@@ -125,6 +125,13 @@ pub trait RawNetPort: Send + Sync {
         Vec::new()
     }
 
+    /// Best-effort bounded wait for dialable local addresses (e.g., an iroh home relay URL)
+    /// before minting or dialing out-of-band ceremony bundles. Implementations with immediate
+    /// addresses return right away.
+    fn wait_local_addrs_ready(&self, _timeout: std::time::Duration) -> HalFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Registers dialable transport address hints for a remote endpoint.
     fn add_peer_addrs(&self, _peer: EndpointId, _addrs: Vec<String>) {}
 

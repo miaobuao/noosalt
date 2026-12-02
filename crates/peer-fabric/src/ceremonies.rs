@@ -935,6 +935,10 @@ impl FabricNode {
         if !secret_ok {
             return Err(FabricError::Unauthorized);
         }
+        // Serialize grant quota validation + admission + secret eviction on `domain_control_gate`
+        // so concurrent inbound invitation claims on multi-threaded runtimes cannot race `max_uses`
+        // (TOCTOU double-admission) or fork the local node's own `DomainControl` chain!
+        let _control_guard = self.domain_control_gate.lock().await;
         let on_chain_grant = self
             .node
             .domain_state(domain)?
@@ -979,9 +983,8 @@ impl FabricNode {
         let grant_include_history =
             on_chain_grant.spec().include_history && req.invitation.grant.include_history;
         // Admit member via DomainControlOp::AdmitByGrant!
-        use crate::facade::FabricDataPlane;
         let admitted_head = self
-            .apply_domain_control(
+            .apply_domain_control_unlocked(
                 domain,
                 DomainControlOp::AdmitByGrant {
                     grant_id,
@@ -1208,6 +1211,10 @@ impl FabricNode {
         let ceremony = PairingCeremonyId::from_bytes(ceremony_bytes);
         let secret = CeremonySecret::from_bytes(*secret_bytes);
         let ep = self.node.raw_net().local_endpoint_id();
+        self.node
+            .raw_net()
+            .wait_local_addrs_ready(std::time::Duration::from_secs(5))
+            .await;
         let offer = PairingOfferV1::sign(ceremony, secret.clone(), &dev, ep);
         let addrs = sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
         let now_mono = self.node.env().monotonic_ms();
@@ -1536,6 +1543,10 @@ impl FabricNode {
             )
             .await?;
         let ep = self.node.raw_net().local_endpoint_id();
+        self.node
+            .raw_net()
+            .wait_local_addrs_ready(std::time::Duration::from_secs(5))
+            .await;
         let addrs = sanitize_ceremony_addrs(self.node.raw_net().local_addrs());
         let invitation = DomainInvitationV1::sign(grant, domain, space, secret.clone(), &dev, ep)?;
         {
@@ -1570,6 +1581,8 @@ impl FabricNode {
         bundle.invitation.verify()?;
         let dev = self.node.local_device()?;
         let net = self.node.raw_net();
+        net.wait_local_addrs_ready(std::time::Duration::from_secs(5))
+            .await;
         // Dial ONLY the cryptographically signed `bundle.invitation.issuer_endpoint`; unsigned
         // `bundle.entrypoints` entries are accepted strictly as address hints matching that endpoint.
         let issuer_ep = bundle.invitation.issuer_endpoint;

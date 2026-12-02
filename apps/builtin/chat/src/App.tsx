@@ -223,6 +223,7 @@ export function App() {
   const [boardRefreshById, setBoardRefreshById] = createSignal<
     Record<string, number>
   >({});
+  const [syncGeneration, setSyncGeneration] = createSignal(0);
   const [previewState, setPreviewState] = createSignal<{
     target: PreviewAttachmentItem;
     useConversationGallery: boolean;
@@ -233,6 +234,10 @@ export function App() {
   const watchedChildDomains = new Set<string>();
   let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshInFlightPromise: Promise<void> | null = null;
+  let refreshPending = false;
+  let refreshPendingQuiet = true;
+  const localMessageWriteSeq = new Map<string, number>();
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null;
   let threadApi: MessageThreadHandle | null = null;
   let lastTypingSentAt = 0;
@@ -750,6 +755,8 @@ export function App() {
     },
   ) {
     if (disposed) return;
+    const expectedSpaceHex = activeSpaceHex().trim().toLowerCase();
+    const startWriteSeq = localMessageWriteSeq.get(conversationId) ?? 0;
     const conv =
       opts?.convOverride ??
       conversations().find((c) => c.conversationId === conversationId);
@@ -764,21 +771,24 @@ export function App() {
         ? readConversationReceipts(spacekernel.vfs, conv).catch(() => null)
         : Promise.resolve(null),
     ]);
-    if (disposed) return;
+    if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) return;
     const freshItems = page.messages;
     const reactionEvents = await listReactionsForMessages(
       spacekernel.vfs,
       conv,
       freshItems,
     ).catch(() => [] as ConversationReactionEvent[]);
-    if (disposed) return;
+    if (disposed || activeSpaceHex().trim().toLowerCase() !== expectedSpaceHex) return;
 
     const hasLoadedOlder = Boolean(loadedOlderByConv()[conversationId]);
     const isDetachedActive =
       activeId() === conversationId &&
       threadApi !== null &&
       !threadApi.isStickingToBottom();
-    const preserveLoadedHistory = hasLoadedOlder || isDetachedActive;
+    const hadConcurrentLocalWrite =
+      (localMessageWriteSeq.get(conversationId) ?? 0) !== startWriteSeq;
+    const preserveLoadedHistory =
+      hasLoadedOlder || isDetachedActive || hadConcurrentLocalWrite;
     const refreshedIds = new Set(freshItems.map((m) => m.messageId));
     let mergedItems: ConversationMessage[] = freshItems;
 
@@ -967,7 +977,9 @@ export function App() {
     return pubsubSyncQueue;
   }
 
-  async function refreshAll(quiet = false) {
+  const REFRESH_COALESCE_COOLDOWN_MS = 40;
+
+  async function runRefreshOnce(quiet: boolean) {
     if (!domainsConn || disposed) return;
     const spHex = activeSpaceHex().trim();
     if (!spHex) {
@@ -993,7 +1005,7 @@ export function App() {
           defaultChannelTitle: dict().defaultChannelTitle,
         }).catch(() => []),
       ]);
-      if (disposed) return;
+      if (disposed || activeSpaceHex().trim() !== spHex) return;
       const safeMembers = Array.isArray(memberList) ? memberList : [];
       setMembers(safeMembers);
       hydrateSpaceMemberAvatars(spHex, safeMembers);
@@ -1008,9 +1020,7 @@ export function App() {
         defaultChannelTitle: dict().defaultChannelTitle,
         dmSpaces,
       });
-      if (disposed) return;
-      setConversations(items);
-      syncPubsubSubscriptions(items).catch(() => {});
+      if (disposed || activeSpaceHex().trim() !== spHex) return;
 
       const current = activeId();
       const validCurrent =
@@ -1023,9 +1033,14 @@ export function App() {
         items[0]?.conversationId ??
         null;
 
-      if (nextId !== current) {
-        setActiveId(nextId);
-      }
+      batch(() => {
+        setConversations(items);
+        if (nextId !== current) {
+          setActiveId(nextId);
+        }
+      });
+      syncPubsubSubscriptions(items).catch(() => {});
+
       if (nextId) {
         const nextConv = items.find((c) => c.conversationId === nextId);
         await refreshMessages(nextId, {
@@ -1034,6 +1049,7 @@ export function App() {
         });
       }
       if (!quiet) setErrorMsg(null);
+      setSyncGeneration((n) => n + 1);
     } catch (err) {
       if (!quiet) {
         setErrorMsg(errText(err, dict().loadFailed));
@@ -1043,13 +1059,48 @@ export function App() {
     }
   }
 
-  function scheduleRefresh() {
-    if (disposed) return;
-    if (refreshTimer) clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => {
+  async function refreshAll(quiet = false): Promise<void> {
+    if (!domainsConn || disposed) return;
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
       refreshTimer = null;
-      refreshAll(true).catch(() => {});
-    }, 200);
+    }
+    if (refreshInFlightPromise) {
+      refreshPending = true;
+      if (!quiet) refreshPendingQuiet = false;
+      await refreshInFlightPromise;
+      return;
+    }
+    const run = runRefreshOnce(quiet).finally(() => {
+      if (refreshInFlightPromise === run) {
+        refreshInFlightPromise = null;
+      }
+      if (disposed || !refreshPending) return;
+      const nextQuiet = refreshPendingQuiet;
+      refreshPending = false;
+      refreshPendingQuiet = true;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      if (!nextQuiet) {
+        refreshAll(false).catch(() => {});
+        return;
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        refreshAll(true).catch(() => {});
+      }, REFRESH_COALESCE_COOLDOWN_MS);
+    });
+    refreshInFlightPromise = run;
+    await run;
+  }
+
+  function scheduleRefresh() {
+    if (disposed || !domainsConn) return;
+    setSyncGeneration((n) => n + 1);
+    if (refreshInFlightPromise || refreshTimer) {
+      refreshPending = true;
+      return;
+    }
+    refreshAll(true).catch(() => {});
   }
 
   function handlePubsubEvent(ev: PubsubServiceEvent) {
@@ -1587,6 +1638,10 @@ export function App() {
         prev.filter((d) => d.clientMessageId !== clientMessageId),
       );
       await removePersistedFailedDraftNow(clientMessageId).catch(() => {});
+      localMessageWriteSeq.set(
+        conv.conversationId,
+        (localMessageWriteSeq.get(conv.conversationId) ?? 0) + 1,
+      );
       setMessagesByConv((prev) => ({
         ...prev,
         [conv.conversationId]: mergeConversationMessage(
@@ -2363,6 +2418,7 @@ export function App() {
                     openPickerMsgId={openPickerMsgId}
                     isDark={() => env().isDark}
                     boardRefreshById={boardRefreshById}
+                    syncGeneration={syncGeneration}
                     dict={dict}
                     audioLabels={audioLabels}
                     imageLabels={imageLabels}

@@ -215,33 +215,37 @@ impl RawNetPort for InMemoryRawNet {
         Box::pin(async move {
             let mut notify = Vec::new();
             if let Ok(mut st) = self.hub.state.lock() {
-                if let Some(me) = st.nodes.get_mut(&self.endpoint) {
-                    me.topics.insert(topic);
-                }
-                let peers: Vec<EndpointId> = st
+                let newly_joined = st
                     .nodes
-                    .iter()
-                    .filter(|(id, n)| **id != self.endpoint && n.topics.contains(&topic))
-                    .map(|(id, _)| *id)
-                    .collect();
-                for peer in peers {
-                    if st
-                        .partitioned
-                        .contains(&UnorderedEndpointPair::new(self.endpoint, peer))
-                    {
-                        continue;
-                    }
-                    if let Some(p) = st.nodes.get(&peer) {
-                        notify.push((
-                            p.mesh_tx.clone(),
-                            MeshEvent::NeighborUp {
-                                topic,
-                                peer: self.endpoint,
-                            },
-                        ));
-                    }
-                    if let Some(me) = st.nodes.get(&self.endpoint) {
-                        notify.push((me.mesh_tx.clone(), MeshEvent::NeighborUp { topic, peer }));
+                    .get_mut(&self.endpoint)
+                    .is_some_and(|me| me.topics.insert(topic));
+                if newly_joined {
+                    let peers: Vec<EndpointId> = st
+                        .nodes
+                        .iter()
+                        .filter(|(id, n)| **id != self.endpoint && n.topics.contains(&topic))
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for peer in peers {
+                        if st
+                            .partitioned
+                            .contains(&UnorderedEndpointPair::new(self.endpoint, peer))
+                        {
+                            continue;
+                        }
+                        if let Some(p) = st.nodes.get(&peer) {
+                            notify.push((
+                                p.mesh_tx.clone(),
+                                MeshEvent::NeighborUp {
+                                    topic,
+                                    peer: self.endpoint,
+                                },
+                            ));
+                        }
+                        if let Some(me) = st.nodes.get(&self.endpoint) {
+                            notify
+                                .push((me.mesh_tx.clone(), MeshEvent::NeighborUp { topic, peer }));
+                        }
                     }
                 }
             }

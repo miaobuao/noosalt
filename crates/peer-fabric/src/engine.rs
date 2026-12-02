@@ -189,6 +189,8 @@ pub(crate) enum MeshFollowupAction {
     FetchChunks {
         peer: EndpointId,
         domain: AccessDomainId,
+        object: ObjectId,
+        record_id: RecordId,
         chunk_ids: Vec<BlobChunkId>,
     },
 }
@@ -271,13 +273,23 @@ pub(crate) struct ActiveDropSubscription {
     pub(crate) _handle: AbortOnDropHandle<()>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EmittedDigestStamp {
+    pub(crate) control_head: DomainControlId,
+    pub(crate) aoi_version: u64,
+    pub(crate) aoi_scope_hash: ContentHash,
+    pub(crate) scoped_sync_root: ContentHash,
+}
+
 #[derive(Default)]
 pub(crate) struct FabricRuntimeState {
     pub(crate) known_peers: BTreeSet<EndpointId>,
     pub(crate) peer_caps: BTreeMap<EndpointId, (DeviceRef, PeerCaps)>,
     pub(crate) topics: TopicRegistry,
+    pub(crate) topic_bootstrapped_peers: BTreeMap<TopicId, BTreeSet<EndpointId>>,
     pub(crate) aoi: BTreeMap<AccessDomainId, (u64, ObjectScope)>,
     pub(crate) converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
+    pub(crate) last_emitted_digest: BTreeMap<AccessDomainId, EmittedDigestStamp>,
     pub(crate) obligations: BTreeMap<RecordId, SyncObligationEntry>,
     pub(crate) pending_blob_leases: BTreeMap<Vec<BlobChunkId>, Vec<LeaseId>>,
     pub(crate) pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
@@ -291,6 +303,7 @@ pub struct FabricNode {
     pub(crate) state: Mutex<FabricRuntimeState>,
     pub(crate) drop: Mutex<DropSubsystemState>,
     pub(crate) ceremonies: Mutex<CeremonyRuntimeState>,
+    pub(crate) domain_control_gate: AsyncMutex<()>,
     pub(crate) drop_write_gate: AsyncMutex<()>,
     pub(crate) drop_recv_gate: AsyncMutex<()>,
     pub(crate) drop_subscriptions:
@@ -397,6 +410,7 @@ impl FabricNode {
             state: Mutex::new(st),
             drop: Mutex::new(DropSubsystemState::new(caps.storage_class)),
             ceremonies: Mutex::new(CeremonyRuntimeState::default()),
+            domain_control_gate: AsyncMutex::new(()),
             drop_write_gate: AsyncMutex::new(()),
             drop_recv_gate: AsyncMutex::new(()),
             drop_subscriptions: AsyncMutex::new(BTreeMap::new()),
