@@ -522,8 +522,18 @@ export type HostSecurityAction =
   | "remove_space"
   | "accounts"
   | "devices_pairing"
+  | "export_recovery"
   | "rename_account"
   | "remove_account";
+
+export type HostKeySecurityTier =
+  | "softwareMemory"
+  | "fileProtected"
+  | "browserSubtleCrypto"
+  | "osKeychain"
+  | "hardwareBacked";
+
+export type HostStoragePersistence = "granted" | "denied" | "unsupported";
 
 export type HostThemeMode = "system" | "light" | "dark";
 export type HostLocalePref = "system" | "en_US" | "zh_CN";
@@ -612,6 +622,10 @@ export interface HostNodeStatus {
   addrs: string[];
   devices: HostDeviceSummary[];
   pendingPairingsCount: number;
+  keySecurityTier?: HostKeySecurityTier;
+  hasSealedRoot?: boolean;
+  recoveryBackupExportedAtMs?: number | null;
+  storagePersistence?: HostStoragePersistence;
 }
 
 export type HostStorageItemCategory = "file" | "app_data";

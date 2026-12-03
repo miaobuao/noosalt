@@ -4,6 +4,7 @@ import {
   bootApp,
   createIdentity,
   createSpaceAndSaveFile,
+  exportRecoveryBackupFromSettings,
   fillHostFieldByName,
   fillHostTextBox,
   getBaseUrl,
@@ -103,21 +104,44 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
     viewport: { width: 1280, height: 800 },
     permissions: ["clipboard-read", "clipboard-write"],
   });
+  const ctxC = await browser.newContext({
+    locale: "en-US",
+    viewport: { width: 1280, height: 800 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
 
   try {
     const pageA = await ctxA.newPage();
     const pageB = await ctxB.newPage();
+    const pageC = await ctxC.newPage();
     await bootApp(pageA, `${baseUrl}/?profile=pw-recover-a`);
-    const { armor, password } = await createIdentity(pageA, {
-      password: "correct-horse-battery",
-      hint: "favorite coffee shop",
-    });
+    await createIdentity(pageA, { displayName: "Alice" });
     await createSpaceAndSaveFile(
       pageA,
       "Recovery Vault",
       "secret.txt",
       "cold-recovery-e2e-ok",
     );
+
+    // Export an encrypted backup with a short (<8 char) password from Settings → Account.
+    const { armor, password, settingsFrame } = await exportRecoveryBackupFromSettings(pageA, {
+      password: "short",
+      hint: "favorite coffee shop",
+    });
+    await settingsFrame
+      .locator('[data-testid="settings-recovery-backup-status"]')
+      .getByText(/Backed up/)
+      .waitFor({ timeout: 15000 });
+    await settingsFrame
+      .locator('[data-testid="settings-key-tier-badge"]')
+      .getByText(/Browser non-extractable key/)
+      .waitFor({ timeout: 15000 });
+
+    // Also export an explicit unencrypted plaintext backup for standalone cold recovery.
+    const { armor: plainArmor } = await exportRecoveryBackupFromSettings(pageA, {
+      password: "",
+      hint: "paper copy",
+    });
 
     await openDevicesInTrustedSettings(pageA);
     await pageA.getByRole("tab", { name: /^Devices/ }).click();
@@ -129,13 +153,14 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
     await assistBtn.click();
     const assistBundle = await waitForClipboardHex(pageA, 15000);
 
+    // Peer-assisted cold recovery on Browser B with wrong password rejection + short password open.
     await bootApp(pageB, `${baseUrl}/?profile=pw-recover-b`);
     await pageB.getByRole("tab", { name: "Recover", exact: true }).click();
-    await fillHostFieldByName(pageB, /^Or paste encrypted recovery text/, armor);
+    await pageB.locator('[data-testid="recover-armor-input"]').fill(armor);
     await pageB.getByText(/favorite coffee shop/).first().waitFor({ timeout: 15000 });
 
-    await fillHostFieldByName(pageB, /^Recovery Password/, "wrong-pass-000");
-    await fillHostFieldByName(pageB, /^Recovery Assist Code/, assistBundle);
+    await pageB.locator('[data-testid="recover-password-input"]').fill("wrong-pass-000");
+    await pageB.locator('[data-testid="recover-assist-input"]').fill(assistBundle);
     await waitForButtonEnabled(pageB, "Verify & Recover", 15000);
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
     await pageB
@@ -143,7 +168,7 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
       .first()
       .waitFor({ timeout: 25000 });
 
-    await fillHostFieldByName(pageB, /^Recovery Password/, password);
+    await pageB.locator('[data-testid="recover-password-input"]').fill(password);
     await waitForButtonEnabled(pageB, "Verify & Recover", 10000);
     await pageB.getByRole("button", { name: "Verify & Recover", exact: true }).click();
 
@@ -165,8 +190,19 @@ test("encrypted recovery card cold recovery & device management", async ({ brows
     await pageB.getByRole("tab", { name: /^Devices/ }).click();
     await pageB.getByText("This device", { exact: true }).first().waitFor({ timeout: 20000 });
     await pageB.getByText("Management host", { exact: true }).first().waitFor({ timeout: 20000 });
+
+    // Standalone disaster cold recovery on Browser C using explicit unencrypted plaintext backup (no assist code!).
+    await bootApp(pageC, `${baseUrl}/?profile=pw-recover-standalone`);
+    await pageC.getByRole("tab", { name: "Recover", exact: true }).click();
+    await pageC.locator('[data-testid="recover-armor-input"]').fill(plainArmor);
+    await pageC.getByText(/Unencrypted plaintext/).first().waitFor({ timeout: 15000 });
+    await pageC.locator('[data-testid="recover-standalone-confirm"]').check();
+    await waitForButtonEnabled(pageC, "Verify & Recover", 10000);
+    await pageC.getByRole("button", { name: "Verify & Recover", exact: true }).click();
+    await waitForWorkbenchReady(pageC, 45000);
   } finally {
     await ctxA.close();
     await ctxB.close();
+    await ctxC.close();
   }
 });

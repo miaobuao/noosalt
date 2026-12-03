@@ -103,6 +103,13 @@ export type NodeIdentityState =
   | { kind: "locked" }
   | { kind: "unlocked"; userHex: string; deviceHex: string };
 
+export type KeySecurityTierKind =
+  | "softwareMemory"
+  | "fileProtected"
+  | "browserSubtleCrypto"
+  | "osKeychain"
+  | "hardwareBacked";
+
 export interface NodeStatus {
   nodeId: number;
   storeHex: string;
@@ -112,6 +119,9 @@ export interface NodeStatus {
   defaultDisplayName: string | null;
   connectedPeers?: number;
   knownPeers?: number;
+  keySecurityTier?: KeySecurityTierKind;
+  hasSealedRoot?: boolean;
+  recoveryBackupExportedAtMs?: number | null;
 }
 
 export type DomainSyncPhaseKind =
@@ -166,14 +176,15 @@ export interface SpaceInfo {
   iconDataUrl: string | null;
 }
 
-export interface PreparedEncryptedRecoveryCard {
-  preparationId: string;
+export interface ExportedRecoveryCard {
   userHex: string;
   cardIdHex: string;
   cardType: string;
+  isEncrypted: boolean;
   hint: string | null;
   cardBytes: number[];
   cardArmor: string;
+  exportedAtMs: number;
 }
 
 export interface StorageOverview {
@@ -512,6 +523,7 @@ export interface BundlePreview {
 
 export interface RecoveryCardPreview {
   cardType: string;
+  isEncrypted: boolean;
   userHex: string;
   hint: string | null;
 }

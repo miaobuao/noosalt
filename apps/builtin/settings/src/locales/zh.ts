@@ -84,6 +84,32 @@ export const settingsZh: SettingsDict = {
   localAccountsCount: (n: number) => `${n} 个本地账号`,
   switchAccount: "切换账号",
   removeAccount: "移除本地账号",
+  recoverySecuritySectionLabel: "恢复与安全",
+  recoveryBackupTitle: "恢复备份",
+  recoveryBackupExportedAt: (date: string) => `已备份 · ${date}`,
+  recoveryBackupNotYet: "尚未导出备份",
+  recoveryBackupPrimaryOnly: "仅在管理主设备可导出",
+  recoveryBackupHintPrimary:
+    "导出加密或明文恢复备份，以便设备遗失时找回你的身份。",
+  recoveryBackupHintSecondary:
+    "出于安全边界，只有当前管理主设备保存恢复根密钥。请前往管理主设备导出，或在「设备」中转移管理主设备。",
+  exportRecoveryBackupAction: "导出恢复备份",
+  keyProtectionTitle: "本机密钥保护级别",
+  keyTierHardwareBacked: "硬件级密钥库",
+  keyTierOsKeychain: "系统钥匙串",
+  keyTierBrowserSubtleCrypto: "浏览器不可导出密钥",
+  keyTierFileProtected: "受限权限本地密钥文件",
+  keyTierSoftwareMemory: "临时内存密钥",
+  keyTierHardwareBackedHint: "设备主密钥由平台硬件安全模块保护。",
+  keyTierOsKeychainHint: "设备主密钥托管于操作系统钥匙串。",
+  keyTierBrowserSubtleCryptoHint:
+    "由浏览器不可导出密钥保护；清除站点数据会移除本地密钥，建议及时导出恢复备份。",
+  keyTierFileProtectedHint:
+    "保存在受限权限本地密钥文件中，请保护本机文件访问并定期备份恢复卡。",
+  keyTierSoftwareMemoryHint: "临时会话密钥，仅保存在内存中。",
+  storagePersistenceWarningTitle: "浏览器尚未授予持久化存储",
+  storagePersistenceWarningBody:
+    "浏览器可能在磁盘空间紧张时自动清理站点数据。建议尽快导出恢复备份以免失去访问权限。",
   devicesTitle: "已关联设备",
   devicesHint: "设备配对、审批、恢复辅助码与吊销均在受信任宿主弹窗中完成。",
   manageDevicesAction: "管理设备与配对",

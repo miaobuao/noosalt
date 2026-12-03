@@ -38,6 +38,9 @@
   --color-ui-on-error: var(--ui-on-error);
   --color-ui-error-container: var(--ui-error-container);
   --color-ui-on-error-container: var(--ui-on-error-container);
+  --color-ui-warning: var(--ui-warning);
+  --color-ui-warning-container: var(--ui-warning-container);
+  --color-ui-on-warning-container: var(--ui-on-warning-container);
   --color-ui-success: var(--ui-success);
   --color-ui-outline: var(--ui-outline);
   --color-ui-outline-variant: var(--ui-outline-variant);
