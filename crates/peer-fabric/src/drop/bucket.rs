@@ -287,6 +287,10 @@ fn leading_zero_bits(hash: &[u8; 32]) -> u32 {
     total
 }
 
+pub(super) fn has_leading_zero_bits(hash: &[u8; 32], min_bits: u8) -> bool {
+    min_bits == 0 || leading_zero_bits(hash) >= u32::from(min_bits)
+}
+
 /// Verifies that `compute_blind_pow_hash(mailbox_id, write_vk, pow_nonce)` has at least `min_bits`
 /// leading zero bits.
 pub fn verify_first_write_pow(
@@ -299,7 +303,7 @@ pub fn verify_first_write_pow(
         return true;
     }
     let hash = compute_blind_pow_hash(mailbox_id, write_vk, pow_nonce);
-    leading_zero_bits(&hash) >= u32::from(min_bits)
+    has_leading_zero_bits(&hash, min_bits)
 }
 
 /// Solves a deterministic first-write BLAKE3 PoW nonce with at least `min_bits` leading zero bits.
@@ -373,10 +377,11 @@ pub fn select_drop_custodians(
     out
 }
 
-/// Unified BlindDrop HRW custodian selection:
-/// Guarantees at least ONE stable anchor from `stable_anchors` whenever available (excluding
-/// `self_endpoint`), then fills remaining slots up to `k` from all remaining stable anchors and
-/// volunteer peers ranked by `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
+/// Equal-peer BlindDrop HRW custodian selection:
+/// Merges optional configured seed endpoints (`stable_anchors`, treated as `StorageClass::AlwaysOn`
+/// on equal footing with all other peers) and discovered volunteer peers, excludes `self_endpoint`
+/// and `StorageClass::Ephemeral`, deduplicates by endpoint keeping highest `StorageClass`, and
+/// ranks purely by `(is_in_audience ASC, -storage_class ASC, hrw_hash ASC)`.
 pub fn select_blind_drop_custodians(
     mailbox_id: DropBucketId,
     self_endpoint: EndpointId,
@@ -387,43 +392,16 @@ pub fn select_blind_drop_custodians(
     if k == 0 {
         return Vec::new();
     }
-    let anchor_candidates: Vec<DropCandidate> = stable_anchors
-        .iter()
-        .copied()
-        .filter(|&ep| ep != self_endpoint)
-        .map(|endpoint| DropCandidate {
-            endpoint,
-            storage_class: StorageClass::AlwaysOn,
-            is_in_audience: false,
-        })
-        .collect();
-    let mut out = Vec::with_capacity(k);
-    let mut seen = BTreeSet::new();
-
-    // Slot 0: guarantee at least one stable anchor when configured.
-    if let Some(primary_anchor) =
-        select_drop_custodians(mailbox_id, self_endpoint, &anchor_candidates, 1)
-            .into_iter()
-            .next()
-    {
-        seen.insert(primary_anchor.endpoint);
-        out.push(primary_anchor);
-    }
-
-    if out.len() >= k {
-        return out;
-    }
-
-    let mut combined = Vec::with_capacity(anchor_candidates.len() + volunteer_peers.len());
-    combined.extend(anchor_candidates);
-    combined.extend(volunteer_peers.iter().copied());
-    for cand in select_drop_custodians(mailbox_id, self_endpoint, &combined, combined.len()) {
-        if seen.insert(cand.endpoint) {
-            out.push(cand);
-            if out.len() >= k {
-                break;
-            }
+    let mut combined = Vec::with_capacity(stable_anchors.len() + volunteer_peers.len());
+    for &endpoint in stable_anchors {
+        if endpoint != self_endpoint {
+            combined.push(DropCandidate {
+                endpoint,
+                storage_class: StorageClass::AlwaysOn,
+                is_in_audience: false,
+            });
         }
     }
-    out
+    combined.extend(volunteer_peers.iter().copied());
+    select_drop_custodians(mailbox_id, self_endpoint, &combined, k)
 }

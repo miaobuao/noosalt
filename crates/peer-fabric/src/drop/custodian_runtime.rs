@@ -312,6 +312,7 @@ impl crate::engine::FabricNode {
             drop_st.pending_gap_sync_domains = pending_gap_sync_domains;
         }
         let _ = self.drain_pending_dependencies().await?;
+        self.boot_volunteer_directory().await?;
         Ok(())
     }
 
@@ -377,19 +378,22 @@ impl crate::engine::FabricNode {
             return;
         }
         let clamped_mb = cache_mb.clamp(64, 8192);
-        let next_mode = if let Ok(mut st) = self.drop.lock()
-            && let Some(custodian) = st.custodian.as_mut()
-        {
-            custodian.quota = DropQuotaPolicy::blind_lru_with_cache_mb(clamped_mb);
-            let mode = if assist_offline_sync {
-                BlindDropCustodianMode::Active
-            } else if custodian.stored_items.is_empty() {
-                BlindDropCustodianMode::Off
+        let next_mode = if let Ok(mut st) = self.drop.lock() {
+            st.volunteers.announce_enabled = assist_offline_sync;
+            if let Some(custodian) = st.custodian.as_mut() {
+                custodian.quota = DropQuotaPolicy::blind_lru_with_cache_mb(clamped_mb);
+                let mode = if assist_offline_sync {
+                    BlindDropCustodianMode::Active
+                } else if custodian.stored_items.is_empty() {
+                    BlindDropCustodianMode::Off
+                } else {
+                    BlindDropCustodianMode::Draining
+                };
+                custodian.mode = mode;
+                mode
             } else {
-                BlindDropCustodianMode::Draining
-            };
-            custodian.mode = mode;
-            mode
+                BlindDropCustodianMode::Off
+            }
         } else {
             BlindDropCustodianMode::Off
         };
@@ -398,6 +402,12 @@ impl crate::engine::FabricNode {
             reason = "watch channel may have no active subscribers"
         )]
         let _ = self.blind_drop_mode_tx.send(next_mode);
+        if let Some(fabric) = self.weak_self().upgrade() {
+            drop(n0_future::task::spawn(async move {
+                fabric.reconcile_volunteer_mesh().await;
+                fabric.maybe_broadcast_local_volunteer_card(true).await;
+            }));
+        }
     }
 
     pub fn blind_drop_custodian_mode(&self) -> BlindDropCustodianMode {

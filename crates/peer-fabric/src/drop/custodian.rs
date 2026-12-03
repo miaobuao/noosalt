@@ -362,6 +362,8 @@ pub(crate) struct DropSubsystemState {
     /// Durable domains that observed a Drop cursor gap or custodian reboot and require fallback
     /// `Sync` (survives network partition + receiver crash/reboot until reconciled).
     pub pending_gap_sync_domains: BTreeSet<AccessDomainId>,
+    /// Equal-peer Gossip/PEX volunteer directory & local persisted volunteer cache.
+    pub volunteers: super::VolunteerDirectoryState,
 }
 
 impl DropSubsystemState {
@@ -377,6 +379,7 @@ impl DropSubsystemState {
             bucket_domain_map: BTreeMap::new(),
             offline_obligations: BTreeMap::new(),
             pending_gap_sync_domains: BTreeSet::new(),
+            volunteers: super::VolunteerDirectoryState::default(),
         }
     }
 }

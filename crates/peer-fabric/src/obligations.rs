@@ -303,7 +303,7 @@ impl FabricNode {
                 let _ = self
                     .broadcast_gossip_frame(domain, &GossipFrameV1::RecordPushFull(signed.clone()))
                     .await;
-                if !self.blind_anchors_snapshot().is_empty()
+                if self.has_blind_drop_targets()
                     && let Some(fabric) = self.weak_self().upgrade()
                 {
                     drop(n0_future::task::spawn(async move {

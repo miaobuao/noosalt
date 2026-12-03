@@ -856,6 +856,10 @@ impl FabricNode {
         let mut followups = Vec::new();
         match event {
             MeshEvent::Message { topic, from, frame } => {
+                if topic == crate::drop::blind_volunteer_topic_id() {
+                    self.handle_volunteer_gossip_message(&frame).await;
+                    return Ok(followups);
+                }
                 let topic_entry = self
                     .state
                     .lock()
@@ -1125,6 +1129,10 @@ impl FabricNode {
                 }
             }
             MeshEvent::NeighborUp { topic, peer } => {
+                if topic == crate::drop::blind_volunteer_topic_id() {
+                    self.handle_volunteer_neighbor_up(peer).await;
+                    return Ok(followups);
+                }
                 if let Some((domain, scope, _, _)) = self
                     .state
                     .lock()
@@ -1138,6 +1146,11 @@ impl FabricNode {
                             reason = "best-effort neighbor-up digest hint"
                         )]
                         let _ = self.emit_state_digest_inner(domain, true).await;
+                        if let Some(fabric) = self.weak_self().upgrade() {
+                            drop(n0_future::task::spawn(async move {
+                                fabric.reconcile_volunteer_mesh().await;
+                            }));
+                        }
                     }
                 }
             }

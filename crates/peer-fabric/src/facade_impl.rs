@@ -1033,6 +1033,11 @@ impl FabricDataPlane for FabricNode {
             let controls = self.node.domain_control_records(child_domain)?;
             let root_object = dom.domain_roots().iter().next().copied();
             let mut custodians: Vec<EndpointId> = self.blind_anchors_snapshot();
+            for cand in self.active_volunteer_candidates() {
+                if !custodians.contains(&cand.endpoint) {
+                    custodians.push(cand.endpoint);
+                }
+            }
             for ep in self.known_peers_snapshot() {
                 if !custodians.contains(&ep) {
                     custodians.push(ep);
@@ -1845,8 +1850,8 @@ impl FabricNode {
             const PHASE_SECRET_DROP_CUSTODIAN_K: usize = 3;
             let drop_parent = parent_domain.unwrap_or(domain);
             let known_peers = self.known_peers_snapshot();
-            let has_anchors = !self.blind_anchors_snapshot().is_empty();
-            if has_anchors || !known_peers.is_empty() {
+            let has_targets = self.has_blind_drop_targets();
+            if has_targets || !known_peers.is_empty() {
                 // For root-Space phase rotation, deliver to the PREVIOUS phase's user inbox so
                 // offline members (still subscribed to the previous phase) receive the new secret
                 // and seamlessly migrate! For managed child rotation, use parent's current secret.
@@ -1918,7 +1923,7 @@ impl FabricNode {
                 }
             }
         }
-        if !self.blind_anchors_snapshot().is_empty()
+        if self.has_blind_drop_targets()
             && let Some(fabric) = self.weak_self().upgrade()
         {
             let secret_for_drop = rotated_secret.clone();
