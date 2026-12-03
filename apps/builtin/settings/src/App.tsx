@@ -15,6 +15,7 @@ import {
   memberAvatarPath,
   resolveHostAssetMedia,
   type HostAssetInfo,
+  type HostNetworkPreferences,
   type HostNodeStatus,
   type HostPermissionDecision,
   type HostPreferencesPatch,
@@ -54,6 +55,7 @@ import {
   type AvatarEditorLabels,
 } from "@spacekernel/ui";
 import { getSettingsDict } from "./locales";
+import { NetworkSection } from "./components/NetworkSection";
 import { PermissionsSection } from "./components/PermissionsSection";
 import { StorageSection, type StorageSubView } from "./components/StorageSection";
 
@@ -62,6 +64,7 @@ type SectionId =
   | "account"
   | "devices"
   | "spaces"
+  | "network"
   | "permissions"
   | "storage";
 
@@ -323,12 +326,29 @@ export function App() {
                   ? res.uiScalePct / 100
                   : prev.effectiveUiScale,
               surfacePrefs: res.surfacePrefs,
+              network: res.network,
             }
           : prev,
       );
     } catch {
       // Ignore transient write failures.
     }
+  }
+
+  async function saveNetworkPrefs(
+    nextNetwork: HostNetworkPreferences,
+  ): Promise<HostNetworkPreferences> {
+    const res = await api.host.updatePreferences({ network: nextNetwork });
+    setPrefs((prev) =>
+      prev
+        ? {
+            ...prev,
+            network: res.network,
+          }
+        : prev,
+    );
+    void refreshNodeStatus(false);
+    return res.network;
   }
 
   function scheduleGlassCommit(
@@ -626,6 +646,7 @@ export function App() {
       badge: nodeStatus()?.pendingPairingsCount ?? 0,
     },
     { id: "spaces", label: dict().navSpaces },
+    { id: "network", label: dict().navNetwork },
     { id: "permissions", label: dict().navPermissions },
     { id: "storage", label: dict().navStorage },
   ]);
@@ -703,6 +724,9 @@ export function App() {
                     setSection(item.id);
                     if (item.id === "devices") {
                       void refreshNodeStatus(true);
+                    } else if (item.id === "network") {
+                      void refreshPreferences();
+                      void refreshNodeStatus(false);
                     } else if (item.id === "permissions") {
                       void refreshPermissions();
                     } else if (item.id === "storage") {
@@ -1813,7 +1837,30 @@ export function App() {
             </section>
           </Show>
 
-          {/* 5. Permissions */}
+          {/* 5. Network */}
+          <Show when={section() === "network"}>
+            <Show
+              when={prefs()}
+              fallback={
+                <div class="py-12 text-center text-xs text-ui-muted">
+                  {dict().loading}
+                </div>
+              }
+            >
+              {(s) => (
+                <NetworkSection
+                  dict={dict()}
+                  locale={locale()}
+                  network={s().network}
+                  nodeStatus={nodeStatus()}
+                  onRefresh={() => refreshNodeStatus(false)}
+                  onSave={saveNetworkPrefs}
+                />
+              )}
+            </Show>
+          </Show>
+
+          {/* 6. Permissions */}
           <Show when={section() === "permissions"}>
             <PermissionsSection
               dict={dict()}

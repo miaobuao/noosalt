@@ -2003,7 +2003,7 @@ export function HostStage(props: HostStageProps) {
         });
       }
 
-      if (props.bridge.kind === "web") {
+      if (props.bridge.kind !== "tauri") {
         const dec = new TextDecoder("utf-8");
         const sdkAsset = await props.bridge.invoke("read_sys_asset", {
           path: "/sys/sdk/spacekernel.js",

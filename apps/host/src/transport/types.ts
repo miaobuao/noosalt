@@ -48,12 +48,20 @@ export type MemberRole = "Owner" | "Manager" | "Editor" | "Viewer";
 export type GrantableRoleKind = "Manager" | "Editor" | "Viewer";
 export type HostAssetMediaKind = "image" | "video";
 
+export interface NetworkPreferences {
+  useOfficialRelays: boolean;
+  customRelayUrls: string[];
+  manifestUrl: string | null;
+  enableLanDiscovery: boolean;
+}
+
 export interface ClientPreferences {
   themeMode: ClientThemeMode;
   locale: ClientLocale;
   uiScaleMode: ClientUiScaleMode;
   uiScalePct: number;
   surfacePrefs: Record<string, string>;
+  network: NetworkPreferences;
 }
 
 export interface HostAssetInfo {
@@ -524,8 +532,22 @@ export interface PackageSummary {
   units?: unknown[];
 }
 
+export interface RemoteAuthStatus {
+  authenticated: boolean;
+  csrfToken?: string;
+  rootDir?: string;
+}
+
+export interface RemoteAuthBridge {
+  status(): Promise<RemoteAuthStatus>;
+  login(secret: string): Promise<RemoteAuthStatus>;
+  logout(): Promise<void>;
+  onUnauthorized(fn: () => void): () => void;
+}
+
 export interface HostBridge {
-  readonly kind: "tauri" | "web";
+  readonly kind: "tauri" | "web" | "remote";
+  readonly remoteAuth?: RemoteAuthBridge;
   init(): Promise<void>;
   defaultRootDir(): Promise<string>;
   getManifest?(): HostVersionManifest;

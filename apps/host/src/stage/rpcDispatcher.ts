@@ -13,6 +13,7 @@ import {
   HostClientError,
   type LaunchedProcessSummary,
   type NativeCommittedOpenResult,
+  type NetworkPreferences,
   type NodeStatus,
   type OpenResolutionInfo,
   type OpenTargetInfo,
@@ -2108,6 +2109,7 @@ export async function dispatchKernelRpc(
       uiScaleMode: prefs.uiScaleMode,
       uiScalePct: prefs.uiScalePct,
       surfacePrefs: prefs.surfacePrefs,
+      network: prefs.network,
       effectiveUiScale: ctx.getEffectiveUiScale(),
       viewportWidth: Math.round(window.innerWidth || 1280),
       viewportHeight: Math.round(window.innerHeight || 800),
@@ -2126,6 +2128,30 @@ export async function dispatchKernelRpc(
         }
       }
     }
+    const rawNet =
+      params.network && typeof params.network === "object"
+        ? (params.network as Record<string, unknown>)
+        : null;
+    const nextNetwork: NetworkPreferences = {
+      useOfficialRelays:
+        rawNet && typeof rawNet.useOfficialRelays === "boolean"
+          ? rawNet.useOfficialRelays
+          : cur.network.useOfficialRelays,
+      customRelayUrls:
+        rawNet && Array.isArray(rawNet.customRelayUrls)
+          ? rawNet.customRelayUrls.map((u) => String(u))
+          : cur.network.customRelayUrls,
+      manifestUrl:
+        rawNet && "manifestUrl" in rawNet
+          ? rawNet.manifestUrl === null || rawNet.manifestUrl === undefined
+            ? null
+            : String(rawNet.manifestUrl)
+          : cur.network.manifestUrl,
+      enableLanDiscovery:
+        rawNet && typeof rawNet.enableLanDiscovery === "boolean"
+          ? rawNet.enableLanDiscovery
+          : cur.network.enableLanDiscovery,
+    };
     const nextLocale = localeFromWire(params.locale) ?? cur.locale;
     const next: ClientPreferences = {
       themeMode:
@@ -2140,6 +2166,7 @@ export async function dispatchKernelRpc(
       uiScalePct:
         typeof params.uiScalePct === "number" ? Math.round(params.uiScalePct) : cur.uiScalePct,
       surfacePrefs: nextSurfacePrefs,
+      network: nextNetwork,
     };
     const saved = await ctx.updatePreferences(next);
     return {
@@ -2148,6 +2175,7 @@ export async function dispatchKernelRpc(
       uiScaleMode: saved.uiScaleMode,
       uiScalePct: saved.uiScalePct,
       surfacePrefs: saved.surfacePrefs,
+      network: saved.network,
     };
   }
   if (method === "host.getNodeStatus") {
