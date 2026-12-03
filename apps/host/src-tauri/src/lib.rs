@@ -275,10 +275,10 @@ mod native_app {
     }
 
     #[tauri::command]
-    fn host_init(state: State<'_, HostState>) -> Result<Value, String> {
+    fn host_init(app: AppHandle, state: State<'_, HostState>) -> Result<Value, String> {
         node_bootstrap::ensure_platform_driver_registered();
         Ok(json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": app.package_info().version.to_string(),
             "runtime": "tauri",
             "selftest": state.selftest_path.is_some(),
         }))
@@ -887,8 +887,14 @@ mod native_app {
                 }
 
                 let nav_ports_main = Arc::clone(&nav_ports);
+                let window_title = app
+                    .config()
+                    .product_name
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or("Space");
                 let win = WebviewWindowBuilder::new(app, "main", initial_url)
-                    .title("Space")
+                    .title(window_title)
                     .inner_size(1280.0, 800.0)
                     .min_inner_size(360.0, 560.0)
                     .on_navigation(move |url| nav_ports_main.is_allowed_navigation_url(url))

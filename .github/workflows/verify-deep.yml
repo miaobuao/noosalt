@@ -96,9 +96,19 @@ jobs:
           retention-days: 1
 
   check-kani:
-    name: Kani Bounded Symbolic Proofs
+    name: Kani Bounded Symbolic Proofs (${{ matrix.name }})
     needs: prepare
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: replica-kernel
+            crates: replica-kernel:stubbing
+          - name: protocol-vfs
+            crates: protocol-core space-vfs
+          - name: os-fabric-shell
+            crates: space-os peer-fabric node-substrate space-shell
     env:
       KANI_MAX_JOBS: "1"
     steps:
@@ -135,7 +145,8 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: deep-kani-linux
+          key: deep-kani-${{ matrix.name }}-linux
+          workspaces: ". -> target/kani-slot-0"
 
       - name: Install cargo-binstall
         uses: taiki-e/install-action@v2
@@ -160,17 +171,22 @@ jobs:
         shell: bash
         run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
 
-      - name: Run parallel Kani symbolic proofs across core crates
+      - name: Run Kani symbolic proofs (${{ matrix.name }})
         shell: bash
-        run: node verification/kani/run.mjs replica-kernel:stubbing protocol-core space-vfs space-os peer-fabric node-substrate space-shell
+        run: node verification/kani/run.mjs ${{ matrix.crates }}
 
   check-code-mutations:
-    name: Security Code-Level Mutation Gate
+    name: Security Code-Level Mutation Gate (${{ matrix.shard }}/4)
     needs: prepare
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CODE_MUTATION_CACHE_DIR: ${{ github.workspace }}/target/code-mutations
     steps:
       - name: Free runner disk space
         shell: bash
@@ -205,7 +221,8 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: deep-mutations-linux
+          key: deep-mutations-s${{ matrix.shard }}-linux
+          workspaces: ". -> target/code-mutations/target-w0"
 
       - name: Download and extract sys-apps dist
         uses: actions/download-artifact@v4
@@ -216,12 +233,12 @@ jobs:
         shell: bash
         run: tar -xf deep-sys-apps.tar && rm -f deep-sys-apps.tar
 
-      - name: Run security code-level mutation gate
+      - name: Run security code-level mutation gate (shard ${{ matrix.shard }}/4)
         shell: bash
         run: |
           set -euo pipefail
           node --test verification/code-mutations/check.test.mjs
-          node verification/code-mutations/check.mjs
+          node verification/code-mutations/check.mjs --jobs=1 --shard=${{ matrix.shard }}/4
 
   test-adversarial-and-sim:
     name: Adversarial Stress & Deterministic Chaos DST

@@ -108,7 +108,7 @@ wait_for = ["build-sys-apps"]
 run = [
   "cargo deny --offline --locked check bans licenses sources",
   "ast-grep scan",
-  "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs",
+  "node --test verification/code-mutations/check.test.mjs verification/kani/run.test.mjs verification/wasm/run-tests.test.mjs tool/sync_brand.test.mjs apps/host/scripts/prepare-android-project.test.mjs",
 ]
 
 [tasks.check-rust]
@@ -156,7 +156,7 @@ run = "pnpm exec playwright test -c verification/web-browser/playwright.config.m
 [tasks.build-android]
 description = "Build Android release APK via Tauri v2"
 depends = ["build-sys-apps"]
-run = "bash -lc 'cd apps/host && pnpm run build && cargo tauri android build --apk'"
+run = "bash -lc 'set -euo pipefail; cd apps/host; pnpm run build; if [ ! -d src-tauri/gen/android ]; then cargo tauri android init --ci; fi; node scripts/prepare-android-project.mjs; cargo tauri android build --apk'"
 
 [tasks.check-android-smoke]
 description = "Boot headless Android emulator, install release APK via ADB, verify cold start, interaction, resume, and zero crash/panic logcat"

@@ -71,6 +71,22 @@ function buildIcoFromPngs(entries) {
   return Buffer.concat(parts);
 }
 
+function buildIcnsFromPngs(entries) {
+  const chunks = [];
+  let totalLen = 8;
+  for (const { ostype, png } of entries) {
+    const chunkHeader = Buffer.alloc(8);
+    chunkHeader.write(ostype, 0, 4, "ascii");
+    chunkHeader.writeUInt32BE(8 + png.length, 4);
+    chunks.push(chunkHeader, png);
+    totalLen += 8 + png.length;
+  }
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write("icns", 0, 4, "ascii");
+  fileHeader.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
 function generateIcons() {
   const svgPath = path.join(hostDir, "public", "favicon.svg");
   mkdirSync(publicIconsDir, { recursive: true });
@@ -97,10 +113,26 @@ function generateIcons() {
   run("resvg", ["--width", "192", "--height", "192", tmpBaseSvg, path.join(publicIconsDir, "icon-192.png")]);
   run("resvg", ["--width", "512", "--height", "512", tmpBaseSvg, path.join(publicIconsDir, "icon-512.png")]);
   run("resvg", ["--width", "512", "--height", "512", tmpMaskableSvg, path.join(publicIconsDir, "icon-maskable-512.png")]);
-  // Tauri desktop/mobile icon (512x512 RGBA PNG + multi-size Windows ICO)
-  run("resvg", ["--width", "512", "--height", "512", tmpMaskableSvg, path.join(tauriIconsDir, "icon.png")]);
+  // Tauri desktop/mobile bundle icons (PNG set + multi-size Windows ICO + macOS ICNS)
+  const icon32Path = path.join(tauriIconsDir, "32x32.png");
+  const icon128Path = path.join(tauriIconsDir, "128x128.png");
+  const icon256Path = path.join(tauriIconsDir, "128x128@2x.png");
+  const icon512Path = path.join(tauriIconsDir, "icon.png");
+  run("resvg", ["--width", "32", "--height", "32", tmpMaskableSvg, icon32Path]);
+  run("resvg", ["--width", "128", "--height", "128", tmpMaskableSvg, icon128Path]);
+  run("resvg", ["--width", "256", "--height", "256", tmpMaskableSvg, icon256Path]);
+  run("resvg", ["--width", "512", "--height", "512", tmpMaskableSvg, icon512Path]);
+
   const icoEntries = [];
   for (const size of [16, 32, 48, 256]) {
+    if (size === 32) {
+      icoEntries.push({ size, png: readFileSync(icon32Path) });
+      continue;
+    }
+    if (size === 256) {
+      icoEntries.push({ size, png: readFileSync(icon256Path) });
+      continue;
+    }
     const tmpPng = path.join(tauriIconsDir, `.icon-${size}.png`);
     try {
       run("resvg", ["--width", String(size), "--height", String(size), tmpMaskableSvg, tmpPng]);
@@ -110,6 +142,14 @@ function generateIcons() {
     }
   }
   writeFileSync(path.join(tauriIconsDir, "icon.ico"), buildIcoFromPngs(icoEntries));
+  writeFileSync(
+    path.join(tauriIconsDir, "icon.icns"),
+    buildIcnsFromPngs([
+      { ostype: "ic07", png: readFileSync(icon128Path) },
+      { ostype: "ic08", png: readFileSync(icon256Path) },
+      { ostype: "ic09", png: readFileSync(icon512Path) },
+    ]),
+  );
   rmSync(tmpBaseSvg, { force: true });
   rmSync(tmpMaskableSvg, { force: true });
 }
@@ -256,9 +296,12 @@ self.addEventListener('fetch', (event) => {
 }
 
 function main() {
-  const skipWasm = process.argv.includes("--icons-only");
-  generateIcons();
-  if (skipWasm) {
+  const iconsOnly = process.argv.includes("--icons-only");
+  const skipIcons = process.argv.includes("--skip-icons");
+  if (!skipIcons) {
+    generateIcons();
+  }
+  if (iconsOnly) {
     console.log("Generated host PWA and desktop icons.");
     return;
   }

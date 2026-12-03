@@ -27,23 +27,24 @@ env:
 
 jobs:
   prepare:
-    name: Prepare Metadata, Sys-Apps & Changelog
+    name: Prepare Brand, Metadata, Sys-Apps & Changelog
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      build_name: ${{ steps.meta.outputs.build_name }}
       build_number: ${{ steps.meta.outputs.build_number }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      brand_name: ${{ steps.brand.outputs.brand_name }}
+      brand_slug: ${{ steps.brand.outputs.brand_slug }}
       rust_version: ${{ steps.tools.outputs.rust }}
       node_version: ${{ steps.tools.outputs.node }}
       pnpm_version: ${{ steps.tools.outputs.pnpm }}
       java_major: ${{ steps.tools.outputs.java_major }}
       resvg_version: ${{ steps.tools.outputs.resvg }}
-      cargo_ndk_version: ${{ steps.tools.outputs.cargo_ndk }}
       wasm_bindgen_version: ${{ steps.tools.outputs.wasm_bindgen }}
       binaryen_version: ${{ steps.tools.outputs.binaryen }}
       wrangler_version: ${{ steps.tools.outputs.wrangler }}
+      tauri_cli_version: ${{ steps.tools.outputs.tauri_cli }}
     steps:
       - name: Resolve release tag
         id: resolve
@@ -73,7 +74,6 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          BUILD_NAME="${BASH_REMATCH[1]}"
           IS_PRERELEASE="false"
           if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
             IS_PRERELEASE="true"
@@ -81,26 +81,32 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${VERSION}"
-            echo "build_name=${BUILD_NAME}"
             echo "build_number=${GITHUB_RUN_NUMBER}"
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Parse pinned toolchain versions from mise.toml
+      - name: Parse pinned toolchain and Tauri CLI versions
         id: tools
         shell: bash
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
           import re
           import tomllib
 
           with open("mise.toml", "rb") as f:
               tools = tomllib.load(f)["tools"]
 
+          with open("apps/host/package.json", "r", encoding="utf-8") as f:
+              host_pkg = json.load(f)
+
           java_raw = str(tools["java"])
           java_match = re.search(r"(\d+)", java_raw)
           if not java_match:
               raise SystemExit(f"Could not extract Java major version from {java_raw!r}")
+
+          tauri_api_raw = str(host_pkg["dependencies"]["@tauri-apps/api"])
+          tauri_cli = tauri_api_raw.lstrip("^~=")
 
           mapping = {
               "rust": tools["rust"],
@@ -108,10 +114,10 @@ jobs:
               "pnpm": tools["pnpm"],
               "java_major": java_match.group(1),
               "resvg": tools["cargo:resvg"],
-              "cargo_ndk": tools["cargo:cargo-ndk"],
               "wasm_bindgen": tools["cargo:wasm-bindgen-cli"],
               "binaryen": tools["aqua:WebAssembly/binaryen"],
               "wrangler": tools["npm:wrangler"],
+              "tauri_cli": tauri_cli,
           }
           for key, value in mapping.items():
               print(f"{key}={value}")
@@ -128,6 +134,16 @@ jobs:
           node-version: ${{ steps.tools.outputs.node }}
           cache: pnpm
 
+      - name: Sync commercial brand metadata and release version
+        id: brand
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tool/sync_brand.mjs \
+            --version="${{ steps.meta.outputs.version }}" \
+            --build-number="${{ steps.meta.outputs.build_number }}" \
+            --github-output="$GITHUB_OUTPUT"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -142,7 +158,7 @@ jobs:
         shell: bash
         run: cargo binstall --no-confirm --locked "resvg@${{ steps.tools.outputs.resvg }}"
 
-      - name: Build embedded system apps and host shell UI bundle
+      - name: Build embedded system apps, icons, and host shell UI bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -152,7 +168,7 @@ jobs:
           node apps/host/scripts/build-web-assets.mjs --icons-only
           pnpm --filter @spacekernel/host run build
 
-      - name: Archive prepared assets for platform builds
+      - name: Archive prepared assets and synced metadata for platform builds
         shell: bash
         run: |
           set -euo pipefail
@@ -160,7 +176,12 @@ jobs:
             crates/sys-apps/dist \
             apps/host/dist \
             apps/host/public/icons \
-            apps/host/src-tauri/icons
+            apps/host/src-tauri/icons \
+            apps/host/index.html \
+            apps/host/public/manifest.webmanifest \
+            apps/host/src/i18n \
+            apps/host/src-tauri/tauri.conf.json \
+            wrangler.json
 
       - name: Upload prepared assets
         uses: actions/upload-artifact@v4
@@ -207,24 +228,39 @@ jobs:
           retention-days: 1
 
   build-linux:
-    name: Build Linux Host (x86_64)
+    name: Build Linux AppImage (x86_64)
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      NO_STRIP: "true"
     steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
-      - name: Install Linux desktop build dependencies
+      - name: Install Linux AppImage build dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev librsvg2-dev
+            libayatana-appindicator3-dev librsvg2-dev \
+            patchelf file squashfs-tools libfuse2 xdg-utils
           pkg-config --exists webkit2gtk-4.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
@@ -234,41 +270,57 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x86_64
+          key: release-linux-x86_64
 
-      - name: Download and extract prepared assets
+      - name: Download and unpack prepared assets
         uses: actions/download-artifact@v4
         with:
           name: prepared-assets
 
-      - name: Unpack prepared assets
-        shell: bash
-        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
-
-      - name: Build Linux release host binary
-        shell: bash
-        run: cargo build -p space-host --release --features custom-protocol --locked
-
-      - name: Package Linux archive
+      - name: Unpack prepared assets and apply Linux bundle identifier
         shell: bash
         run: |
           set -euo pipefail
-          STAGE="dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64"
-          mkdir -p "$STAGE"
-          cp target/release/space-host "$STAGE/space-host"
-          cp apps/host/src-tauri/icons/icon.png "$STAGE/icon.png"
-          tar -C dist -czf "dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz" \
-            "noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64"
+          tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+          node tool/sync_brand.mjs \
+            --platform=linux \
+            --version="${{ needs.prepare.outputs.version }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Upload Linux package
+      - name: Build Linux AppImage via Tauri bundler
+        shell: bash
+        env:
+          TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
+            --bundles appimage \
+            --features custom-protocol \
+            -- --locked)
+
+          shopt -s nullglob
+          APPIMAGES=(target/release/bundle/appimage/*.AppImage)
+          if [ "${#APPIMAGES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 AppImage, found ${#APPIMAGES[@]}: ${APPIMAGES[*]:-none}"
+            exit 1
+          fi
+          mkdir -p dist
+          OUT="dist/${BRAND_SLUG}-${TAG}-linux-x86_64.AppImage"
+          cp "${APPIMAGES[0]}" "$OUT"
+          chmod +x "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload Linux AppImage
         uses: actions/upload-artifact@v4
         with:
           name: pkg-linux-x86_64
-          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz
+          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage
           retention-days: 1
 
   build-macos:
-    name: Build macOS Host (Universal)
+    name: Build macOS Universal DMG
     needs: prepare
     runs-on: macos-15
     steps:
@@ -276,6 +328,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
 
       - name: Setup Rust (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@master
@@ -286,42 +343,69 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-universal
+          key: release-macos-universal
 
-      - name: Download and extract prepared assets
+      - name: Download and unpack prepared assets
         uses: actions/download-artifact@v4
         with:
           name: prepared-assets
 
-      - name: Unpack prepared assets
-        shell: bash
-        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
-
-      - name: Build macOS universal release binary
+      - name: Unpack prepared assets and apply macOS bundle identifier
         shell: bash
         run: |
           set -euo pipefail
-          cargo build -p space-host --release --features custom-protocol --target aarch64-apple-darwin --locked
-          cargo build -p space-host --release --features custom-protocol --target x86_64-apple-darwin --locked
-          STAGE="dist/noosalt-${{ needs.prepare.outputs.tag }}-macos-universal"
-          mkdir -p "$STAGE"
-          lipo -create \
-            target/aarch64-apple-darwin/release/space-host \
-            target/x86_64-apple-darwin/release/space-host \
-            -output "$STAGE/space-host"
-          cp apps/host/src-tauri/icons/icon.png "$STAGE/icon.png"
-          tar -C dist -czf "dist/noosalt-${{ needs.prepare.outputs.tag }}-macos-universal.tar.gz" \
-            "noosalt-${{ needs.prepare.outputs.tag }}-macos-universal"
+          tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+          node tool/sync_brand.mjs \
+            --platform=macos \
+            --version="${{ needs.prepare.outputs.version }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Upload macOS package
+      - name: Build macOS universal app bundle and DMG
+        shell: bash
+        env:
+          TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+          BRAND_NAME: ${{ needs.prepare.outputs.brand_name }}
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" build \
+            --target universal-apple-darwin \
+            --bundles app \
+            --features custom-protocol \
+            -- --locked)
+
+          shopt -s nullglob
+          APPS=(target/universal-apple-darwin/release/bundle/macos/*.app)
+          if [ "${#APPS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 macOS .app bundle, found ${#APPS[@]}: ${APPS[*]:-none}"
+            exit 1
+          fi
+
+          mkdir -p dist
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          cp -R "${APPS[0]}" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          OUT="dist/${BRAND_SLUG}-${TAG}-macos-universal.dmg"
+          hdiutil create \
+            -volname "${BRAND_NAME}" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
         with:
           name: pkg-macos-universal
-          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-macos-universal.tar.gz
+          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
           retention-days: 1
 
   build-windows:
-    name: Build Windows Host (x86_64)
+    name: Build Windows Portable Executable (x86_64)
     needs: prepare
     runs-on: windows-2022
     steps:
@@ -335,6 +419,11 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -343,43 +432,241 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x86_64
+          key: release-windows-x86_64
 
-      - name: Download and extract prepared assets
+      - name: Download and unpack prepared assets
         uses: actions/download-artifact@v4
         with:
           name: prepared-assets
 
-      - name: Unpack prepared assets
+      - name: Unpack prepared assets and apply Windows bundle identifier
         shell: bash
-        run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+        run: |
+          set -euo pipefail
+          tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+          node tool/sync_brand.mjs \
+            --platform=windows \
+            --version="${{ needs.prepare.outputs.version }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
 
-      - name: Build Windows release host binary
+      - name: Build Windows portable release executable
         shell: bash
         run: cargo build -p space-host --release --features custom-protocol --locked
 
-      - name: Package Windows ZIP
+      - name: Stage standalone portable Windows executable
         shell: pwsh
+        env:
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $stage = "dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item -Force "target/release/space-host.exe" "$stage/space-host.exe"
-          Copy-Item -Force "apps/host/src-tauri/icons/icon.png" "$stage/icon.png"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip" -Force
+          $out = "dist/$($env:BRAND_SLUG)-$($env:TAG)-windows-x86_64.exe"
+          Copy-Item -Force "target/release/space-host.exe" $out
+          Get-Item $out | Format-List Name, Length
 
-      - name: Upload Windows package
+      - name: Upload Windows portable executable
         uses: actions/upload-artifact@v4
         with:
           name: pkg-windows-x86_64
-          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip
+          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-windows-x86_64.exe
           retention-days: 1
 
-  build-web:
-    name: Build Web PWA (WASM + SolidJS Host)
+  build-android:
+    name: Build Android Universal APK
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
+      - name: Free runner disk space (keep Android SDK)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.prepare.outputs.java_major }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+
+      - name: Setup Rust (Android ABIs)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: release-android-gradle-${{ hashFiles('apps/host/src-tauri/tauri.conf.json', 'apps/host/package.json') }}
+          restore-keys: |
+            release-android-gradle-
+
+      - name: Locate Android SDK & NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_DIR="$(ls -1d "${SDK}/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            echo "::error::Android NDK not found under ${SDK}/ndk"
+            exit 1
+          fi
+          BUILD_TOOLS_DIR="$(ls -1d "${SDK}/build-tools/"* 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            echo "::error::Android build-tools not found under ${SDK}/build-tools"
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=${SDK}"
+            echo "ANDROID_SDK_ROOT=${SDK}"
+            echo "ANDROID_NDK_HOME=${NDK_DIR}"
+            echo "NDK_HOME=${NDK_DIR}"
+            echo "ANDROID_BUILD_TOOLS_DIR=${BUILD_TOOLS_DIR}"
+          } >> "$GITHUB_ENV"
+          echo "Using NDK=${NDK_DIR}, build-tools=${BUILD_TOOLS_DIR}"
+
+      - name: Download and unpack prepared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-assets
+
+      - name: Unpack prepared assets and apply Android bundle identifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xf prepared-assets.tar && rm -f prepared-assets.tar
+          node tool/sync_brand.mjs \
+            --platform=android \
+            --version="${{ needs.prepare.outputs.version }}" \
+            --build-number="${{ needs.prepare.outputs.build_number }}"
+
+      - name: Initialize Android project and inject Keystore JNI bridge
+        shell: bash
+        env:
+          TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+        run: |
+          set -euo pipefail
+          (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" android init --ci)
+          node apps/host/scripts/prepare-android-project.mjs
+
+      - name: Build Android universal release APK
+        shell: bash
+        env:
+          TAURI_CLI_VERSION: ${{ needs.prepare.outputs.tauri_cli_version }}
+        run: |
+          set -euo pipefail
+          (cd apps/host && npx --yes "@tauri-apps/cli@${TAURI_CLI_VERSION}" android build \
+            --apk \
+            --ci \
+            --features custom-protocol \
+            --target aarch64 \
+            --target armv7 \
+            --target x86_64 \
+            -- --locked)
+
+      - name: Verify and sign (if configured) Android APK
+        shell: bash
+        env:
+          BRAND_SLUG: ${{ needs.prepare.outputs.brand_slug }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_DIR="apps/host/src-tauri/gen/android/app/build/outputs/apk/universal/release"
+          RAW_APK=""
+          for candidate in \
+            "${APK_DIR}/app-universal-release-unsigned.apk" \
+            "${APK_DIR}/app-universal-release.apk"; do
+            if [ -f "$candidate" ]; then
+              RAW_APK="$candidate"
+              break
+            fi
+          done
+          if [ -z "$RAW_APK" ]; then
+            echo "::error::Universal release APK not found under ${APK_DIR}"
+            ls -laR apps/host/src-tauri/gen/android/app/build/outputs/apk || true
+            exit 1
+          fi
+
+          # Verify expected native ABI libraries are bundled in the APK
+          python3 - "$RAW_APK" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+          required = [
+              "lib/arm64-v8a/libspace_host_lib.so",
+              "lib/armeabi-v7a/libspace_host_lib.so",
+              "lib/x86_64/libspace_host_lib.so",
+          ]
+          missing = [p for p in required if p not in names]
+          if missing:
+              raise SystemExit(f"APK is missing required native libraries: {missing}")
+          print("Verified Android native ABIs:", ", ".join(required))
+          PY
+
+          mkdir -p dist
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_FILE="$(mktemp)"
+            ALIGNED_APK="$(mktemp --suffix=.apk)"
+            trap 'rm -f "$KEYSTORE_FILE" "$ALIGNED_APK"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            "${ANDROID_BUILD_TOOLS_DIR}/zipalign" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+            OUT="dist/${BRAND_SLUG}-${TAG}-android.apk"
+            "${ANDROID_BUILD_TOOLS_DIR}/apksigner" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$OUT" \
+              "$ALIGNED_APK"
+            "${ANDROID_BUILD_TOOLS_DIR}/apksigner" verify --verbose "$OUT"
+            ls -lh "$OUT"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not configured; publishing unsigned Android APK"
+            OUT="dist/${BRAND_SLUG}-${TAG}-android-unsigned.apk"
+            cp "$RAW_APK" "$OUT"
+            ls -lh "$OUT"
+          fi
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android
+          path: dist/${{ needs.prepare.outputs.brand_slug }}-${{ needs.prepare.outputs.tag }}-android*.apk
+          retention-days: 1
+
+  build-web:
+    name: Build & Verify Web PWA (WASM + SolidJS Host)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -405,19 +692,18 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: wasm32
+          key: release-wasm32
 
       - name: Install cargo-binstall
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-binstall
 
-      - name: Install resvg, wasm-bindgen-cli, and binaryen (wasm-opt)
+      - name: Install wasm-bindgen-cli and binaryen (wasm-opt)
         shell: bash
         run: |
           set -euo pipefail
           cargo binstall --no-confirm --locked \
-            "resvg@${{ needs.prepare.outputs.resvg_version }}" \
             "wasm-bindgen-cli@${{ needs.prepare.outputs.wasm_bindgen_version }}"
           BIN_VER="${{ needs.prepare.outputs.binaryen_version }}"
           curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_${BIN_VER}/binaryen-version_${BIN_VER}-x86_64-linux.tar.gz" \
@@ -428,7 +714,7 @@ jobs:
         shell: bash
         run: pnpm install --frozen-lockfile --trust-lockfile
 
-      - name: Download and extract prepared assets
+      - name: Download and unpack prepared assets
         uses: actions/download-artifact@v4
         with:
           name: prepared-assets
@@ -437,9 +723,9 @@ jobs:
         shell: bash
         run: tar -xf prepared-assets.tar && rm -f prepared-assets.tar
 
-      - name: Build Web PWA bundle
+      - name: Build Web PWA bundle (reusing prepared icons and brand metadata)
         shell: bash
-        run: node apps/host/scripts/build-web-assets.mjs
+        run: node apps/host/scripts/build-web-assets.mjs --skip-icons
 
       - name: Verify release Web bundle with Playwright E2E suite
         shell: bash
@@ -457,18 +743,17 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
 
-      - name: Package Web archive
+      - name: Stage Web deployment artifact for Cloudflare Workers
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          tar -C apps/host -czf "dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz" dist
+          tar -cf web-deploy-bundle.tar apps/host/dist wrangler.json
 
-      - name: Upload Web package
+      - name: Upload internal Web deployment bundle
         uses: actions/upload-artifact@v4
         with:
-          name: pkg-web
-          path: dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz
+          name: web-deploy-bundle
+          path: web-deploy-bundle.tar
           retention-days: 1
 
   verify-deep:
@@ -486,6 +771,7 @@ jobs:
       - build-linux
       - build-macos
       - build-windows
+      - build-android
       - build-web
     runs-on: ubuntu-24.04
     permissions:
@@ -516,7 +802,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          name: Noosalt ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.brand_name }} ${{ needs.prepare.outputs.tag }}
           body_path: release-notes/release-notes.md
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
@@ -534,28 +820,19 @@ jobs:
     runs-on: ubuntu-24.04
     environment: prod
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: ${{ needs.prepare.outputs.node_version }}
 
-      - name: Download built Web package
+      - name: Download internal Web deployment bundle
         uses: actions/download-artifact@v4
         with:
-          name: pkg-web
-          path: dist
+          name: web-deploy-bundle
 
-      - name: Extract Web bundle for Wrangler
+      - name: Extract Web bundle and synced Wrangler config
         shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf apps/host/dist
-          tar -xzf "dist/noosalt-${{ needs.prepare.outputs.tag }}-web.tar.gz" -C apps/host
+        run: tar -xf web-deploy-bundle.tar && rm -f web-deploy-bundle.tar
 
       - name: Deploy to Cloudflare Workers
         shell: bash

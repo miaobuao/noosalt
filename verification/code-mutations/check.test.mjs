@@ -9,7 +9,10 @@ import {
   evaluateMutationOutcomes,
   groupBaselineSuites,
   parseCargoTestArgs,
+  parseShardSpec,
   partitionMutantsIntoBuckets,
+  resolveCacheBaseDir,
+  selectMutationShard,
   validateAllMutationAnchors,
 } from './check.mjs';
 import { CODE_SECURITY_MUTATIONS } from './mutations.mjs';
@@ -158,4 +161,42 @@ test('assertBaselineExecutedTests rejects 0-test filter typos and counts multi-b
     ),
     3,
   );
+});
+
+test('parseShardSpec validates bounds and selectMutationShard covers 100% of mutants without overlap', () => {
+  assert.deepEqual(parseShardSpec('1/4'), { index: 1, total: 4 });
+  assert.deepEqual(parseShardSpec('4/4'), { index: 4, total: 4 });
+  assert.throws(() => parseShardSpec('0/4'), /Invalid --shard/);
+  assert.throws(() => parseShardSpec('5/4'), /Invalid --shard/);
+  assert.throws(() => parseShardSpec('1/0'), /Invalid --shard/);
+  assert.throws(() => parseShardSpec('bad'), /Invalid --shard/);
+
+  for (const total of [2, 3, 4]) {
+    const seen = new Set();
+    let spaceHostShardCount = 0;
+    for (let index = 1; index <= total; index += 1) {
+      const shardMutants = selectMutationShard(CODE_SECURITY_MUTATIONS, { index, total });
+      assert.ok(shardMutants.length > 0, `shard ${index}/${total} must be non-empty`);
+      if (shardMutants.some((m) => parseCargoTestArgs(m.cargoArgs)?.pkg === 'space-host')) {
+        spaceHostShardCount += 1;
+      }
+      for (const mutant of shardMutants) {
+        assert.equal(seen.has(mutant.id), false, `duplicate mutant '${mutant.id}' across shards`);
+        seen.add(mutant.id);
+      }
+    }
+    assert.equal(seen.size, CODE_SECURITY_MUTATIONS.length);
+    assert.equal(
+      spaceHostShardCount,
+      1,
+      `all space-host mutants must stay in a single shard (total=${total})`,
+    );
+  }
+});
+
+test('resolveCacheBaseDir honors CODE_MUTATION_CACHE_DIR override', () => {
+  const custom = resolveCacheBaseDir({ CODE_MUTATION_CACHE_DIR: '/tmp/custom-mut-cache' });
+  assert.equal(custom, '/tmp/custom-mut-cache');
+  const fallback = resolveCacheBaseDir({});
+  assert.match(fallback, /spacekernel-code-mutations-v2$/);
 });
