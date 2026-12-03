@@ -305,8 +305,30 @@ test("end-to-end Worker + D1: heartbeat auth, anti-griefing, anti-Sybil subnet c
     }
   }
 
-  // 6. GET /v1/volunteers.json returns AlwaysOn Rust card first + at most 2 from 198.51.100.0/24,
+  // 6. Seed D1 relays table (enabled/disabled/invalid URL) and verify GET /v1/volunteers.json
+  //    returns ordered valid relays + AlwaysOn Rust card first + at most 2 from 198.51.100.0/24,
   //    with Cache-Control, CORS, and ETag/304 support!
+  sqlite
+    .prepare(
+      "INSERT INTO relays (url, enabled, priority, note, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run("https://relay-b.example.com:8443/", 1, 20, "backup", t0);
+  sqlite
+    .prepare(
+      "INSERT INTO relays (url, enabled, priority, note, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run("https://relay-a.example.com:8443", 1, 10, "primary", t0);
+  sqlite
+    .prepare(
+      "INSERT INTO relays (url, enabled, priority, note, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run("https://relay-disabled.example.com", 0, 1, "paused", t0);
+  sqlite
+    .prepare(
+      "INSERT INTO relays (url, enabled, priority, note, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+    )
+    .run("http://insecure.example.com", 1, 5, "invalid-http", t0);
+
   const snapResp = await handleDirectoryRequest(
     new Request("https://dir.example/v1/volunteers.json", { method: "GET" }),
     env,
@@ -319,10 +341,26 @@ test("end-to-end Worker + D1: heartbeat auth, anti-griefing, anti-Sybil subnet c
   assert.ok(etag);
   const snap = await snapResp.json();
   assert.equal(snap.version, 1);
+  assert.deepEqual(snap.relays, [
+    "https://relay-a.example.com:8443",
+    "https://relay-b.example.com:8443",
+  ]);
   assert.equal(snap.volunteers.length, 3); // 1 AlwaysOn + 2 capped Durable from same /24
   assert.equal(snap.volunteers[0].cardCborHex, RUST_INTEROP_CARD_HEX);
   assert.equal(snap.volunteers[1].cardCborHex, sameSubnetCards[0].cborHex); // longest uptime first!
   assert.equal(snap.volunteers[2].cardCborHex, sameSubnetCards[1].cborHex);
+
+  const relaysResp = await handleDirectoryRequest(
+    new Request("https://dir.example/v1/relays.json", { method: "GET" }),
+    env,
+    ctx,
+    t0 + 120_000,
+  );
+  assert.equal(relaysResp.status, 200);
+  assert.deepEqual((await relaysResp.json()).relays, [
+    "https://relay-a.example.com:8443",
+    "https://relay-b.example.com:8443",
+  ]);
 
   const notModResp = await handleDirectoryRequest(
     new Request("https://dir.example/v1/volunteers.json", {

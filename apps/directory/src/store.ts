@@ -153,6 +153,32 @@ export async function ingestHeartbeat(
   return { ok: true, status: 200, action: "upserted" };
 }
 
+export const MAX_SNAPSHOT_RELAYS = 32;
+
+export function normalizeRelayUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  const host = parsed.hostname;
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    return null;
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
 export interface VolunteerSnapshotItem {
   cardCborHex: string;
   uptimeSec: number;
@@ -162,6 +188,7 @@ export interface VolunteerSnapshotDocument {
   version: 1;
   generatedAtMs: number;
   ttlSeconds: number;
+  relays: string[];
   volunteers: VolunteerSnapshotItem[];
 }
 
@@ -170,36 +197,63 @@ interface SnapshotRow {
   first_seen_ms: number;
 }
 
+interface RelayRow {
+  url: string;
+}
+
+export async function listActiveRelays(db: D1DatabaseLike): Promise<string[]> {
+  const res = await db
+    .prepare(
+      "SELECT url FROM relays WHERE enabled = 1 ORDER BY priority ASC, url ASC LIMIT ?1",
+    )
+    .bind(MAX_SNAPSHOT_RELAYS)
+    .all<RelayRow>();
+
+  const seen = new Set<string>();
+  const relays: string[] = [];
+  for (const row of res.results) {
+    const normalized = normalizeRelayUrl(row.url);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      relays.push(normalized);
+    }
+  }
+  return relays;
+}
+
 export async function buildVolunteerSnapshot(
   db: D1DatabaseLike,
   nowMs: number,
   config: DirectoryConfig,
 ): Promise<VolunteerSnapshotDocument> {
   const cutoffMs = nowMs - config.activeTtlMs;
-  const res = await db
-    .prepare(
-      `WITH ranked AS (
-         SELECT
-           card_cbor_hex,
-           storage_class,
-           first_seen_ms,
-           last_seen_ms,
-           endpoint_hex,
-           ROW_NUMBER() OVER (
-             PARTITION BY subnet_hash
-             ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
-           ) AS subnet_rank
-         FROM volunteers
-         WHERE mode = ?1 AND last_seen_ms >= ?2
-       )
-       SELECT card_cbor_hex, first_seen_ms
-       FROM ranked
-       WHERE subnet_rank <= ?3
-       ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
-       LIMIT ?4`,
-    )
-    .bind(MODE_ACTIVE, cutoffMs, config.subnetMaxPerSnapshot, config.snapshotLimit)
-    .all<SnapshotRow>();
+  const [res, relays] = await Promise.all([
+    db
+      .prepare(
+        `WITH ranked AS (
+           SELECT
+             card_cbor_hex,
+             storage_class,
+             first_seen_ms,
+             last_seen_ms,
+             endpoint_hex,
+             ROW_NUMBER() OVER (
+               PARTITION BY subnet_hash
+               ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
+             ) AS subnet_rank
+           FROM volunteers
+           WHERE mode = ?1 AND last_seen_ms >= ?2
+         )
+         SELECT card_cbor_hex, first_seen_ms
+         FROM ranked
+         WHERE subnet_rank <= ?3
+         ORDER BY storage_class DESC, first_seen_ms ASC, last_seen_ms DESC, endpoint_hex ASC
+         LIMIT ?4`,
+      )
+      .bind(MODE_ACTIVE, cutoffMs, config.subnetMaxPerSnapshot, config.snapshotLimit)
+      .all<SnapshotRow>(),
+    listActiveRelays(db),
+  ]);
 
   const volunteers: VolunteerSnapshotItem[] = res.results.map((row) => ({
     cardCborHex: row.card_cbor_hex,
@@ -210,6 +264,7 @@ export async function buildVolunteerSnapshot(
     version: 1,
     generatedAtMs: nowMs,
     ttlSeconds: config.snapshotCacheSeconds,
+    relays,
     volunteers,
   };
 }

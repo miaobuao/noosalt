@@ -22,6 +22,7 @@ import {
   type DirectoryConfig,
   buildVolunteerSnapshot,
   ingestHeartbeat,
+  listActiveRelays,
   pruneStaleVolunteers,
 } from "./store.ts";
 import { computeSubnetHash } from "./subnet.ts";
@@ -277,6 +278,37 @@ async function handleGetVolunteers(
   return response;
 }
 
+async function handleGetRelays(
+  request: Request,
+  env: DirectoryEnv,
+  nowMs: number,
+): Promise<Response> {
+  const config = resolveDirectoryConfig(env);
+  const relays = await listActiveRelays(env.DB);
+  const body = JSON.stringify({
+    version: 1,
+    generatedAtMs: nowMs,
+    ttlSeconds: config.snapshotCacheSeconds,
+    relays,
+  });
+  const etag = await sha256Etag(body);
+  const cacheControl = `public, max-age=${config.snapshotCacheSeconds}, s-maxage=${config.snapshotCacheSeconds}, stale-while-revalidate=${config.snapshotCacheSeconds * 2}`;
+  if (request.headers.get("if-none-match") === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: baseHeaders({ ETag: etag, "Cache-Control": cacheControl }),
+    });
+  }
+  return new Response(body, {
+    status: 200,
+    headers: baseHeaders({
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheControl,
+      ETag: etag,
+    }),
+  });
+}
+
 async function handleGetNetworkManifest(env: DirectoryEnv): Promise<Response> {
   let raw = env.STATIC_NETWORK_MANIFEST_JSON?.trim() ?? "";
   if (!raw && env.SNAPSHOT_BUCKET) {
@@ -320,6 +352,9 @@ export async function handleDirectoryRequest(
   }
   if (request.method === "GET" && pathname === "/v1/volunteers.json") {
     return handleGetVolunteers(request, env, ctx, nowMs);
+  }
+  if (request.method === "GET" && pathname === "/v1/relays.json") {
+    return handleGetRelays(request, env, nowMs);
   }
   if (
     request.method === "GET" &&

@@ -57,12 +57,16 @@ pub use relay_config::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 pub use volunteer_directory::{
-    ENV_VOLUNTEER_DIRECTORY_URL, MAX_VOLUNTEER_SNAPSHOT_BYTES, MAX_VOLUNTEER_SNAPSHOT_CARDS,
-    VOLUNTEER_SNAPSHOT_SCHEMA_VERSION, default_volunteer_directory_url_from_env,
-    parse_volunteer_snapshot_json, validate_volunteer_directory_url,
+    DirectorySnapshot, ENV_VOLUNTEER_DIRECTORY_URL, MAX_DIRECTORY_SNAPSHOT_RELAYS,
+    MAX_VOLUNTEER_SNAPSHOT_BYTES, MAX_VOLUNTEER_SNAPSHOT_CARDS, VOLUNTEER_SNAPSHOT_SCHEMA_VERSION,
+    default_volunteer_directory_url_from_env, fetch_directory_snapshot,
+    parse_directory_snapshot_json, parse_volunteer_snapshot_json, validate_volunteer_directory_url,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use volunteer_directory::{fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor};
+pub use volunteer_directory::{
+    fetch_volunteer_cards_cbor, post_volunteer_heartbeat_cbor, read_cached_directory_snapshot,
+    write_cached_directory_snapshot,
+};
 use zeroize::Zeroizing;
 
 /// Explicit `iroh-gossip` configured max message size (64 KiB).

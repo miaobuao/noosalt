@@ -1471,6 +1471,7 @@ dependencies = [
  "hex",
  "iroh",
  "iroh-gossip",
+ "js-sys",
  "n0-future",
  "node-substrate",
  "reqwest",
@@ -1478,6 +1479,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-time",
  "zeroize",
 ]
